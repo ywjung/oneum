@@ -58,6 +58,8 @@ use watch::WatchMsg;
 
 /// How many of the tracks played last are kept in memory (see `Inner::recent_plays`).
 const RECENT_PLAYS_KEPT: usize = 1000;
+/// How many tracks the history row of their last counted play is remembered for.
+const COUNTED_PLAYS_KEPT: usize = 256;
 
 /// The `kv` key of the record of read CUE sheets (see `Inner::sheets_read`).
 const SHEETS_READ_KEY: &str = "cue_sheets_read";
@@ -470,6 +472,9 @@ pub(crate) struct Inner {
     /// for the database. Read from the history when the library is opened and kept up
     /// by `record_play`; a track that has left the library since is passed over.
     recent_plays: Mutex<Vec<TrackId>>,
+    /// The history row of the play counted last for a track in this run, where how
+    /// long it was listened to is written ([`Library::record_listened`]).
+    counted_plays: Mutex<HashMap<TrackId, i64>>,
     /// Files whose songs the user removed from the library while the files stayed on
     /// disk (a CUE sheet's track under its track path). A scan passes them by: without
     /// this a removed song was back as a new one when its folder was scanned again,
@@ -1593,6 +1598,7 @@ impl Library {
             skipped: Mutex::new(HashMap::new()),
             recently_added: Mutex::new(std::collections::VecDeque::new()),
             recent_plays: Mutex::new(recent_plays),
+            counted_plays: Mutex::new(HashMap::new()),
             removed: Mutex::new(removed),
             sheets_read: Mutex::new(sheets_read),
             sheets_dirty: AtomicBool::new(false),
@@ -2431,13 +2437,22 @@ impl Library {
         let now = unix_now();
         {
             let mut db = lock(&self.inner.db);
-            match db.record_play(id, now) {
-                Ok(true) => {}
-                Ok(false) => return,
+            let row = match db.record_play_row(id, now) {
+                Ok(Some(row)) => row,
+                Ok(None) => return,
                 Err(err) => {
                     tracing::warn!(%err, "could not record play");
+                    // (What is told of how long it was heard is not put on another.)
+                    lock(&self.inner.counted_plays).remove(&id);
                     return;
                 }
+            };
+            {
+                let mut counted = lock(&self.inner.counted_plays);
+                if counted.len() >= COUNTED_PLAYS_KEPT {
+                    counted.clear();
+                }
+                counted.insert(id, row);
             }
             lock(&self.inner.state).update(id, |t| {
                 t.play_count = t.play_count.saturating_add(1);
@@ -2454,7 +2469,12 @@ impl Library {
     /// Notes how long the play that was counted last for a track has been listened to
     /// (see `model::Play` and the player's `PlayerHost::record_listened`).
     pub fn record_listened(&self, id: TrackId, listened_ms: u64) {
-        if let Err(err) = lock(&self.inner.db).set_listened(id, listened_ms) {
+        // The play that was counted last for the track in this run: not another one
+        // of it (an earlier play, when this one could not be written).
+        let Some(row) = lock(&self.inner.counted_plays).get(&id).copied() else {
+            return;
+        };
+        if let Err(err) = lock(&self.inner.db).set_listened_row(row, listened_ms) {
             tracing::warn!(%err, "could not note how long a play was listened to");
         }
     }
@@ -2946,10 +2966,10 @@ impl Library {
 
     /// Saves the playback session in one transaction: the play queue as
     /// `(queue item id, track id)` pairs in order, when given, and the rest of the
-    /// session as `value` under `key`. Returns false if nothing could be saved (then
-    /// nothing was: the stored session is still the previous one, whole).
-    pub fn save_session(&self, queue: Option<&[(u64, TrackId)]>, key: &str, value: &str) -> bool {
-        match lock(&self.inner.db).save_session(queue, key, value) {
+    /// session as values under their keys. Returns false if nothing could be saved
+    /// (then nothing was: the stored session is still the previous one, whole).
+    pub fn save_session(&self, queue: Option<&[(u64, TrackId)]>, values: &[(&str, &str)]) -> bool {
+        match lock(&self.inner.db).save_session(queue, values) {
             Ok(()) => true,
             Err(err) => {
                 tracing::warn!(%err, "could not save the playback session");

@@ -6,14 +6,23 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 const SESSION_KEY: &str = "playback_session";
+/// The order a shuffled queue had before it was shuffled: written with the queue,
+/// not with each save of the position (it is as long as the queue).
+const SHUFFLE_ORDER_KEY: &str = "playback_shuffle_order";
 
-/// Everything of the session except the queue items, which live in their own table.
+/// Everything of the session except the queue items, which live in their own table,
+/// and the order before shuffling, which is written with them.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SessionMeta {
     current: Option<usize>,
+    /// The current queue item by its id: the place (`current`) only where the id is
+    /// not found (an entry before it may be gone when the queue is read again).
+    current_item: Option<u64>,
     shuffle: bool,
     repeat: RepeatMode,
+    /// Where an earlier version kept the order before shuffling (read, not written).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     unshuffled: Vec<u64>,
     position_ms: u64,
     volume: Option<f32>,
@@ -90,19 +99,35 @@ impl PlayerHost for LibraryHost {
 
     fn load_session(&self) -> Option<Session> {
         let meta: SessionMeta = serde_json::from_str(&self.library.kv_get(SESSION_KEY)?).ok()?;
-        let items = self
+        let items: Vec<QueueItem> = self
             .library
             .load_queue()
             .into_iter()
             .map(|(id, track)| QueueItem { id, track })
             .collect();
+        let current = meta
+            .current_item
+            .and_then(|id| items.iter().position(|item| item.id == id))
+            .or(meta.current);
+        let unshuffled = match self.library.kv_get(SHUFFLE_ORDER_KEY) {
+            Some(order) => serde_json::from_str(&order).unwrap_or_default(),
+            None if !meta.unshuffled.is_empty() => {
+                // Written by an earlier version: from now on kept in its own place,
+                // where the saves of the position leave it alone.
+                if let Ok(order) = serde_json::to_string(&meta.unshuffled) {
+                    self.library.kv_set(SHUFFLE_ORDER_KEY, &order);
+                }
+                meta.unshuffled
+            }
+            None => Vec::new(),
+        };
         Some(Session {
             queue: QueueState {
                 items,
-                current: meta.current,
+                current,
                 shuffle: meta.shuffle,
                 repeat: meta.repeat,
-                unshuffled: meta.unshuffled,
+                unshuffled,
             },
             position_ms: meta.position_ms,
             volume: meta.volume.unwrap_or(0.8),
@@ -118,20 +143,32 @@ impl PlayerHost for LibraryHost {
                 .map(|i| (i.id, i.track))
                 .collect()
         });
+        let queue = &session.queue;
         let meta = SessionMeta {
-            current: session.queue.current,
-            shuffle: session.queue.shuffle,
-            repeat: session.queue.repeat,
-            unshuffled: session.queue.unshuffled.clone(),
+            current: queue.current,
+            current_item: queue
+                .current
+                .and_then(|at| queue.items.get(at))
+                .map(|item| item.id),
+            shuffle: queue.shuffle,
+            repeat: queue.repeat,
+            unshuffled: Vec::new(),
             position_ms: session.position_ms,
             volume: Some(session.volume),
         };
-        match serde_json::to_string(&meta) {
+        let order = queue_changed
+            .then(|| serde_json::to_string(&queue.unshuffled))
+            .transpose();
+        match (serde_json::to_string(&meta), order) {
             // The queue and the rest go in together, or not at all.
-            Ok(json) => self
-                .library
-                .save_session(items.as_deref(), SESSION_KEY, &json),
-            Err(err) => {
+            (Ok(json), Ok(order)) => {
+                let mut values = vec![(SESSION_KEY, json.as_str())];
+                if let Some(order) = &order {
+                    values.push((SHUFFLE_ORDER_KEY, order.as_str()));
+                }
+                self.library.save_session(items.as_deref(), &values)
+            }
+            (Err(err), _) | (_, Err(err)) => {
                 tracing::warn!(%err, "could not encode the playback session");
                 false
             }

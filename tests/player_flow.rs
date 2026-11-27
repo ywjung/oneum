@@ -466,6 +466,33 @@ fn play_after_the_end_restarts_from_the_first_item() {
     });
 }
 
+/// A queue that has ended stays ended through what happens to the output after it
+/// (the computer sleeps, another device is chosen, the device is retried): Play
+/// still begins again with the first item, and nothing starts on its own.
+#[test]
+fn an_ended_queue_stays_ended_through_sleep_and_a_device_change() {
+    let rig = Rig::start(TestHost::new());
+    rig.send(play(&[A, B], 1));
+    rig.wait("end", |s| s.state == PlayState::Ended);
+    for command in [
+        Command::SystemWillSleep,
+        Command::SetOutputDevice(None),
+        Command::RetryOutput,
+    ] {
+        let feeds = rig.feeds();
+        rig.send(command);
+        std::thread::sleep(Duration::from_millis(150));
+        let after = rig.player.snapshot();
+        assert_eq!(after.state, PlayState::Ended, "still ended");
+        assert_eq!(rig.feeds(), feeds, "nothing was started");
+        assert_eq!(after.notice, None);
+    }
+    rig.send(Command::Play);
+    rig.wait("restart at first item", |s| {
+        Rig::track(s) == Some(A) && s.state == PlayState::Playing
+    });
+}
+
 #[test]
 fn pause_resume_next_previous_and_seek() {
     let rig = Rig::start(TestHost::new());

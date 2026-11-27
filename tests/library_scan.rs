@@ -1413,8 +1413,7 @@ fn remove_folder_only_touches_the_database() {
         .unwrap();
     assert!(library.save_session(
         Some(&[(1, first.id), (2, loose[0])][..]),
-        "test_session",
-        "{}"
+        &[("test_session", "{}")]
     ));
     assert_eq!(library.snapshot().len(), 6);
 
@@ -2128,7 +2127,7 @@ fn file_missing_in_one_scan_and_found_in_a_later_one_is_relinked() {
     library
         .add_to_playlist(playlist, &[song.id, song.id])
         .unwrap();
-    assert!(library.save_session(Some(&[(1, song.id)][..]), "test_session", "{}"));
+    assert!(library.save_session(Some(&[(1, song.id)][..]), &[("test_session", "{}")]));
 
     // The file leaves the library's sight for a while …
     let limbo = env.dir.path().join("limbo");

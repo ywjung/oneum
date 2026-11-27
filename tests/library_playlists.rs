@@ -200,8 +200,7 @@ fn deleting_tracks_cascades_to_playlists_history_and_queue() {
     library.record_play(ids[1]);
     assert!(library.save_session(
         Some(&[(10, ids[0]), (11, ids[1]), (12, ids[0])][..]),
-        "test_session",
-        "{}"
+        &[("test_session", "{}")]
     ));
     let generation = library.playlists_generation();
 
@@ -337,11 +336,14 @@ fn kv_and_queue_persistence() {
     assert_eq!(library.kv_get("empty").as_deref(), Some(""));
 
     assert!(library.load_queue().is_empty());
-    assert!(library.save_session(Some(&[(1, ids[0]), (2, ids[1])][..]), "test_session", "{}"));
+    assert!(library.save_session(
+        Some(&[(1, ids[0]), (2, ids[1])][..]),
+        &[("test_session", "{}")]
+    ));
     // Saving replaces the previous queue; the same track may be queued twice and item
     // ids are opaque 64-bit values. Unknown tracks are dropped.
     let queue = [(u64::MAX, ids[4]), (7, ids[4]), (3, 555_555), (0, ids[2])];
-    assert!(library.save_session(Some(&queue[..]), "test_session", "{}"));
+    assert!(library.save_session(Some(&queue[..]), &[("test_session", "{}")]));
     assert_eq!(
         library.load_queue(),
         [(u64::MAX, ids[4]), (7, ids[4]), (0, ids[2])]
@@ -358,7 +360,7 @@ fn kv_and_queue_persistence() {
         library.load_queue(),
         [(u64::MAX, ids[4]), (7, ids[4]), (0, ids[2])]
     );
-    assert!(library.save_session(Some(&[][..]), "test_session", "{}"));
+    assert!(library.save_session(Some(&[][..]), &[("test_session", "{}")]));
     assert!(library.load_queue().is_empty());
 }
 
@@ -1284,6 +1286,23 @@ fn how_long_plays_were_listened_to_is_kept_counted_and_carried() {
     let length = snapshot.get(ids[1]).unwrap().duration_ms;
     assert!(length > 0);
     assert_eq!((stats.plays, stats.listened_ms), (2, 1_234 + length));
+
+    // A play that could not be written (here a trigger stands in for a busy or full
+    // database) does not have its time put on the earlier play of its song.
+    let db = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).expect("db");
+    db.execute_batch(
+        "CREATE TRIGGER fail_history BEFORE INSERT ON history \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .expect("trigger");
+    library.record_play(ids[0]);
+    library.record_listened(ids[0], 99_000);
+    db.execute_batch("DROP TRIGGER fail_history").expect("drop");
+    assert_eq!(
+        library.plays_since(0),
+        plays,
+        "the earlier play keeps its time"
+    );
 
     // A new start keeps it.
     drop(snapshot);

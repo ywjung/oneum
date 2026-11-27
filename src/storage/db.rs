@@ -1065,24 +1065,41 @@ impl Db {
     /// Adds a history row and bumps the play counters. Returns false if the track does
     /// not exist.
     pub fn record_play(&mut self, id: TrackId, unix_secs: i64) -> SqlResult<bool> {
+        self.record_play_row(id, unix_secs).map(|row| row.is_some())
+    }
+
+    /// As [`Self::record_play`], with the history row that was added (`None`: no such
+    /// track), for [`Self::set_listened_row`].
+    pub fn record_play_row(&mut self, id: TrackId, unix_secs: i64) -> SqlResult<Option<i64>> {
         let tx = self.conn.transaction()?;
         let updated = tx.execute(
             "UPDATE tracks SET play_count = play_count + 1, last_played_at = ?2 WHERE id = ?1",
             params![id, unix_secs],
         )?;
         if updated == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         tx.execute(
             "INSERT INTO history (track_id, played_at) VALUES (?1, ?2)",
             params![id, unix_secs],
         )?;
+        let row = tx.last_insert_rowid();
         tx.execute(
             "DELETE FROM history WHERE id <= (SELECT MAX(id) FROM history) - ?1",
             params![HISTORY_KEEP_ROWS],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(row))
+    }
+
+    /// How long the play of history row `row` was listened to (see
+    /// [`Self::record_play_row`]). Says whether that row is there.
+    pub fn set_listened_row(&self, row: i64, listened_ms: u64) -> SqlResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE history SET listened_ms = ?2 WHERE id = ?1",
+            params![row, to_i64(listened_ms)],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Adds plays that another record knew of (the app's own library data from another
@@ -1488,8 +1505,7 @@ impl Db {
     pub fn save_session(
         &mut self,
         queue: Option<&[(u64, TrackId)]>,
-        key: &str,
-        value: &str,
+        values: &[(&str, &str)],
     ) -> SqlResult<()> {
         let tx = self.conn.transaction()?;
         if let Some(items) = queue {
@@ -1512,7 +1528,9 @@ impl Db {
                 }
             }
         }
-        tx.execute(KV_UPSERT_SQL, params![key, value])?;
+        for (key, value) in values {
+            tx.execute(KV_UPSERT_SQL, params![key, value])?;
+        }
         tx.commit()
     }
 
@@ -1803,7 +1821,18 @@ fn append_items(tx: &rusqlite::Transaction<'_>, id: i64, tracks: &[TrackId]) -> 
 fn open_checked(path: &Path) -> SqlResult<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    let quick_check = |conn: &Connection| -> SqlResult<String> {
+        conn.query_row("PRAGMA quick_check", [], |r| r.get(0))
+    };
+    let mut check = quick_check(&conn)?;
+    if !check.eq_ignore_ascii_case("ok") {
+        // Only the indexes may be wrong (they are made from the tables): made anew,
+        // the library is whole. Otherwise the file is damaged (moved aside).
+        tracing::warn!(%check, "the library database failed its check; rebuilding its indexes");
+        if conn.execute_batch("REINDEX").is_ok() {
+            check = quick_check(&conn)?;
+        }
+    }
     if !check.eq_ignore_ascii_case("ok") {
         return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
@@ -2420,6 +2449,62 @@ mod tests {
         opened.db.kv_set("k", "v").unwrap();
     }
 
+    /// Indexes that do not agree with their tables (two whose places were swapped)
+    /// are made anew: the library is kept, not replaced by an empty one.
+    #[test]
+    fn a_database_whose_indexes_are_wrong_is_repaired_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        {
+            let mut db = Db::open(&path).unwrap().db;
+            let rows: Vec<_> = (0..300)
+                .map(|i| sample_track(&format!("/m/{i}.flac"), None))
+                .collect();
+            db.upsert_tracks(&rows).unwrap();
+            db.create_playlist("mix", 1).unwrap();
+            db.checkpoint().unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            let indexes: Vec<(String, i64)> = conn
+                .prepare(
+                    "SELECT name, rootpage FROM sqlite_master \
+                     WHERE type = 'index' AND sql IS NOT NULL ORDER BY name",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<SqlResult<_>>()
+                .unwrap();
+            let tracks = indexes
+                .iter()
+                .find(|(name, _)| name.contains("tracks"))
+                .expect("an index of the tracks");
+            let other = indexes
+                .iter()
+                .find(|(name, _)| !name.contains("tracks"))
+                .expect("an index of another table");
+            conn.execute_batch("PRAGMA writable_schema = ON").unwrap();
+            for ((name, _), (_, root)) in [(tracks, other), (other, tracks)] {
+                conn.execute(
+                    "UPDATE sqlite_master SET rootpage = ?2 WHERE name = ?1",
+                    params![name, root],
+                )
+                .unwrap();
+            }
+        }
+        let opened = Db::open(&path).unwrap();
+        assert!(opened.recovered_corrupt_db.is_none(), "not moved aside");
+        assert_eq!(opened.db.load_tracks().unwrap().len(), 300);
+        assert_eq!(opened.db.playlists().unwrap().len(), 1);
+        let check: String = opened
+            .db
+            .conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+    }
+
     #[test]
     fn truncated_database_is_recovered() {
         let dir = tempfile::tempdir().unwrap();
@@ -2809,8 +2894,7 @@ mod tests {
         db.record_play(ids[2], 11).unwrap();
         db.save_session(
             Some(&[(7, ids[0]), (8, 9999), (u64::MAX, ids[2])][..]),
-            "test_session",
-            "{}",
+            &[("test_session", "{}")],
         )
         .unwrap();
         assert_eq!(
@@ -2906,8 +2990,7 @@ mod tests {
             .unwrap();
         db.save_session(
             Some(&[(1, new), (2, other), (3, old)][..]),
-            "test_session",
-            "{}",
+            &[("test_session", "{}")],
         )
         .unwrap();
         db.record_play(old, 100).unwrap();

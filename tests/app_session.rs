@@ -161,6 +161,130 @@ fn a_session_is_saved_whole_or_not_at_all() {
     library.shutdown();
 }
 
+/// The song that plays is kept as itself, not as a place in the queue: when an
+/// entry before it is gone by the next start (its song was taken out of the library
+/// while the queue stood), the same song is the current one. And a save of only the
+/// position leaves the shuffled order as it was written with the queue.
+#[test]
+fn the_current_song_is_kept_by_itself_and_the_order_with_the_queue() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("music dir");
+    for name in ["a.wav", "b.wav", "c.wav", "d.wav"] {
+        write_wav(&music.join(name), 4000);
+    }
+    let library = open(dir.path());
+    let ids = library.import_files(&[
+        music.join("a.wav"),
+        music.join("b.wav"),
+        music.join("c.wav"),
+        music.join("d.wav"),
+    ]);
+    let host = LibraryHost::new(library.clone(), || {});
+    let session = Session {
+        queue: QueueState {
+            items: (0..4)
+                .map(|i| QueueItem {
+                    id: i as u64 + 1,
+                    track: ids[i],
+                })
+                .collect(),
+            current: Some(2),
+            shuffle: true,
+            repeat: RepeatMode::Off,
+            unshuffled: vec![4, 3, 2, 1],
+        },
+        position_ms: 160_000,
+        volume: 0.5,
+    };
+    assert!(host.save_session(&session, true));
+    // Saves of the position alone do not carry the order.
+    let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+    let meta = |db: &rusqlite::Connection| -> String {
+        db.query_row(
+            "SELECT value FROM kv WHERE key = 'playback_session'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("meta")
+    };
+    let mut later = session.clone();
+    later.position_ms = 170_000;
+    // (Given another order without its queue: it is not what is written.)
+    later.queue.unshuffled = vec![1, 2, 3, 4];
+    assert!(host.save_session(&later, false));
+    assert!(!meta(&db).contains("unshuffled"), "{}", meta(&db));
+    let loaded = host.load_session().expect("session");
+    assert_eq!(loaded.queue.unshuffled, vec![4, 3, 2, 1]);
+    assert_eq!(loaded.position_ms, 170_000);
+
+    // The first song goes while the queue stands (no save of the queue after it).
+    db.execute("DELETE FROM queue WHERE item_id = 1", [])
+        .expect("drop the first entry");
+    let loaded = host.load_session().expect("session");
+    assert_eq!(loaded.queue.items.len(), 3);
+    let current = loaded.queue.current.expect("a current item");
+    assert_eq!(loaded.queue.items[current].track, ids[2], "the same song");
+    library.shutdown();
+}
+
+/// A session written before the shuffled order had a place of its own keeps that
+/// order when it is read, and after it is saved again.
+#[test]
+fn a_session_of_an_earlier_version_keeps_its_shuffled_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("music dir");
+    for name in ["a.wav", "b.wav"] {
+        write_wav(&music.join(name), 4000);
+    }
+    let library = open(dir.path());
+    let ids = library.import_files(&[music.join("a.wav"), music.join("b.wav")]);
+    let host = LibraryHost::new(library.clone(), || {});
+    let session = Session {
+        queue: QueueState {
+            items: vec![
+                QueueItem {
+                    id: 1,
+                    track: ids[1],
+                },
+                QueueItem {
+                    id: 2,
+                    track: ids[0],
+                },
+            ],
+            current: Some(1),
+            shuffle: true,
+            repeat: RepeatMode::Off,
+            unshuffled: vec![2, 1],
+        },
+        position_ms: 0,
+        volume: 0.5,
+    };
+    assert!(host.save_session(&session, true));
+    // As an earlier version wrote it: the order in the session's own value.
+    let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+    db.execute_batch(
+        "DELETE FROM kv WHERE key = 'playback_shuffle_order'; \
+         UPDATE kv SET value = '{\"current\":1,\"shuffle\":true,\"repeat\":\"Off\",\
+         \"unshuffled\":[2,1],\"position_ms\":0,\"volume\":0.5}' \
+         WHERE key = 'playback_session';",
+    )
+    .expect("old form");
+    assert_eq!(
+        host.load_session().expect("session").queue.unshuffled,
+        vec![2, 1]
+    );
+    let mut later = session.clone();
+    later.position_ms = 5000;
+    assert!(host.save_session(&later, false));
+    assert_eq!(
+        host.load_session().expect("session").queue.unshuffled,
+        vec![2, 1]
+    );
+    library.shutdown();
+}
+
 /// Quitting waits for the player thread, but not for ever.
 #[test]
 fn quitting_does_not_wait_for_a_thread_that_never_ends() {
