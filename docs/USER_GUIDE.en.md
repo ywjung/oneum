@@ -173,7 +173,7 @@ Output device :: What comes after it — the operating system, the driver, the D
 Songs are recorded at different loudness; leveling saves you from reaching for the volume all the time. Switch it on in Settings → Playback → **Volume Leveling (ReplayGain)**. It is off at first.
 - **Track**: brings every song to the same loudness. Good when you listen to songs from many albums mixed together.
 - **Album**: levels the album as a whole, so quiet songs on it stay quiet and loud ones stay loud. Good for listening to whole albums. Songs without an album value use their track value.
-- **Pre-amp**: raises or lowers all leveled songs further. Double-click the slider to return it to 0 dB. It does not apply to songs without leveling values.
+- **Preamp**: raises or lowers all leveled songs further. Double-click the slider to return it to 0 dB. It does not apply to songs without leveling values.
 - **Prevent clipping** (on at first): limits the gain so that leveling does not make the sound distort. Even with it off, moments above full scale are not clipped: "peak protection" brings them down.
 - The values come first from the **ReplayGain tags in the file**. Tags another program has written are used as they are.
 - **Songs without tags** are played as they are. To level these too, click **Analyze** under Settings → Playback → **Analyze Songs Without Tags**. The app reads each song to its end and measures its loudness (the EBU R 128 broadcast standard, reference −18 LUFS), and uses the result as it would a tag.
@@ -192,7 +192,7 @@ Volume leveling is on :: When it is off, this is the end: nothing is done
 The file's ReplayGain tags :: A value that is in the tags is always the one used
 Values measured by the app :: Only for values the tags lack, in songs that Analyze Songs Without Tags has measured
 The value for the mode :: Track takes the song's value (the album's if there is none), Album the album's (the song's if there is none). A song with no value at all plays as it is
-+ Pre-amp :: Added to the value
++ Preamp :: Added to the value
 + Prevent clipping :: Turns the song up only as far as its loudest moment stays below full scale
 ! Peak protection :: Moments that still go above are held down, for just those moments
 ```
