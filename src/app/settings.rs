@@ -286,6 +286,17 @@ impl Settings {
         taken
     }
 
+    /// Whether a smart playlist named `name` can be kept: one that is changed
+    /// (`original`, still in the list) or that takes the place of one of its name
+    /// always can, a new one only while there are fewer than [`MAX_SMART_PLAYLISTS`].
+    pub fn smart_playlist_fits(&self, name: &str, original: Option<&str>) -> bool {
+        let list = &self.smart_playlists;
+        let name = tidy_text(name, MAX_SMART_NAME_CHARS);
+        original.is_some_and(|old| list.iter().any(|smart| smart.name == old))
+            || list.iter().any(|smart| smart.name == name)
+            || list.len() < MAX_SMART_PLAYLISTS
+    }
+
     /// Brings the pinned albums along when albums got other keys (`changed`: old and
     /// new, see `library::OpenReport`). Says whether a pin was changed.
     pub fn follow_album_keys(&mut self, changed: &[(u64, u64)]) -> bool {
@@ -563,6 +574,27 @@ mod tests {
         let round: Settings =
             serde_json::from_str(&serde_json::to_string(&s).expect("serializes")).expect("parses");
         assert_eq!(round, s);
+    }
+
+    /// A new smart playlist beyond the most that are kept is refused (it would be
+    /// dropped without a word); one that is changed, or takes the place of one of
+    /// its name, is not.
+    #[test]
+    fn a_smart_playlist_beyond_the_most_kept_is_refused() {
+        let mut settings = Settings::default();
+        settings.smart_playlists = (0..MAX_SMART_PLAYLISTS)
+            .map(|n| SmartPlaylist {
+                name: format!("List {n}"),
+                query: format!("year:{}", 1900 + n),
+            })
+            .collect();
+        assert!(!settings.smart_playlist_fits("New", None));
+        assert!(!settings.smart_playlist_fits("New", Some("Gone")));
+        assert!(settings.smart_playlist_fits("New", Some("List 3")));
+        assert!(settings.smart_playlist_fits("List 4", None));
+        assert!(settings.smart_playlist_fits(" List 4 ", None));
+        settings.smart_playlists.pop();
+        assert!(settings.smart_playlist_fits("New", None));
     }
 
     /// Saved searches that come in with library data stay apart after the settings

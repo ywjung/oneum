@@ -185,7 +185,7 @@ impl OneumApp {
                     });
             });
         if close {
-            self.settings_open = false;
+            self.close_settings_unless_editing();
         } else if beside {
             self.close_settings_unless_editing();
         }
@@ -526,7 +526,7 @@ impl OneumApp {
         });
 
         ui.add_space(18.0);
-        if self.check_card(ui) {
+        if self.check_card(ui) && self.settings_may_close() {
             self.settings_open = false;
             self.show_search(super::Nav::Songs, "check:damaged");
         }

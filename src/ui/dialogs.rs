@@ -138,8 +138,15 @@ impl OneumApp {
 
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.dialog.take() else {
+            self.dialog_shown = false;
             return;
         };
+        // Return pressed on a button that opens a dialog (a focused "Remove" or
+        // "Delete") is seen by that dialog in the same frame: egui makes it the
+        // button's click and leaves the key in the input. It asked for the dialog;
+        // it does not answer it.
+        let fresh = !std::mem::replace(&mut self.dialog_shown, true);
+        let enter = !fresh && ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let s = self.s();
         let mut outcome = Outcome::Open;
         let modal = self.modal(ctx, egui::Id::unique("oneum-dialog"));
@@ -230,16 +237,13 @@ impl OneumApp {
                     response.request_focus();
                 }
                 can_confirm = !name.trim().is_empty();
-                if response.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && can_confirm
-                {
+                if response.lost_focus() && enter && can_confirm {
                     outcome = Outcome::Confirm;
                 }
             } else {
                 ui.label(body);
                 // Return confirms, as the emphasised button suggests; Escape cancels.
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if enter {
                     outcome = Outcome::Confirm;
                 }
             }
@@ -289,8 +293,11 @@ impl OneumApp {
         }
         match outcome {
             Outcome::Open => self.dialog = Some(dialog),
-            Outcome::Cancel => {}
-            Outcome::Confirm => self.confirm(dialog),
+            Outcome::Cancel => self.dialog_shown = false,
+            Outcome::Confirm => {
+                self.dialog_shown = false;
+                self.confirm(dialog);
+            }
         }
     }
 
@@ -374,6 +381,13 @@ impl OneumApp {
                 use crate::app::settings::{MAX_SMART_NAME_CHARS, MAX_SMART_PLAYLISTS, tidy_text};
                 let name = tidy_text(&name, MAX_SMART_NAME_CHARS);
                 if name.is_empty() {
+                    return;
+                }
+                if !self
+                    .settings
+                    .smart_playlist_fits(&name, original.as_deref())
+                {
+                    self.warn_toast(self.s().smart_full);
                     return;
                 }
                 let list = &mut self.settings.smart_playlists;

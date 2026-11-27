@@ -805,7 +805,7 @@ impl OneumApp {
                         .clicked()
                         {
                             if self.settings_open {
-                                self.settings_open = false;
+                                self.close_settings_unless_editing();
                             } else {
                                 self.open_settings();
                             }
@@ -2265,7 +2265,7 @@ impl OneumApp {
             || self.widget_focused
             || ui.ctx().text_edit_focused()
             || self.dialog.is_some()
-            || self.smart_editor_open()
+            || self.form_open()
             || self.sheet_open()
             || queue.is_empty()
         {

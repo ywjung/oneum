@@ -1075,7 +1075,7 @@ impl OneumApp {
             && self.phone.sheet.is_none()
             && !self.phone.player_open
             && self.dialog.is_none()
-            && !self.smart_editor_open();
+            && !self.form_open();
         let (origin, at, down, speed) = ui.input(|i| {
             (
                 i.pointer.press_origin(),

@@ -351,6 +351,9 @@ pub(super) fn paint_response(ui: &egui::Ui, rect: Rect, lit: bool, response: imp
 impl OneumApp {
     /// Opens the equalizer (closing the other sheets, which are in the same place).
     pub(super) fn open_equalizer(&mut self) {
+        if !self.settings_may_close() {
+            return;
+        }
         self.settings_open = false;
         self.guide_open = false;
         self.eq_open = true;
