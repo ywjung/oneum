@@ -1378,7 +1378,10 @@ impl OneumApp {
                     egui::TextEdit::singleline(&mut edit.profile.name)
                         .desired_width(ui.available_width().min(260.0))
                         .char_limit(crate::audio::peq::MAX_NAME_CHARS),
-                );
+                )
+                .widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, s.correction_name)
+                });
             });
             // What the bands and the preamp do together, as the player applies them
             // (a preamp that had to give way shows here).
@@ -1390,13 +1393,15 @@ impl OneumApp {
             super::equalizer::paint_response(ui, curve, true, |hz| applied.response_db(rate, hz));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(s.correction_preamp).color(super::theme::dim(ui)));
+                let preamp = f64::from(edit.profile.preamp_db);
                 ui.add(
                     egui::DragValue::new(&mut edit.profile.preamp_db)
                         .range(-24.0..=12.0)
                         .speed(0.1)
                         .fixed_decimals(1)
                         .suffix(" dB"),
-                );
+                )
+                .widget_info(|| named_value(preamp, s.correction_preamp));
                 if applied.preamp_db < edit.profile.preamp_db - 0.05 {
                     ui.label(
                         RichText::new(format!("→ {:.1} dB", applied.preamp_db))
@@ -1414,6 +1419,11 @@ impl OneumApp {
                         PeqKind::LowShelf => s.correction_kind_low,
                         PeqKind::HighShelf => s.correction_kind_high,
                     };
+                    // What a screen reader says of each field: which band, and what of
+                    // it (the numbers alone would not tell one band from another).
+                    let band = format!("{} {}", s.correction_band, at + 1);
+                    let named = |what: &str| format!("{band}: {what}");
+                    let kind_name = format!("{}, {kind}", named(s.correction_col_kind));
                     egui::ComboBox::from_id_salt(("correction-band-kind", at))
                         .selected_text(kind)
                         .width(if touch { 86.0 } else { 104.0 })
@@ -1425,7 +1435,16 @@ impl OneumApp {
                             ] {
                                 ui.selectable_value(&mut filter.kind, value, label);
                             }
+                        })
+                        .response
+                        .widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &kind_name)
                         });
+                    let (hz, gain, q) = (
+                        f64::from(filter.hz),
+                        f64::from(filter.gain_db),
+                        f64::from(filter.q),
+                    );
                     // (The higher the frequency, the wider a step of the drag.)
                     let step = f64::from(filter.hz) * 0.01;
                     ui.add(
@@ -1434,21 +1453,24 @@ impl OneumApp {
                             .speed(step)
                             .fixed_decimals(0)
                             .suffix(" Hz"),
-                    );
+                    )
+                    .widget_info(|| named_value(hz, &named(s.correction_col_hz)));
                     ui.add(
                         egui::DragValue::new(&mut filter.gain_db)
                             .range(-24.0..=24.0)
                             .speed(0.1)
                             .fixed_decimals(1)
                             .suffix(" dB"),
-                    );
+                    )
+                    .widget_info(|| named_value(gain, &named(s.correction_col_gain)));
                     ui.add(
                         egui::DragValue::new(&mut filter.q)
                             .range(0.1..=10.0)
                             .speed(0.01)
                             .fixed_decimals(2)
                             .prefix("Q "),
-                    );
+                    )
+                    .widget_info(|| named_value(q, &named("Q")));
                     if widgets::icon_button(
                         ui,
                         super::icons::Icon::Close,
@@ -1960,6 +1982,15 @@ pub(super) fn band_texts(s: &crate::i18n::Strings, band: &crate::audio::PeqFilte
         gain_text(band.gain_db),
         format!("{:.2}", band.q),
     ]
+}
+
+/// What a screen reader is told of a number that is set by dragging: its name and
+/// its value (a field that says only "12.0" does not say what it is).
+fn named_value(value: f64, name: &str) -> egui::WidgetInfo {
+    egui::WidgetInfo {
+        label: Some(name.to_string()),
+        ..egui::WidgetInfo::drag_value(true, value)
+    }
 }
 
 #[cfg(test)]

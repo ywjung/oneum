@@ -585,6 +585,17 @@ impl OneumApp {
         if current {
             return;
         }
+        // Another search or another order is another list: it is shown from its top,
+        // not at the place the list before was scrolled to (where egui would keep the
+        // offset, at the end of a shorter list). A list that only changed with the
+        // library stays where it is.
+        let asked_anew = state
+            .built
+            .as_ref()
+            .is_some_and(|(_, _, q, s)| *q != state.query || *s != state.sort);
+        if asked_anew && state.scroll_to.is_none() {
+            state.scroll_to = Some(0);
+        }
         let build_started = std::time::Instant::now();
         let rows = build_rows(
             &self.snapshot,
@@ -1405,7 +1416,19 @@ impl OneumApp {
                         *anchor = Some(key);
                         *cursor = Some(key);
                     }
+                    // The menu is that of the song that was clicked. It stays open by
+                    // the row's place, and the rows may change under it (in a first
+                    // scan, in Listen Again, in an order by plays): when another song
+                    // is at that place now, the menu goes away rather than act on it.
+                    let menu_of = egui::Id::unique("oneum-song-menu-key");
+                    if response.secondary_clicked() {
+                        response.ctx.data_mut(|d| d.insert_temp(menu_of, key));
+                    }
                     response.context_menu(|ui| {
+                        if ui.ctx().data(|d| d.get_temp::<u64>(menu_of)) != Some(key) {
+                            ui.close();
+                            return;
+                        }
                         this.track_menu(ui, rows, selection, index, menu_options, actions);
                     });
                 });
@@ -1586,7 +1609,7 @@ impl OneumApp {
     }
 
     fn album_grid(&mut self, ui: &mut Ui, nav: &Nav, actions: &mut Vec<Action>) {
-        let state = self.views.remove(nav).unwrap_or_default();
+        let mut state = self.views.remove(nav).unwrap_or_default();
         if state.rows.is_empty() {
             self.empty_list_message(ui, nav, !state.query.is_empty());
             self.views.insert(nav.clone(), state);
@@ -1599,148 +1622,160 @@ impl OneumApp {
         let dim = theme::dim(ui);
         let columns = ((ui.available_width() / GRID_CELL).floor() as usize).max(1);
         let grid_rows = state.rows.len().div_ceil(columns);
-        egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt(("albums", nav.clone()))
-            .auto_shrink([false, false])
-            .show_rows(ui, GRID_ROW, grid_rows, |ui, range| {
-                for grid_row in range {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for column in 0..columns {
-                            let Some(row) = state.rows.get(grid_row * columns + column) else {
-                                break;
-                            };
-                            let Some(album) = snap.albums().get(row.idx as usize) else {
-                                continue;
-                            };
-                            let (cell, response) = ui.allocate_exact_size(
-                                egui::vec2(GRID_CELL, GRID_ROW),
-                                Sense::click_and_drag(),
-                            );
-                            let title = album_title(album, &snap, s.unknown_album);
-                            let artist = if album.artist.is_empty() {
-                                s.unknown_artist
-                            } else {
-                                album.artist.as_str()
-                            };
-                            let name = format!("{title}, {artist}");
-                            response.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::Button, true, &name)
-                            });
-                            if !ui.is_rect_visible(cell) {
-                                continue;
-                            }
-                            if response.hovered() || response.has_focus() {
-                                ui.painter().rect_filled(
-                                    cell.shrink(2.0),
-                                    8.0,
-                                    ui.visuals().faint_bg_color,
-                                );
-                            }
-                            let art_rect = egui::Rect::from_min_size(
-                                cell.min + egui::vec2((GRID_CELL - GRID_ART) / 2.0, 8.0),
-                                egui::Vec2::splat(GRID_ART),
-                            );
-                            let texture = self.art.get(album.art_id.as_deref(), false);
-                            widgets::art(ui, art_rect, texture, 6.0);
-                            let text_rect = egui::Rect::from_min_max(
-                                egui::pos2(art_rect.left(), art_rect.bottom() + 6.0),
-                                egui::pos2(art_rect.right(), cell.bottom() - 4.0),
-                            );
-                            let mut text_ui = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(text_rect)
-                                    .layout(Layout::top_down(Align::Min)),
-                            );
-                            text_ui.spacing_mut().item_spacing.y = 1.0;
-                            widgets::truncated(
-                                &mut text_ui,
-                                RichText::new(title).font(theme::semibold(13.0)).strong(),
-                            );
-                            widgets::truncated(
-                                &mut text_ui,
-                                RichText::new(artist).small().color(dim),
-                            );
-                            let album_tracks = || {
-                                album
-                                    .tracks
-                                    .iter()
-                                    .map(|&i| snap.tracks[i as usize].id)
-                                    .collect::<Vec<_>>()
-                            };
-                            // A play button on the cover while pointing at the album:
-                            // one click plays it, a click anywhere else opens it.
-                            let play_rect = egui::Rect::from_min_size(
-                                art_rect.right_bottom() - egui::vec2(40.0, 40.0),
-                                egui::Vec2::splat(32.0),
-                            );
-                            let pointing = response.hovered() || response.has_focus();
-                            let over_play = pointing
-                                && ui
-                                    .ctx()
-                                    .pointer_hover_pos()
-                                    .is_some_and(|p| play_rect.contains(p));
-                            if pointing {
-                                let accent = theme::accent(ui.visuals().dark_mode);
-                                let fill = if over_play {
-                                    accent
-                                } else {
-                                    egui::Color32::from_black_alpha(150)
-                                };
-                                ui.painter().circle_filled(play_rect.center(), 16.0, fill);
-                                super::icons::paint(
-                                    ui.painter(),
-                                    play_rect.shrink(9.0),
-                                    Icon::Play,
-                                    egui::Color32::WHITE,
-                                );
-                            }
-                            // An album can be dragged to a playlist or the queue as well.
-                            if response.drag_started() {
-                                egui::DragAndDrop::set_payload(
-                                    ui.ctx(),
-                                    DragTracks {
-                                        tracks: album_tracks(),
-                                        playlist_items: None,
-                                    },
-                                );
-                            }
-                            if response.clicked() {
-                                if over_play {
-                                    actions.push(Action::PlayTracks(album_tracks(), 0));
-                                } else {
-                                    actions.push(Action::Go(Nav::Album(album.key)));
-                                }
-                            }
-                            if over_play {
-                                response.clone().on_hover_text(s.play_album_hint);
-                            }
-                            response.context_menu(|ui| {
-                                if ui.button(s.play_album).clicked() {
-                                    actions.push(Action::PlayTracks(album_tracks(), 0));
-                                    ui.close();
-                                }
-                                if ui.button(s.play_next).clicked() {
-                                    actions.push(Action::PlayNext(album_tracks()));
-                                    ui.close();
-                                }
-                                if ui.button(s.add_to_queue).clicked() {
-                                    actions.push(Action::Enqueue(album_tracks()));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                super::pin_menu_item(
-                                    ui,
-                                    s,
-                                    pinned,
-                                    crate::app::settings::Pin::Album(album.key),
-                                    actions,
-                                );
-                            });
+            .auto_shrink([false, false]);
+        // (Asked for as for a list of rows: see `ensure_rows`.)
+        if let Some(row) = state.scroll_to.take().filter(|row| *row < state.rows.len()) {
+            let spacing = ui.spacing().item_spacing.y;
+            area = area.vertical_scroll_offset((row / columns) as f32 * (GRID_ROW + spacing));
+        }
+        area.show_rows(ui, GRID_ROW, grid_rows, |ui, range| {
+            for grid_row in range {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for column in 0..columns {
+                        let Some(row) = state.rows.get(grid_row * columns + column) else {
+                            break;
+                        };
+                        let Some(album) = snap.albums().get(row.idx as usize) else {
+                            continue;
+                        };
+                        let (cell, response) = ui.allocate_exact_size(
+                            egui::vec2(GRID_CELL, GRID_ROW),
+                            Sense::click_and_drag(),
+                        );
+                        let title = album_title(album, &snap, s.unknown_album);
+                        let artist = if album.artist.is_empty() {
+                            s.unknown_artist
+                        } else {
+                            album.artist.as_str()
+                        };
+                        let name = format!("{title}, {artist}");
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &name)
+                        });
+                        if !ui.is_rect_visible(cell) {
+                            continue;
                         }
-                    });
-                }
-            });
+                        if response.hovered() || response.has_focus() {
+                            ui.painter().rect_filled(
+                                cell.shrink(2.0),
+                                8.0,
+                                ui.visuals().faint_bg_color,
+                            );
+                        }
+                        let art_rect = egui::Rect::from_min_size(
+                            cell.min + egui::vec2((GRID_CELL - GRID_ART) / 2.0, 8.0),
+                            egui::Vec2::splat(GRID_ART),
+                        );
+                        let texture = self.art.get(album.art_id.as_deref(), false);
+                        widgets::art(ui, art_rect, texture, 6.0);
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2(art_rect.left(), art_rect.bottom() + 6.0),
+                            egui::pos2(art_rect.right(), cell.bottom() - 4.0),
+                        );
+                        let mut text_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(text_rect)
+                                .layout(Layout::top_down(Align::Min)),
+                        );
+                        text_ui.spacing_mut().item_spacing.y = 1.0;
+                        widgets::truncated(
+                            &mut text_ui,
+                            RichText::new(title).font(theme::semibold(13.0)).strong(),
+                        );
+                        widgets::truncated(&mut text_ui, RichText::new(artist).small().color(dim));
+                        let album_tracks = || {
+                            album
+                                .tracks
+                                .iter()
+                                .map(|&i| snap.tracks[i as usize].id)
+                                .collect::<Vec<_>>()
+                        };
+                        // A play button on the cover while pointing at the album:
+                        // one click plays it, a click anywhere else opens it.
+                        let play_rect = egui::Rect::from_min_size(
+                            art_rect.right_bottom() - egui::vec2(40.0, 40.0),
+                            egui::Vec2::splat(32.0),
+                        );
+                        let pointing = response.hovered() || response.has_focus();
+                        let over_play = pointing
+                            && ui
+                                .ctx()
+                                .pointer_hover_pos()
+                                .is_some_and(|p| play_rect.contains(p));
+                        if pointing {
+                            let accent = theme::accent(ui.visuals().dark_mode);
+                            let fill = if over_play {
+                                accent
+                            } else {
+                                egui::Color32::from_black_alpha(150)
+                            };
+                            ui.painter().circle_filled(play_rect.center(), 16.0, fill);
+                            super::icons::paint(
+                                ui.painter(),
+                                play_rect.shrink(9.0),
+                                Icon::Play,
+                                egui::Color32::WHITE,
+                            );
+                        }
+                        // An album can be dragged to a playlist or the queue as well.
+                        if response.drag_started() {
+                            egui::DragAndDrop::set_payload(
+                                ui.ctx(),
+                                DragTracks {
+                                    tracks: album_tracks(),
+                                    playlist_items: None,
+                                },
+                            );
+                        }
+                        if response.clicked() {
+                            if over_play {
+                                actions.push(Action::PlayTracks(album_tracks(), 0));
+                            } else {
+                                actions.push(Action::Go(Nav::Album(album.key)));
+                            }
+                        }
+                        if over_play {
+                            response.clone().on_hover_text(s.play_album_hint);
+                        }
+                        // (The album's menu, as a song's is the song's: see the
+                        // song table.)
+                        let menu_of = egui::Id::unique("oneum-album-menu-key");
+                        if response.secondary_clicked() {
+                            response.ctx.data_mut(|d| d.insert_temp(menu_of, album.key));
+                        }
+                        response.context_menu(|ui| {
+                            if ui.ctx().data(|d| d.get_temp::<u64>(menu_of)) != Some(album.key) {
+                                ui.close();
+                                return;
+                            }
+                            if ui.button(s.play_album).clicked() {
+                                actions.push(Action::PlayTracks(album_tracks(), 0));
+                                ui.close();
+                            }
+                            if ui.button(s.play_next).clicked() {
+                                actions.push(Action::PlayNext(album_tracks()));
+                                ui.close();
+                            }
+                            if ui.button(s.add_to_queue).clicked() {
+                                actions.push(Action::Enqueue(album_tracks()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            super::pin_menu_item(
+                                ui,
+                                s,
+                                pinned,
+                                crate::app::settings::Pin::Album(album.key),
+                                actions,
+                            );
+                        });
+                    }
+                });
+            }
+        });
         self.views.insert(nav.clone(), state);
     }
 

@@ -521,6 +521,7 @@ strings! {
     correction_name: "이름", "Name";
     correction_preamp: "프리앰프", "Preamp";
     correction_add_band: "밴드 추가", "Add Band";
+    correction_band: "밴드", "Band";
     correction_remove_band: "밴드 지우기", "Remove Band";
     correction_kind_peak: "피크", "Peak";
     correction_kind_low: "로우 셸프", "Low Shelf";

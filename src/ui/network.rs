@@ -833,7 +833,7 @@ impl OneumApp {
                 self.folder_form = Some(super::network_folders::FolderForm::new());
             }
             if self.network.searching || self.network.adding {
-                ui.spinner();
+                widgets::working(ui, 18.0);
                 ui.label(RichText::new(s.network_searching).color(theme::dim(ui)));
             }
         });
@@ -972,7 +972,7 @@ impl OneumApp {
             queue_all = ui.add_enabled(any, button(s.add_to_queue)).clicked();
             reload = ui.add(button(s.network_reload)).clicked();
             if self.network.loading {
-                ui.spinner();
+                widgets::working(ui, 18.0);
             }
         });
         ui.add_space(6.0);
@@ -980,91 +980,99 @@ impl OneumApp {
         // What to do with the track at this place among the playable ones.
         let mut act: Option<(usize, u8)> = None;
         let entries = &self.network.entries;
-        egui::ScrollArea::vertical()
-            .id_salt(("network-folder", self.network.path.len()))
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                if self.network.failed {
-                    ui.add_space(24.0);
-                    ui.vertical_centered(|ui| {
-                        // A network folder says why.
-                        let pinned = self
-                            .network
-                            .folder
-                            .as_ref()
-                            .is_some_and(|folder| folder.pinned.is_some());
-                        let words = match &self.network.why {
-                            Some(Why::Refused) => s.folder_refused_later,
-                            Some(Why::Untrusted(_)) if pinned => s.folder_changed_certificate,
-                            Some(Why::Untrusted(_)) => s.folder_untrusted_later,
-                            Some(Why::NoPassword) => s.folder_no_password,
-                            Some(Why::NotFound) => s.folder_not_found,
-                            Some(Why::PlainPassword) => s.folder_plain_password_later,
-                            _ => s.network_failed,
+        if self.network.failed {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                // A network folder says why.
+                let pinned = self
+                    .network
+                    .folder
+                    .as_ref()
+                    .is_some_and(|folder| folder.pinned.is_some());
+                let words = match &self.network.why {
+                    Some(Why::Refused) => s.folder_refused_later,
+                    Some(Why::Untrusted(_)) if pinned => s.folder_changed_certificate,
+                    Some(Why::Untrusted(_)) => s.folder_untrusted_later,
+                    Some(Why::NoPassword) => s.folder_no_password,
+                    Some(Why::NotFound) => s.folder_not_found,
+                    Some(Why::PlainPassword) => s.folder_plain_password_later,
+                    _ => s.network_failed,
+                };
+                ui.label(RichText::new(words).color(theme::dim(ui)));
+            });
+        } else if entries.is_empty() && !self.network.loading {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(s.network_empty).color(theme::dim(ui)));
+            });
+        } else {
+            // Only the rows that are seen are made (a folder may hold thousands).
+            let row_height = if touch { 56.0 } else { 34.0 };
+            egui::ScrollArea::vertical()
+                // (By the folder, not its depth: a folder beside the one that was left
+                // opens at its own top, not where that one was scrolled to.)
+                .id_salt(("network-folder", &self.network.path))
+                .auto_shrink(false)
+                .show_rows(ui, row_height, entries.len(), |ui, range| {
+                    for index in range {
+                        let Some(entry) = entries.get(index) else {
+                            break;
                         };
-                        ui.label(RichText::new(words).color(theme::dim(ui)));
-                    });
-                    return;
-                }
-                if entries.is_empty() && !self.network.loading {
-                    ui.add_space(24.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(s.network_empty).color(theme::dim(ui)));
-                    });
-                    return;
-                }
-                let mut next_playable = 0usize;
-                for (index, entry) in entries.iter().enumerate() {
-                    match entry {
-                        upnp::Entry::Folder(folder) => {
-                            let count = folder
-                                .child_count
-                                .map(|n| n.to_string())
-                                .unwrap_or_default();
-                            if row(ui, Icon::Folder, &folder.title, "", &count, false).clicked() {
-                                open = Some((folder.id.clone(), folder.title.clone()));
-                            }
-                        }
-                        upnp::Entry::Item(item) => {
-                            let place = playable
-                                .get(next_playable)
-                                .filter(|(at, _)| *at == index)
-                                .map(|_| next_playable);
-                            if place.is_some() {
-                                next_playable += 1;
-                            }
-                            let detail = match (&item.artist, &item.album) {
-                                (Some(artist), Some(album)) => format!("{artist} — {album}"),
-                                (Some(one), None) | (None, Some(one)) => one.clone(),
-                                (None, None) => String::new(),
-                            };
-                            let time = place
-                                .map(|p| length(playable[p].1.duration_ms))
-                                .unwrap_or_default();
-                            let response =
-                                row(ui, Icon::Note, &item.title, &detail, &time, place.is_none());
-                            let Some(place) = place else {
-                                continue;
-                            };
-                            // A finger plays with a tap; a pointer with two clicks, as
-                            // in the song lists.
-                            if (touch && response.clicked()) || response.double_clicked() {
-                                act = Some((place, 0));
-                            }
-                            response.context_menu(|ui| {
-                                for (what, label) in
-                                    [(0u8, s.play), (1, s.play_next), (2, s.add_to_queue)]
+                        match entry {
+                            upnp::Entry::Folder(folder) => {
+                                let count = folder
+                                    .child_count
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_default();
+                                if row(ui, Icon::Folder, &folder.title, "", &count, false).clicked()
                                 {
-                                    if ui.button(label).clicked() {
-                                        act = Some((place, what));
-                                        ui.close();
-                                    }
+                                    open = Some((folder.id.clone(), folder.title.clone()));
                                 }
-                            });
+                            }
+                            upnp::Entry::Item(item) => {
+                                // (Its place among the playable ones, which are in the
+                                // order of the entries.)
+                                let place =
+                                    playable.binary_search_by_key(&index, |(at, _)| *at).ok();
+                                let detail = match (&item.artist, &item.album) {
+                                    (Some(artist), Some(album)) => format!("{artist} — {album}"),
+                                    (Some(one), None) | (None, Some(one)) => one.clone(),
+                                    (None, None) => String::new(),
+                                };
+                                let time = place
+                                    .map(|p| length(playable[p].1.duration_ms))
+                                    .unwrap_or_default();
+                                let response = row(
+                                    ui,
+                                    Icon::Note,
+                                    &item.title,
+                                    &detail,
+                                    &time,
+                                    place.is_none(),
+                                );
+                                let Some(place) = place else {
+                                    continue;
+                                };
+                                // A finger plays with a tap; a pointer with two clicks,
+                                // as in the song lists.
+                                if (touch && response.clicked()) || response.double_clicked() {
+                                    act = Some((place, 0));
+                                }
+                                response.context_menu(|ui| {
+                                    for (what, label) in
+                                        [(0u8, s.play), (1, s.play_next), (2, s.add_to_queue)]
+                                    {
+                                        if ui.button(label).clicked() {
+                                            act = Some((place, what));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
-                }
-            });
+                });
+        }
         if up {
             self.network.up();
         } else if reload {

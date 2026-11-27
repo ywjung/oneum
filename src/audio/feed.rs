@@ -884,31 +884,29 @@ impl Worker {
             let reusable = resampler
                 .as_ref()
                 .is_some_and(|r| needs_resampling && r.in_rate() == info.sample_rate);
-            if !reusable {
-                if let Some(mut old) = resampler.take() {
-                    resampled.clear();
-                    if old.flush(&mut resampled).is_ok() {
-                        // (Before a pacer that goes on, what the converter held is
-                        // the end of the song before, at the pacer's rate.)
-                        match pacer.as_mut() {
-                            Some(pacer) => {
-                                pace_fed += (resampled.len() / 2) as u64;
-                                paced.clear();
-                                pacer.process(&resampled, &mut paced);
-                                let ready = match raiser.as_mut() {
-                                    Some(raiser) => {
+            if !reusable && let Some(mut old) = resampler.take() {
+                resampled.clear();
+                if old.flush(&mut resampled).is_ok() {
+                    // (Before a pacer that goes on, what the converter held is the
+                    // end of the song before, at the pacer's rate.)
+                    match pacer.as_mut() {
+                        Some(pacer) => {
+                            pace_fed += (resampled.len() / 2) as u64;
+                            paced.clear();
+                            pacer.process(&resampled, &mut paced);
+                            let ready = match raiser.as_mut() {
+                                Some(raiser) => {
+                                    raised.clear();
+                                    if raiser.process(&paced, &mut raised).is_err() {
                                         raised.clear();
-                                        if raiser.process(&paced, &mut raised).is_err() {
-                                            raised.clear();
-                                        }
-                                        &mut raised
                                     }
-                                    None => &mut paced,
-                                };
-                                stages!(ready);
-                            }
-                            None => stages!(&mut resampled),
+                                    &mut raised
+                                }
+                                None => &mut paced,
+                            };
+                            stages!(ready);
                         }
+                        None => stages!(&mut resampled),
                     }
                 }
             }
@@ -930,21 +928,19 @@ impl Worker {
                     }
                 };
             }
-            if !reusable {
-                if needs_resampling {
-                    match Converter::new(info.sample_rate, mid_rate, self.params.filter) {
-                        Ok(r) => {
-                            resampler = Some(r);
-                            chain_base = written + limiter.held_frames();
-                            converter_fed = pace_fed;
-                        }
-                        Err(detail) => {
-                            self.send(fail(PlaybackError {
-                                kind: PlaybackErrorKind::Unsupported,
-                                detail,
-                            }));
-                            break 'tracks;
-                        }
+            if !reusable && needs_resampling {
+                match Converter::new(info.sample_rate, mid_rate, self.params.filter) {
+                    Ok(r) => {
+                        resampler = Some(r);
+                        chain_base = written + limiter.held_frames();
+                        converter_fed = pace_fed;
+                    }
+                    Err(detail) => {
+                        self.send(fail(PlaybackError {
+                            kind: PlaybackErrorKind::Unsupported,
+                            detail,
+                        }));
+                        break 'tracks;
                     }
                 }
             }

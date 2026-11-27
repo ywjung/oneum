@@ -264,7 +264,7 @@ impl OneumApp {
                     Status::Trying => {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            super::widgets::working(ui, 18.0);
                             ui.label(RichText::new(s.folder_trying).color(dim));
                         });
                     }

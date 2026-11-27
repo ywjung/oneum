@@ -144,7 +144,7 @@ impl OneumApp {
             .as_ref()
             .filter(|d| d.period == self.stats_period)
         else {
-            ui.add(egui::Spinner::new());
+            widgets::working(ui, 18.0);
             return;
         };
         let lang = self.lang;
