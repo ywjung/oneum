@@ -581,13 +581,15 @@ mod tests {
     /// its name, is not.
     #[test]
     fn a_smart_playlist_beyond_the_most_kept_is_refused() {
-        let mut settings = Settings::default();
-        settings.smart_playlists = (0..MAX_SMART_PLAYLISTS)
-            .map(|n| SmartPlaylist {
-                name: format!("List {n}"),
-                query: format!("year:{}", 1900 + n),
-            })
-            .collect();
+        let mut settings = Settings {
+            smart_playlists: (0..MAX_SMART_PLAYLISTS)
+                .map(|n| SmartPlaylist {
+                    name: format!("List {n}"),
+                    query: format!("year:{}", 1900 + n),
+                })
+                .collect(),
+            ..Settings::default()
+        };
         assert!(!settings.smart_playlist_fits("New", None));
         assert!(!settings.smart_playlist_fits("New", Some("Gone")));
         assert!(settings.smart_playlist_fits("New", Some("List 3")));

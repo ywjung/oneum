@@ -279,7 +279,7 @@ fn a_folder_is_listed_and_read_by_who_gives_the_right_name_and_password() {
 /// A server at an `http://` address that takes nothing but the password itself
 /// (Basic) is never given it: not the right one, not a wrong one. Whoever asks is
 /// told so (and the listener to use the server's `https://` address), with no request
-/// made twice.
+/// made twice. Asked without a name and password, it is a server that wants one.
 #[test]
 fn basic_over_plain_http_is_never_answered() {
     let (server, seen) = serve(Asks::Basic);
@@ -289,12 +289,16 @@ fn basic_over_plain_http_is_never_answered() {
         fresh: true,
         ..Access::default()
     };
-    for access in [account(), wrong, Access::default()] {
+    for access in [account(), wrong] {
         assert!(matches!(
             dav::list(&root, &access),
             Err(NetError::PasswordInTheOpen)
         ));
     }
+    assert!(matches!(
+        dav::list(&root, &Access::default()),
+        Err(NetError::Status(401))
+    ));
     assert!(matches!(
         http::open_web(
             &server.url("/dav/song%202.flac"),
@@ -493,6 +497,16 @@ struct SecureServer {
 
 impl SecureServer {
     fn start(asks: Asks, redirect_to_plain: Option<String>) -> SecureServer {
+        Self::start_paced(asks, redirect_to_plain, None)
+    }
+
+    /// As [`SecureServer::start`], sending the encrypted answer one byte at a time,
+    /// `every` apart (a server that is slow without ever stopping).
+    fn start_paced(
+        asks: Asks,
+        redirect_to_plain: Option<String>,
+        every: Option<Duration>,
+    ) -> SecureServer {
         let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("a certificate");
         let certificate = made.cert.der().clone();
@@ -529,6 +543,24 @@ impl SecureServer {
                     Some(to) => response(302, "Found", &[("Location", to)], b""),
                     None => share(&request, asks),
                 };
+                if let Some(every) = every {
+                    let _ = secure.conn.writer().write_all(&answer);
+                    let mut encrypted = Vec::new();
+                    while secure.conn.wants_write() {
+                        if secure.conn.write_tls(&mut encrypted).is_err() {
+                            break;
+                        }
+                    }
+                    for byte in encrypted {
+                        if stopped.load(Ordering::Acquire)
+                            || secure.sock.write_all(&[byte]).is_err()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(every);
+                    }
+                    continue;
+                }
                 let _ = secure.write_all(&answer);
                 secure.conn.send_close_notify();
                 let _ = secure.flush();
@@ -640,6 +672,30 @@ fn a_server_with_its_own_certificate_is_trusted_by_its_fingerprint_only() {
         http::get(&root, &Limits::new(1 << 20)),
         Err(NetError::BadAddress)
     ));
+}
+
+/// Over TLS too an answer that trickles in is given up on when its time is over: a
+/// read of the encrypted connection waits for a whole record, byte by byte, each of
+/// them well within the read timeout.
+#[test]
+fn an_answer_that_trickles_in_over_tls_is_given_up_on() {
+    let server = SecureServer::start_paced(Asks::Nobody, None, Some(Duration::from_millis(30)));
+    let shown = tls::fingerprint(&server.certificate);
+    let trusting = Access {
+        pinned: Some(&shown),
+        ..Access::default()
+    };
+    let limits = Limits {
+        connect: Duration::from_secs(2),
+        read: Duration::from_millis(400),
+        max_body: 1 << 20,
+        redirects: 0,
+    };
+    let started = std::time::Instant::now();
+    let result = http::get_web(&server.url("/dav/x"), &limits, &trusting);
+    let took = started.elapsed();
+    assert!(matches!(result, Err(NetError::Timeout)), "{result:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
 }
 
 /// From an encrypted connection nothing leads to one that is not.

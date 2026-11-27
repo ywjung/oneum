@@ -523,6 +523,8 @@ pub mod nowplaying {
     /// system refuses them) there are none and nothing happens.
     pub struct MediaSession {
         controls: Option<SystemMediaTransportControls>,
+        /// What the controls were told last, and when (`None` inside: nothing plays).
+        told: Option<Option<(NowPlayingInfo, std::time::Instant)>>,
     }
 
     impl MediaSession {
@@ -534,10 +536,41 @@ pub mod nowplaying {
                     )
                     .ok()
             });
-            Self { controls }
+            Self {
+                controls,
+                told: None,
+            }
         }
 
+        /// Tells the controls what plays, when that is something else than they were
+        /// told. Every change of the player comes by here (dozens a second while the
+        /// volume's slider moves); the position is told again when it is a second or
+        /// more from where it would be by now.
         pub fn update(&mut self, info: Option<&NowPlayingInfo>) {
+            let same = match (&self.told, info) {
+                (Some(Some((told, at))), Some(info)) => {
+                    told.title == info.title
+                        && told.artist == info.artist
+                        && told.album == info.album
+                        && told.art_path == info.art_path
+                        && told.playing == info.playing
+                        && told.rate == info.rate
+                        && (told.duration_s - info.duration_s).abs() < 0.5
+                        && crate::platform::position_as_told(
+                            told.position_s,
+                            told.playing,
+                            told.rate,
+                            at.elapsed().as_secs_f64(),
+                            info.position_s,
+                        )
+                }
+                (Some(None), None) => true,
+                _ => false,
+            };
+            if same {
+                return;
+            }
+            self.told = Some(info.map(|info| (info.clone(), std::time::Instant::now())));
             if let Some(controls) = &self.controls
                 && let Err(e) = show(controls, info)
             {

@@ -184,9 +184,9 @@ impl OneumApp {
                         ui.add_space(16.0);
                     });
             });
-        if close {
-            self.close_settings_unless_editing();
-        } else if beside {
+        // (Its close button as much as a click beside it: not while a correction is
+        // edited in it.)
+        if close || beside {
             self.close_settings_unless_editing();
         }
     }
