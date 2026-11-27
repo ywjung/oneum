@@ -318,6 +318,12 @@ impl OneumApp {
         });
         if begin {
             self.phone_end_selection();
+            // Songs chosen in an earlier round that was left another way (a swipe
+            // back, another tab) are not chosen in this one: "Remove" would take them
+            // too, out of sight.
+            if let Some(state) = self.views.get_mut(nav) {
+                state.selection.clear();
+            }
             self.phone.selecting = Some(nav.clone());
         }
         if end {

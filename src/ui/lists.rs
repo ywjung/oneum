@@ -1850,30 +1850,48 @@ impl OneumApp {
         self.track_list(ui, nav, options, actions);
     }
 
+    /// The folders inside `folder`, made once for each state of the library. The two
+    /// last ones are kept: while a phone's page slides over the one before, both are
+    /// drawn in each frame, and one kept would be made anew for each in turn (every
+    /// song of the library looked at, twice a frame).
+    pub(super) fn folder_entries_of(
+        &mut self,
+        folder: &std::path::Path,
+    ) -> std::sync::Arc<Vec<FolderEntry>> {
+        let generation = self.lib_generation;
+        let fits = |kept: &Option<(std::path::PathBuf, u64, std::sync::Arc<Vec<FolderEntry>>)>| {
+            kept.as_ref()
+                .is_some_and(|(of, made, _)| of == folder && *made == generation)
+        };
+        if !fits(&self.folder_children) {
+            if fits(&self.folder_children_before) {
+                std::mem::swap(&mut self.folder_children, &mut self.folder_children_before);
+            } else {
+                let roots: Vec<std::path::PathBuf> = self
+                    .core
+                    .library
+                    .roots()
+                    .into_iter()
+                    .map(|r| r.path)
+                    .collect();
+                let entries =
+                    std::sync::Arc::new(folder_entries(&self.snapshot.tracks, folder, &roots));
+                self.folder_children_before =
+                    self.folder_children
+                        .replace((folder.to_path_buf(), generation, entries));
+            }
+        }
+        self.folder_children
+            .as_ref()
+            .map_or_else(Default::default, |(_, _, entries)| {
+                std::sync::Arc::clone(entries)
+            })
+    }
+
     /// The path of the open folder (each part leads there) and the folders inside it.
     fn folder_header(&mut self, ui: &mut Ui, folder: &std::path::Path, actions: &mut Vec<Action>) {
         let s = self.s();
-        let generation = self.lib_generation;
-        let fresh = self
-            .folder_children
-            .as_ref()
-            .is_some_and(|(f, g, _)| f == folder && *g == generation);
-        if !fresh {
-            let roots: Vec<std::path::PathBuf> = self
-                .core
-                .library
-                .roots()
-                .into_iter()
-                .map(|r| r.path)
-                .collect();
-            let entries = folder_entries(&self.snapshot.tracks, folder, &roots);
-            self.folder_children = Some((folder.to_path_buf(), generation, entries));
-        }
-        let entries = self
-            .folder_children
-            .as_ref()
-            .map(|(_, _, e)| e.clone())
-            .unwrap_or_default();
+        let entries = self.folder_entries_of(folder);
         let count = self
             .views
             .get(&Nav::Folder(folder.to_path_buf()))
@@ -1934,7 +1952,7 @@ impl OneumApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.add_space(4.0);
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                        for entry in &entries {
+                        for entry in entries.iter() {
                             let text = format!(
                                 "{}  {}",
                                 entry.name,

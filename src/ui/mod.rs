@@ -485,7 +485,9 @@ pub struct OneumApp {
     /// The genres of the library, for the genre view (built when that view is shown).
     genre_list: Vec<GenreEntry>,
     /// The folders inside the open folder view: (folder, library generation, entries).
-    folder_children: Option<(PathBuf, u64, Vec<lists::FolderEntry>)>,
+    folder_children: Option<(PathBuf, u64, Arc<Vec<lists::FolderEntry>>)>,
+    /// The folder before (see `OneumApp::folder_entries_of`).
+    folder_children_before: Option<(PathBuf, u64, Arc<Vec<lists::FolderEntry>>)>,
     stats_period: stats_view::Period,
     stats: Option<stats_view::StatsData>,
     /// The period whose statistics are being worked out.
@@ -666,6 +668,7 @@ impl OneumApp {
             menu_dispatch: None,
             genre_list: Vec::new(),
             folder_children: None,
+            folder_children_before: None,
             stats_period: stats_view::Period::default(),
             stats: None,
             stats_pending: None,

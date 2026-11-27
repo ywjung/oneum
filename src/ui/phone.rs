@@ -209,6 +209,9 @@ pub(super) struct Phone {
     /// When the sheet that is up came up, how tall it was when last drawn, and how far
     /// it has been pulled down.
     sheet_since: Option<Instant>,
+    /// The sheet that was drawn in the frame before: one that comes up anew begins at
+    /// its top, and takes the keyboard from a field that had it.
+    sheet_drawn: Option<Sheet>,
     sheet_height: f32,
     sheet_drag: f32,
     sheet_dragging: bool,
@@ -261,6 +264,7 @@ impl Phone {
             player_drag: 0.0,
             player_dragging: false,
             sheet_since: None,
+            sheet_drawn: None,
             sheet_height: 0.0,
             sheet_drag: 0.0,
             sheet_dragging: false,
@@ -346,6 +350,9 @@ impl Phone {
         self.back_dragging = false;
         self.selecting = None;
         self.reorder = None;
+        // (A list's search field that was opened on the tab that is left: Back would
+        // otherwise be spent on putting it away, out of sight.)
+        self.searching = None;
     }
 
     /// What is on screen, for verification dumps.
@@ -366,6 +373,16 @@ impl Phone {
             "queue_selecting": self.queue_selecting,
             "carrying": self.reorder.map(|carried| (carried.from, carried.to)),
         })
+    }
+}
+
+/// The scroll area of the list of `nav` on its page, shown from its top when `top`.
+fn list_area(nav: &Nav, top: bool) -> egui::ScrollArea {
+    let area = egui::ScrollArea::vertical().id_salt(("phone-list", nav));
+    if top {
+        area.vertical_scroll_offset(0.0)
+    } else {
+        area
     }
 }
 
@@ -933,7 +950,14 @@ impl OneumApp {
             }
         } else if self.phone.selecting.is_some() {
             self.phone_end_selection();
-        } else if let Some(nav) = self.phone.searching.take() {
+        } else if let Some(nav) = {
+            // (Only the search of the list that is seen: one of another is not put
+            // away out of sight.)
+            let seen = self.phone.page().cloned();
+            self.phone
+                .searching
+                .take_if(|nav| matches!(&seen, Some(Page::List(list)) if list == nav))
+        } {
             if let Some(state) = self.views.get_mut(&nav) {
                 state.query.clear();
             }
@@ -1210,6 +1234,10 @@ impl OneumApp {
             Some(Page::List(Nav::Playlist(id))) => Some(Sheet::Playlist(*id)),
             Some(Page::List(Nav::Smart(name))) => Some(Sheet::Smart(name.clone())),
             Some(Page::List(Nav::Album(key))) => Some(Sheet::Album(*key)),
+            // (What holding the artist or genre in its list offers, on its own page
+            // too: a screen reader cannot hold.)
+            Some(Page::List(Nav::Artist(name))) => Some(Sheet::Artist(name.clone())),
+            Some(Page::List(Nav::Genre(name))) => Some(Sheet::Genre(name.clone())),
             _ => None,
         };
         if let Some(sheet) = more {
@@ -1702,6 +1730,14 @@ impl OneumApp {
             .get_mut(nav)
             .map(|state| std::mem::take(&mut state.rows))
             .unwrap_or_default();
+        // A list searched or sorted anew is shown from its top (see `ensure_rows`).
+        let from_top = self.views.get_mut(nav).is_some_and(|state| {
+            let asked = state.scroll_to == Some(0);
+            if asked {
+                state.scroll_to = None;
+            }
+            asked
+        });
         match nav {
             Nav::Stats => {
                 // The view scrolls by itself; here it only gets the page's margins.
@@ -1725,69 +1761,62 @@ impl OneumApp {
                 self.network_view(&mut network_ui, actions);
             }
             Nav::Albums | Nav::Artist(_) => {
-                egui::ScrollArea::vertical()
-                    .id_salt(("phone-list", nav))
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        if rows.is_empty() {
-                            let searched = self
-                                .views
-                                .get(nav)
-                                .is_some_and(|state| !state.query.trim().is_empty());
-                            self.empty_list_message(ui, nav, searched);
-                        }
-                        self.phone_album_grid(ui, &rows, actions);
-                    });
+                list_area(nav, from_top).auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if rows.is_empty() {
+                        let searched = self
+                            .views
+                            .get(nav)
+                            .is_some_and(|state| !state.query.trim().is_empty());
+                        self.empty_list_message(ui, nav, searched);
+                    }
+                    self.phone_album_grid(ui, &rows, actions);
+                });
             }
             Nav::Artists => {
-                egui::ScrollArea::vertical()
-                    .id_salt(("phone-list", nav))
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        if rows.is_empty() {
-                            let searched = self
-                                .views
-                                .get(nav)
-                                .is_some_and(|state| !state.query.trim().is_empty());
-                            self.empty_list_message(ui, nav, searched);
-                        }
-                        self.phone_artist_rows(ui, &rows, actions);
-                    });
+                list_area(nav, from_top).auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if rows.is_empty() {
+                        let searched = self
+                            .views
+                            .get(nav)
+                            .is_some_and(|state| !state.query.trim().is_empty());
+                        self.empty_list_message(ui, nav, searched);
+                    }
+                    self.phone_artist_rows(ui, &rows, actions);
+                });
             }
             Nav::Genres => {
-                egui::ScrollArea::vertical()
-                    .id_salt(("phone-list", nav))
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        if rows.is_empty() {
-                            self.empty_list_message(ui, nav, false);
+                list_area(nav, from_top).auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if rows.is_empty() {
+                        let searched = self
+                            .views
+                            .get(nav)
+                            .is_some_and(|state| !state.query.trim().is_empty());
+                        self.empty_list_message(ui, nav, searched);
+                    }
+                    virtual_rows(ui, "genres", rows.len(), MENU_ROW, |ui, index| {
+                        let Some(genre) = self.genre_list.get(rows[index].idx as usize) else {
+                            return;
+                        };
+                        let count = self.lang.song_count(genre.songs);
+                        let rect = ui.max_rect();
+                        let tapped =
+                            self.phone_menu_row(ui, Icon::Tag, &genre.name, Some(&count), true);
+                        let pressed = ui
+                            .interact(rect, ui.scope_id().with("menu"), Sense::click())
+                            .long_touched();
+                        if pressed {
+                            self.phone.sheet = Some(Sheet::Genre(genre.name.clone()));
+                        } else if tapped {
+                            actions.push(Action::Go(Nav::Genre(genre.name.clone())));
                         }
-                        virtual_rows(ui, "genres", rows.len(), MENU_ROW, |ui, index| {
-                            let Some(genre) = self.genre_list.get(rows[index].idx as usize) else {
-                                return;
-                            };
-                            let count = self.lang.song_count(genre.songs);
-                            let rect = ui.max_rect();
-                            let tapped =
-                                self.phone_menu_row(ui, Icon::Tag, &genre.name, Some(&count), true);
-                            let pressed = ui
-                                .interact(rect, ui.scope_id().with("menu"), Sense::click())
-                                .long_touched();
-                            if pressed {
-                                self.phone.sheet = Some(Sheet::Genre(genre.name.clone()));
-                            } else if tapped {
-                                actions.push(Action::Go(Nav::Genre(genre.name.clone())));
-                            }
-                        });
                     });
+                });
             }
             _ => {
-                let mut area = egui::ScrollArea::vertical()
-                    .id_salt(("phone-list", nav))
-                    .auto_shrink(false);
+                let mut area = list_area(nav, from_top).auto_shrink(false);
                 // A song that was asked for is brought into view once, with a row or
                 // two before it (what is above the rows is about as tall as that).
                 if self.phone.reveal.as_ref().is_some_and(|(of, _)| of == nav)
@@ -1845,28 +1874,7 @@ impl OneumApp {
                 ui.add_space(8.0);
             }
             Nav::Folder(folder) => {
-                let current = self
-                    .folder_children
-                    .as_ref()
-                    .is_some_and(|(of, generation, _)| {
-                        of == folder && *generation == self.lib_generation
-                    });
-                if !current {
-                    let roots: Vec<std::path::PathBuf> = self
-                        .core
-                        .library
-                        .roots()
-                        .into_iter()
-                        .map(|root| root.path)
-                        .collect();
-                    let entries = lists::folder_entries(&self.snapshot.tracks, folder, &roots);
-                    self.folder_children = Some((folder.clone(), self.lib_generation, entries));
-                }
-                let entries = self
-                    .folder_children
-                    .as_ref()
-                    .map(|(_, _, entries)| entries.clone())
-                    .unwrap_or_default();
+                let entries = self.folder_entries_of(folder);
                 virtual_rows(ui, "folders", entries.len(), MENU_ROW, |ui, index| {
                     let entry = &entries[index];
                     let count = self.lang.song_count(entry.songs);
@@ -1878,11 +1886,10 @@ impl OneumApp {
             _ => {}
         }
         if rows.is_empty() {
-            let folders_inside = matches!(nav, Nav::Folder(_))
-                && self
-                    .folder_children
-                    .as_ref()
-                    .is_some_and(|(_, _, entries)| !entries.is_empty());
+            let folders_inside = match nav {
+                Nav::Folder(folder) => !self.folder_entries_of(folder).is_empty(),
+                _ => false,
+            };
             if !folders_inside {
                 let searched = self
                     .views
@@ -2422,6 +2429,13 @@ impl OneumApp {
             query.clone(),
             kind,
         );
+        // Other words are other results, shown from their top: where the results of
+        // the words before were scrolled to would hide the best of them.
+        let asked_anew = self
+            .phone
+            .search_built
+            .as_ref()
+            .is_none_or(|(_, _, words, was)| *words != query || *was != kind);
         if self.phone.search_built.as_ref() != Some(&stamp) {
             let nav = match kind {
                 SearchKind::Songs => Nav::Songs,
@@ -2435,18 +2449,21 @@ impl OneumApp {
         if rows.is_empty() {
             widgets::empty_state(ui, Icon::Search, s.empty_search, s.empty_search_hint);
         } else {
-            let shown = egui::ScrollArea::vertical()
+            let mut area = egui::ScrollArea::vertical()
                 .id_salt(("phone-search", kind))
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    match kind {
-                        SearchKind::Songs => self.phone_track_rows(ui, &Nav::Songs, &rows, actions),
-                        SearchKind::Albums => self.phone_album_grid(ui, &rows, actions),
-                        SearchKind::Artists => self.phone_artist_rows(ui, &rows, actions),
-                    }
-                    ui.add_space(12.0);
-                });
+                .auto_shrink(false);
+            if asked_anew {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            let shown = area.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                match kind {
+                    SearchKind::Songs => self.phone_track_rows(ui, &Nav::Songs, &rows, actions),
+                    SearchKind::Albums => self.phone_album_grid(ui, &rows, actions),
+                    SearchKind::Artists => self.phone_artist_rows(ui, &rows, actions),
+                }
+                ui.add_space(12.0);
+            });
             // Moving the results with a finger puts the keyboard away: it covers half
             // of them.
             let offset = shown.state.clamped_offset().y;
@@ -3419,6 +3436,13 @@ impl OneumApp {
             ui.scope_id().with("phone-player-text"),
             Sense::click(),
         );
+        // (A screen reader is told what it is: the song, and that a tap goes to its
+        // album.)
+        if track.is_some() {
+            let said = format!("{title}, {below}. {}", s.go_to_album);
+            text_response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &said));
+        }
         two_lines(
             ui,
             text,
@@ -4268,8 +4292,18 @@ impl OneumApp {
             self.core.player.send(Command::ClearQueue);
         }
         if keep {
-            let tracks = queue.iter().map(|item| item.track).collect();
-            self.dialog = Some(Dialog::new_playlist(s.untitled_playlist, tracks));
+            // (A playlist holds songs of the library: those of a server are left out,
+            // and a queue of nothing else is told so, as on a desk.)
+            let tracks: Vec<TrackId> = queue
+                .iter()
+                .map(|item| item.track)
+                .filter(|id| !crate::library::Library::is_remote(*id))
+                .collect();
+            if tracks.is_empty() {
+                self.info_toast(s.notice_not_for_network);
+            } else {
+                self.dialog = Some(Dialog::new_playlist(s.untitled_playlist, tracks));
+            }
         }
         if toggle_selecting {
             self.phone.queue_selecting = !selecting;
@@ -4344,7 +4378,10 @@ impl OneumApp {
                 ToastAction::RetryOutput => self.core.player.send(Command::RetryOutput),
                 ToastAction::OpenPlaybackSettings => {
                     self.phone.player_open = false;
-                    self.phone.tab = Tab::Settings;
+                    // (As a tap on the tab does: what the tab that is left was in the
+                    // middle of, choosing songs or moving one, ends.)
+                    self.phone_end_selection();
+                    self.phone.show_tab(Tab::Settings);
                     let stack = self.phone.stack();
                     stack.clear();
                     stack.push(Page::Settings(SettingsPage::Playback));
@@ -4376,8 +4413,21 @@ impl OneumApp {
             self.phone.sheet_since = None;
             self.phone.sheet_leaving = None;
             self.phone.sheet_drag = 0.0;
+            self.phone.sheet_drawn = None;
             return;
         };
+        // Another sheet than the one before: shown from its top (the sheets share one
+        // scroll area, whose place would be the last one's), and the keyboard goes
+        // down (a sheet brought up by holding a result while typing would be under it).
+        let fresh = self.phone.sheet_drawn.as_ref() != Some(&sheet);
+        if fresh {
+            self.phone.sheet_drawn = Some(sheet.clone());
+            if ctx.text_edit_focused()
+                && let Some(focused) = ctx.memory(|memory| memory.focused())
+            {
+                ctx.memory_mut(|memory| memory.surrender_focus(focused));
+            }
+        }
         let full = ctx.viewport_rect();
         let safe = ctx.content_rect();
         let dark = ctx.global_style().visuals.dark_mode;
@@ -4418,6 +4468,7 @@ impl OneumApp {
         // kept inside the safe area: the dimming covers the whole screen and the sheet
         // starts below its lower edge.)
         let dim = (if dark { 150.0 } else { 90.0 }) * up;
+        let close_label = self.s().close;
         let backdrop = egui::Area::new(egui::Id::unique("phone-sheet-backdrop"))
             .order(egui::Order::Middle)
             .constrain(false)
@@ -4426,6 +4477,10 @@ impl OneumApp {
             .show(ctx, |ui| {
                 ui.set_clip_rect(full);
                 let response = ui.allocate_rect(full, Sense::click());
+                // (What a screen reader says of it: what a tap there does.)
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, close_label)
+                });
                 ui.painter()
                     .rect_filled(full, 0.0, Color32::from_black_alpha(dim as u8));
                 response.clicked()
@@ -4492,15 +4547,18 @@ impl OneumApp {
                             }
                         }
                         let limit = (safe.height() * 0.72).max(200.0);
-                        egui::ScrollArea::vertical()
+                        let mut items = egui::ScrollArea::vertical()
                             .id_salt("phone-sheet-items")
-                            .max_height(limit)
-                            .show(ui, |ui| {
-                                ui.set_width(width);
-                                if self.phone_sheet_items(ui, &sheet, actions) {
-                                    close = true;
-                                }
-                            });
+                            .max_height(limit);
+                        if fresh {
+                            items = items.vertical_scroll_offset(0.0);
+                        }
+                        items.show(ui, |ui| {
+                            ui.set_width(width);
+                            if self.phone_sheet_items(ui, &sheet, actions) {
+                                close = true;
+                            }
+                        });
                         ui.add_space(8.0 + below_safe);
                     });
             });
@@ -4618,7 +4676,10 @@ impl OneumApp {
                     actions.push(Action::SetFavorite(ids, !track.favorite));
                     return true;
                 }
-                if Self::sheet_item(ui, Icon::Album, s.go_to_album, false) {
+                // (A song of a media server is in no album of the library, nor in
+                // a folder of the phone: the desk leaves those out too.)
+                let remote = crate::library::Library::is_remote(track.id);
+                if !remote && Self::sheet_item(ui, Icon::Album, s.go_to_album, false) {
                     actions.push(Action::Go(Nav::Album(track.album_key)));
                     return true;
                 }
@@ -4639,6 +4700,7 @@ impl OneumApp {
                 }
                 // The folder the file is in, in the phone's file manager.
                 if crate::platform::PHONE_FILE_MANAGER
+                    && !remote
                     && Self::sheet_item(ui, Icon::Folder, s.show_in_finder, false)
                 {
                     actions.push(Action::Reveal(track.id));
