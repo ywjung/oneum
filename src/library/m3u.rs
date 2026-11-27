@@ -11,11 +11,22 @@ pub(crate) struct M3uEntry {
     pub path: Option<PathBuf>,
 }
 
-/// Decodes playlist bytes: UTF-8 or UTF-16 (a byte order mark is removed), or Korean in
-/// the code page of old Windows, which is what a plain `.m3u` written there holds.
-/// Anything else is read as UTF-8 with what is invalid replaced.
+/// Decodes playlist (and CUE sheet) bytes: UTF-8 or UTF-16 (a byte order mark is
+/// removed), or Korean in the code page of old Windows, which is what a plain `.m3u`
+/// written there holds. Anything else line by line: a line that is UTF-8 as it is, any
+/// other in the Western code page of Windows, where every byte is a character (a name
+/// in it is found again; read as UTF-8 with what is invalid replaced, "Björk" would
+/// name no file; and one such line leaves the others of the file as they were).
 pub(crate) fn decode(bytes: &[u8]) -> String {
-    super::legacy::decode_file(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+    super::legacy::decode_file(bytes).unwrap_or_else(|| {
+        bytes
+            .split_inclusive(|b| *b == b'\n')
+            .map(|line| match std::str::from_utf8(line) {
+                Ok(text) => std::borrow::Cow::Borrowed(text),
+                Err(_) => std::borrow::Cow::Owned(super::legacy::from_windows_1252(line)),
+            })
+            .collect()
+    })
 }
 
 /// Largest playlist file that is read. Real playlists are a few kilobytes; this keeps a
@@ -409,9 +420,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_strips_bom_and_tolerates_bad_bytes() {
+    fn decode_strips_bom_and_reads_other_bytes_in_the_western_code_page() {
         assert_eq!(decode(b"\xef\xbb\xbf#EXTM3U\n"), "#EXTM3U\n");
-        assert_eq!(decode(b"a\xffb"), "a\u{fffd}b");
+        assert_eq!(decode(b"a\xffb"), "a\u{ff}b");
+        // Line by line: the lines in UTF-8 stay as they are.
+        assert_eq!(
+            decode(
+                "/m/밤편지.mp3\n/m/Bj"
+                    .bytes()
+                    .chain(*b"\xF6rk.mp3\n")
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            ),
+            "/m/밤편지.mp3\n/m/Björk.mp3\n"
+        );
     }
 
     #[test]
@@ -552,13 +574,14 @@ mod tests {
     }
 
     #[test]
-    fn undecodable_entries_are_kept_as_entries() {
-        // Bytes that are neither UTF-8 nor Korean. The name cannot be resolved, but it
-        // must still come out as an entry so the caller can report it as missing.
+    fn entries_in_another_code_page_are_kept_as_entries() {
+        // Bytes that are neither UTF-8 nor Korean: read in the Western code page of
+        // Windows. A name that is not there still comes out as an entry, so the caller
+        // can report it as missing.
         let bytes = b"#EXTM3U\n/music/\xe9\x20\xe8.mp3\n/music/ok.mp3\n";
         let entries = parse(&decode(bytes), Path::new("/lists"));
         assert_eq!(entries.len(), 2);
-        assert!(entries[0].raw.contains('\u{fffd}'));
+        assert_eq!(entries[0].raw, "/music/é è.mp3");
         assert!(entries[0].path.as_ref().is_some_and(|p| !p.exists()));
         assert_eq!(entries[1].path.as_deref(), Some(Path::new("/music/ok.mp3")));
     }

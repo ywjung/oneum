@@ -358,10 +358,12 @@ impl State {
                 if old.track.path != track.path {
                     self.by_path.remove(&old.track.path);
                 }
+                // (Everything the index is made from: see `TrackIndex::new`.)
                 let same_text = old.track.title == track.title
                     && old.track.artist == track.artist
                     && old.track.album == track.album
-                    && old.track.album_artist == track.album_artist;
+                    && old.track.album_artist == track.album_artist
+                    && old.track.genre == track.genre;
                 same_text.then(|| Arc::clone(&old.index))
             }
             None => None,
@@ -3162,6 +3164,53 @@ mod tests {
         bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&data);
         fs::write(path, bytes).unwrap();
+    }
+
+    /// A song given another genre (and nothing else) is found by `genre:` under the
+    /// new one, not the old, as soon as the rescan is published: the search index
+    /// is made anew for it, not kept from before.
+    #[test]
+    fn a_new_genre_is_searched_for_at_once() {
+        let (_dir, library, id) = library_with_one_track();
+        let inner = &library.inner;
+        let track = library.track(id).unwrap();
+        let rescanned = |genre: &str, bump: u64| ScannedFile {
+            path: track.path.clone(),
+            root_id: track.root_id,
+            size: track.file_size + bump,
+            mtime_ns: track.mtime_ns + bump as i64,
+            tags: tags::FileTags {
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album_artist: track.album_artist.clone(),
+                album: track.album.clone(),
+                compilation: false,
+                disc_no: None,
+                track_no: None,
+                year: None,
+                genre: genre.into(),
+                duration_ms: track.duration_ms,
+                codec: "PCM",
+                container: "WAV",
+                sample_rate: track.sample_rate,
+                channels: track.channels,
+                bit_depth: track.bit_depth,
+                bitrate_kbps: track.bitrate_kbps,
+                replaygain: ReplayGainTags::default(),
+                picture: None,
+            },
+            art_id: None,
+            art_from_folder: false,
+        };
+        inner.commit_scanned(vec![rescanned("Rock", 1)], &[], None, None);
+        inner.publish();
+        assert_eq!(library.snapshot().search("genre:rock").len(), 1);
+        inner.commit_scanned(vec![rescanned("Jazz", 2)], &[], None, None);
+        inner.publish();
+        let snapshot = library.snapshot();
+        assert_eq!(snapshot.get(id).unwrap().genre, "Jazz");
+        assert_eq!(snapshot.search("genre:jazz").len(), 1, "the new genre");
+        assert!(snapshot.search("genre:rock").is_empty(), "not the old one");
     }
 
     #[test]

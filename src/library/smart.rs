@@ -156,6 +156,12 @@ fn span_part(name: &str, from: Option<u16>, to: Option<u16>) -> Option<String> {
     })
 }
 
+/// A `name:value` part of a search, split at its colon: the ASCII one or the one a
+/// Korean keyboard types in full width, which the search takes as the same.
+fn split_field(token: &str) -> Option<(&str, &str)> {
+    token.split_once([':', '\u{FF1A}'])
+}
+
 impl Rules {
     /// Reads a search into its conditions. A part the editor has no control for, one
     /// whose value it cannot show, and a second condition on a field that has one
@@ -165,7 +171,7 @@ impl Rules {
         let mut rules = Rules::default();
         let mut rest: Vec<String> = Vec::new();
         for token in raw_tokens(query) {
-            let named = token.split_once(':').and_then(|(name, value)| {
+            let named = split_field(&token).and_then(|(name, value)| {
                 let name = normalize(name);
                 FIELD_NAMES
                     .iter()
@@ -293,7 +299,7 @@ impl Rules {
         // one the control shows when the search is read again.
         let (named, plain): (Vec<String>, Vec<String>) =
             raw_tokens(&self.words).into_iter().partition(|token| {
-                token.split_once(':').is_some_and(|(name, _)| {
+                split_field(token).is_some_and(|(name, _)| {
                     let name = normalize(name);
                     FIELD_NAMES.iter().any(|(known, _)| *known == name)
                 })
@@ -388,6 +394,21 @@ mod tests {
             .map(|term| term.text.clone())
             .collect();
         (terms, filters, prepared.order, prepared.limit)
+    }
+
+    /// A condition typed with the full-width colon of a Korean keyboard is read as the
+    /// search reads it, and is not kept once more beside the control's own.
+    #[test]
+    fn a_full_width_colon_is_a_colon() {
+        let rules = Rules::of("장르：재즈 가을");
+        assert_eq!(rules.genre, "재즈");
+        assert_eq!(rules.words, "가을");
+        let mut rock = rules.clone();
+        rock.genre = "rock".into();
+        assert_eq!(rock.query(), "가을 genre:rock");
+        // One the editor has no control for stays a field of the words: after them.
+        let rules = Rules::of("제목：봄 가을");
+        assert_eq!(rules.query(), "가을 제목：봄");
     }
 
     #[test]

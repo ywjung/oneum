@@ -575,7 +575,12 @@ fn m3u8_import_handles_awkward_names_duplicates_and_many_new_files() {
     assert_eq!(imported.matched, 2 + NEW + 2);
     assert_eq!(imported.missing.len(), 1, "{:?}", imported.missing);
     assert!(imported.missing[0].starts_with("new/"));
-    assert!(imported.missing[0].contains('\u{fffd}'));
+    // (Read in the Western code page, the one line that is not UTF-8: still the
+    // name of no file, and the lines in UTF-8 around it are found.)
+    assert_eq!(
+        imported.missing[0],
+        "new/\u{B9}\u{E3}\u{C6}\u{ED}\u{C1}\u{F6}.wav"
+    );
 
     let items = track_ids(&library, imported.playlist_id);
     assert_eq!(items.len(), 2 + NEW + 2);
