@@ -116,7 +116,11 @@ impl NextSlot {
     /// all, or nothing follows). While the controller has not said what follows (it
     /// says so when it hears that a track has started, and the decode thread has gone
     /// on by then), as much as the longest crossfade takes: whatever the answer is,
-    /// the audio it is about has not gone by.
+    /// the audio it is about has not gone by. (So a track shorter than that, or of a
+    /// length that is not known, gives the ring nothing until the answer comes, and
+    /// the ring holds about a second: the player answers from its loop within
+    /// milliseconds, and nothing that may block belongs between its hearing that a
+    /// track started and its answer, `Player::announce_next_after`.)
     fn hold_ms(&self) -> u32 {
         match self.0.lock().as_deref() {
             Ok(Announced {
@@ -500,6 +504,9 @@ impl Worker {
         if self.last_preload_check.elapsed() < PRELOAD_CHECK {
             return;
         }
+        // (Looked at this often, whatever is found: what follows is asked for under a
+        // lock, and this runs for every block that is decoded.)
+        self.last_preload_check = Instant::now();
         // Memory playback, or the next track is one of a media server: that one is
         // connected to (and loaded) before its turn whatever the setting says, so
         // that the music does not wait for the network at the end of this track.
@@ -510,7 +517,6 @@ impl Worker {
         if !self.params.memory && !remote_next {
             return;
         }
-        self.last_preload_check = Instant::now();
         if self.current_load.as_ref().is_some_and(|c| !c.is_complete()) {
             return;
         }
@@ -682,10 +688,22 @@ impl Worker {
         } else {
             out_rate
         };
+        // The pacer goes on from one song into the next where they follow each other
+        // without a gap: drained and made anew at each, it gave every song a fade in
+        // and out (its first and last pieces are half a window) and lost what it
+        // still held of the end. It is finished where a crossfade begins (the end
+        // that is mixed has to be whole) and at the end of the feed.
         let mut pacer: Option<Pacer> = None;
         let mut raiser: Option<StereoResampler> = None;
         let mut paced: Vec<f32> = Vec::new();
         let mut raised: Vec<f32> = Vec::new();
+        // Where the pacer's sound begins in what is written (in output frames), and
+        // how many frames (at `mid_rate`) it has been given since: where a song begins
+        // in what it gives is that many frames at the speed.
+        let mut pace_base: u64 = 0;
+        let mut pace_fed: u64 = 0;
+        // What the pacer had been given when the converter before it was made.
+        let mut converter_fed: u64 = 0;
         // The last stage before the ring, one for the whole feed: it runs across track
         // boundaries like the audio does. `written` counts what has left it.
         let mut limiter = PeakLimiter::new(out_rate);
@@ -704,6 +722,8 @@ impl Worker {
             .room
             .as_deref()
             .map(|impulse| super::room::Convolver::new(impulse, out_rate));
+        // How late the room's correction lets the music out (see `Convolver::delay_frames`).
+        let room_delay = room.as_ref().map_or(0, |room| room.delay_frames() as u64);
         let mut gain_now;
         // The next track's decoder when it was opened early: a DSD track's last frames
         // are computed with the beginning of the one after it.
@@ -868,27 +888,34 @@ impl Worker {
                 if let Some(mut old) = resampler.take() {
                     resampled.clear();
                     if old.flush(&mut resampled).is_ok() {
-                        stages!(&mut resampled);
-                    }
-                }
-                if needs_resampling {
-                    match Converter::new(info.sample_rate, mid_rate, self.params.filter) {
-                        Ok(r) => {
-                            resampler = Some(r);
-                            chain_base = written + limiter.held_frames();
-                        }
-                        Err(detail) => {
-                            self.send(fail(PlaybackError {
-                                kind: PlaybackErrorKind::Unsupported,
-                                detail,
-                            }));
-                            break 'tracks;
+                        // (Before a pacer that goes on, what the converter held is
+                        // the end of the song before, at the pacer's rate.)
+                        match pacer.as_mut() {
+                            Some(pacer) => {
+                                pace_fed += (resampled.len() / 2) as u64;
+                                paced.clear();
+                                pacer.process(&resampled, &mut paced);
+                                let ready = match raiser.as_mut() {
+                                    Some(raiser) => {
+                                        raised.clear();
+                                        if raiser.process(&paced, &mut raised).is_err() {
+                                            raised.clear();
+                                        }
+                                        &mut raised
+                                    }
+                                    None => &mut paced,
+                                };
+                                stages!(ready);
+                            }
+                            None => stages!(&mut resampled),
                         }
                     }
                 }
             }
-            if pacing {
+            if pacing && pacer.is_none() {
                 pacer = Pacer::new(mid_rate, speed);
+                pace_base = written + limiter.held_frames();
+                pace_fed = 0;
                 raiser = match (mid_rate != out_rate)
                     .then(|| StereoResampler::new(mid_rate, out_rate))
                 {
@@ -903,17 +930,46 @@ impl Worker {
                     }
                 };
             }
-            // (At another speed every track has converters of its own, which have
-            // taken nothing in yet: the track begins where the one before it ends.)
+            if !reusable {
+                if needs_resampling {
+                    match Converter::new(info.sample_rate, mid_rate, self.params.filter) {
+                        Ok(r) => {
+                            resampler = Some(r);
+                            chain_base = written + limiter.held_frames();
+                            converter_fed = pace_fed;
+                        }
+                        Err(detail) => {
+                            self.send(fail(PlaybackError {
+                                kind: PlaybackErrorKind::Unsupported,
+                                detail,
+                            }));
+                            break 'tracks;
+                        }
+                    }
+                }
+            }
+            // At another speed: where the song begins in what the pacer gives, from
+            // what it has been given before it (within the pacer's own delay, some
+            // tens of milliseconds).
             let at_frame = match &resampler {
-                Some(r) if !pacing => chain_base + r.expected_out_frames(),
-                _ => written + limiter.held_frames(),
+                _ if pacing => {
+                    let before = match &resampler {
+                        Some(r) => converter_fed + r.expected_out_frames(),
+                        None => pace_fed,
+                    };
+                    let out_per_fed =
+                        f64::from(out_rate) / (f64::from(mid_rate) * f64::from(speed));
+                    pace_base + (before as f64 * out_per_fed).round() as u64
+                }
+                Some(r) => chain_base + r.expected_out_frames(),
+                None => written + limiter.held_frames(),
             };
             self.send(FeedEvent::TrackStarted {
                 epoch,
                 item_id: req.item_id,
                 track_id: req.track_id,
-                at_frame,
+                // (Heard as late as the room's correction lets it out.)
+                at_frame: at_frame + room_delay,
                 start_ms,
                 info: info.clone(),
                 limited_before: self.params.limited.load(Ordering::Relaxed),
@@ -1003,6 +1059,7 @@ impl Worker {
                     // rate where the pacer works below it.
                     let ready = match pacer.as_mut() {
                         Some(pacer) => {
+                            pace_fed += (converted.len() / 2) as u64;
                             paced.clear();
                             pacer.process(converted, &mut paced);
                             match raiser.as_mut() {
@@ -1028,10 +1085,20 @@ impl Worker {
                     break;
                 }
             }
-            // At another speed, the end of the song: what the rate conversion in
-            // front of the pacer still holds, what the pacer holds, and what the
-            // conversion after it holds.
-            if let Some(mut pacer) = pacer.take() {
+            let next = match followed.take() {
+                Some(next) => next,
+                None => self.wait_next(),
+            };
+            let mix_ms = next.as_ref().map_or(0, |next| next.crossfade_ms);
+            // At another speed, the end of the song where it is mixed with the next
+            // one or nothing follows: what the rate conversion in front of the pacer
+            // still holds, what the pacer holds, and what the conversion after it
+            // holds. (Into a song that follows without a gap the pacer goes on.)
+            // (And where the song was shorter than the fade from the one before: its
+            // end has to be whole before what is left of that fade, below.)
+            if (mix_ms > 0 || next.is_none() || mixing.is_some())
+                && let Some(mut pacer) = pacer.take()
+            {
                 paced.clear();
                 if let Some(mut old) = resampler.take() {
                     resampled.clear();
@@ -1054,16 +1121,22 @@ impl Worker {
                 };
                 deliver!(ready, info, Some(0));
             }
-            let next = match followed.take() {
-                Some(next) => next,
-                None => self.wait_next(),
-            };
             // A track that ended before the end of the one before it had faded out
             // under it (a track shorter than the fade, or one that broke off): what
             // was held back of it comes first, as it was mixed, and then the rest of
             // that end, fading as it was going to. Nothing of so short a track is
             // left to be mixed with the next one.
-            if let Some((tail, done)) = mixing.take() {
+            if let Some((tail, mut done)) = mixing.take() {
+                // The end of this track with what the rate conversion still holds of
+                // it (mixed with the fade as the rest was): a converter kept for the
+                // next track would give that after the rest of the fade.
+                if let Some(mut old) = resampler.take().filter(|_| !pacing) {
+                    resampled.clear();
+                    if old.flush(&mut resampled).is_ok() {
+                        mix_in(&tail, &mut done, &mut resampled);
+                        held.extend(resampled.iter());
+                    }
+                }
                 release_held!();
                 released = rest_of(&tail, done);
                 // (Frames that did not come through the rate conversion: where the
@@ -1074,7 +1147,6 @@ impl Worker {
             // What was held back of this track: mixed into the beginning of the next
             // one, or, where that is not to be mixed in (or nothing follows), played
             // as it is.
-            let mix_ms = next.as_ref().map_or(0, |next| next.crossfade_ms);
             if mix_ms > 0 && !held.is_empty() {
                 // The end is complete only with what the rate conversion still holds;
                 // the next track begins with a converter of its own.
@@ -1109,17 +1181,50 @@ impl Worker {
         // (In the order they are in time: what was held back was mixed with the
         // beginning of that end.)
         release_held!();
+        // (A pacer that went on into a song that could not be opened: what it holds
+        // of the song before, and what the converters around it hold.)
+        if let Some(mut pacer) = pacer.take() {
+            paced.clear();
+            if let Some(mut old) = resampler.take() {
+                resampled.clear();
+                if old.flush(&mut resampled).is_ok() {
+                    pacer.process(&resampled, &mut paced);
+                }
+            }
+            pacer.finish(&mut paced);
+            let ready = match raiser.take() {
+                Some(mut raiser) => {
+                    raised.clear();
+                    if raiser.process(&paced, &mut raised).is_err()
+                        || raiser.flush(&mut raised).is_err()
+                    {
+                        raised.clear();
+                    }
+                    &mut raised
+                }
+                None => &mut paced,
+            };
+            stages!(ready);
+        }
         if let Some((tail, done)) = mixing.take() {
             released = rest_of(&tail, done);
             stages!(&mut released);
         }
         // (At another speed the converter stands before the pacer, at a rate of its
-        // own: what it still holds is not at the output's rate, and is let go.)
+        // own: what it still holds is not at the output's rate, and was given to the
+        // pacer above.)
         if let Some(mut rs) = resampler.take().filter(|_| !pacing) {
             resampled.clear();
             if rs.flush(&mut resampled).is_ok() {
                 stages!(&mut resampled);
             }
+        }
+        // What the room's correction still holds of the music: a response whose peak
+        // lies late (linear phase) lets the last of it out only that much later. (Its
+        // ringing after that ends with the music, as a room's would not.)
+        if room_delay > 0 {
+            let mut quiet = vec![0.0f32; room_delay as usize * 2];
+            stages!(&mut quiet);
         }
         match self.push_limiter_tail(&mut limiter, &mut limited) {
             Some(frames) => written += frames,

@@ -3029,8 +3029,7 @@ fn another_speed_changes_the_length_and_keeps_the_pitch() {
             played.frames(),
             2 * second
         );
-        // Each song by itself (where one ends and the next begins the tone may
-        // jump in phase: nothing is carried from song to song at another speed).
+        // Each song by itself (where they meet, see the test below).
         let left = played.left();
         let boundary = started[1].1 as usize;
         for (song, part) in [&left[..boundary], &left[boundary..]].iter().enumerate() {
@@ -3049,6 +3048,58 @@ fn another_speed_changes_the_length_and_keeps_the_pitch() {
         assert!(
             left.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
             "{what}"
+        );
+    }
+}
+
+/// At another speed two songs that follow each other without a gap (a tone that goes
+/// on from the one into the other) go on into each other: the sound does not fade out
+/// at the end of the first and in at the beginning of the second, and nothing of the
+/// first's end is lost. (The pacer goes on from song to song.)
+#[test]
+fn at_another_speed_songs_without_a_gap_go_on_into_each_other() {
+    for (rate, speed) in [(44_100u32, 1.25f32), (48_000, 0.75), (96_000, 1.5)] {
+        let (mut engine, mut renderer) =
+            Engine::new_offline(rate, 1.0, ReplayGainSettings::default());
+        engine.set_speed(speed);
+        let queue: Vec<TrackRequest> = ["gap_a.wav", "gap_b.wav"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| request(i as u64 + 1, n))
+            .collect();
+        let slot = NextSlot::new();
+        slot.set(NextTrack::Track(queue[1].clone()));
+        engine
+            .start_feed(queue[0].clone(), 0, slot.clone())
+            .expect("feed starts");
+        engine.set_playing(true);
+        let played = pump(&mut engine, &mut renderer, &queue, &slot);
+        let what = format!("{rate} Hz at {speed}");
+        let left = played.left();
+        let boundary = played.started()[1].1 as usize;
+        // The level over windows of 5 ms, from 150 ms before the second song to 150
+        // ms into it: as high as in the middle of a song.
+        let window = rate as usize / 200;
+        let span = rate as usize * 3 / 20;
+        let rms =
+            |part: &[f32]| (part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32).sqrt();
+        let lowest = (boundary - span..boundary + span)
+            .step_by(window)
+            .map(|at| rms(&left[at..at + window]))
+            .fold(f32::INFINITY, f32::min);
+        let steady = AMP / std::f32::consts::SQRT_2;
+        assert!(
+            lowest > steady * 0.8,
+            "{what}: the level falls to {lowest} of {steady} where the songs meet"
+        );
+        // Two seconds of songs, all of them (within what the pacer itself takes or
+        // adds at the ends of the feed, as in the test above).
+        let second = f64::from(rate) / f64::from(speed);
+        assert!(
+            (played.frames() as f64 - 2.0 * second).abs() < f64::from(rate) / 10.0,
+            "{what}: {} frames for {}",
+            played.frames(),
+            2.0 * second
         );
     }
 }
@@ -3201,8 +3252,9 @@ fn upsampling_runs_the_device_at_the_highest_whole_multiple_it_offers() {
 }
 
 /// Room correction: everything that plays is filtered with the impulse response,
-/// each channel with its own, nothing comes out late, and two songs that are one tone
-/// cut in two are still one tone. At another output rate the response is converted.
+/// each channel with its own, nothing comes out late at the response's own rate, and
+/// two songs that are one tone cut in two are still one tone. At another output rate
+/// the response is converted.
 #[test]
 fn room_correction_filters_what_plays_and_adds_no_delay() {
     use oneum::audio::room::Impulse;
@@ -3254,12 +3306,71 @@ fn room_correction_filters_what_plays_and_adds_no_delay() {
         );
     }
     // At twice the rate the response is converted: the same tone, half as loud on
-    // the left as without the room.
+    // the left as without the room. What stands for its first sample there begins
+    // a few milliseconds into it (see `Impulse::at_rate`): the music comes out that
+    // much later, all of it, and the songs begin that much later.
     let plain = play(&songs, 88_200);
     let filtered = play_with_room(&songs, 88_200);
-    assert_eq!(filtered.frames(), plain.frames());
+    let late = filtered.frames() - plain.frames();
+    assert!(late > 0 && late < 88_200 / 100, "{late} frames late");
+    let shifted: Vec<(u64, u64)> = plain
+        .started()
+        .iter()
+        .map(|(id, at)| (*id, at + late as u64))
+        .collect();
+    assert_eq!(filtered.started(), shifted);
     let middle = 44_100..132_300;
     let level = |played: &Played| level_at(&played.left()[middle.clone()], 441.0, 88_200);
     let ratio = level(&filtered) / level(&plain);
     assert!((ratio - 0.5).abs() < 0.005, "{ratio}");
+}
+
+/// A response whose peak lies late (made with linear phase, its peak in its middle):
+/// the music comes out that much later, all of it (the end of the last song is not
+/// cut off when the feed ends), and the songs begin that much later in what is
+/// written, so that the position is that of what is heard.
+#[test]
+fn room_correction_that_delays_the_music_plays_all_of_it_in_its_place() {
+    use oneum::audio::room::Impulse;
+    let delay = 11_025usize; // a quarter of a second at 44.1 kHz
+    let mut frames = vec![0.0f32; (delay + 1) * 2];
+    frames[delay * 2] = 1.0;
+    frames[delay * 2 + 1] = 1.0;
+    let impulse = Impulse::from_frames("late room", 44_100, &frames).expect("a response");
+    let (mut engine, mut renderer) =
+        Engine::new_offline(44_100, 1.0, ReplayGainSettings::default());
+    engine.set_room(Some(std::sync::Arc::new(impulse)));
+    let queue: Vec<TrackRequest> = ["gap_a.flac", "gap_b.flac"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| request(i as u64 + 1, n))
+        .collect();
+    let slot = NextSlot::new();
+    slot.set(NextTrack::Track(queue[1].clone()));
+    engine
+        .start_feed(queue[0].clone(), 0, slot.clone())
+        .expect("feed starts");
+    engine.set_playing(true);
+    let filtered = pump(&mut engine, &mut renderer, &queue, &slot);
+    let plain = play(&["gap_a.flac", "gap_b.flac"], 44_100);
+    assert_eq!(filtered.underruns, 0);
+    assert_eq!(
+        filtered.frames(),
+        plain.frames() + delay,
+        "the delayed end is there"
+    );
+    let shifted: Vec<(u64, u64)> = plain
+        .started()
+        .iter()
+        .map(|(id, at)| (*id, at + delay as u64))
+        .collect();
+    assert_eq!(filtered.started(), shifted);
+    // Every sample of the songs, a quarter of a second later, up to the very end.
+    let frames = plain.frames();
+    for n in FADE_GUARD..frames {
+        assert!(
+            (filtered.pcm[(n + delay) * 2] - plain.pcm[n * 2]).abs() < 1e-5,
+            "at {n}"
+        );
+    }
 }
