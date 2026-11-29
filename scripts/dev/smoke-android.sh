@@ -204,8 +204,13 @@ check c1.json 'p["page"] == "List(Songs)" and not p["moving"]' "the song list op
 $ADB shell input keyevent KEYCODE_BACK
 ui 'wait 700' 'dump c2.json'
 check c2.json 'p["page"] is None' "Back returns to the first page"
-ui "tap 200 $MENU0" 'wait 600' "tap $((W - 30)) $SONG0" 'wait 700' 'dump c3.json'
+# The third line from the end of the sheet (above the file manager's line, which only
+# Android has) is the song's information, with the stars that can be given (drawing them
+# once stopped the app for good).
+ui "tap 200 $MENU0" 'wait 600' "tap $((W - 30)) $SONG0" 'wait 700' 'dump c3.json' \
+   "tap 200 $SHEET_UP2" 'wait 700' 'dump c3b.json'
 check c3.json 'p["sheet"] is not None and p["sheet"].startswith("Track")' "the more button of a song puts up its sheet"
+check c3b.json 'p["sheet"] is not None and p["sheet"].startswith("Info(")' "its third line from the end shows what is known about the song, stars too"
 $ADB shell input keyevent KEYCODE_BACK
 ui 'wait 700' 'dump c4.json'
 check c4.json 'p["sheet"] is None and p["page"] == "List(Songs)"' "Back puts the sheet away and leaves the page"
