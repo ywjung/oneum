@@ -1304,6 +1304,8 @@ wgpu는 프레임을 보낼 때마다 `vkGetSemaphoreCounterValue`로 장치가 
 
 확인하지 못한 것: Mac 스모크 테스트(화면 잠김), iPhone 시뮬레이터 · Android 에뮬레이터 스모크, 실제 기기, 실제 NAS · 미디어 서버, 실제 선형 위상 룸 보정 파일, VoiceOver · TalkBack으로 별점과 새 이름 듣기.
 
+**main에 합친 뒤(2026-11-30)**: 이 브랜치를 Google Play 기록이 더해진 `main`에 합쳐(충돌 없음) 그 코드로 `scripts/check.sh` 전체(포맷, macOS · Windows · iPhone · Android 린트, 테스트 892개 통과 · 따로 돌리는 5개 제외)와 Android 에뮬레이터 스모크(`scripts/dev/smoke-android.sh`, Android 16, 133항목 통과)를 돌렸습니다. 위의 "확인하지 못한 것" 가운데 Android 에뮬레이터 스모크만 채워졌고, Mac 스모크 테스트와 iPhone 시뮬레이터 스모크는 여전히 돌리지 않았습니다.
+
 ## 하이레조와 오래 안 들은 곡 (2026-11-26)
 - 검색 해석(`library::search`): `added:>1y` · `played:>=6m` · `played:<2w` · `들은:>6개월`이 각각 "그보다 오래전" · "그 안"으로, 알 수 없는 값(`played:>soon`, `added:<`)은 아무것도 찾지 않음.
 - 곡 찾기(`library::snapshot`): 3일 전 · 90일 전에 들은 곡과 한 번도 안 들은 곡으로 `played:>30d` → 90일 전 곡만(안 들은 곡은 빠짐), `played:>1y` → 없음, `added:>1y`, 둘을 함께. 하이레조는 FLAC 16/44.1 · FLAC 24/44.1 · ALAC 16/96 · DSD64 · AAC 96k · PCM 16/48 여섯 곡으로: 24비트 · 96kHz · DSD 셋만(손실 압축은 96kHz여도 아님, 48kHz 16비트는 아님). `형식:하이레조`, `hi-res`도 같음.
