@@ -123,7 +123,8 @@ impl OneumApp {
             .order(egui::Order::Background)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                let response = ui.allocate_rect(screen, Sense::click());
+                // (Clicked, not focused: Tab does not stop on the dimmed window.)
+                let response = ui.allocate_rect(screen, Sense::CLICK);
                 let alpha = if dark { 120 } else { 70 };
                 ui.painter()
                     .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(alpha));
