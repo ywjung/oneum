@@ -1,6 +1,8 @@
 # Google Play에 넣을 글 (초안)
 
-작성 2026-11-24 · 절차는 [PLAY_STORE.md](PLAY_STORE.md) 8절. 본인 이름으로 공개되는 글이니 읽고 고쳐 쓰세요.
+작성 2026-11-24 · 절차는 [PLAY_STORE.md](PLAY_STORE.md) 6절. 본인 이름으로 공개되는 글이니 읽고 고쳐 쓰세요.
+
+**2026-11-29에 Play Console의 스토어 등록정보에 아래 글 그대로 넣어 저장했습니다**(영어가 기본 언어, 한국어는 번역. 이름 · 짧은 설명 · 자세한 설명 여섯 칸을 넣은 뒤 칸의 값을 해시로 대조). 출시 노트는 내부 테스트의 출시 초안에 넣었습니다. 검토에 보낸 것은 아닙니다. 이 글을 고치면 Play Console의 칸도 고쳐야 합니다 — [PLAY_STORE.md](PLAY_STORE.md) 14절.
 
 - 각 칸의 글은 아래 코드 블록 그대로 붙여 넣습니다. 블록 위의 `<!-- field … -->` 줄은 길이 검사용 표시입니다.
 - 길이 검사: `python3 scripts/dev/check-listing.py docs/PLAY_STORE_LISTING.md` (한도를 넘으면 실패). 고친 뒤에 다시 돌리세요. 인자 없이 돌리면 App Store의 글과 이 글을 함께 봅니다.
@@ -28,15 +30,15 @@ USB DAC, SD 카드의 폴더, 연결한 키보드의 단축키, TalkBack에 관�
 
 | 칸 | 값 |
 |---|---|
-| 앱 이름 | 아래 `ko.title` · `en.title` (이름만 쓰려면 `OnEum`) |
+| 앱 이름 | 아래 `ko.title` · `en.title` (이름만 쓰려면 `OnEum`). 기본 언어는 영어(미국) |
 | 패키지 이름 | `app.oneum.android` (한 번 올리면 바꿀 수 없음) |
 | 앱 / 게임 | 앱 |
 | 카테고리 | 음악 및 오디오 |
-| 무료 / 유료 | 무료 (Play에서는 무료로 낸 앱을 나중에 유료로 바꿀 수 없는 것으로 알려져 있음 — 확인 못 함) |
-| 연락처 e-mail | 본인의 것(스토어에 공개됨) |
+| 무료 / 유료 | 무료 (앱 만들기 양식: "게시한 후에는 무료 앱을 유료 앱으로 변경할 수 없습니다") |
+| 연락처 e-mail | 계정의 e-mail(스토어에 공개됨. 2026-11-29에 사용자가 정함) |
 | 웹사이트 | `https://ywjung.github.io/oneum/` |
 | 개인정보 처리방침 | 한국어 `https://ywjung.github.io/oneum/privacy.html`, 영어 `https://ywjung.github.io/oneum/en/privacy.html` (Play Console의 칸은 하나: 기본 언어의 것을 넣음) |
-| 버전 | `0.1.0`(`Cargo.toml`), 버전 코드는 커밋 수 |
+| 버전 | `Cargo.toml`의 `version`(Play Console에 넣은 날에는 `0.2.0`), 버전 코드는 커밋 수(그날 219) |
 
 ## 그림
 
