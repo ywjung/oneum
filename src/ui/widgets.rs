@@ -651,11 +651,14 @@ pub fn stars(ui: &mut Ui, rating: u8, size: f32, label: Option<&str>) -> Option<
                 node.add_action(egui::accesskit::Action::Decrement);
             }
         });
+        // (Asked before the input is taken: it holds the context, and asking who has
+        // the keyboard while it is held would wait for ever.)
+        let focused = response.has_focus();
         let step = ui.input_mut(|input| {
             use egui::accesskit::Action;
             let mut step = input.num_accesskit_action_requests(id, Action::Increment) as i32
                 - input.num_accesskit_action_requests(id, Action::Decrement) as i32;
-            if response.has_focus() {
+            if focused {
                 for key in [egui::Key::ArrowRight, egui::Key::ArrowUp] {
                     step += input.count_and_consume_key(egui::Modifiers::NONE, key) as i32;
                 }
@@ -668,7 +671,7 @@ pub fn stars(ui: &mut Ui, rating: u8, size: f32, label: Option<&str>) -> Option<
         if step != 0 {
             chosen = Some((i32::from(rating) + step).clamp(0, i32::from(COUNT)) as u8);
         }
-        if response.has_focus() {
+        if focused {
             let digits = [
                 egui::Key::Num0,
                 egui::Key::Num1,
@@ -743,4 +746,58 @@ pub fn stars(ui: &mut Ui, rating: u8, size: f32, label: Option<&str>) -> Option<
     };
     let chosen = (((at.x - rect.left()) / (size + gap)).floor() as i32).clamp(0, 4) as u8 + 1;
     Some(if chosen == rating { 0 } else { chosen })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Stars that can be given are a control of their own: Tab reaches them, and the
+    /// arrows and the digits set them, without the window ever stopping to answer (they
+    /// once asked who had the keyboard while holding the input, and Song Info froze).
+    #[test]
+    fn stars_are_set_from_the_keyboard() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut rating = 2u8;
+        let frame = |events: Vec<egui::Event>, rating: &mut u8| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if let Some(chosen) = stars(ui, *rating, 16.0, Some("Rating")) {
+                    *rating = chosen;
+                }
+            });
+            output.textures_delta.clear();
+        };
+        frame(Vec::new(), &mut rating);
+        frame(vec![key(egui::Key::Tab)], &mut rating);
+        frame(Vec::new(), &mut rating);
+        assert_eq!(rating, 2, "Tab only reaches them");
+        frame(vec![key(egui::Key::ArrowRight)], &mut rating);
+        assert_eq!(rating, 3);
+        frame(
+            vec![key(egui::Key::ArrowLeft), key(egui::Key::ArrowLeft)],
+            &mut rating,
+        );
+        assert_eq!(rating, 1);
+        frame(vec![key(egui::Key::Num5)], &mut rating);
+        assert_eq!(rating, 5);
+        frame(vec![key(egui::Key::ArrowRight)], &mut rating);
+        assert_eq!(rating, 5, "no more than five");
+        frame(vec![key(egui::Key::Num0)], &mut rating);
+        assert_eq!(rating, 0);
+    }
 }
