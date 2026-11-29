@@ -712,8 +712,10 @@ fn fetch(
         )?;
         // A server that takes nothing but the password itself, over a connection
         // that is not encrypted: it is not given, and whoever asked is told why (the
-        // server's https:// address is the way).
+        // server's https:// address is the way). (Without a name and password to
+        // give, it is a server that wants one: told as any other refusal.)
         if here
+            && access.account.is_some()
             && head.status == 401
             && !url.secure
             && auth::wants_the_password_itself(&head.challenges)
@@ -767,6 +769,11 @@ fn fetch(
             .as_deref()
             .ok_or(NetError::BadResponse("a redirect without an address"))?;
         url = url.join(location)?;
+        // A server on the network does not send the app to this device's own
+        // services (a cover's address that leads on to a printer's page there).
+        if is_this_device(&url.host) && !is_this_device(&first.host) {
+            return Err(NetError::BadResponse("a redirect to this device"));
+        }
         // An answer names the address it was made for: another address of the same
         // server is answered anew (and one of another server not at all).
         authorization = (url.origin() == first.origin())
@@ -774,6 +781,16 @@ fn fetch(
             .flatten();
         asked = false;
     }
+}
+
+/// This device itself, by name or address (`localhost`, 127.0.0.1, `::1`, or an
+/// address that stands for any).
+pub(super) fn is_this_device(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 /// One request on one connection, up to the end of the answer's head.
@@ -866,7 +883,7 @@ impl Wire {
     fn tcp(&self) -> &TcpStream {
         match self {
             Wire::Plain(stream) => stream,
-            Wire::Secure(secure) => &secure.sock,
+            Wire::Secure(secure) => &secure.sock.tcp,
         }
     }
 }
@@ -949,7 +966,15 @@ impl Read for Socket {
             }
             None => self.read,
         };
-        self.set_timeout(timeout)?;
+        match &mut self.stream {
+            Wire::Plain(_) => self.set_timeout(timeout)?,
+            // (TLS reads the connection as often as a record takes: each of those
+            // reads keeps the deadline.)
+            Wire::Secure(secure) => {
+                secure.sock.read = self.read;
+                secure.sock.until = self.deadline;
+            }
+        }
         loop {
             match self.stream.read(buf) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

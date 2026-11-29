@@ -160,12 +160,18 @@ fn parse_description(text: &str, location: &str, base: &Url) -> Result<Server, N
     let outermost = outermost.unwrap_or_default();
     // Addresses in a description are relative to `URLBase` when there is one (UPnP
     // 1.0), else to the description itself.
+    let description = base;
     let base = url_base
         .and_then(|url_base| Url::parse(&url_base).ok())
-        .unwrap_or_else(|| base.clone());
+        .filter(|url_base| may_lead_to(url_base, description))
+        .unwrap_or_else(|| description.clone());
     let control_url = base
         .join(device.control.as_deref().unwrap_or_default())
-        .map_err(|_| NetError::BadResponse("the ContentDirectory's address cannot be used"))?
+        .ok()
+        .filter(|control| may_lead_to(control, description))
+        .ok_or(NetError::BadResponse(
+            "the ContentDirectory's address cannot be used",
+        ))?
         .to_string();
     Ok(Server {
         name: device
@@ -544,7 +550,17 @@ fn http_url(base: &Url, text: &str) -> Option<String> {
     if text.is_empty() {
         return None; // would stand for the document itself
     }
-    Some(base.join(text).ok()?.to_string())
+    let url = base.join(text).ok()?;
+    may_lead_to(&url, base).then(|| url.to_string())
+}
+
+/// Whether an address a server's document names (where it is asked, a song, a cover)
+/// may be followed from the document at `from`. A server on the network does not send
+/// the app to this device's own services (the search for servers takes no such
+/// address either, see `ssdp`); one on this device may. Other hosts are followed: some
+/// servers hand out their songs from another one.
+fn may_lead_to(url: &Url, from: &Url) -> bool {
+    !http::is_this_device(&url.host) || http::is_this_device(&from.host)
 }
 
 /// Reads a `<res>`: `None` unless it is fetched with a plain HTTP GET.
@@ -819,6 +835,49 @@ mod tests {
         assert_eq!(server.name, "Media");
         assert_eq!(server.udn, "uuid:media");
         assert_eq!(server.control_url, "http://10.0.0.2:8200/cd/control");
+    }
+
+    /// A server on the network cannot send the app to this device's own services: an
+    /// address base, a control address, a song or a cover there is not taken. One on
+    /// this device may name it; another host on the network is followed.
+    #[test]
+    fn a_server_does_not_lead_to_this_device() {
+        let content = |base: &str, control: &str| {
+            format!(
+                "<root>{base}<device><serviceList><service>\
+                 <serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>\
+                 <controlURL>{control}</controlURL></service></serviceList></device></root>"
+            )
+        };
+        // An address base on this device is left aside: the description's own is used.
+        let server =
+            description(&content("<URLBase>http://127.0.0.1:631/</URLBase>", "/cd")).unwrap();
+        assert_eq!(server.control_url, "http://10.0.0.2:8200/cd");
+        assert!(description(&content("", "http://localhost:631/cd")).is_err());
+        assert!(description(&content("", "http://[::1]:631/cd")).is_err());
+        let elsewhere = description(&content("", "http://10.0.0.9:9000/cd")).unwrap();
+        assert_eq!(elsewhere.control_url, "http://10.0.0.9:9000/cd");
+        // Songs and covers.
+        assert_eq!(http_url(&base(), "http://127.0.0.1:631/x.jpg"), None);
+        assert_eq!(http_url(&base(), "http://0.0.0.0:80/a.flac"), None);
+        assert_eq!(
+            http_url(&base(), "http://10.0.0.3/a.flac").as_deref(),
+            Some("http://10.0.0.3/a.flac")
+        );
+        // A server on this device itself names its own addresses.
+        let here = Url::parse("http://127.0.0.1:8200/ctl").unwrap();
+        assert_eq!(
+            http_url(&here, "/a.flac").as_deref(),
+            Some("http://127.0.0.1:8200/a.flac")
+        );
+        let location = "http://127.0.0.1:8200/rootDesc.xml";
+        let server = parse_description(
+            &content("", "/cd"),
+            location,
+            &Url::parse(location).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(server.control_url, "http://127.0.0.1:8200/cd");
     }
 
     #[test]

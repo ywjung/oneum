@@ -1318,6 +1318,17 @@ impl<H: PlayerHost> Player<H> {
         }
     }
 
+    /// A song is playing or stands ready to (not when the queue has ended, nothing
+    /// is in it, or it stopped on an error): what happens to the output keeps it
+    /// where it is.
+    fn holds_a_song(&self) -> bool {
+        self.queue.current().is_some()
+            && matches!(
+                self.state,
+                PlayState::Loading | PlayState::Playing | PlayState::Paused | PlayState::Seeking
+            )
+    }
+
     fn end_of_queue(&mut self) {
         self.drop_chain();
         self.want_playing = false;
@@ -1744,7 +1755,10 @@ impl<H: PlayerHost> Player<H> {
                 self.chain = None;
                 self.engine.close_output();
                 self.device_lost = false;
-                self.start_current(position, true);
+                // (A queue that has ended stays ended: the next "play" begins it again.)
+                if self.holds_a_song() {
+                    self.start_current(position, true);
+                }
             }
             Command::SetOutput(settings) => {
                 let before = self.engine.output_settings();
@@ -1771,6 +1785,10 @@ impl<H: PlayerHost> Player<H> {
             }
             Command::RetryOutput => {
                 self.device_lost = false;
+                if matches!(self.state, PlayState::Ended | PlayState::Idle) {
+                    self.dirty = true;
+                    return;
+                }
                 self.want_playing = true;
                 let position = self.resume_ms;
                 self.start_current(position, false);
@@ -1781,7 +1799,7 @@ impl<H: PlayerHost> Player<H> {
                 self.chain = None;
                 self.engine.set_playing(false);
                 self.engine.close_output();
-                if self.queue.current().is_some() {
+                if self.holds_a_song() {
                     self.resume_ms = position;
                     self.state = PlayState::Paused;
                 }
@@ -2063,18 +2081,24 @@ impl<H: PlayerHost> Player<H> {
                 self.chain = None;
                 self.want_playing = false;
                 self.engine.set_playing(false);
-                self.device_lost = true;
-                if self.queue.current().is_some() {
-                    self.resume_ms = position;
-                    self.state = PlayState::Paused;
+                if !self.holds_a_song() {
+                    // Nothing was playing (the queue had ended, the stream was left
+                    // open): there is nothing to tell, and "play" opens a device anew.
+                    self.engine.close_output();
+                    return;
                 }
+                self.device_lost = true;
+                self.resume_ms = position;
+                self.state = PlayState::Paused;
                 self.set_notice(Notice::DeviceLost);
                 self.save_session(false);
             }
             EngineEvent::OutputChanged => {
                 let position = self.position_ms();
                 self.chain = None;
-                self.start_current(position, true);
+                if self.holds_a_song() {
+                    self.start_current(position, true);
+                }
             }
         }
     }
@@ -2523,6 +2547,9 @@ impl<H: PlayerHost> Player<H> {
     }
 
     fn save_session(&mut self, force: bool) {
+        // (The queue also changes on its own, a shuffled pass that wraps: the saved
+        // place of the current item has to be that of the queue that is saved.)
+        self.sync_queue_copy();
         self.remember_position();
         // (A play that goes on: how long it has been listened to by now. If the app is
         // ended without a word, that is what stays.)

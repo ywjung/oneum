@@ -139,6 +139,9 @@ fn contents_entry(ui: &mut egui::Ui, section: &str) -> egui::Response {
 impl OneumApp {
     /// Opens the guide (closing Settings, which is a sheet in the same place).
     pub(super) fn open_guide(&mut self) {
+        if !self.settings_may_close() {
+            return;
+        }
         self.settings_open = false;
         self.eq_open = false;
         self.guide_open = true;

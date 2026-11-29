@@ -47,13 +47,17 @@ fn info_line(
     };
     let rect = ui.allocate_space(vec2(width, height)).1;
     let response = ui.interact(rect, ui.scope_id().with(("info-line", id_salt)), sense);
-    if leads_on {
-        let label = format!("{name} {value}");
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-        if held(ui, &response) {
-            ui.painter()
-                .rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
-        }
+    // (Painted, not written with widgets: a screen reader is told what it says.)
+    let label = format!("{name} {value}");
+    let role = if leads_on {
+        egui::Role::Button
+    } else {
+        egui::Role::Label
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, true, label.trim()));
+    if leads_on && held(ui, &response) {
+        ui.painter()
+            .rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     ui.painter().galley(
         pos2(
@@ -92,7 +96,8 @@ fn info_line(
 /// What the lines below are about.
 fn info_heading(ui: &mut Ui, text: &str) {
     ui.add_space(16.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, text));
     ui.painter().text(
         pos2(rect.left() + SIDE + 4.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -246,7 +251,9 @@ impl OneumApp {
             );
         });
         // Where a file manager can show it: the folder it is in, and the way there.
+        // (Not for a song of a media server: it is in no folder of the phone.)
         if crate::platform::PHONE_FILE_MANAGER
+            && !crate::library::Library::is_remote(track.id)
             && let Some(folder) = track.file().parent()
         {
             ui.add_space(2.0);

@@ -317,6 +317,24 @@ check se7.json 'd["guide_open"] and not d["settings_open"]' "Help ▸ User Guide
 check se8.json 'not d["guide_open"] and d["nav"] == "Songs"' "Escape closes the guide"
 check se6.json 'not d["settings_open"] and d["nav"] == "Songs"' "a click outside closes it without acting on what is behind"
 
+echo "== return on a delete button"
+# Settings ▸ Library: Tab walks to the music folder's trash button (a 28-point square at
+# the right of its row); Return there asks first, as a click does, and does not also
+# answer the question it asks (it once removed the folder at once).
+ui 'click 1081 20' 'wait 600' 'click 421 176' 'wait 600'
+trash=""
+for i in $(seq 1 30); do
+  ui 'key Tab' 'wait 150' "dump ft.json"
+  if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d.get("focus_rect"); sys.exit(0 if r and 26 <= r[2]-r[0] <= 30 and 26 <= r[3]-r[1] <= 30 and d["settings_tab"] == "Library" else 1)' "$PROFILE/ft.json"; then
+    trash=$i; break
+  fi
+done
+ui 'key Enter' 'wait 500' 'dump fd1.json' 'key Escape' 'wait 400' 'dump fd2.json' 'key Escape' 'wait 400' 'dump fd3.json'
+check ft.json "$( [ -n "$trash" ] && echo True || echo False )" "Tab reaches the folder's trash button (after $trash presses)"
+check fd1.json 'd["dialog_open"] and d["library_tracks"] == 20' "…Return on it asks first and removes nothing"
+check fd2.json 'not d["dialog_open"] and d["library_tracks"] == 20 and d["settings_open"]' "…Escape keeps the folder"
+check fd3.json 'not d["settings_open"]' "…and closes Settings"
+
 echo "== listen again"
 # The four lists behind "Listen Again": what was played, what came in, what is played
 # most, what has not been heard for long (nothing yet in a library this new).

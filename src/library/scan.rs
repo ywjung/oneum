@@ -854,6 +854,15 @@ pub(crate) fn read_sheet(
         tags.disc_no = sheet.disc.or(image.tags.disc_no);
         tags.year = sheet.year.or(image.tags.year);
         tags.genre = pick(&sheet.genre, &image.tags.genre);
+        for text in [
+            &mut tags.title,
+            &mut tags.artist,
+            &mut tags.album_artist,
+            &mut tags.album,
+            &mut tags.genre,
+        ] {
+            *text = tags::repaired(std::mem::take(text));
+        }
         tags.duration_ms = length_ms;
         // The file's own leveling tags are the whole album's.
         let file_gain = &image.tags.replaygain;

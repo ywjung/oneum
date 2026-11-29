@@ -620,8 +620,11 @@ pub fn key_caps(ui: &mut Ui, keys: &str) {
 
 /// Five stars, `rating` of them filled. Where `label` is given they can be set: a
 /// click on a star gives that many, and a click on the last one that is filled takes
-/// the rating away. Returns the rating that was chosen. (Drawn, not written: the
-/// fonts that come with the app have no star.)
+/// the rating away. Without a pointer too: with the keyboard (the arrows one star
+/// more or less, a digit that many, Return or Space one more, round to none) and
+/// with a screen reader, to which it is a control whose value goes up and down
+/// (and which, pressed, gives one star more). Returns the rating that was chosen.
+/// (Drawn, not written: the fonts that come with the app have no star.)
 pub fn stars(ui: &mut Ui, rating: u8, size: f32, label: Option<&str>) -> Option<u8> {
     const COUNT: u8 = 5;
     let gap = (size * 0.18).round();
@@ -632,9 +635,54 @@ pub fn stars(ui: &mut Ui, rating: u8, size: f32, label: Option<&str>) -> Option<
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, size), sense);
+    let mut chosen: Option<u8> = None;
     if let Some(label) = label {
         let label = format!("{label}: {rating}");
-        response.widget_info(move || WidgetInfo::labeled(Role::Button, true, &label));
+        response.widget_info(move || WidgetInfo::slider(true, f64::from(rating), &label));
+        let id = response.id;
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_min_numeric_value(0.0);
+            node.set_max_numeric_value(f64::from(COUNT));
+            node.set_numeric_value_step(1.0);
+            if rating < COUNT {
+                node.add_action(egui::accesskit::Action::Increment);
+            }
+            if rating > 0 {
+                node.add_action(egui::accesskit::Action::Decrement);
+            }
+        });
+        let step = ui.input_mut(|input| {
+            use egui::accesskit::Action;
+            let mut step = input.num_accesskit_action_requests(id, Action::Increment) as i32
+                - input.num_accesskit_action_requests(id, Action::Decrement) as i32;
+            if response.has_focus() {
+                for key in [egui::Key::ArrowRight, egui::Key::ArrowUp] {
+                    step += input.count_and_consume_key(egui::Modifiers::NONE, key) as i32;
+                }
+                for key in [egui::Key::ArrowLeft, egui::Key::ArrowDown] {
+                    step -= input.count_and_consume_key(egui::Modifiers::NONE, key) as i32;
+                }
+            }
+            step
+        });
+        if step != 0 {
+            chosen = Some((i32::from(rating) + step).clamp(0, i32::from(COUNT)) as u8);
+        }
+        if response.has_focus() {
+            let digits = [
+                egui::Key::Num0,
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+            ];
+            for (stars, key) in digits.into_iter().enumerate() {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                    chosen = Some(stars as u8);
+                }
+            }
+        }
     }
     if ui.is_rect_visible(rect) {
         let accent = theme::accent(ui.visuals().dark_mode);
@@ -679,9 +727,20 @@ pub fn stars(ui: &mut Ui, rating: u8, size: f32, label: Option<&str>) -> Option<
             }
         }
     }
-    let at = response
+    if chosen.is_some() {
+        return chosen.filter(|stars| *stars != rating);
+    }
+    if !response.clicked() {
+        return None;
+    }
+    // A click made without a pointer (Return or Space, a screen reader pressing it):
+    // one star more, and from five to none.
+    let Some(at) = response
         .interact_pointer_pos()
-        .filter(|_| response.clicked())?;
+        .filter(|at| at.x.is_finite())
+    else {
+        return Some(if rating >= COUNT { 0 } else { rating + 1 });
+    };
     let chosen = (((at.x - rect.left()) / (size + gap)).floor() as i32).clamp(0, 4) as u8 + 1;
     Some(if chosen == rating { 0 } else { chosen })
 }

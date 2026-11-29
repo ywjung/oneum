@@ -312,17 +312,21 @@ fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
     // bytes is the one that is there, a folder takes in what it does not have yet
     // (see `take_in`). Only what is read once and thrown away is copied as it comes.
     let copied = match keep {
-        Keep::Scratch => free_name(&into, path.file_name()?).and_then(|to| {
-            copy_tree(&path, &to)
-                .inspect_err(|error| {
-                    tracing::warn!(
-                        "cannot bring in {}: {error}",
-                        crate::storage::files::for_log(&path)
-                    )
-                })
-                .ok()
-                .map(|()| to)
-        }),
+        // (Not `?` here: the right asked for above is given back below either way.)
+        Keep::Scratch => path
+            .file_name()
+            .and_then(|name| free_name(&into, name))
+            .and_then(|to| {
+                copy_tree(&path, &to)
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            "cannot bring in {}: {error}",
+                            crate::storage::files::for_log(&path)
+                        )
+                    })
+                    .ok()
+                    .map(|()| to)
+            }),
         Keep::Music | Keep::InPlace => crate::storage::files::take_in(&path, &into)
             .inspect_err(|error| {
                 tracing::warn!(
@@ -476,16 +480,20 @@ fn link(url: &NSURL) -> Option<PathBuf> {
     if is_inside(&path, &home) {
         return Some(spelled_below(&path, &home));
     }
-    // The right to read it lasts while the app runs: it is not given back, since the
-    // library reads the folder from now on.
+    // The right to read it lasts while the app runs, or until the folder is taken out
+    // of the library ([`forget_linked_folder`] gives it back).
     // SAFETY: a plain call on a URL the picker handed over.
-    if !unsafe { url.startAccessingSecurityScopedResource() } {
+    let scoped = unsafe { url.startAccessingSecurityScopedResource() };
+    if !scoped {
         tracing::warn!(
             "the system did not let the folder be read: {}",
             crate::storage::files::for_log(&path)
         );
     }
-    lock(&REACHED).push(path.to_string_lossy().into_owned());
+    lock(&REACHED).push(Reached {
+        path: path.to_string_lossy().into_owned(),
+        url: scoped.then(|| objc2::Message::retain(url)),
+    });
     {
         let mut not_kept = lock(&NOT_KEPT);
         let spelled = url.path().map(|p| p.to_string());
@@ -497,9 +505,17 @@ fn link(url: &NSURL) -> Option<PathBuf> {
     Some(path)
 }
 
-/// The linked folders the app has been given the right to read in this run (as they
-/// are spelled in the links file).
-static REACHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// A linked folder the app has been given the right to read in this run.
+struct Reached {
+    /// As it is spelled in the links file.
+    path: String,
+    /// The URL the right was asked for with, given back when the link is forgotten
+    /// (`None`: the system did not give it).
+    url: Option<Retained<NSURL>>,
+}
+
+/// The linked folders the app has been given the right to read in this run.
+static REACHED: Mutex<Vec<Reached>> = Mutex::new(Vec::new());
 
 /// Locks a mutex whether or not a thread panicked while holding it: what these hold
 /// stays usable.
@@ -532,14 +548,24 @@ fn reach(link: &LinkedFolder) -> Option<(PathBuf, Option<String>)> {
             return None;
         }
     };
-    // SAFETY: a plain call; the right is kept for as long as the app runs.
-    if !unsafe { url.startAccessingSecurityScopedResource() } {
+    // SAFETY: a plain call; the right is kept until the link is forgotten.
+    let scoped = unsafe { url.startAccessingSecurityScopedResource() };
+    if !scoped {
         tracing::warn!("the system did not let a linked folder be read");
     }
-    let now = PathBuf::from(url.path()?.to_string());
+    let Some(now) = url.path().map(|path| PathBuf::from(path.to_string())) else {
+        if scoped {
+            // SAFETY: as above; the right asked for just now is given back.
+            unsafe { url.stopAccessingSecurityScopedResource() };
+        }
+        return None;
+    };
     // A bookmark that has aged is made anew while the folder can be reached.
     let fresh = stale.as_bool().then(|| bookmark_of(&url)).flatten();
-    lock(&REACHED).push(link.path.clone());
+    lock(&REACHED).push(Reached {
+        path: link.path.clone(),
+        url: scoped.then_some(url),
+    });
     Some((now, fresh))
 }
 
@@ -564,10 +590,13 @@ pub fn restore_linked_folders(data_dir: &Path) -> Vec<(PathBuf, Option<PathBuf>)
         }
         // A folder that was moved is kept under its new place (the library follows).
         if now != was {
-            let mut reached = lock(&REACHED);
-            reached.retain(|path| *path != link.path);
-            link.path = now.to_string_lossy().into_owned();
-            reached.push(link.path.clone());
+            let spelled = now.to_string_lossy().into_owned();
+            for reached in lock(&REACHED).iter_mut() {
+                if reached.path == link.path {
+                    reached.path.clone_from(&spelled);
+                }
+            }
+            link.path = spelled;
             changed = true;
         }
         found.push((was, Some(now)));
@@ -584,7 +613,10 @@ pub fn restore_linked_folders(data_dir: &Path) -> Vec<(PathBuf, Option<PathBuf>)
 pub fn reach_linked_folders() -> bool {
     let mut any = false;
     for link in load_links() {
-        if lock(&REACHED).contains(&link.path) {
+        if lock(&REACHED)
+            .iter()
+            .any(|reached| reached.path == link.path)
+        {
             continue;
         }
         any |= reach(&link).is_some();
@@ -647,6 +679,16 @@ pub fn forget_linked_folder(folder: &Path) {
     lock(&NOT_KEPT).retain(|url| {
         url.path()
             .is_none_or(|path| !same_place(Path::new(&path.to_string()), folder))
+    });
+    // The right to read it is given back: each one that is kept counts against what
+    // the system lets an app hold.
+    lock(&REACHED).retain(|reached| {
+        let goes = same_place(Path::new(&reached.path), folder);
+        if goes && let Some(url) = &reached.url {
+            // SAFETY: a plain call on the URL the right was asked for with.
+            unsafe { url.stopAccessingSecurityScopedResource() };
+        }
+        !goes
     });
 }
 

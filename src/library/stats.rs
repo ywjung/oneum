@@ -107,6 +107,9 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
     let mut stats = ListeningStats::default();
     let mut songs: HashMap<TrackId, usize> = HashMap::new();
     let mut artists: HashMap<String, usize> = HashMap::new();
+    // An artist is counted as the artist view groups it (by its normalised name:
+    // "IU" and "iu", a name in two Unicode forms); the first spelling met names it.
+    let mut artist_names: HashMap<String, String> = HashMap::new();
     let mut albums: HashMap<u64, usize> = HashMap::new();
     let mut genres: HashMap<String, usize> = HashMap::new();
     // Different spellings of a genre count as one: the first one met names it.
@@ -123,8 +126,12 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
         } else {
             &track.album_artist
         };
-        if !artist.is_empty() {
-            *artists.entry(artist.clone()).or_default() += 1;
+        let key = super::search::normalize(artist);
+        if !key.is_empty() {
+            artist_names
+                .entry(key.clone())
+                .or_insert_with(|| artist.clone());
+            *artists.entry(key).or_default() += 1;
         }
         // The album as the library shows it (tracks tagged inconsistently are merged
         // into one album there, and counted as one here).
@@ -140,7 +147,10 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
         }
     }
     stats.songs = songs.len();
-    stats.top_artists = ranked(artists, TOP);
+    stats.top_artists = ranked(artists, TOP)
+        .into_iter()
+        .map(|(key, n)| (artist_names.get(&key).cloned().unwrap_or(key), n))
+        .collect();
     stats.top_genres = ranked(genres, TOP)
         .into_iter()
         .map(|(key, n)| (genre_names.get(&key).cloned().unwrap_or(key), n))
@@ -270,6 +280,33 @@ mod tests {
         assert_eq!(stats.top_genres[0], ("K-Pop".to_string(), 3));
         assert!(stats.top_genres.contains(&("Ballad".to_string(), 2)));
         assert_eq!(listening(&snap, &[]), ListeningStats::default());
+    }
+
+    /// One artist spelled in two ways (case, a name written in two Unicode forms) is
+    /// one artist in the statistics, as in the artist view.
+    #[test]
+    fn an_artist_spelled_two_ways_is_counted_once() {
+        let mut tracks = Vec::new();
+        for (id, artist) in [
+            (1, "IU"),
+            (2, "iu"),
+            (3, "아이유"),
+            // The same name as a Mac may write it (decomposed Hangul).
+            (4, "\u{110B}\u{1161}\u{110B}\u{1175}\u{110B}\u{1172}"),
+        ] {
+            let mut t = test_track(id);
+            t.artist = artist.into();
+            t.album_artist = String::new();
+            tracks.push(t);
+        }
+        let snap = LibrarySnapshot::from_tracks(tracks);
+        let stats = listening(
+            &snap,
+            &[(1, 0, None), (2, 0, None), (3, 0, None), (4, 0, None)],
+        );
+        assert_eq!(stats.top_artists.len(), 2, "{:?}", stats.top_artists);
+        assert!(stats.top_artists.iter().all(|(_, n)| *n == 2));
+        assert_eq!(snap.artists().len(), 2, "as the artist view shows them");
     }
 
     #[test]

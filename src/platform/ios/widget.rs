@@ -133,7 +133,12 @@ fn now_s() -> u64 {
 /// The app says what plays (`None`: nothing). Any thread.
 pub fn update(info: Option<&NowPlayingInfo>) {
     let Some(info) = info else {
-        // Nothing plays any more: the widgets keep the song that was on last.
+        // Nothing plays any more (the queue was cleared, its song left the library):
+        // the widgets keep the song that was on last, told paused. Said to play, they
+        // would say so until the time that song would have ended.
+        if let Some(song) = told_paused() {
+            tell(song);
+        }
         return;
     };
     tell(Song {
@@ -147,20 +152,24 @@ pub fn update(info: Option<&NowPlayingInfo>) {
 /// The app is ending: a song that the widgets were told plays is told paused (the
 /// next start brings it back paused). Waits until that is written.
 pub fn app_ending() {
-    let song = {
-        let told = told();
-        match told.as_ref() {
-            Some(song) if song.playing_until.is_some() => Song {
-                playing_until: None,
-                ..song.clone()
-            },
-            _ => return,
-        }
+    let Some(song) = told_paused() else {
+        return;
     };
     *told() = Some(song.clone());
     if let Some(group) = shared_group() {
         leave(&group, &song);
     }
+}
+
+/// The song the widgets were last told, paused, if they were told that it plays.
+fn told_paused() -> Option<Song> {
+    told()
+        .as_ref()
+        .filter(|song| song.playing_until.is_some())
+        .map(|song| Song {
+            playing_until: None,
+            ..song.clone()
+        })
 }
 
 /// Tells the widgets `song`, unless they were told as much.

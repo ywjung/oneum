@@ -99,6 +99,9 @@ struct Ready {
     rate: u32,
     /// How far it is turned down (1.0: not at all).
     trim: f32,
+    /// Where its strongest tap is, in frames: how late the music comes out of it (a
+    /// response made with linear phase has its peak in its middle, a second or so).
+    delay: usize,
     left: Arc<Taps>,
     /// The same as `left` (not a second one like it) where both channels have one
     /// response.
@@ -248,6 +251,24 @@ impl Impulse {
             return Arc::clone(ready);
         }
         let (left, right, trim) = self.at_rate(rate);
+        let peak_at = |taps: &[f32]| {
+            taps.iter()
+                .enumerate()
+                .fold((0, 0.0f32), |(at, most), (n, tap)| {
+                    if tap.abs() > most {
+                        (n, tap.abs())
+                    } else {
+                        (at, most)
+                    }
+                })
+                .0
+        };
+        // (Under a millisecond it is nothing that is heard or seen, and is not
+        // counted: a response made from a measurement begins with a few frames of
+        // its own before its peak.)
+        let delay = Some(peak_at(&left).max(peak_at(&right)))
+            .filter(|delay| *delay as u64 * 1000 >= u64::from(rate))
+            .unwrap_or(0);
         let mut planner = FftPlanner::<f32>::new();
         let left_taps = Arc::new(Taps::new(&left, &mut planner));
         let right_taps = match left == right {
@@ -257,6 +278,7 @@ impl Impulse {
         let ready = Arc::new(Ready {
             rate,
             trim,
+            delay,
             left: left_taps,
             right: right_taps,
         });
@@ -536,6 +558,7 @@ pub struct Convolver {
     left: Channel,
     right: Channel,
     trim: f32,
+    delay: usize,
     one: Vec<f32>,
     other: Vec<f32>,
 }
@@ -549,6 +572,7 @@ impl Convolver {
             left: Channel::new(&ready.left),
             right: Channel::new(&ready.right),
             trim: ready.trim,
+            delay: ready.delay,
             one: Vec::new(),
             other: Vec::new(),
         }
@@ -558,6 +582,13 @@ impl Convolver {
     /// is, as a factor (1.0: not at all).
     pub fn trim(&self) -> f32 {
         self.trim
+    }
+
+    /// How many frames late the music comes out (where the response's strongest tap
+    /// is): a feed lets that much more out at its end, and a song begins that much
+    /// later in what is written than it went in.
+    pub fn delay_frames(&self) -> usize {
+        self.delay
     }
 
     /// Filters `block` (interleaved stereo) in place. Nothing comes out late: a

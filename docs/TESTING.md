@@ -1273,6 +1273,37 @@ wgpu는 프레임을 보낼 때마다 `vkGetSemaphoreCounterValue`로 장치가 
 
 확인하지 못한 것: 게시된 홈페이지에서의 모습(푸시하지 않음), 앱 안에서 안내를 열어 본 것(글만 바꿈, 안내를 읽는 테스트로 확인), "삼성 폰 한 대"와 릴리스에 든 파일은 변경 기록과 기억에 따른 것으로 GitHub의 릴리스 페이지를 열어 보지는 않음.
 
+## 전체 검토에서 나온 고침 (2026-11-27)
+코드 전체를 여섯 부분으로 나눠 살펴본 지적을 하나씩 코드에서 다시 확인한 뒤 고쳤다. 테스트로 재현할 수 있는 것은 고치기 전에 실패하는 테스트를 먼저 만들었다.
+
+| 지적 | 고치기 전(재현) | 고친 뒤 |
+|---|---|---|
+| 끝난 대기열이 잠자기 · 장치 변경 뒤 "일시정지"가 됨 | 새 통합 테스트 `an_ended_queue_stays_ended_through_sleep_and_a_device_change`: 잠자기 뒤 상태가 Paused | 잠자기 · 장치 고르기 · 다시 시도 뒤에도 Ended, 새 피드 없음, 알림 없음, 재생은 첫 곡부터 |
+| 저장한 "지금 곡"이 자리로만 기억됨 · 섞은 순서를 10초마다 씀 | 새 테스트 `the_current_song_is_kept_by_itself_and_the_order_with_the_queue`: 앞 항목이 사라지면 다른 곡이 "지금 곡" | 같은 곡이 지금 곡. 위치만 저장할 때 값에 `unshuffled`가 없음. 이전 형식(값 안의 순서)은 `a_session_of_an_earlier_version_keeps_its_shuffled_order`로 확인 |
+| 재생 기록을 못 쓴 재생의 들은 시간이 이전 재생에 덮어씀 | 기존 테스트에 트리거로 기록 쓰기를 막는 단계를 더함: 이전 재생의 1,234ms가 99,000ms로 바뀜(옛 코드로 돌려 확인) | 이전 재생은 그대로 |
+| 검사에 실패한 데이터베이스가 빈 것으로 바뀜 | 새 테스트 `a_database_whose_indexes_are_wrong_is_repaired_not_replaced`: 두 색인의 자리를 바꾼 파일이 옆으로 치워짐(색인 다시 만들기를 끄고 확인) | 색인을 다시 만들어 300곡과 플레이리스트가 남고 검사 ok |
+| 장르만 바꾼 곡이 `genre:`에 잡히지 않음 | 새 테스트 `a_new_genre_is_searched_for_at_once`: `genre:rock` 0곡 | 1곡, 다시 Jazz로 바꾸면 `genre:jazz` 1곡 · `genre:rock` 0곡 |
+| 내림차순 정렬에서 모르는 값이 앞 | 새 테스트 `what_is_not_known_sorts_last_both_ways`(연도 · 제목 · 길이 · 트랙 번호, `sort:-year limit:2`) | 양쪽 방향 모두 뒤 |
+| 표시가 붙은 라틴 이름이 Z 뒤 | 새 테스트 `names_with_marks_sort_among_their_letters` | Adele · Æther · Edith · Édith Piaf · Mötley Crüe · Ólafur Arnalds · Zucchero · 아이유 |
+| 통계의 아티스트가 표기마다 따로 | 새 테스트 `an_artist_spelled_two_ways_is_counted_once`(IU/iu, NFC/NFD 한글) | 둘씩 묶여 아티스트 보기와 같은 2명 |
+| 전각 콜론 조건을 편집 창이 못 읽음 | 새 테스트 `a_full_width_colon_is_a_colon` | `장르：재즈`가 장르 칸으로 |
+| Windows-1252 CUE · M3U | 새 테스트 `a_sheet_in_the_western_code_page_finds_its_image`, `western_text_of_old_windows_is_read_as_written` | "Björk - Homogenic.wav"를 찾음. 한 줄만 다른 플레이리스트는 줄마다 읽어 UTF-8 줄은 그대로(전부 1252로 읽게 한 첫 고침은 기존 통합 테스트 `m3u8_import_handles_awkward_names…`가 잡아 줄 단위로 바꿈). 바뀐 동작에 맞춰 기존 두 테스트의 기대값(대체 문자 → Latin 글자)을 바꿈 |
+| 파일 이름 · 시트의 깨진 한글을 스캔마다 다시 읽음 | 새 테스트 `a_title_from_a_files_name_is_kept_as_it_reads` | 한 번 고쳐 저장되어 다시 읽을 대상이 아님 |
+| 받아들여졌던 NAS 비밀번호가 바뀌면 계속 보냄 | 기존 단위 테스트를 바꿈: 한 번 거절은 그대로, 사이에 받아들임 없이 두 번이면 보내지 않음, 폼에서 새로 넣으면 다시 씀 | 통과. 실제 NAS에서는 확인하지 않음 |
+| `https://`의 느린 응답에 시간 제한이 안 먹음 | 새 통합 테스트 `an_answer_that_trickles_in_over_tls_is_given_up_on`(암호화된 답을 30ms마다 1바이트): 약 3초 기다려 404를 받음 | 0.4초 제한 안에서 Timeout |
+| 비밀번호 없이 연 `http://`에 "https를 쓰라" | 기존 테스트가 이 동작을 기대하고 있어 바꿈: 계정 없이는 401 | 통과 |
+| 미디어 서버가 이 기기 주소로 보냄 | 새 테스트 `a_server_does_not_lead_to_this_device` | URLBase · 제어 주소 · 곡 · 표지의 127.0.0.1 · localhost · ::1 · 0.0.0.0 거절, 이 기기의 서버는 그대로(가짜 서버를 쓰는 DLNA 통합 테스트 58개 통과). 리디렉션도 같은 규칙 |
+| 1×가 아닌 속도에서 곡 경계의 페이드 | 새 통합 테스트 `at_another_speed_songs_without_a_gap_go_on_into_each_other`: 경계 ±150ms의 5ms 창 RMS가 0.25 → 0.013까지 떨어짐(옛 코드) | 0.2 이상 유지(44.1kHz 1.25× · 48kHz 0.75× · 96kHz 1.5×). 길이는 기존 속도 테스트와 같은 허용 범위 |
+| 늦은 룸 응답의 끝이 잘림 · 위치가 앞섬 | 새 통합 테스트 `room_correction_that_delays_the_music_plays_all_of_it_in_its_place`(0.25초 지연 응답): 88,200프레임에서 끝남(옛 코드) | 99,225프레임, 곡 시작이 11,025프레임 뒤, 끝까지 샘플이 같음. 기존 룸 테스트의 88.2kHz 부분은 변환으로 생기는 몇 ms만큼 길어지고 곡 시작이 그만큼 뒤로 가는 것으로 기대값을 바꿈 |
+| "1 files" | 새 테스트 `one_file_is_one_file` | "1 file to check", "Checked 1 file" |
+| 101번째 스마트 플레이리스트 | 새 테스트 `a_smart_playlist_beyond_the_most_kept_is_refused` | 새 것은 거절, 바꾸는 것 · 같은 이름은 됨 |
+
+테스트 없이 코드로만 고친 것(앱에서 아직 확인하지 않음): 설정의 삭제 단추에서 Return(확인 창이 처음 뜬 프레임의 Return을 무시; Mac 스모크 테스트에 Tab으로 휴지통 단추까지 가서 Return을 누르는 단계를 더했으나 **아직 돌리지 못함** — 화면이 잠겨 있었음), 설정을 닫는 다른 길들의 편집 중 확인, 네트워크 폴더 추가 창이 열린 동안의 키 · 밀기, 짧은 곡의 크로스페이드 순서(차이가 경계의 수십 프레임이라 기존 크로스페이드 테스트 통과만 확인), 다음 곡 미리 읽기 확인 주기, 목록 · 시트 · 검색 결과를 맨 위부터, 메뉴가 열린 사이 바뀐 행, 별점의 키보드 · 화면 낭독기, 보정 편집기와 휴대폰 화면의 접근성 이름, 휴대폰의 선택 · ⋯ 단추 · 뒤로가기 · 네트워크 곡 · 폴더 캐시, iPhone 위젯과 연결 폴더 권한(iPhone 대상 린트만), Now Playing · Windows 미디어 컨트롤의 다시 보내기(Windows 대상 린트만), 대기 표시.
+
+돌린 것: `scripts/check.sh` 892개 통과(새 테스트 18개, 따로 실행하는 5개 제외, macOS · Windows · iPhone · Android 대상의 린트 포함).
+
+확인하지 못한 것: Mac 스모크 테스트(화면 잠김), iPhone 시뮬레이터 · Android 에뮬레이터 스모크, 실제 기기, 실제 NAS · 미디어 서버, 실제 선형 위상 룸 보정 파일, VoiceOver · TalkBack으로 별점과 새 이름 듣기.
+
 ## 하이레조와 오래 안 들은 곡 (2026-11-26)
 - 검색 해석(`library::search`): `added:>1y` · `played:>=6m` · `played:<2w` · `들은:>6개월`이 각각 "그보다 오래전" · "그 안"으로, 알 수 없는 값(`played:>soon`, `added:<`)은 아무것도 찾지 않음.
 - 곡 찾기(`library::snapshot`): 3일 전 · 90일 전에 들은 곡과 한 번도 안 들은 곡으로 `played:>30d` → 90일 전 곡만(안 들은 곡은 빠짐), `played:>1y` → 없음, `added:>1y`, 둘을 함께. 하이레조는 FLAC 16/44.1 · FLAC 24/44.1 · ALAC 16/96 · DSD64 · AAC 96k · PCM 16/48 여섯 곡으로: 24비트 · 96kHz · DSD 셋만(손실 압축은 96kHz여도 아님, 48kHz 16비트는 아님). `형식:하이레조`, `hi-res`도 같음.

@@ -462,6 +462,9 @@ pub struct OneumApp {
     /// message is shown in front of it for its few seconds and never replaces it.
     alert: Option<Toast>,
     dialog: Option<Dialog>,
+    /// The dialog was on screen in the frame before: a key pressed in the frame that
+    /// opened it (Return on the button that asked for it) is not an answer to it.
+    dialog_shown: bool,
     /// The form that adds a network folder, while it is open.
     folder_form: Option<network_folders::FolderForm>,
     /// The editor of a smart playlist, while it is open.
@@ -482,7 +485,9 @@ pub struct OneumApp {
     /// The genres of the library, for the genre view (built when that view is shown).
     genre_list: Vec<GenreEntry>,
     /// The folders inside the open folder view: (folder, library generation, entries).
-    folder_children: Option<(PathBuf, u64, Vec<lists::FolderEntry>)>,
+    folder_children: Option<(PathBuf, u64, Arc<Vec<lists::FolderEntry>>)>,
+    /// The folder before (see `OneumApp::folder_entries_of`).
+    folder_children_before: Option<(PathBuf, u64, Arc<Vec<lists::FolderEntry>>)>,
     stats_period: stats_view::Period,
     stats: Option<stats_view::StatsData>,
     /// The period whose statistics are being worked out.
@@ -649,6 +654,7 @@ impl OneumApp {
             toast: None,
             alert: None,
             dialog: None,
+            dialog_shown: false,
             folder_form: None,
             smart_editor: None,
             renaming: None,
@@ -662,6 +668,7 @@ impl OneumApp {
             menu_dispatch: None,
             genre_list: Vec::new(),
             folder_children: None,
+            folder_children_before: None,
             stats_period: stats_view::Period::default(),
             stats: None,
             stats_pending: None,
@@ -1977,11 +1984,20 @@ impl OneumApp {
     /// it, and a stray key or click must not cost the bands that were set (the
     /// editor has its own Save and Cancel).
     pub(super) fn close_settings_unless_editing(&mut self) {
-        if self.peq_edit.is_some() {
-            self.info_toast(self.s().notice_correction_editing);
-        } else {
+        if self.settings_may_close() {
             self.settings_open = false;
         }
+    }
+
+    /// Whether Settings may go away now. Not while a correction is edited in it:
+    /// what was not saved of it would be dropped without a word (every way of
+    /// closing Settings asks this, a shortcut to another sheet as much as Escape).
+    pub(super) fn settings_may_close(&mut self) -> bool {
+        if self.settings_open && self.peq_edit.is_some() {
+            self.info_toast(self.s().notice_correction_editing);
+            return false;
+        }
+        true
     }
 
     pub(super) fn peq_edit_cancel(&mut self) {
@@ -1998,6 +2014,9 @@ impl OneumApp {
     /// as the player bar, which is all it shows then, and kept above other windows.
     fn toggle_mini(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as Tell;
+        if self.mini.is_none() && !self.settings_may_close() {
+            return;
+        }
         match self.mini.take() {
             None => {
                 let full = ctx
@@ -2741,7 +2760,7 @@ impl OneumApp {
         let popup_open = egui::Popup::is_any_open(ctx);
         let popup_was_open = std::mem::replace(&mut self.popup_was_open, popup_open) || popup_open;
         self.widget_focused = !typing && ctx.memory(|m| m.focused()).is_some();
-        if self.dialog.is_some() || self.smart_editor_open() {
+        if self.dialog.is_some() || self.form_open() {
             return;
         }
         let (space, escape) = ctx.input(|i| {
@@ -3291,6 +3310,13 @@ impl OneumApp {
             "window_size": ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width(), r.height()]),
         });
         // (Added here: the list above is as long as the macro takes.)
+        // Where the keyboard is (a test walks to a button with Tab and presses it).
+        state["focus_rect"] = ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+            .map_or(serde_json::Value::Null, |r| {
+                serde_json::json!([r.rect.min.x, r.rect.min.y, r.rect.max.x, r.rect.max.y])
+            });
         state["network"] = self.network_state();
         state["removed_songs"] = serde_json::json!(self.core.library.removed_count());
         state["memory"] = serde_json::json!(memory::read().to_string());

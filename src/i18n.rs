@@ -116,6 +116,7 @@ strings! {
     smart_length: "길이", "Length";
     smart_minutes: "분", "min";
     smart_empty: "조건을 하나 이상 고르면 저장할 수 있습니다.", "Choose at least one condition to save.";
+    smart_full: "스마트 플레이리스트는 100개까지 둘 수 있습니다. 쓰지 않는 것을 지운 뒤에 저장하세요.", "Up to 100 smart playlists can be kept. Delete one you no longer use, then save.";
     smart_too_long: "조건이 너무 길어 저장할 수 없습니다. 검색어로 적었을 때 300자까지입니다.", "The conditions are too long to save: written as a search, they may take up to 300 characters.";
     smart_hint: "저장한 검색입니다. 조건에 맞는 곡이 그때그때 모입니다.", "A saved search: it holds whatever matches at the moment.";
     never: "—", "—";
@@ -169,7 +170,7 @@ strings! {
     network_add_title: "미디어 서버의 주소", "A Media Server's Address";
     network_add_hint: "192.168.0.10 또는 http://…/rootDesc.xml", "192.168.0.10 or http://…/rootDesc.xml";
     network_add_failed: "그 주소에서 미디어 서버를 찾지 못했습니다.", "No media server was found at that address.";
-    network_saved: "추가한 서버", "Added";
+    network_saved: "추가한 서버", "Added Servers";
     network_found: "찾은 서버", "Found on the Network";
     network_none: "찾은 미디어 서버가 없습니다. 주소로 추가해 보세요.", "No media server was found. Try adding one by its address.";
     network_forget: "목록에서 지우기", "Remove from the List";
@@ -309,7 +310,7 @@ strings! {
     rg_off: "끔", "Off";
     rg_track: "곡 기준", "Track";
     rg_album: "앨범 기준", "Album";
-    rg_preamp: "프리앰프", "Pre-amp";
+    rg_preamp: "프리앰프", "Preamp";
     rg_prevent_clipping: "클리핑 방지", "Prevent clipping";
     rg_hint: "파일에 든 ReplayGain 태그를 씁니다. 태그가 없는 곡은 ‘태그 없는 곡 분석’으로 분석해 두면 같은 방식으로 보정합니다. 분석 결과는 앱 안에만 저장하고 음악 파일은 바꾸지 않습니다.",
         "Uses the ReplayGain tags in your files. Songs without tags are leveled the same way once they have been analyzed here. The results are kept inside the app; your music files are not changed.";
@@ -520,6 +521,7 @@ strings! {
     correction_name: "이름", "Name";
     correction_preamp: "프리앰프", "Preamp";
     correction_add_band: "밴드 추가", "Add Band";
+    correction_band: "밴드", "Band";
     correction_remove_band: "밴드 지우기", "Remove Band";
     correction_kind_peak: "피크", "Peak";
     correction_kind_low: "로우 셸프", "Low Shelf";
@@ -588,7 +590,7 @@ strings! {
     eq_custom: "사용자 설정", "Custom";
     eq_my_presets: "내 프리셋", "My Presets";
     eq_reset: "초기화", "Reset";
-    eq_preamp: "프리앰프", "Pre-amp";
+    eq_preamp: "프리앰프", "Preamp";
     eq_name_hint: "프리셋 이름", "Preset name";
     eq_save: "내 프리셋으로 저장", "Save as My Preset";
     eq_delete: "이 프리셋 삭제", "Delete This Preset";
@@ -692,7 +694,7 @@ strings! {
     subfolders: "하위 폴더", "Folders inside";
     check_row: "음악 파일 검사", "Check Music Files";
     check_start: "검사", "Check";
-    check_stop: "멈추기", "Stop";
+    check_stop: "중지", "Stop";
     check_none: "모든 파일을 검사했습니다.", "Every file has been checked.";
     check_hint: "파일을 끝까지 읽어 손상(FLAC은 파일에 든 MD5와 대조), 다이내믹 레인지(DR), 트루 피크를 잽니다. 파일은 읽기만 하고, 결과는 곡 정보에 나옵니다. 검색: check:damaged, dr:<8", "Reads every file to its end and looks for damage (for FLAC, against the MD5 the file carries), and measures dynamic range (DR) and true peak. Files are only read; the results show in Song Info. Search: check:damaged, dr:<8";
     check_show_damaged: "손상된 곡 보기", "Show Damaged";
@@ -778,8 +780,8 @@ strings! {
     stop_after_short: "곡 끝에 정지", "Stops after song";
     stop_after_cancel_hint: "이 곡이 끝나면 재생을 멈춥니다. 누르면 끕니다.",
         "Playback stops when this song ends. Click to switch it off.";
-    search_syntax_hint: "찾을 곳을 정할 수 있습니다: artist:아이유 · album:… · title:… · genre:재즈 · year:1990-1999 · format:flac · length:>=10\n들은 기록으로: plays:>=5 · fav:yes · added:30d · played:1y · played:>6m\n여러 낱말을 하나로: \"let it be\"\n모든 곡에서 검색한 뒤 ＋를 누르면 스마트 플레이리스트로 저장됩니다.",
-        "Narrow it to a field: artist:beatles · album:… · title:… · genre:jazz · year:1990-1999 · format:flac · length:>=10\nBy what you listened to: plays:>=5 · fav:yes · added:30d · played:1y · played:>6m\nKeep words together: \"let it be\"\nSearch in Songs, then press ＋ to keep the search as a smart playlist.";
+    search_syntax_hint: "찾을 곳을 정할 수 있습니다: artist:아이유 · album:… · title:… · genre:재즈 · year:1990-1999 · format:flac · length:>=10\n들은 기록으로: plays:>=5 · fav:yes · added:30d · played:1y · played:>6m\n파일 검사 결과로: check:damaged · dr:<8\n여러 낱말을 하나로: \"let it be\"\n모든 곡에서 검색한 뒤 ＋를 누르면 스마트 플레이리스트로 저장됩니다.",
+        "Narrow it to a field: artist:beatles · album:… · title:… · genre:jazz · year:1990-1999 · format:flac · length:>=10\nBy what you listened to: plays:>=5 · fav:yes · added:30d · played:1y · played:>6m\nBy what the file check found: check:damaged · dr:<8\nKeep words together: \"let it be\"\nSearch in Songs, then press ＋ to keep the search as a smart playlist.";
     menu_go_to_current: "재생 중인 곡으로 이동", "Go to Current Song";
     menu_show_queue: "재생 대기열 보기/가리기", "Show/Hide Up Next";
     menu_show_info: "곡 정보 보기/가리기", "Show/Hide Song Info";
@@ -1120,8 +1122,9 @@ impl Lang {
                 group_digits(n)
             ),
             Lang::En => format!(
-                "{} files to check · every file is read to its end, so this takes a while.",
-                group_digits(n)
+                "{} {} to check · every file is read to its end, so this takes a while.",
+                group_digits(n),
+                if n == 1 { "file" } else { "files" }
             ),
         }
     }
@@ -1153,7 +1156,11 @@ impl Lang {
                 group_digits(total)
             ),
             (Lang::Ko, false) => format!("{}개를 검사했습니다", group_digits(done)),
-            (Lang::En, false) => format!("Checked {} files", group_digits(done)),
+            (Lang::En, false) => format!(
+                "Checked {} {}",
+                group_digits(done),
+                if done == 1 { "file" } else { "files" }
+            ),
         };
         text.push_str(&match (self, damaged) {
             (Lang::Ko, 0) => " · 손상 없음".to_string(),
@@ -1574,6 +1581,22 @@ mod tests {
         assert_eq!(LanguageChoice::System.resolve(false), Lang::En);
         assert_eq!(LanguageChoice::English.resolve(true), Lang::En);
         assert_eq!(LanguageChoice::Korean.resolve(false), Lang::Ko);
+    }
+
+    #[test]
+    fn one_file_is_one_file() {
+        assert!(Lang::En.check_waiting(1).starts_with("1 file to check"));
+        assert!(Lang::En.check_waiting(2).starts_with("2 files to check"));
+        assert!(
+            Lang::En
+                .check_progress(false, 1, 1, 0, 0)
+                .starts_with("Checked 1 file ·")
+        );
+        assert!(
+            Lang::En
+                .check_progress(false, 3, 3, 0, 0)
+                .starts_with("Checked 3 files")
+        );
     }
 
     #[test]

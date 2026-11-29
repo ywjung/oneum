@@ -397,11 +397,19 @@ fn playable(path: &Path, format: &str) -> Result<(), ReadError> {
     }
 }
 
-/// The title of a file without tags: its name.
+/// The title of a file without tags: its name (Korean that went through the old code
+/// page made whole, as in a tag: what is kept is what a rescan reads again).
 fn file_title(path: &Path) -> String {
     path.file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
+        .map(|stem| repaired(stem.to_string_lossy().into_owned()))
         .unwrap_or_default()
+}
+
+/// `text` with Korean from an old code page made whole, as tags are read (see
+/// [`would_read_differently`]): text that comes from elsewhere (a file's name, a CUE
+/// sheet) is kept so too, or every rescan would read its file again.
+pub(crate) fn repaired(text: String) -> String {
+    super::legacy::repair(&text).unwrap_or(text)
 }
 
 fn read_file(path: &Path, want_picture: bool, want_tags: bool) -> Result<FileTags, ReadError> {
@@ -872,6 +880,18 @@ pub(crate) fn parse_peak(text: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title an untagged file gets from its name is kept as a rescan reads it
+    /// again: a name holding Korean that went through the old code page ("°¡»ç") is
+    /// made whole once, and is not taken as text to read again on every scan.
+    #[test]
+    fn a_title_from_a_files_name_is_kept_as_it_reads() {
+        let title = file_title(Path::new("/m/\u{B0}\u{A1}\u{BB}\u{E7}.mp3"));
+        assert_eq!(title, "가사");
+        assert!(!would_read_differently(&title));
+        assert_eq!(file_title(Path::new("/m/Björk.flac")), "Björk");
+        assert_eq!(repaired("plain".into()), "plain");
+    }
 
     #[test]
     fn endless_tag_values_are_cut() {

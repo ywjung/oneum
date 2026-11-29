@@ -67,6 +67,8 @@ pub(crate) struct TrackIndex {
 }
 
 impl TrackIndex {
+    /// (Made from the title, artist, album, album artist and genre: `State::insert`
+    /// keeps an index while those stay the same.)
     pub(crate) fn new(track: &Track) -> Self {
         let title = normalize(&track.title);
         let artist = normalize(&track.artist);
@@ -497,20 +499,32 @@ impl LibrarySnapshot {
                     indices.sort_by_key(|&i| Reverse(i));
                 }
             }
-            SortKey::Title => sort_keyed(indices, ascending, |i| rank(&ix.title_rank, i)),
-            SortKey::Artist => sort_keyed(indices, ascending, |i| rank(&ix.artist_rank, i)),
-            SortKey::Album => sort_keyed(indices, ascending, |i| rank(&ix.album_rank, i)),
-            SortKey::Duration => {
-                sort_keyed(indices, ascending, |i| self.field(i, |t| t.duration_ms))
-            }
-            SortKey::TrackNo => sort_keyed(indices, ascending, |i| {
+            // (What is not known comes last, whichever way: a search for the newest
+            // ten is not ten songs without a year.)
+            SortKey::Title => sort_known(indices, ascending, |i| {
+                self.text_of(i, |t| &t.title)
+                    .then(|| rank(&ix.title_rank, i))
+            }),
+            SortKey::Artist => sort_known(indices, ascending, |i| {
+                self.text_of(i, |t| &t.artist)
+                    .then(|| rank(&ix.artist_rank, i))
+            }),
+            SortKey::Album => sort_known(indices, ascending, |i| {
+                self.text_of(i, |t| &t.album)
+                    .then(|| rank(&ix.album_rank, i))
+            }),
+            SortKey::Duration => sort_known(indices, ascending, |i| {
+                self.field(i, |t| t.duration_ms).filter(|ms| *ms > 0)
+            }),
+            SortKey::TrackNo => sort_known(indices, ascending, |i| {
                 self.field(i, |t| {
-                    (super::ident::disc_of(t), t.track_no.unwrap_or(u32::MAX))
+                    t.track_no.map(|number| (super::ident::disc_of(t), number))
                 })
+                .flatten()
             }),
-            SortKey::Year => sort_keyed(indices, ascending, |i| {
-                self.field(i, |t| t.year.unwrap_or(i32::MAX))
-            }),
+            SortKey::Year => {
+                sort_known(indices, ascending, |i| self.field(i, |t| t.year).flatten())
+            }
             SortKey::DateAdded => sort_keyed(indices, ascending, |i| self.field(i, |t| t.added_at)),
             SortKey::PlayCount => {
                 sort_keyed(indices, ascending, |i| self.field(i, |t| t.play_count))
@@ -534,6 +548,15 @@ impl LibrarySnapshot {
 
     fn field<K>(&self, index: u32, f: impl Fn(&Track) -> K) -> Option<K> {
         self.tracks.get(index as usize).map(|t| f(t))
+    }
+
+    /// Whether the normalised text of a track's field has anything in it (what the
+    /// text ranks sort by: see [`cmp_text`]).
+    fn text_of(&self, index: u32, f: impl Fn(&TrackIndex) -> &String) -> bool {
+        self.index
+            .per_track
+            .get(index as usize)
+            .is_some_and(|ix| !f(ix).is_empty())
     }
 
     /// Albums sorted by artist, then year, then title.
@@ -632,6 +655,22 @@ impl LibrarySnapshot {
     }
 }
 
+/// As [`sort_keyed`], with the indices that have no key (`None`) after all the others
+/// in both directions, in the order they were in.
+fn sort_known<K: Ord>(indices: &mut [u32], ascending: bool, key: impl Fn(u32) -> Option<K>) {
+    if ascending {
+        indices.sort_by_cached_key(|&i| {
+            let key = key(i);
+            (key.is_none(), key)
+        });
+    } else {
+        indices.sort_by_cached_key(|&i| {
+            let key = key(i);
+            (key.is_none(), Reverse(key))
+        });
+    }
+}
+
 fn sort_keyed<K: Ord>(indices: &mut [u32], ascending: bool, key: impl Fn(u32) -> K) {
     if ascending {
         indices.sort_by_cached_key(|&i| key(i));
@@ -657,10 +696,48 @@ fn codec_order(codec: &str) -> u8 {
     }
 }
 
-/// Text order used everywhere: empty values last, otherwise by code point of the
-/// normalised string.
+/// Text order used everywhere: empty values last, otherwise by the normalised string
+/// with the marks on Latin letters left aside ("édith" beside "edith", not after "z"),
+/// then by code point (Hangul is in its own order already).
 fn cmp_text(a: &str, b: &str) -> Ordering {
-    a.is_empty().cmp(&b.is_empty()).then_with(|| a.cmp(b))
+    a.is_empty()
+        .cmp(&b.is_empty())
+        .then_with(|| sort_fold(a).cmp(&sort_fold(b)))
+        .then_with(|| a.cmp(b))
+}
+
+/// A Latin letter that may carry a mark or be written as one of two (`é`, `ø`, `æ`).
+fn is_foldable(c: char) -> bool {
+    ('\u{C0}'..='\u{24F}').contains(&c) || ('\u{1E00}'..='\u{1EFF}').contains(&c)
+}
+
+/// What a normalised (lowercase) string sorts by: Latin letters without their marks,
+/// and the letters written as one spelled out (`æ` as `ae`). Anything else as it is;
+/// nothing is copied where nothing changes (nearly always).
+fn sort_fold(text: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if text.is_ascii() || !text.chars().any(is_foldable) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !is_foldable(c) {
+            out.push(c);
+            continue;
+        }
+        match c {
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'ø' => out.push('o'),
+            'ß' => out.push_str("ss"),
+            'đ' => out.push('d'),
+            'ł' => out.push('l'),
+            'þ' => out.push_str("th"),
+            'ı' => out.push('i'),
+            _ => out.extend(c.nfd().filter(|d| !('\u{300}'..='\u{36F}').contains(d))),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Maps every string to its dense rank in [`cmp_text`] order (equal strings share a rank).
@@ -676,7 +753,16 @@ fn rank_strings<'a>(values: impl Iterator<Item = &'a str>) -> Vec<u32> {
         })
         .collect();
     let mut sorted: Vec<u32> = (0..unique.len() as u32).collect();
-    sorted.sort_unstable_by(|&a, &b| cmp_text(unique[a as usize], unique[b as usize]));
+    // (What each sorts by, made once: [`cmp_text`] with its key at hand.)
+    let folded: Vec<std::borrow::Cow<'_, str>> = unique.iter().map(|s| sort_fold(s)).collect();
+    sorted.sort_unstable_by(|&a, &b| {
+        let (a, b) = (a as usize, b as usize);
+        unique[a]
+            .is_empty()
+            .cmp(&unique[b].is_empty())
+            .then_with(|| folded[a].cmp(&folded[b]))
+            .then_with(|| unique[a].cmp(unique[b]))
+    });
     let mut rank_of = vec![0u32; unique.len()];
     for (rank, &id) in sorted.iter().enumerate() {
         rank_of[id as usize] = rank as u32;
@@ -1373,6 +1459,45 @@ mod tests {
         assert_eq!(ids, [8, 7, 6, 5, 4, 3, 2, 1]);
     }
 
+    /// Latin names with marks sort beside the same letters without them, not after
+    /// "z"; Hangul keeps its order, and two spellings stay apart in a fixed order.
+    #[test]
+    fn names_with_marks_sort_among_their_letters() {
+        let s = LibrarySnapshot::from_tracks(vec![
+            track(1, "x", "Zucchero", "a"),
+            track(2, "x", "Édith Piaf", "b"),
+            track(3, "x", "Ólafur Arnalds", "c"),
+            track(4, "x", "Æther", "d"),
+            track(5, "x", "Adele", "e"),
+            track(6, "x", "아이유", "f"),
+            track(7, "x", "Edith", "g"),
+            track(8, "x", "Mötley Crüe", "h"),
+        ]);
+        let names: Vec<&str> = s.artists().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Adele",
+                "Æther",
+                "Edith",
+                "Édith Piaf",
+                "Mötley Crüe",
+                "Ólafur Arnalds",
+                "Zucchero",
+                "아이유"
+            ]
+        );
+        let mut idx: Vec<u32> = (0..s.len() as u32).collect();
+        s.sort(&mut idx, SortKey::Artist, true);
+        let sorted: Vec<&str> = idx
+            .iter()
+            .map(|&i| s.tracks[i as usize].artist.as_str())
+            .collect();
+        assert_eq!(sorted, names);
+        assert_eq!(sort_fold("plain"), "plain");
+        assert!(matches!(sort_fold("아이유"), std::borrow::Cow::Borrowed(_)));
+    }
+
     #[test]
     fn empty_text_sorts_last() {
         let s = LibrarySnapshot::from_tracks(vec![
@@ -1382,6 +1507,52 @@ mod tests {
         ]);
         let artists: Vec<&str> = s.tracks.iter().map(|t| t.artist.as_str()).collect();
         assert_eq!(artists, ["alpha", "zed", ""]);
+    }
+
+    /// What a song does not have (a year, a title, a length, a track number) comes
+    /// after the songs that have it, in both directions: the newest songs first are
+    /// not those without a year, and `sort:-year limit:` asks for the newest.
+    #[test]
+    fn what_is_not_known_sorts_last_both_ways() {
+        let mut tracks: Vec<Track> = (1..=6)
+            .map(|id| track(id, &format!("song {id}"), "someone", "x"))
+            .collect();
+        for (t, year) in
+            tracks
+                .iter_mut()
+                .zip([Some(1990), None, Some(2020), None, Some(2005), None])
+        {
+            t.year = year;
+        }
+        tracks[1].title = String::new();
+        tracks[3].duration_ms = 0;
+        tracks[5].track_no = None;
+        let s = LibrarySnapshot::from_tracks(tracks);
+        let order = |key: SortKey, ascending: bool| -> Vec<TrackId> {
+            let mut idx: Vec<u32> = (0..s.len() as u32).collect();
+            s.sort(&mut idx, key, ascending);
+            idx.iter().map(|&i| s.tracks[i as usize].id).collect()
+        };
+        assert_eq!(order(SortKey::Year, true)[..3], [1, 5, 3]);
+        assert_eq!(order(SortKey::Year, false)[..3], [3, 5, 1]);
+        assert!(
+            order(SortKey::Year, false)[3..]
+                .iter()
+                .all(|id| [2, 4, 6].contains(id))
+        );
+        assert_eq!(order(SortKey::Title, true).last(), Some(&2));
+        assert_eq!(order(SortKey::Title, false).last(), Some(&2));
+        assert_eq!(order(SortKey::Duration, true).last(), Some(&4));
+        assert_eq!(order(SortKey::Duration, false).last(), Some(&4));
+        assert_eq!(order(SortKey::TrackNo, true).last(), Some(&6));
+        assert_eq!(order(SortKey::TrackNo, false).last(), Some(&6));
+        // And so in a search that asks for the newest.
+        let newest: Vec<TrackId> = s
+            .search("sort:-year limit:2")
+            .iter()
+            .map(|&i| s.tracks[i as usize].id)
+            .collect();
+        assert_eq!(newest, [3, 5]);
     }
 
     #[test]

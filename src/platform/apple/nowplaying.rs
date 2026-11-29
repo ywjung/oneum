@@ -56,7 +56,8 @@ pub struct NowPlayingInfo {
 pub struct MediaSession {
     targets: Vec<(Retained<MPRemoteCommand>, Retained<AnyObject>)>,
     artwork: Option<(PathBuf, Retained<MPMediaItemArtwork>)>,
-    last: Option<NowPlayingInfo>,
+    /// What was published last, and when.
+    last: Option<(NowPlayingInfo, std::time::Instant)>,
 }
 
 impl MediaSession {
@@ -154,16 +155,25 @@ impl MediaSession {
 
     /// Publishes what is playing (or clears it with `None`). Call on the main thread.
     pub fn update(&mut self, info: Option<&NowPlayingInfo>) {
-        // The position only needs re-publishing when it jumps; the system extrapolates.
+        // The position only needs re-publishing when it jumps; the system extrapolates
+        // it from what it was told. (Every change of the player comes by here: dozens
+        // a second while the volume's slider moves.)
         let unchanged = match (&self.last, info) {
-            (Some(a), Some(b)) => {
+            (Some((a, at)), Some(b)) => {
                 a.title == b.title
                     && a.artist == b.artist
                     && a.album == b.album
                     && a.playing == b.playing
+                    && a.rate == b.rate
                     && a.art_path == b.art_path
                     && (a.duration_s - b.duration_s).abs() < 0.5
-                    && (a.position_s - b.position_s).abs() < 0.001
+                    && crate::platform::position_as_told(
+                        a.position_s,
+                        a.playing,
+                        a.rate,
+                        at.elapsed().as_secs_f64(),
+                        b.position_s,
+                    )
             }
             (None, None) => true,
             _ => false,
@@ -171,7 +181,7 @@ impl MediaSession {
         if unchanged {
             return;
         }
-        self.last = info.cloned();
+        self.last = info.map(|info| (info.clone(), std::time::Instant::now()));
         let center = unsafe { MPNowPlayingInfoCenter::defaultCenter() };
         let Some(info) = info else {
             // SAFETY: clearing the dictionary is a plain property set.

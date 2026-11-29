@@ -240,6 +240,12 @@ impl OneumApp {
         self.smart_editor.is_some()
     }
 
+    /// A form is open over the window (a smart playlist's conditions, a network
+    /// folder): it takes the keys and the gestures, as a dialog does.
+    pub(super) fn form_open(&self) -> bool {
+        self.smart_editor.is_some() || self.folder_form.is_some()
+    }
+
     /// What a dump of the app's state tells of the editor (`null`: not open).
     pub(super) fn smart_editor_state(&self) -> serde_json::Value {
         self.smart_editor
@@ -298,6 +304,10 @@ impl OneumApp {
         let s = self.s();
         let lang = self.lang;
         let touch = self.phone_mode;
+        // (A new one beyond the most that are kept would be lost without a word.)
+        let full = !self
+            .settings
+            .smart_playlist_fits(&editor.name, editor.original.as_deref());
         let modal = self.modal(ctx, egui::Id::unique("oneum-smart-editor"));
         let width = 460.0_f32.min(ctx.content_rect().width() - 56.0);
         // What is above and below the conditions (the title, the search and the
@@ -642,7 +652,15 @@ impl OneumApp {
                     .color(ui.visuals().warn_fg_color),
                 );
             }
-            let can_save = !editor.name.trim().is_empty() && !query.is_empty() && !too_long;
+            if full {
+                ui.label(
+                    RichText::new(s.smart_full)
+                        .small()
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
+            let can_save =
+                !editor.name.trim().is_empty() && !query.is_empty() && !too_long && !full;
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dark = ui.visuals().dark_mode;

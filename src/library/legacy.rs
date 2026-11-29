@@ -65,6 +65,26 @@ pub(crate) fn repair(text: &str) -> Option<String> {
     from_cp949(&bytes)
 }
 
+/// Text in the Western code page of Windows (Windows-1252, a superset of Latin-1), as
+/// an old CUE sheet ripped there or a plain `.m3u` holds it. Every byte is a character:
+/// the few that code page leaves open stand for the control character of their value.
+pub(crate) fn from_windows_1252(bytes: &[u8]) -> String {
+    const HIGH: [char; 32] = [
+        '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}',
+        '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}',
+        '\u{2014}', '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}',
+        '\u{178}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x80..=0x9F => HIGH[usize::from(b - 0x80)],
+            _ => char::from(b),
+        })
+        .collect()
+}
+
 /// The text of a file that does not say how it is encoded: UTF-8 (with or without a
 /// byte order mark), UTF-16 with one, or Korean in CP949. `None` if it is none of
 /// these: it is then not shown rather than shown as garbage.
@@ -104,6 +124,16 @@ mod tests {
 
     fn as_latin1(bytes: &[u8]) -> String {
         bytes.iter().map(|b| char::from(*b)).collect()
+    }
+
+    /// A sheet in the Western code page reads as written, and is not taken for
+    /// Korean: "Björk – Jóga" stays as it is.
+    #[test]
+    fn western_text_of_old_windows_is_read_as_written() {
+        let bytes = b"Bj\xF6rk \x96 J\xF3ga \x80 \x93Hyper\x94";
+        assert_eq!(decode_file(bytes), None, "neither Unicode nor Korean");
+        assert_eq!(from_windows_1252(bytes), "Björk – Jóga € “Hyper”");
+        assert_eq!(from_windows_1252(b"plain"), "plain");
     }
 
     #[test]

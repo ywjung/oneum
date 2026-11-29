@@ -268,7 +268,14 @@ struct Asked {
     answers: u32,
     /// The server has taken an answer to it in this run.
     accepted: bool,
+    /// Refusals since the server last took an answer (see [`note_refused`]).
+    refusals: u32,
 }
+
+/// Refusals in a row, by a server that took the name and password earlier in this
+/// run, that are taken to say the password is no longer right (it was changed on the
+/// server): one alone is a folder the name has no right to.
+const REFUSALS_THAT_SAY_THE_PASSWORD: u32 = 2;
 
 /// By server and name ("https://host:port" and who is there as).
 static ASKED: LazyLock<Mutex<HashMap<(String, String), Asked>>> =
@@ -313,15 +320,15 @@ fn is_refused(server: &str, user: &str, password: &str) -> bool {
 /// requests are made as nobody), unless the password changes or the listener tries
 /// them anew ([`try_anew`]).
 ///
-/// Not when the server took them earlier in this run: it then refuses this one
-/// address (a folder the name has no right to), and the rest goes on working. And
-/// not when it says its question had grown old (`stale`): the answer was right.
+/// Not at once when the server took them earlier in this run: one refusal is then
+/// of one address (a folder the name has no right to), and the rest goes on working.
+/// A second one with nothing taken between them is the password that was changed on
+/// the server: given on, each song of a queue would be two more failed sign-ins, and
+/// a NAS shuts out a device after ten or so. And not when the server says its
+/// question had grown old (`stale`): the answer was right.
 pub(super) fn note_refused(server: &str, challenges: &[String], user: &str, password: &str) {
     let key = (server.to_string(), user.to_string());
-    let asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
-    if asked.get(&key).is_some_and(|asked| asked.accepted) {
-        return;
-    }
+    let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
     let stale = challenges.iter().flat_map(|c| challenges_of(c)).any(|c| {
         let (name, rest) = scheme(&c);
         name.eq_ignore_ascii_case("digest")
@@ -331,6 +338,17 @@ pub(super) fn note_refused(server: &str, challenges: &[String], user: &str, pass
     });
     if stale {
         return;
+    }
+    if let Some(before) = asked.get_mut(&key)
+        && before.accepted
+    {
+        before.refusals += 1;
+        if before.refusals < REFUSALS_THAT_SAY_THE_PASSWORD {
+            return;
+        }
+        // (From now on as by a server that has taken nothing: see `refused_ahead`.)
+        before.accepted = false;
+        before.refusals = 0;
     }
     // (What the server asked stays remembered: another password answers it ahead.)
     drop(asked);
@@ -366,6 +384,7 @@ pub(super) fn note_accepted(server: &str, user: &str) {
     let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(asked) = asked.get_mut(&(server.to_string(), user.to_string())) {
         asked.accepted = true;
+        asked.refusals = 0;
     }
 }
 
@@ -437,13 +456,16 @@ pub(super) fn answer_asked(
     if asked.len() >= MAX_REMEMBERED {
         asked.clear();
     }
-    let accepted = asked.get(&key).is_some_and(|before| before.accepted);
+    let (accepted, refusals) = asked
+        .get(&key)
+        .map_or((false, 0), |before| (before.accepted, before.refusals));
     asked.insert(
         key,
         Asked {
             challenges: challenges.to_vec(),
             answers: 1,
             accepted,
+            refusals,
         },
     );
     Some(answer)
@@ -810,7 +832,10 @@ mod tests {
     }
 
     /// A server that has taken the answer in this run refuses one address, not the
-    /// name; and one that says its question had grown old refuses nothing.
+    /// name: once, and again after it took the answer once more. Twice in a row it
+    /// says the password was changed there, and the name and password are held back
+    /// (a NAS would shut the device out after a few songs). One that says its
+    /// question had grown old refuses nothing.
     #[test]
     fn a_refusal_counts_only_where_it_says_something_of_the_password() {
         let server = "https://accepting.test";
@@ -821,8 +846,19 @@ mod tests {
         assert!(answer_ahead(server, "me", "word", "GET", "/", true).is_some());
         // (Asked anew, it is still the server that took the answer.)
         assert!(asked(server, digest, "word").is_some());
+        note_accepted(server, "me");
         note_refused(server, &[digest.to_string()], "me", "word");
-        assert!(asked(server, digest, "word").is_some());
+        assert!(
+            asked(server, digest, "word").is_some(),
+            "taken between the two"
+        );
+        // Refused again with nothing taken since: the password is not right now.
+        note_refused(server, &[digest.to_string()], "me", "word");
+        assert_eq!(asked(server, digest, "word"), None);
+        assert_eq!(answer_ahead(server, "me", "word", "GET", "/", true), None);
+        // The new password, typed in the folder's form, is tried.
+        try_anew(server, "me");
+        assert!(asked(server, digest, "new word").is_some());
 
         let server = "https://stale.test";
         let stale = r#"Digest realm="x", qop="auth", nonce="n2", stale=true"#;

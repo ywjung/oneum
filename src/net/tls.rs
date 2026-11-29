@@ -24,7 +24,49 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// A connection that speaks TLS.
-pub(super) type Secure = StreamOwned<ClientConnection, TcpStream>;
+pub(super) type Secure = StreamOwned<ClientConnection, Paced>;
+
+/// The connection beneath TLS once the handshake is over. A read of the encrypted
+/// stream waits for a whole record, in as many reads of the connection as it takes:
+/// the deadline of what is read (see `http::Socket`) is kept by each of them, or a
+/// server that sends a byte now and then would hold a read for hours.
+pub(super) struct Paced {
+    pub(super) tcp: TcpStream,
+    /// Each read gives up after this (the connection's read timeout).
+    pub(super) read: Duration,
+    /// And none goes on past this, while it is set.
+    pub(super) until: Option<Instant>,
+    /// The timeout the system has been told.
+    told: Option<Duration>,
+}
+
+impl Read for Paced {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let timeout = match self.until {
+            Some(until) => until
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(std::io::ErrorKind::TimedOut)?
+                .min(self.read),
+            None => self.read,
+        };
+        if self.told != Some(timeout) {
+            self.tcp.set_read_timeout(Some(timeout))?;
+            self.told = Some(timeout);
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Paced {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: LazyLock<Arc<rustls::crypto::CryptoProvider>> =
@@ -209,7 +251,13 @@ pub(super) fn connect(
     stream
         .set_read_timeout(usual_timeout)
         .map_err(NetError::Io)?;
-    Ok(StreamOwned::new(connection, stream))
+    let paced = Paced {
+        tcp: stream,
+        read: usual_timeout.unwrap_or(within),
+        until: None,
+        told: usual_timeout,
+    };
+    Ok(StreamOwned::new(connection, paced))
 }
 
 /// A connection during the handshake: a read gives up when the time for the whole

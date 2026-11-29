@@ -568,6 +568,27 @@ FILE \"Abbey Road.wav\" WAVE\r
         }
     }
 
+    /// A sheet written in the Western code page of Windows (an old rip) is read, and
+    /// the image it names is found: "Björk" is not read as "Bj?rk".
+    #[test]
+    fn a_sheet_in_the_western_code_page_finds_its_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet_path = dir.path().join("Homogenic.cue");
+        let image = dir.path().join("Björk - Homogenic.wav");
+        std::fs::write(&image, b"x").unwrap();
+        std::fs::write(
+            &sheet_path,
+            b"PERFORMER \"Bj\xF6rk\"\r\nTITLE \"Homogenic\"\r\n\
+              FILE \"Bj\xF6rk - Homogenic.wav\" WAVE\r\n\
+              \x20 TRACK 01 AUDIO\r\n    TITLE \"J\xF3ga\"\r\n    INDEX 01 00:00:00\r\n",
+        )
+        .unwrap();
+        let sheet = read(&sheet_path).expect("a sheet");
+        assert_eq!(sheet.performer, "Björk");
+        assert_eq!(sheet.tracks[0].title, "Jóga");
+        assert_eq!(audio_of(&sheet_path, &sheet), Some(image));
+    }
+
     /// What cannot be examined is not taken as absent.
     #[cfg(unix)]
     #[test]
