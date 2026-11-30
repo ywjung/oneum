@@ -285,9 +285,7 @@ fn reach(link: &Link) -> Option<(PathBuf, Option<String>)> {
             return None;
         }
     };
-    let Some(now) = url.path().map(|path| PathBuf::from(path.to_string())) else {
-        return None;
-    };
+    let now = PathBuf::from(url.path()?.to_string());
     // SAFETY: a plain call; the right is kept until the link is forgotten or the app
     // quits (and given back only where it was given: stopping what was not started
     // is not allowed).
