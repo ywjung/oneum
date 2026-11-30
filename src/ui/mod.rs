@@ -3215,6 +3215,8 @@ impl OneumApp {
                         "go_to_current" => Some(UiRequest::GoToCurrent),
                         "user_guide" => Some(UiRequest::UserGuide),
                         "settings" => Some(UiRequest::Settings),
+                        "new_playlist" => Some(UiRequest::NewPlaylist),
+                        "find" => Some(UiRequest::Find),
                         _ => None,
                     };
                     match request {
