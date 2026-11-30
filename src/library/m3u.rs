@@ -19,11 +19,19 @@ pub(crate) struct M3uEntry {
 /// name no file; and one such line leaves the others of the file as they were).
 pub(crate) fn decode(bytes: &[u8]) -> String {
     super::legacy::decode_file(bytes).unwrap_or_else(|| {
+        // (A byte order mark says UTF-8 for the lines that are; it is no part of the
+        // first line.)
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
         bytes
             .split_inclusive(|b| *b == b'\n')
             .map(|line| match std::str::from_utf8(line) {
                 Ok(text) => std::borrow::Cow::Borrowed(text),
-                Err(_) => std::borrow::Cow::Owned(super::legacy::from_windows_1252(line)),
+                // Korean of old Windows where the line is that (told strictly: see
+                // `legacy`), else the Western code page.
+                Err(_) => std::borrow::Cow::Owned(
+                    super::legacy::from_cp949(line)
+                        .unwrap_or_else(|| super::legacy::from_windows_1252(line)),
+                ),
             })
             .collect()
     })
@@ -321,6 +329,23 @@ fn single_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file that is mostly UTF-8, with a byte order mark and one line of another
+    /// code page: the mark is no part of the first line, and the line is read as
+    /// what it is (Korean of old Windows, or the Western code page).
+    #[test]
+    fn a_mixed_file_keeps_each_line_as_written() {
+        let mut bytes = b"\xEF\xBB\xBF#EXTM3U\n".to_vec();
+        bytes.extend_from_slice("음악/첫 곡.flac\n".as_bytes());
+        bytes.extend_from_slice(b"Bj\xF6rk/a.flac\n");
+        bytes.extend_from_slice(b"\xB9\xE3\xC6\xED\xC1\xF6.flac\n");
+        let text = decode(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            ["#EXTM3U", "음악/첫 곡.flac", "Björk/a.flac", "밤편지.flac"]
+        );
+    }
 
     #[test]
     fn lines_that_point_at_another_machine_are_not_followed() {

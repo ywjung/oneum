@@ -42,7 +42,7 @@ pub(crate) fn is_korean_cp949(bytes: &[u8]) -> bool {
 }
 
 /// `bytes` read as CP949, if that is what they are.
-fn from_cp949(bytes: &[u8]) -> Option<String> {
+pub(crate) fn from_cp949(bytes: &[u8]) -> Option<String> {
     if !is_korean_cp949(bytes) {
         return None;
     }

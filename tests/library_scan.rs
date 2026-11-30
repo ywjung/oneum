@@ -908,6 +908,91 @@ fn moved_file_is_relinked() {
     assert!(library.track(a.id).unwrap().favorite);
 }
 
+/// A file a tagger has given new tags and moved in one go (Picard, say) is another
+/// size with another title: by its sound (the same length to the millisecond, codec,
+/// rate, channels and bits) it is still found to be the song that went, where it is
+/// the only one of that sound on both sides, and keeps its plays. Two of one sound
+/// are not guessed at.
+#[test]
+fn a_file_retagged_and_moved_keeps_its_plays() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("x/c.wav"), 12_000, "Song C", "Artist", "Album");
+    write_tagged_wav(&music.join("x/d.wav"), 13_000, "Song D", "Artist", "Album");
+    write_tagged_wav(&music.join("x/e.wav"), 13_000, "Song E", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    let c = by_title(&library, "Song C");
+    let d = by_title(&library, "Song D");
+    library.record_play(c.id);
+    library.record_play(c.id);
+    library.record_play(d.id);
+
+    fs::remove_file(music.join("x/c.wav")).unwrap();
+    write_tagged_wav(
+        &music.join("y/Artist - Song C (Remastered).wav"),
+        12_000,
+        "Song C (Remastered)",
+        "The Artist",
+        "Album (Deluxe)",
+    );
+    for (old, new) in [("d", "Song D (Live)"), ("e", "Song E (Live)")] {
+        fs::remove_file(music.join(format!("x/{old}.wav"))).unwrap();
+        write_tagged_wav(
+            &music.join(format!("y/{new}.wav")),
+            13_000,
+            new,
+            "Artist",
+            "Album",
+        );
+    }
+    rescan(&library);
+
+    let retagged = library.track(c.id).expect("the row is the retagged file");
+    assert_eq!(retagged.title, "Song C (Remastered)");
+    assert_eq!(retagged.play_count, 2);
+    assert!(retagged.available);
+    // Two of one sound: not paired, the new files are new songs.
+    assert!(
+        library
+            .track(d.id)
+            .is_none_or(|t| !t.available || t.title == "Song D")
+    );
+    assert_eq!(by_title(&library, "Song D (Live)").play_count, 0);
+}
+
+/// A file opened by itself (not in a music folder), played, and then moved into a
+/// music folder is there as a new song when the folder is scanned: what was done with
+/// it goes over to that one before the old one goes, instead of going with it.
+#[test]
+fn a_file_opened_by_itself_and_moved_into_a_music_folder_keeps_its_plays() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let downloads = music.parent().unwrap().join("downloads");
+    write_tagged_wav(&downloads.join("x.wav"), 3_000, "Song X", "Artist", "Album");
+    let library = env.open();
+    let opened = library.import_files(&[downloads.join("x.wav")]);
+    assert_eq!(opened.len(), 1);
+    library.record_play(opened[0]);
+    library.record_play(opened[0]);
+    library.set_favorite(&opened, true).unwrap();
+    fs::create_dir_all(&music).unwrap();
+    library.add_folder(&music).unwrap();
+    wait_scan(&library);
+    fs::rename(downloads.join("x.wav"), music.join("x.wav")).unwrap();
+    rescan(&library);
+
+    let snapshot = library.snapshot();
+    let found: Vec<_> = snapshot
+        .tracks
+        .iter()
+        .filter(|t| t.title == "Song X")
+        .collect();
+    assert_eq!(found.len(), 1, "one song");
+    assert_eq!(found[0].path, music.join("x.wav"));
+    assert_eq!(found[0].play_count, 2);
+    assert!(found[0].favorite);
+}
+
 /// A folder renamed only in the case of its letters, on a disk that does not tell the
 /// cases apart: the files answer to both spellings, the walk meets them under the new
 /// one. Each stays one song, with what the listener did with it. (Where the disk does
@@ -940,6 +1025,32 @@ fn a_folder_renamed_only_in_its_letters_case_does_not_double_its_songs() {
         library.track(a.id).unwrap().path,
         music.join("IU/song a.wav")
     );
+}
+
+/// The same rename seen by the watcher while the app runs: it asks for the folder
+/// under both spellings (on a disk that does not tell them apart both are there).
+/// Scanned in part like that, the songs are still each one song.
+#[test]
+fn a_folder_renamed_in_its_letters_case_while_watched_does_not_double_its_songs() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("iu/song a.wav"), 300, "Song A", "IU", "Album");
+    write_tagged_wav(&music.join("iu/song b.wav"), 400, "Song B", "IU", "Album");
+    let (library, _) = env.open_scanned();
+    let a = by_title(&library, "Song A");
+    library.record_play(a.id);
+
+    fs::rename(music.join("iu"), music.join("IU")).unwrap();
+    library.debug_rescan_dirs(&[music.join("iu"), music.join("IU")]);
+    wait_scan(&library);
+    assert_eq!(library.snapshot().len(), 2, "no song is there twice");
+    let after = library.track(a.id).expect("the row is the one it was");
+    assert!(after.available);
+    assert_eq!(after.play_count, 1);
+    // Asked for again under the new spelling alone, the same.
+    library.debug_rescan_dirs(&[music.join("IU")]);
+    wait_scan(&library);
+    assert_eq!(library.snapshot().len(), 2);
 }
 
 /// A collection brought to another music folder the careful way: copied, the new
@@ -1155,6 +1266,82 @@ fn missing_files_follow_the_keep_or_remove_policy() {
     let back = library.track(in_playlist.id).unwrap();
     assert!(back.available);
     assert_eq!(library.snapshot().len(), 3);
+}
+
+/// A link in a music folder to another place in the same folder (a "Favourites"
+/// folder of links), or into another music folder, leads to songs that are scanned
+/// where they are: it is not followed, and they are not in the library twice.
+#[test]
+fn a_link_to_music_that_is_scanned_anyway_adds_nothing_twice() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(
+        &music.join("Artist/Album/a.wav"),
+        300,
+        "Song A",
+        "Artist",
+        "Album",
+    );
+    let other = env.dir.path().join("other-music");
+    write_tagged_wav(&other.join("b.wav"), 300, "Song B", "Artist", "Album");
+    fs::create_dir_all(music.join("Favourites")).unwrap();
+    symlink(music.join("Artist/Album"), music.join("Favourites/Best")).unwrap();
+    symlink(&other, music.join("Favourites/Other")).unwrap();
+    let (library, _) = env.open_scanned();
+    library.add_folder(&other).unwrap();
+    wait_scan(&library);
+    rescan(&library);
+    assert_eq!(titles(&library), ["Song A", "Song B"]);
+    assert_eq!(
+        by_title(&library, "Song A").path,
+        music.join("Artist/Album/a.wav")
+    );
+    assert_eq!(by_title(&library, "Song B").path, other.join("b.wav"));
+}
+
+/// A file that could not be read once (no right to read it; a network share that did
+/// not answer) is read again when the library is scanned again: fixing what was wrong
+/// does not change the file's time, and the song stayed out until the app restarted.
+#[test]
+fn a_file_that_could_not_be_read_is_tried_again_by_a_rescan() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 300, "Song A", "Artist", "Album");
+    write_tagged_wav(&music.join("locked.wav"), 300, "Locked", "Artist", "Album");
+    fs::set_permissions(music.join("locked.wav"), fs::Permissions::from_mode(0o000)).unwrap();
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["Song A"]);
+    fs::set_permissions(music.join("locked.wav"), fs::Permissions::from_mode(0o644)).unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["Locked", "Song A"]);
+}
+
+/// Tags edited by a tool that keeps the file's time as it was (as some taggers can)
+/// leave the file the same size with the same time: a rescan the listener asks for
+/// still reads it again, by the time its entry last changed on the disk.
+#[test]
+fn a_rescan_reads_tags_edited_without_a_new_file_time() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 300, "Song A", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["Song A"]);
+    let modified = fs::metadata(music.join("a.wav"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    // (The times are compared in whole seconds.)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_tagged_wav(&music.join("a.wav"), 300, "Song Z", "Artist", "Album");
+    fs::File::options()
+        .write(true)
+        .open(music.join("a.wav"))
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["Song Z"]);
 }
 
 #[test]

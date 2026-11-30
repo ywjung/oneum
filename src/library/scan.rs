@@ -420,6 +420,22 @@ pub(crate) struct Skipped {
     size: u64,
     mtime_ns: i64,
     unsupported: bool,
+    /// The file itself could not be opened (no right to read it, a share that did
+    /// not answer): what is wrong may be put right without the file changing, so it
+    /// is read again after a while, and by every scan the listener asks for. A file
+    /// that opened and is damaged is not read again while it is the same file.
+    temporary: bool,
+    at: std::time::Instant,
+}
+
+/// After this long a file that could not be read is read again by any scan.
+const READ_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl Skipped {
+    /// Whether what kept it out may be put right without the file changing.
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.temporary
+    }
 }
 
 /// Per-scan memo of the cover image found in each folder.
@@ -441,6 +457,29 @@ pub(crate) fn link_leads_too_far(target: &Path, root: &Path, home: Option<&Path>
     target.parent().is_none()
         || root.starts_with(target)
         || home.is_some_and(|home| home.starts_with(target))
+}
+
+/// Whether the file's entry changed on the disk after `since` (Unix seconds): its
+/// contents, or what is kept about it. A tagger that keeps the file's time as it was
+/// leaves the size and the time the same, and only this tells of the new tags.
+/// (Windows keeps no such time: there such an edit is seen when the time changes.)
+fn changed_since(meta: &fs::Metadata, since: Option<i64>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        since.is_some_and(|since| meta.ctime() > since)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, since);
+        false
+    }
+}
+
+/// True for a link to a folder in a music folder (the one it is in, another one):
+/// its songs are scanned where they are, and followed they would be there twice.
+pub(crate) fn leads_into_music(target: &Path, music: &[PathBuf]) -> bool {
+    music.iter().any(|folder| target.starts_with(folder))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -575,6 +614,8 @@ pub(crate) fn read_file(
                     size,
                     mtime_ns,
                     unsupported: matches!(err, ReadError::Unsupported(_)),
+                    temporary: matches!(err, ReadError::Failed(_)) && fs::File::open(path).is_err(),
+                    at: std::time::Instant::now(),
                 },
             );
         }
@@ -914,6 +955,68 @@ pub(crate) fn sheet_track_length(start: u64, next: Option<u64>, total_ms: u64) -
     (end_ms > start_ms).then(|| end_ms - start_ms)
 }
 
+/// A folder asked for in part under a spelling the disk does not keep (its letters
+/// in another case, a letter in its other form: a folder renamed so while it is
+/// watched is asked for under both names), or one the library has songs under in
+/// another spelling: its parent is scanned instead, where both spellings are, and
+/// the songs under the old one are found again under the new one (as a whole scan
+/// finds them). Scanned alone, each spelling's songs would be the other's twins.
+fn widen_respelled(
+    inner: &Inner,
+    root_id: i64,
+    root_path: &Path,
+    dirs: BTreeSet<PathBuf>,
+) -> BTreeSet<PathBuf> {
+    use unicode_normalization::UnicodeNormalization;
+    let fold = |path: &Path| -> String {
+        path.to_string_lossy()
+            .nfc()
+            .collect::<String>()
+            .to_lowercase()
+    };
+    // The folders the library has songs in (under this music folder), by their
+    // folded spelling.
+    let spellings: HashMap<String, HashSet<PathBuf>> = {
+        let state = lock(&inner.state);
+        let mut spellings: HashMap<String, HashSet<PathBuf>> = HashMap::new();
+        let folders: HashSet<&Path> = state
+            .tracks
+            .values()
+            .filter(|entry| entry.track.root_id == Some(root_id))
+            .filter_map(|entry| entry.track.path.parent())
+            .collect();
+        for folder in folders {
+            for above in folder.ancestors().take_while(|above| *above != root_path) {
+                spellings
+                    .entry(fold(above))
+                    .or_default()
+                    .insert(above.to_path_buf());
+            }
+        }
+        spellings
+    };
+    dirs.into_iter()
+        .map(|dir| {
+            if dir == root_path {
+                return dir;
+            }
+            let on_disk = fs::canonicalize(&dir)
+                .ok()
+                .map(|real| lock(&inner.state).library_path(&real).0);
+            let respelled = on_disk.is_some_and(|now| now != dir);
+            let known_otherwise = spellings
+                .get(&fold(&dir))
+                .is_some_and(|known| known.iter().any(|spelled| *spelled != dir));
+            match dir.parent() {
+                Some(parent) if (respelled || known_otherwise) && parent.starts_with(root_path) => {
+                    parent.to_path_buf()
+                }
+                _ => dir,
+            }
+        })
+        .collect()
+}
+
 /// Removes directories that are inside another directory of the set.
 fn prune_nested(dirs: BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
@@ -957,11 +1060,14 @@ fn scan_root(
     let scan_dirs: Vec<PathBuf> = if full {
         vec![root_path.to_path_buf()]
     } else {
-        prune_nested(
+        prune_nested(widen_respelled(
+            inner,
+            root_id,
+            root_path,
             dirs.into_iter()
                 .filter(|d| d.starts_with(root_path))
                 .collect(),
-        )
+        ))
     };
     if scan_dirs.is_empty() {
         return;
@@ -1014,6 +1120,15 @@ fn scan_root(
     let mut new_ids: Vec<TrackId> = Vec::new();
     // Every track with a higher id than this was added by this scan.
     let newest_before = lock(&inner.state).tracks.keys().copied().max().unwrap_or(0);
+    // A whole scan also reads again what changed on the disk since the last one
+    // without a new time of its own (see `changed_since`).
+    let changed_after = full
+        .then(|| {
+            lock(&inner.state)
+                .root(root_id)
+                .and_then(|root| root.last_scan_at)
+        })
+        .flatten();
 
     let walk = std::thread::scope(|scope| {
         let walker = {
@@ -1023,7 +1138,15 @@ fn scan_root(
             std::thread::Builder::new()
                 .name("oneum-walk".into())
                 .spawn_scoped(scope, move || {
-                    walk(inner, scan_dirs, known, &work_tx, &out_tx, cancel)
+                    walk(
+                        inner,
+                        scan_dirs,
+                        known,
+                        changed_after,
+                        &work_tx,
+                        &out_tx,
+                        cancel,
+                    )
                 })
         };
         for n in 0..readers {
@@ -1140,12 +1263,20 @@ fn walk(
     inner: &Inner,
     dirs: &[PathBuf],
     known: &HashMap<PathBuf, Known>,
+    changed_after: Option<i64>,
     work_tx: &SyncSender<Work>,
     out_tx: &SyncSender<Outcome>,
     cancel: &AtomicBool,
 ) -> WalkResult {
     let counters = &inner.counters;
     let mut result = WalkResult::default();
+    // Where the music folders are: a link into one of them leads to songs that are
+    // scanned where they are.
+    let music: Vec<PathBuf> = lock(&inner.state)
+        .roots
+        .iter()
+        .map(|root| root.canonical.clone())
+        .collect();
     for dir in dirs {
         match fs::symlink_metadata(dir) {
             Ok(_) => {}
@@ -1177,15 +1308,21 @@ fn walk(
                     return false;
                 }
                 // A link out of the folder is followed, but not just anywhere.
-                let too_far = entry.path_is_symlink()
-                    && entry.file_type().is_dir()
-                    && fs::canonicalize(entry.path()).is_ok_and(|target| {
-                        link_leads_too_far(&target, &canonical_root, home.as_deref())
-                    });
-                if too_far {
+                let target = (entry.path_is_symlink() && entry.file_type().is_dir())
+                    .then(|| fs::canonicalize(entry.path()).ok())
+                    .flatten();
+                let Some(target) = target else {
+                    return true;
+                };
+                if link_leads_too_far(&target, &canonical_root, home.as_deref()) {
                     tracing::info!("a link that leads out of the music folder to a parent folder was not followed");
+                    return false;
                 }
-                !too_far
+                if leads_into_music(&target, &music) {
+                    tracing::debug!("a link to music that is scanned where it is was not followed");
+                    return false;
+                }
+                true
             });
         for entry in entries {
             if cancel.load(Ordering::Relaxed) {
@@ -1281,6 +1418,7 @@ fn walk(
                 && known_file.size == size
                 && known_file.mtime_ns == mtime
                 && !known_file.reread
+                && !changed_since(&meta, changed_after)
             {
                 counters.files_done.fetch_add(1, Ordering::Relaxed);
                 if known_file.needs_touch && out_tx.send(Outcome::Touch(known_file.id)).is_err() {
@@ -1293,6 +1431,7 @@ fn walk(
             if let Some(skipped) = skipped
                 && skipped.size == size
                 && skipped.mtime_ns == mtime
+                && !(skipped.temporary && skipped.at.elapsed() >= READ_AGAIN_AFTER)
             {
                 let counter = if skipped.unsupported {
                     &counters.unsupported
@@ -1556,6 +1695,66 @@ pub(super) fn match_relinks(missing: &[Arc<Track>], new: &[Arc<Track>]) -> Vec<(
     pairs
 }
 
+/// Like [`match_relinks`], and then by sound alone for what that leaves: a file a
+/// tagger gave new tags and moved in one go is another size with other tags, but
+/// still the one that went where it is the only one of that sound on both sides (and
+/// long enough not to be one of a few stings of one length). Only for what one scan
+/// found gone (`gone_now`) and new: among a whole library's songs one of a sound is
+/// no sign.
+pub(super) fn match_relinks_and_retagged(
+    missing: &[Arc<Track>],
+    new: &[Arc<Track>],
+    gone_now: impl Fn(TrackId) -> bool,
+) -> Vec<(TrackId, TrackId)> {
+    type Group<'a> = (Vec<&'a Arc<Track>>, Vec<&'a Arc<Track>>);
+    let mut pairs = match_relinks(missing, new);
+    let paired_gone: HashSet<TrackId> = pairs.iter().map(|(gone, _)| *gone).collect();
+    let paired_new: HashSet<TrackId> = pairs.iter().map(|(_, new)| *new).collect();
+    let mut by_sound: HashMap<SoundKey, Group<'_>> = HashMap::new();
+    for track in missing
+        .iter()
+        .filter(|t| !paired_gone.contains(&t.id) && gone_now(t.id))
+    {
+        if let Some(key) = sound_key(track) {
+            by_sound.entry(key).or_default().0.push(track);
+        }
+    }
+    for track in new.iter().filter(|t| !paired_new.contains(&t.id)) {
+        if let Some(group) = sound_key(track).and_then(|key| by_sound.get_mut(&key)) {
+            group.1.push(track);
+        }
+    }
+    for (gone, found) in by_sound.into_values() {
+        if gone.len() == 1 && found.len() == 1 {
+            pairs.push((gone[0].id, found[0].id));
+        }
+    }
+    pairs
+}
+
+/// Shorter than this, a song is not known by its sound alone.
+const SOUND_ALONE_FROM_MS: u64 = 10_000;
+
+/// What a file's sound is, whatever its tags say: what new tags leave as it was.
+#[derive(PartialEq, Eq, Hash)]
+struct SoundKey {
+    duration_ms: u64,
+    codec: String,
+    sample_rate: u32,
+    channels: u8,
+    bit_depth: Option<u8>,
+}
+
+fn sound_key(track: &Track) -> Option<SoundKey> {
+    (track.duration_ms >= SOUND_ALONE_FROM_MS).then(|| SoundKey {
+        duration_ms: track.duration_ms,
+        codec: track.codec.clone(),
+        sample_rate: track.sample_rate,
+        channels: track.channels,
+        bit_depth: track.bit_depth,
+    })
+}
+
 /// True if the nearest existing ancestor of `path` (or `path` itself) is a symbolic link
 /// whose target is gone — e.g. a link into an unplugged drive. Such files are treated
 /// like an offline folder rather than as deleted.
@@ -1711,12 +1910,13 @@ fn relink_moved(
     let paths: HashMap<TrackId, &Path> = gone.iter().map(|t| (t.id, t.path.as_path())).collect();
     // Tracks from elsewhere in the library are only taken if their file is really gone
     // (the "unavailable" flag may be stale); this scan's own were checked already.
-    let pairs: Vec<(TrackId, TrackId)> = match_relinks(&gone, &found)
-        .into_iter()
-        .filter(|(keep, _)| {
-            confirmed.contains(keep) || paths.get(keep).is_some_and(|path| file_is_gone(path))
-        })
-        .collect();
+    let pairs: Vec<(TrackId, TrackId)> =
+        match_relinks_and_retagged(&gone, &found, |id| confirmed.contains(&id))
+            .into_iter()
+            .filter(|(keep, _)| {
+                confirmed.contains(keep) || paths.get(keep).is_some_and(|path| file_is_gone(path))
+            })
+            .collect();
     // What found no file among the new ones is looked for among the older ones (as
     // carefully: one file that is plainly the same, or none).
     let paired: HashSet<TrackId> = pairs.iter().map(|(keep, _)| *keep).collect();
@@ -2118,10 +2318,60 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
         .counters
         .tracks_updated
         .fetch_add(committed.len() as u64, Ordering::Relaxed);
+    let gone = hand_loose_to_copies(inner, gone);
     inner.retire_missing(&gone, cancel);
     inner.reload_playlists();
     inner.publish();
     inner.save_sheet_records();
+}
+
+/// A file opened by itself that is gone from its folder may have been moved into a
+/// music folder, where a scan took it in as a new song: what was done with it
+/// (plays, marks, playlists) goes over to that one, plainly the same file (as a moved
+/// file is told), and the old one is not retired with all of it. Gives back what is
+/// still to be retired.
+fn hand_loose_to_copies(inner: &Inner, gone: Vec<(TrackId, bool)>) -> Vec<(TrackId, bool)> {
+    let deleted: HashSet<TrackId> = gone
+        .iter()
+        .filter(|(_, kept)| !kept)
+        .map(|(id, _)| *id)
+        .collect();
+    if deleted.is_empty() {
+        return gone;
+    }
+    let (leaving, staying) = {
+        let state = lock(&inner.state);
+        let leaving: Vec<Arc<Track>> = deleted
+            .iter()
+            .filter_map(|id| state.tracks.get(id).map(|entry| Arc::clone(&entry.track)))
+            .collect();
+        let staying: Vec<Arc<Track>> = state
+            .tracks
+            .values()
+            .map(|entry| &entry.track)
+            .filter(|track| track.available && !deleted.contains(&track.id))
+            .cloned()
+            .collect();
+        (leaving, staying)
+    };
+    let mut handed = HashSet::new();
+    for (left, keep) in match_relinks(&leaving, &staying) {
+        let mut db = lock(&inner.db);
+        match db.absorb_track(keep, left) {
+            Ok(Some(row)) => {
+                super::note_merged(inner, left, keep);
+                let mut state = lock(&inner.state);
+                state.remove(left);
+                state.insert(row.track, row.art_from_folder);
+                handed.insert(left);
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(%err, "could not hand an opened file over to its copy"),
+        }
+    }
+    gone.into_iter()
+        .filter(|(id, _)| !handed.contains(id))
+        .collect()
 }
 
 /// Where `check_loose_sheet` puts what it finds (see `scan_loose`).

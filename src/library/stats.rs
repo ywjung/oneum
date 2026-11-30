@@ -53,7 +53,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// The year a moment (Unix seconds) falls in, where local time is `offset_secs` ahead
 /// of UTC.
 pub fn year_of(unix_secs: i64, offset_secs: i32) -> i32 {
-    let days = (unix_secs + i64::from(offset_secs)).div_euclid(86_400);
+    let days = unix_secs
+        .saturating_add(i64::from(offset_secs))
+        .div_euclid(86_400);
     // Civil from days (the same reckoning as `days_from_civil`, the other way round).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

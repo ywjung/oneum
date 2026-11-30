@@ -89,18 +89,74 @@ fn kept(file: &Path) -> Option<Answer> {
     (!(empty && old)).then_some(answer)
 }
 
+/// The most answers kept: past it the oldest go (a song asked about long ago is asked
+/// again if it is played again).
+const MAX_KEPT_ANSWERS: usize = 5000;
+
+/// Answers kept since the cache was last looked over (see [`trim`]).
+static KEPT_SINCE_TRIM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Keeps an answer: written beside the file and put in its place, so that two
+/// lookups of one song at once, or a quit in the middle, leave the one or the other
+/// whole, never half of each. Now and then the cache is kept within its size.
 fn keep(file: &Path, answer: &Answer) {
+    use std::sync::atomic::Ordering;
     let value = serde_json::json!({
         "synced": answer.synced,
         "plain": answer.plain,
         "instrumental": answer.instrumental,
     });
-    let written = file
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(file, value.to_string()));
+    let Some(folder) = file.parent() else {
+        return;
+    };
+    let beside = folder.join(format!(".{}.{}", fastrand::u64(..), "part"));
+    let written = std::fs::create_dir_all(folder)
+        .and_then(|()| std::fs::write(&beside, value.to_string()))
+        .and_then(|()| std::fs::rename(&beside, file));
     if let Err(error) = written {
+        let _ = std::fs::remove_file(&beside);
         tracing::debug!("lyrics from the internet could not be kept: {error}");
+    }
+    if KEPT_SINCE_TRIM.fetch_add(1, Ordering::Relaxed) % 200 == 0 {
+        trim(folder, MAX_KEPT_ANSWERS);
+    }
+}
+
+/// Deletes the oldest answers past `most`, and what a write that broke off left.
+fn trim(folder: &Path, most: usize) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let mut answers: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".part") {
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| SystemTime::now().duration_since(at).ok())
+                .is_some_and(|age| age > Duration::from_secs(60));
+            if stale {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let at = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            answers.push((at, path));
+        }
+    }
+    if answers.len() <= most {
+        return;
+    }
+    answers.sort();
+    for (_, path) in &answers[..answers.len() - most] {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -160,6 +216,31 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cache is kept within its size, the oldest answers going first.
+    #[test]
+    fn the_oldest_answers_go_past_the_most_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..30u64 {
+            let file = dir.path().join(format!("{n:02}.json"));
+            std::fs::write(&file, "{}").unwrap();
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + n);
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        }
+        trim(dir.path(), 20);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 20);
+        assert_eq!(left[0], "10.json");
+    }
 
     fn song() -> Song<'static> {
         Song {

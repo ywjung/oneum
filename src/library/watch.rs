@@ -79,6 +79,10 @@ struct Watched {
     path: PathBuf,
     /// Resolved form of `path`; FSEvents reports resolved paths (e.g. `/private/var/…`).
     canonical: PathBuf,
+    /// Links in the folder that the scan follows to places outside it (part of a
+    /// collection on another drive), watched as well: `(the link, where it leads)`.
+    /// What changes there is reported under its place there.
+    links: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Default)]
@@ -294,6 +298,9 @@ fn reconcile(
             && let Some(watcher) = watcher.as_deref_mut()
         {
             let _ = watcher.unwatch(&entry.path);
+            for (_, target) in &entry.links {
+                let _ = watcher.unwatch(target);
+            }
         }
     }
 
@@ -308,7 +315,14 @@ fn reconcile(
                         unwatchable.remove(&id);
                         let canonical =
                             std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                        watched.insert(id, Watched { path, canonical });
+                        watched.insert(
+                            id,
+                            Watched {
+                                path,
+                                canonical,
+                                links: Vec::new(),
+                            },
+                        );
                         newly_watched.push(id);
                     }
                     Err(err) => {
@@ -325,10 +339,41 @@ fn reconcile(
             && let Some(watcher) = watcher.as_deref_mut()
         {
             let _ = watcher.unwatch(&entry.path);
+            for (_, target) in &entry.links {
+                let _ = watcher.unwatch(target);
+            }
         }
         if online != was_online {
             tracing::info!(online, "music folder availability changed");
             inner.scan.request_root(&inner.counters, id, None);
+        }
+    }
+    // The places the folders' links lead to, as the last scans found them.
+    if let Some(watcher) = watcher.as_deref_mut() {
+        let followed: Vec<(i64, PathBuf, PathBuf)> = lock(&inner.state)
+            .links
+            .iter()
+            .map(|link| (link.root_id, link.link.clone(), link.target.clone()))
+            .collect();
+        for (id, entry) in watched.iter_mut() {
+            let wanted: Vec<(PathBuf, PathBuf)> = followed
+                .iter()
+                .filter(|(root, _, target)| root == id && !target.starts_with(&entry.canonical))
+                .map(|(_, link, target)| (link.clone(), target.clone()))
+                .collect();
+            for (link, target) in &entry.links {
+                if !wanted.iter().any(|(l, t)| l == link && t == target) {
+                    let _ = watcher.unwatch(target);
+                }
+            }
+            let before = std::mem::take(&mut entry.links);
+            for pair in wanted {
+                let watching = before.contains(&pair)
+                    || watcher.watch(&pair.1, RecursiveMode::Recursive).is_ok();
+                if watching {
+                    entry.links.push(pair);
+                }
+            }
         }
     }
     newly_watched
@@ -348,10 +393,11 @@ fn note_event(
         // Events were dropped: we no longer know what changed.
         for (id, root) in watched {
             let affected = event.paths.is_empty()
-                || event
-                    .paths
-                    .iter()
-                    .any(|p| p.starts_with(&root.canonical) || p.starts_with(&root.path));
+                || event.paths.iter().any(|p| {
+                    p.starts_with(&root.canonical)
+                        || p.starts_with(&root.path)
+                        || root.links.iter().any(|(_, target)| p.starts_with(target))
+                });
             if affected {
                 dirty.entry(*id).or_default().full = true;
                 noted = true;
@@ -363,9 +409,18 @@ fn note_event(
         for (id, root) in watched {
             let relative = path
                 .strip_prefix(&root.canonical)
-                .or_else(|_| path.strip_prefix(&root.path));
-            let Ok(relative) = relative else { continue };
-            if let Some(dir) = affected_dir(&root.path, relative) {
+                .or_else(|_| path.strip_prefix(&root.path))
+                .map(Path::to_path_buf)
+                .ok()
+                // Somewhere a link of the folder leads to: there under the link.
+                .or_else(|| {
+                    root.links.iter().find_map(|(link, target)| {
+                        let rest = path.strip_prefix(target).ok()?;
+                        Some(link.strip_prefix(&root.path).ok()?.join(rest))
+                    })
+                });
+            let Some(relative) = relative else { continue };
+            if let Some(dir) = affected_dir(&root.path, &relative) {
                 dirty.entry(*id).or_default().dirs.insert(dir);
                 noted = true;
             }
@@ -421,6 +476,7 @@ mod tests {
             Watched {
                 path: root.to_path_buf(),
                 canonical: std::fs::canonicalize(root).unwrap(),
+                links: Vec::new(),
             },
         );
         map
@@ -486,6 +542,33 @@ mod tests {
         assert!(dirs_for(canonical.join("album/.hidden.mp3")).is_empty());
         assert!(dirs_for(canonical.join(".Trashes/x.mp3")).is_empty());
         assert!(dirs_for(PathBuf::from("/somewhere/else/a.mp3")).is_empty());
+    }
+
+    /// A change on another drive that a link in the folder leads to is reported under
+    /// the link, where the library has those songs.
+    #[test]
+    fn events_where_a_link_leads_map_to_the_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("music");
+        let drive = temp.path().join("drive");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(drive.join("new album")).unwrap();
+        std::fs::write(drive.join("new album/a.mp3"), b"x").unwrap();
+        let drive = std::fs::canonicalize(&drive).unwrap();
+        let mut watched = watched(&root);
+        watched
+            .get_mut(&7)
+            .unwrap()
+            .links
+            .push((root.join("More"), drive.clone()));
+        let event = notify::Event::new(EventKind::Create(CreateKind::Any))
+            .add_path(drive.join("new album/a.mp3"));
+        let mut dirty = HashMap::new();
+        assert!(note_event(&event, &watched, &mut dirty));
+        assert_eq!(
+            dirty[&7].dirs.iter().cloned().collect::<Vec<_>>(),
+            [root.join("More/new album")]
+        );
     }
 
     #[test]

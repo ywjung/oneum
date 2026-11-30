@@ -1330,10 +1330,12 @@ impl OneumApp {
                                     n => n.to_string(),
                                 },
                                 ColumnKind::Rating => String::new(),
-                                ColumnKind::Added => this.lang.days_ago(now - track.added_at),
+                                ColumnKind::Added => {
+                                    this.lang.days_ago(now.saturating_sub(track.added_at))
+                                }
                                 ColumnKind::LastPlayed => track.last_played_at.map_or_else(
                                     || s.never.to_string(),
-                                    |at| this.lang.days_ago(now - at),
+                                    |at| this.lang.days_ago(now.saturating_sub(at)),
                                 ),
                                 ColumnKind::Format => track.codec.clone(),
                             };

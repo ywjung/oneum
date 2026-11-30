@@ -51,9 +51,12 @@ impl Value {
         matches!(self.get(key), Some(Value::Bool(true)))
     }
 
+    /// A moment a song can have been added or played at (not the 1904 or 1970 that
+    /// stands for "not known" in some exports).
     fn date(&self, key: &str) -> Option<i64> {
         match self.get(key)? {
-            Value::Date(text) => parse_date(text),
+            Value::Date(text) => parse_date(text)
+                .filter(|at| super::backup::plausible_moment(*at, super::unix_now())),
             _ => None,
         }
     }
@@ -286,7 +289,8 @@ fn parse_date(text: &str) -> Option<i64> {
     let (year, month, day) = (d.next()??, d.next()??, d.next()??);
     let mut t = time.split(':').map(|p| p.parse::<i64>().ok());
     let (hour, minute, second) = (t.next()??, t.next()??, t.next()??);
-    if !(1..=12).contains(&month)
+    if !(1900..=2200).contains(&year)
+        || !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
         || minute > 59
@@ -635,6 +639,9 @@ mod tests {
         assert_eq!(parse(&deep), None);
         assert_eq!(parse_date("2024-13-01T00:00:00Z"), None);
         assert_eq!(parse_date("1970-01-01T00:00:00Z"), Some(0));
+        // A year no clock gives is no moment (and would go over the edge of the
+        // numbers).
+        assert_eq!(parse_date("99999999999999-01-01T00:00:00Z"), None);
         assert_eq!(file_url_to_path("http://example.com/a.mp3"), None);
         assert_eq!(file_url_to_path("file://server/share/a.mp3"), None);
         assert_eq!(

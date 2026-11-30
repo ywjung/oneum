@@ -1875,6 +1875,9 @@ impl Library {
     /// offline get their tracks marked unavailable) and re-checks individually added
     /// files. Requests made while a scan is running are queued and merged.
     pub fn rescan(&self) {
+        // Asked for: a file that could not be opened is tried again (what was wrong
+        // may have been put right without the file's time changing).
+        lock(&self.inner.skipped).retain(|_, skipped| !skipped.is_temporary());
         let roots: Vec<i64> = lock(&self.inner.state).roots.iter().map(|r| r.id).collect();
         for id in roots {
             self.inner.scan.request_root(&self.inner.counters, id, None);

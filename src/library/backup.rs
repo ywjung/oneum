@@ -174,12 +174,25 @@ pub fn parse(bytes: &[u8]) -> Result<LibraryData, Unreadable> {
         return Err(Unreadable::Newer);
     }
     let mut data: LibraryData = serde_json::from_slice(bytes).map_err(|_| Unreadable::NotData)?;
+    // Moments no listener's library has (1970, a time before it or far ahead): a
+    // damaged file's, not the song's. Taken in, an "added" of 0 would be kept over
+    // the real one for good (the earlier of two is kept), and reckoning with one far
+    // out goes over the edge of the numbers.
+    let now = super::unix_now();
+    for song in &mut data.songs {
+        song.added = song.added.filter(|at| plausible_moment(*at, now));
+        song.last_played = song.last_played.filter(|at| plausible_moment(*at, now));
+    }
     let songs = data.songs.len();
     let known = |index: &u32| (*index as usize) < songs;
     if data.listened.len() != data.plays.len() {
         data.listened.clear();
     }
-    let kept: Vec<bool> = data.plays.iter().map(|(song, _)| known(song)).collect();
+    let kept: Vec<bool> = data
+        .plays
+        .iter()
+        .map(|(song, at)| known(song) && plausible_moment(*at, now))
+        .collect();
     let mut keep = kept.iter();
     data.plays.retain(|_| *keep.next().unwrap_or(&true));
     let mut keep = kept.iter();
@@ -192,6 +205,13 @@ pub fn parse(bytes: &[u8]) -> Result<LibraryData, Unreadable> {
     data.searches
         .retain(|search| !search.name.trim().is_empty() && !search.query.trim().is_empty());
     Ok(data)
+}
+
+/// A moment (Unix seconds) a song can have been added or played at: from 1990 (before
+/// any digital music library) to a day from now (a clock a little ahead).
+pub(crate) fn plausible_moment(at: i64, now: i64) -> bool {
+    const FROM_1990: i64 = 631_152_000;
+    (FROM_1990..=now.saturating_add(86_400)).contains(&at)
 }
 
 fn unreadable(why: Unreadable) -> LibraryError {
@@ -515,6 +535,28 @@ mod tests {
         }
     }
 
+    /// Moments no library has (1970, before it, far ahead) are a damaged file's:
+    /// read as not known, and plays at them are left out.
+    #[test]
+    fn moments_no_library_has_are_left_out() {
+        let mut data = sample();
+        data.songs[0].added = Some(0);
+        data.songs[0].last_played = Some(-9_000_000_000_000_000);
+        data.songs[1].added = Some(i64::MAX);
+        data.plays = vec![(0, 1_700_000_000), (1, 0), (0, i64::MIN)];
+        data.listened = vec![Some(1), Some(2), Some(3)];
+        let read = parse(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(read.songs[0].added, None);
+        assert_eq!(read.songs[0].last_played, None);
+        assert_eq!(read.songs[1].added, None);
+        assert_eq!(read.plays, [(0, 1_700_000_000)]);
+        assert_eq!(read.listened, [Some(1)]);
+        // What a library has is kept as it is.
+        let read = parse(&serde_json::to_vec(&sample()).unwrap()).unwrap();
+        assert_eq!(read.songs[0].added, Some(1_600_000_000));
+        assert_eq!(read.songs[0].last_played, Some(1_700_000_000));
+    }
+
     #[test]
     fn what_is_written_is_read_back_the_same() {
         let data = sample();
@@ -553,14 +595,14 @@ mod tests {
             format!(
                 r#"{{"format":"oneum-library-data","version":1,"written_at":5,
                 "songs":[{{"file":"a/b/c.mp3","plays":2}}],
-                "plays":[[0,10],[7,11],[0,12]]{listened}}}"#
+                "plays":[[0,1700000010],[7,1700000011],[0,1700000012]]{listened}}}"#
             )
         };
         let data = parse(file(r#","listened":[1000,2000,null]"#).as_bytes()).expect("reads");
-        assert_eq!(data.plays, [(0, 10), (0, 12)]);
+        assert_eq!(data.plays, [(0, 1_700_000_010), (0, 1_700_000_012)]);
         assert_eq!(data.listened, [Some(1000), None]);
         let data = parse(file(r#","listened":[1000]"#).as_bytes()).expect("reads");
-        assert_eq!(data.plays, [(0, 10), (0, 12)]);
+        assert_eq!(data.plays, [(0, 1_700_000_010), (0, 1_700_000_012)]);
         assert!(data.listened.is_empty());
         let data = parse(file("").as_bytes()).expect("reads");
         assert_eq!(data.plays.len(), 2);
@@ -576,12 +618,12 @@ mod tests {
     fn what_points_at_nothing_is_left_out() {
         let text = r#"{"format":"oneum-library-data","version":1,"written_at":5,
             "songs":[{"file":"a/b/c.mp3","plays":2}],
-            "plays":[[0,10],[7,11]],
+            "plays":[[0,1700000010],[7,1700000011]],
             "playlists":[{"name":"Kept","songs":[0,9,0]},{"name":"Gone","songs":[4]},{"name":" ","songs":[0]},{"name":"Nothing yet","songs":[]}],
             "searches":[{"name":"","query":"x"},{"name":"n","query":" "},{"name":"n","query":"q"}],
             "later":"fields of a later build are passed over"}"#;
         let data = parse(text.as_bytes()).expect("reads");
-        assert_eq!(data.plays, [(0, 10)]);
+        assert_eq!(data.plays, [(0, 1_700_000_010)]);
         // A list whose songs are all gone is left out; one that was empty is kept.
         let names: Vec<&str> = data.playlists.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Kept", "Nothing yet"]);
