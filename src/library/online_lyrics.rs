@@ -117,7 +117,10 @@ fn keep(file: &Path, answer: &Answer) {
         let _ = std::fs::remove_file(&beside);
         tracing::debug!("lyrics from the internet could not be kept: {error}");
     }
-    if KEPT_SINCE_TRIM.fetch_add(1, Ordering::Relaxed) % 200 == 0 {
+    if KEPT_SINCE_TRIM
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(200)
+    {
         trim(folder, MAX_KEPT_ANSWERS);
     }
 }

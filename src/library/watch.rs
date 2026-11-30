@@ -349,7 +349,7 @@ fn reconcile(
         }
     }
     // The places the folders' links lead to, as the last scans found them.
-    if let Some(watcher) = watcher.as_deref_mut() {
+    if let Some(watcher) = watcher {
         let followed: Vec<(i64, PathBuf, PathBuf)> = lock(&inner.state)
             .links
             .iter()
