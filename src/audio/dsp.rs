@@ -28,6 +28,15 @@ impl Default for ReplayGainSettings {
     }
 }
 
+/// A filter's state that has died away to far below anything that can be heard
+/// (−600 dB) is nothing. Left to go on, silence takes it down to the smallest
+/// numbers there are, where it stays, and many CPUs (Intel and AMD) compute those a
+/// hundred times slower: the whole silence long.
+#[inline]
+pub(crate) fn settled(value: f64) -> f64 {
+    if value.abs() < 1e-30 { 0.0 } else { value }
+}
+
 pub fn db_to_linear(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
@@ -82,6 +91,67 @@ pub fn volume_to_gain(volume: f32) -> f32 {
         0.0
     };
     v * v * v
+}
+
+/// Like [`to_stereo`], by where the channels' speakers are where the file says so
+/// (`layout`: Symphonia's position bits, one for each channel in their order). The
+/// count alone is a guess: three channels are 2.1 as often as 3.0, and the low
+/// frequency channel of 2.1 or 3.1 would be heard as a centre. The low frequency
+/// channels are left out (as the count-based mixes leave them out); what sits in
+/// the middle goes to both sides; the sides are brought down together so that the
+/// result cannot exceed the input peak.
+pub fn to_stereo_laid_out(src: &[f32], channels: usize, layout: Option<u32>, dst: &mut Vec<f32>) {
+    let Some(gains) = layout.and_then(|bits| side_gains(bits, channels)) else {
+        to_stereo(src, channels, dst);
+        return;
+    };
+    dst.reserve(src.len() / channels * 2);
+    for frame in src.chunks_exact(channels) {
+        let (mut l, mut r) = (0.0, 0.0);
+        for (sample, (to_left, to_right)) in frame.iter().zip(&gains) {
+            l += sample * to_left;
+            r += sample * to_right;
+        }
+        dst.push(l);
+        dst.push(r);
+    }
+}
+
+/// How much of each channel goes to the left and to the right, by its speaker's
+/// position (Symphonia's bits), normalised; `None` for stereo and mono (nothing to
+/// mix), for bits that do not name one position for each channel, and for positions
+/// not known here.
+fn side_gains(bits: u32, channels: usize) -> Option<Vec<(f32, f32)>> {
+    const C: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    if channels <= 2 || bits.count_ones() as usize != channels {
+        return None;
+    }
+    let mut gains = Vec::with_capacity(channels);
+    for position in (0..32).filter(|bit| bits & (1 << bit) != 0) {
+        gains.push(match position {
+            0 => (1.0, 0.0),
+            1 => (0.0, 1.0),
+            // Front centre; top centre, top front centre, bottom front centre.
+            2 | 11 | 13 | 21 => (C, C),
+            // The low frequency channels.
+            3 | 18 => (0.0, 0.0),
+            // Rear centre, top rear centre.
+            8 | 16 => (0.5, 0.5),
+            // Rear, front-of-centre, side, top and bottom, wide: each on its side.
+            4 | 6 | 9 | 12 | 15 | 19 | 22 | 24 => (C, 0.0),
+            5 | 7 | 10 | 14 | 17 | 20 | 23 | 25 => (0.0, C),
+            _ => return None,
+        });
+    }
+    let left: f32 = gains.iter().map(|g| g.0).sum();
+    let right: f32 = gains.iter().map(|g| g.1).sum();
+    let norm = 1.0 / left.max(right).max(1.0);
+    Some(
+        gains
+            .into_iter()
+            .map(|(l, r)| (l * norm, r * norm))
+            .collect(),
+    )
 }
 
 /// Converts interleaved `channels`-channel audio to interleaved stereo, appending to `dst`.
@@ -279,6 +349,42 @@ mod tests {
         assert_eq!(volume_to_gain(2.0), 1.0);
         assert_eq!(volume_to_gain(f32::NAN), 0.0);
         assert!(volume_to_gain(0.5) < 0.5);
+    }
+
+    #[test]
+    fn stereo_by_where_the_speakers_are() {
+        const C: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let mix = |frame: &[f32], layout: Option<u32>| {
+            let mut out = Vec::new();
+            to_stereo_laid_out(frame, frame.len(), layout, &mut out);
+            out
+        };
+        // 2.1 (front left, front right, low frequency): the third channel is no
+        // centre; it is left out.
+        assert_eq!(mix(&[0.5, 0.25, 1.0], Some(0b1011)), [0.5, 0.25]);
+        // 3.1: the centre to both sides, the low frequency channel left out, and
+        // brought down as 3.0 is.
+        let norm = 1.0 / (1.0 + C);
+        let out = mix(&[0.5, 0.25, 1.0, 1.0], Some(0b1111));
+        assert!((out[0] - (0.5 + C) * norm).abs() < 1e-6, "{out:?}");
+        assert!((out[1] - (0.25 + C) * norm).abs() < 1e-6, "{out:?}");
+        // Where the file names the usual layout, it is mixed as the count says.
+        for (frame, bits) in [
+            (vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], 0b11_1111),
+            (vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], 0b110_0000_1111),
+        ] {
+            let mut by_count = Vec::new();
+            to_stereo(&frame, 6, &mut by_count);
+            let by_layout = mix(&frame, Some(bits));
+            for (a, b) in by_count.iter().zip(&by_layout) {
+                assert!((a - b).abs() < 1e-6, "{by_count:?} {by_layout:?}");
+            }
+        }
+        // Without a layout, or with one that does not fit the count: by the count.
+        let mut by_count = Vec::new();
+        to_stereo(&[0.5, 0.25, 1.0], 3, &mut by_count);
+        assert_eq!(mix(&[0.5, 0.25, 1.0], None), by_count);
+        assert_eq!(mix(&[0.5, 0.25, 1.0], Some(0b11)), by_count);
     }
 
     #[test]

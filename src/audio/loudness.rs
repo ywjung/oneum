@@ -10,7 +10,7 @@
 //! as in the feed, so a mono file counts as the same signal on both speakers.
 use super::PlaybackError;
 use super::decoder::TrackDecoder;
-use super::dsp::to_stereo;
+use super::dsp::to_stereo_laid_out;
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,9 +215,9 @@ pub fn measure_file(
         });
     }
     let mut decoder = TrackDecoder::open_located(path, segment.as_ref())?;
-    let (rate, channels) = {
+    let (rate, channels, layout) = {
         let info = decoder.info();
-        (info.sample_rate, info.channels)
+        (info.sample_rate, info.channels, info.layout)
     };
     let mut meter = Meter::new(rate);
     let (mut packet, mut stereo) = (Vec::new(), Vec::new());
@@ -226,7 +226,7 @@ pub fn measure_file(
             return Ok(None);
         }
         stereo.clear();
-        to_stereo(&packet, channels, &mut stereo);
+        to_stereo_laid_out(&packet, channels, layout, &mut stereo);
         meter.push(&stereo);
     }
     Ok(Some(meter.finish()))

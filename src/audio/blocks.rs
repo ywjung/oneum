@@ -226,6 +226,7 @@ impl WavPack {
             has_gapless_info: true,
             in_memory,
             dsd_rate: None,
+            layout: None,
         };
         Ok(WavPack {
             reader,
@@ -495,12 +496,12 @@ impl Blocks for WavPack {
                     let samples = &decoded.samples[skip * self.format.channels..];
                     if self.format.float {
                         // (What is no number must not get into the filters behind
-                        // the decoder: it would stay in them.)
-                        out.extend(samples.iter().map(|s| {
-                            Some(f32::from_bits(*s as u32))
-                                .filter(|sample| sample.is_finite())
-                                .unwrap_or(0.0)
-                        }));
+                        // the decoder: it would stay in them; nor what is a number
+                        // far beyond any music, as damage makes, which would run the
+                        // rate converter over: held as the other decoders hold it.)
+                        let from = out.len();
+                        out.extend(samples.iter().map(|s| f32::from_bits(*s as u32)));
+                        super::decoder::sanitize(&mut out[from..]);
                     } else {
                         let scale = 1.0 / (1u64 << (self.format.bits - 1)) as f64;
                         out.extend(samples.iter().map(|s| (f64::from(*s) * scale) as f32));
@@ -627,6 +628,7 @@ impl Ape {
             has_gapless_info: true,
             in_memory,
             dsd_rate: None,
+            layout: None,
         };
         Ok(Ape {
             decoder,

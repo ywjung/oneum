@@ -10,6 +10,7 @@
 //!   millisecond), so moving a slider never clicks.
 //! - The filters are computed in 64-bit floating point, which keeps the lowest band
 //!   exact at 192 kHz, where a 32 Hz filter is a very fine thing.
+use super::dsp::settled;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -363,8 +364,8 @@ impl Equalizer {
                         let s = &mut state[channel];
                         // Transposed direct form II.
                         let y = f.b[0] * x + s[0];
-                        s[0] = f.b[1] * x - f.a[0] * y + s[1];
-                        s[1] = f.b[2] * x - f.a[1] * y;
+                        s[0] = settled(f.b[1] * x - f.a[0] * y + s[1]);
+                        s[1] = settled(f.b[2] * x - f.a[1] * y);
                         x = y;
                     }
                     *sample = x as f32;
@@ -442,6 +443,23 @@ mod tests {
         let mut gains = [0.0; BANDS];
         gains[band] = gain_db;
         settings(0.0, gains)
+    }
+
+    /// After music, digital silence leaves the filters at nothing, not at the
+    /// smallest numbers there are (slow on many CPUs, the whole silence long).
+    #[test]
+    fn silence_leaves_nothing_in_the_filters() {
+        let mut gains = [3.0; BANDS];
+        gains[0] = 9.0;
+        let mut eq = Equalizer::new(48_000, settings(-6.0, gains));
+        eq.process(&mut tone(48_000, 24_000, 60.0, 0.5));
+        // (Silence as it comes: new zeros each time, not what came out before.)
+        for _ in 0..(10 * 48_000 / 2048) {
+            eq.process(&mut [0.0f32; 4096]);
+        }
+        for value in eq.state.iter().flatten().flatten() {
+            assert!(*value == 0.0 || value.is_normal(), "{value:e}");
+        }
     }
 
     #[test]

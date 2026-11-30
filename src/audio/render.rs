@@ -220,6 +220,12 @@ impl RenderShared {
     pub fn drained_epoch(&self) -> u16 {
         self.drained_epoch.load(Ordering::Relaxed) as u16
     }
+
+    /// Forgets which feed drained last: a new feed is starting, whose number (they
+    /// go round after 65535) may be that of a feed that drained long ago.
+    pub fn forget_drained(&self) {
+        self.drained_epoch.store(0, Ordering::Relaxed);
+    }
     pub fn latency_frames(&self) -> u32 {
         self.latency_frames.load(Ordering::Relaxed)
     }
@@ -465,7 +471,10 @@ impl Renderer {
                 }
                 let frame = &mut out[(done + k) * channels..(done + k + 1) * channels];
                 if channels == 1 {
-                    frame[0] = (l + r) * 0.5;
+                    // (One draw of dither for the one channel: the mean of two would
+                    // be half the dither the step needs.)
+                    frame[0] = ((self.block[k * 2] + self.block[k * 2 + 1]) * 0.5 * g + dl)
+                        .clamp(-1.0, 1.0);
                 } else {
                     frame[0] = l;
                     frame[1] = r;

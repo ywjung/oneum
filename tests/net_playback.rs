@@ -300,3 +300,50 @@ fn a_servers_track_that_is_fed_anew_is_not_fetched_again() {
     assert!(play(&mut engine, u64::MAX));
     assert_eq!(server.media_requests(), asked + 1);
 }
+
+/// A seek whose part of the file cannot be had from the server (it fails asked for
+/// a place in the file) is a song that could not be read, not a song at its end:
+/// played on as if it were, it would be passed over without a word.
+#[test]
+fn a_seek_the_server_cannot_answer_is_an_error_not_the_end() {
+    use net_support::{HttpServer, Reply, response};
+    let body = std::fs::read(fixture("gap_a.flac")).expect("fixture");
+    let server = HttpServer::start(move |request| {
+        if request
+            .header("range")
+            .is_some_and(|range| range != "bytes=0-")
+        {
+            return Reply::Bytes(response(500, "Internal Server Error", &[], b""));
+        }
+        let range = format!("bytes 0-{}/{}", body.len() - 1, body.len());
+        Reply::Bytes(response(
+            206,
+            "Partial Content",
+            &[
+                ("Content-Type", "audio/flac"),
+                ("Accept-Ranges", "bytes"),
+                ("Content-Range", &range),
+            ],
+            &body,
+        ))
+    });
+    let file = RemoteFile::open(&server.url("/song.flac")).expect("the server answers");
+    let (mut decoder, _) = TrackDecoder::open_remote_within(file, &budget(false)).expect("opens");
+    let frames = from_file("gap_a.flac", None).len() as u64 / 2;
+    // Read on to past the middle, then back to near the start: that place is asked
+    // of the server anew.
+    let mut block = Vec::new();
+    let mut read = 0u64;
+    while read < frames * 3 / 4 {
+        assert!(decoder.next(&mut block).expect("decodes"));
+        read += block.len() as u64 / 2;
+    }
+    let failed = decoder
+        .seek(frames / 10)
+        .err()
+        .or_else(|| decoder.next(&mut block).err());
+    assert!(
+        failed.is_some(),
+        "the seek or the read after it says the file could not be read"
+    );
+}

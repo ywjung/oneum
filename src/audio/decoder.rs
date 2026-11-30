@@ -54,6 +54,9 @@ pub struct SourceInfo {
     pub in_memory: bool,
     /// For DSD: the one-bit rate of the file (`sample_rate` is the PCM it is converted to).
     pub dsd_rate: Option<u32>,
+    /// Where the channels' speakers are, where the file says (Symphonia's position
+    /// bits, one for each channel in their order): see [`super::dsp::to_stereo_laid_out`].
+    pub layout: Option<u32>,
 }
 
 /// Decodes one file into PCM (or, for a track of a CUE sheet, one stretch of a file).
@@ -348,6 +351,7 @@ fn dsd_info(decoder: &DsdDecoder, in_memory: bool) -> SourceInfo {
         has_gapless_info: true,
         in_memory,
         dsd_rate: Some(info.dsd_rate),
+        layout: None,
     }
 }
 
@@ -766,6 +770,12 @@ impl MediaDecoder {
             .sample_rate
             .filter(|r| SAMPLE_RATE_RANGE.contains(r))
             .ok_or_else(|| err(PlaybackErrorKind::Unsupported, "unusable sample rate"))?;
+        let layout = match &params.channels {
+            Some(symphonia::core::audio::Channels::Positioned(positions)) => {
+                u32::try_from(positions.bits()).ok()
+            }
+            _ => None,
+        };
         let channels = params
             .channels
             .as_ref()
@@ -826,6 +836,7 @@ impl MediaDecoder {
                 has_gapless_info,
                 in_memory,
                 dsd_rate: None,
+                layout,
             },
             trim,
             drop_until: None,
@@ -888,11 +899,28 @@ impl MediaDecoder {
                 self.drop_until = Some(frame);
                 Ok(())
             }
-            Err(SymError::SeekError(_)) | Err(SymError::IoError(_)) => {
-                // Out of range or unseekable: treat as "play from the end", i.e. finish the track.
+            // Out of range or unseekable, or past the last audio there is (the end
+            // of the file, the damage after it): played from the end, the track
+            // finishes, as a read there would.
+            Err(SymError::SeekError(_)) => {
                 self.drop_until = Some(u64::MAX);
                 Ok(())
             }
+            Err(SymError::IoError(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                self.drop_until = Some(u64::MAX);
+                Ok(())
+            }
+            // The place cannot be read (a server that does not answer, a drive that
+            // went away): the track could not be read, not one that has ended.
+            Err(SymError::IoError(e)) => Err(err(
+                PlaybackErrorKind::FileUnreadable,
+                format!("seek failed: {}", e.kind()),
+            )),
             Err(other) => Err(err(PlaybackErrorKind::Corrupt, other.to_string())),
         }
     }

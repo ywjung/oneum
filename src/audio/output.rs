@@ -462,6 +462,9 @@ pub struct OutputStream {
     pub device_id: String,
     pub device_name: String,
     pub channels: u16,
+    /// Width of the stream's own sample format where it is an integer one (what the
+    /// samples are rounded to, and dithered for, when the device does not say more).
+    pub integer_bits: Option<u32>,
     running: bool,
 }
 
@@ -498,6 +501,11 @@ impl OutputStream {
             _ => OutputError::Backend(e.to_string()),
         })?;
         let sample_format = supported.sample_format();
+        let integer_bits = match sample_format {
+            cpal::SampleFormat::I16 | cpal::SampleFormat::U16 => Some(16),
+            cpal::SampleFormat::I32 => Some(32),
+            _ => None,
+        };
         let config: cpal::StreamConfig = supported.into();
         let channels = config.channels;
         let sample_rate = config.sample_rate;
@@ -532,6 +540,7 @@ impl OutputStream {
             device_id: wanted,
             device_name: device_name(&device),
             channels,
+            integer_bits,
             running: false,
         })
     }
@@ -609,6 +618,33 @@ fn build_f32(
         .map_err(|e| OutputError::Backend(e.to_string()))
 }
 
+/// A sample as the integer of a device's format: the nearest one (dither assumes
+/// rounding; cut toward zero, quiet sounds would lose a step on both sides of zero),
+/// held inside the format's range.
+trait Quantize {
+    fn quantize(sample: f32) -> Self;
+}
+
+impl Quantize for i16 {
+    fn quantize(sample: f32) -> Self {
+        (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16
+    }
+}
+
+impl Quantize for u16 {
+    fn quantize(sample: f32) -> Self {
+        (i32::from(i16::quantize(sample)) + 32_768) as u16
+    }
+}
+
+impl Quantize for i32 {
+    fn quantize(sample: f32) -> Self {
+        (f64::from(sample) * 2_147_483_648.0)
+            .round()
+            .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
+    }
+}
+
 /// For integer devices: render into a preallocated f32 scratch, then convert.
 fn build_converting<T>(
     device: &cpal::Device,
@@ -618,7 +654,7 @@ fn build_converting<T>(
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, OutputError>
 where
-    T: cpal::SizedSample + cpal::FromSample<f32>,
+    T: cpal::SizedSample + Quantize,
 {
     let channels = usize::from(config.channels);
     let rate = config.sample_rate;
@@ -632,7 +668,7 @@ where
                     let buf = &mut scratch[..piece.len()];
                     renderer.render(buf, channels);
                     for (dst, src) in piece.iter_mut().zip(buf.iter()) {
-                        *dst = T::from_sample(*src);
+                        *dst = T::quantize(*src);
                     }
                 }
                 store_latency(&shared, info, rate);
@@ -646,6 +682,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Integer samples are the nearest step, not the step toward zero: half a step
+    /// either way goes up or down alike, and full scale stays inside the format.
+    #[test]
+    fn integer_samples_are_the_nearest_step() {
+        let step = 1.0 / 32_768.0;
+        assert_eq!(i16::quantize(0.6 * step), 1);
+        assert_eq!(i16::quantize(-0.6 * step), -1);
+        assert_eq!(i16::quantize(0.4 * step), 0);
+        assert_eq!(i16::quantize(1.0), 32_767);
+        assert_eq!(i16::quantize(-1.0), -32_768);
+        assert_eq!(u16::quantize(0.0), 32_768);
+        assert_eq!(u16::quantize(-1.0), 0);
+        assert_eq!(i32::quantize(0.6 / 2_147_483_648.0), 1);
+        assert_eq!(i32::quantize(1.0), i32::MAX);
+        assert_eq!(i32::quantize(-1.0), i32::MIN);
+    }
 
     fn discrete(rates: &[u32]) -> Vec<(u32, u32)> {
         rates.iter().map(|r| (*r, *r)).collect()

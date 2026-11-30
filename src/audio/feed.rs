@@ -6,7 +6,7 @@
 //! nobody reads, so stale audio can never leak into a newer feed.
 use super::crossfeed::{Crossfeed, Crossfeeder};
 use super::decoder::{SourceInfo, TrackDecoder, map_file_error, sanitize};
-use super::dsp::{ReplayGainMode, ReplayGainSettings, replaygain_factor, to_stereo};
+use super::dsp::{ReplayGainMode, ReplayGainSettings, replaygain_factor, to_stereo_laid_out};
 use super::eq::{EqShared, Equalizer};
 use super::limiter::PeakLimiter;
 use super::pace::{self, Pacer};
@@ -1019,7 +1019,7 @@ impl Worker {
                 if !decoded.is_empty() {
                     taken += (decoded.len() / info.channels.max(1)) as u64;
                     stereo.clear();
-                    to_stereo(&decoded, info.channels, &mut stereo);
+                    to_stereo_laid_out(&decoded, info.channels, info.layout, &mut stereo);
                     // Settings may change while playing: ramp towards the new gain.
                     let target = replaygain_factor(&req.replaygain, &self.params.rg.get());
                     if (gain_now - target).abs() > f32::EPSILON {

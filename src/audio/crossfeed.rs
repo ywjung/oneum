@@ -13,6 +13,7 @@
 //!
 //! Switched off it is out of the path: the samples pass bit for bit. Switching it on,
 //! off or to another strength is cross-faded, so it never clicks.
+use super::dsp::settled;
 use serde::{Deserialize, Serialize};
 
 /// How much crossfeed.
@@ -176,8 +177,9 @@ impl Crossfeeder {
             };
             let x = [f64::from(frame[0]), f64::from(frame[1])];
             for (ch, &input) in x.iter().enumerate() {
-                self.lo[ch] = f.a0_lo * input + f.b1_lo * self.lo[ch];
-                self.hi[ch] = f.a0_hi * input + f.a1_hi * self.before[ch] + f.b1_hi * self.hi[ch];
+                self.lo[ch] = settled(f.a0_lo * input + f.b1_lo * self.lo[ch]);
+                self.hi[ch] =
+                    settled(f.a0_hi * input + f.a1_hi * self.before[ch] + f.b1_hi * self.hi[ch]);
                 self.before[ch] = input;
             }
             // Each ear: its own channel's shelf plus the other channel's low-pass.
@@ -197,6 +199,22 @@ mod tests {
     use super::*;
 
     const RATE: u32 = 44_100;
+
+    /// After music, digital silence leaves the filters at nothing, not at the
+    /// smallest numbers there are (which a CPU without a fast path for them computes
+    /// a hundred times slower, the whole silence long).
+    #[test]
+    fn silence_leaves_nothing_in_the_filters() {
+        let mut feeder = Crossfeeder::new(RATE, Crossfeed::Light);
+        feeder.process(&mut tone(RATE as usize / 2, 440.0, false));
+        // (Silence as it comes: new zeros each time, not what came out before.)
+        for _ in 0..(5 * RATE as usize / 2048) {
+            feeder.process(&mut [0.0f32; 4096]);
+        }
+        for value in feeder.lo.iter().chain(&feeder.hi).chain(&feeder.before) {
+            assert!(*value == 0.0 || value.is_normal(), "{value:e}");
+        }
+    }
 
     /// A tone on the left channel only (`right` = false) or on both.
     fn tone(frames: usize, hz: f64, both: bool) -> Vec<f32> {

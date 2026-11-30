@@ -20,6 +20,7 @@
 //!
 //! With no profile set the stage is out of the path (the samples pass bit for bit).
 //! Changing the profile cross-fades from the old sound to the new.
+use super::dsp::settled;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -363,8 +364,8 @@ impl Chain {
         for (biquad, state) in self.filters.iter().zip(&mut self.state) {
             let s = &mut state[channel];
             let y = biquad.b[0] * x + s[0];
-            s[0] = biquad.b[1] * x - biquad.a[0] * y + s[1];
-            s[1] = biquad.b[2] * x - biquad.a[1] * y;
+            s[0] = settled(biquad.b[1] * x - biquad.a[0] * y + s[1]);
+            s[1] = settled(biquad.b[2] * x - biquad.a[1] * y);
             x = y;
         }
         x
@@ -506,6 +507,23 @@ impl Corrector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After music, digital silence leaves the filters at nothing, not at the
+    /// smallest numbers there are (slow on many CPUs, the whole silence long).
+    #[test]
+    fn silence_leaves_nothing_in_the_filters() {
+        let profile = PeqProfile::parse("HD 600", AUTOEQ).unwrap();
+        let mut corrector = Corrector::new(48_000, Some(&profile));
+        corrector.process(&mut sine(48_000, 100.0, 0.5, 0.5));
+        // (Silence as it comes: new zeros each time, not what came out before.)
+        for _ in 0..(10 * 48_000 / 2048) {
+            corrector.process(&mut [0.0f32; 4096]);
+        }
+        let chain = corrector.current.as_ref().unwrap();
+        for value in chain.state.iter().flatten().flatten() {
+            assert!(*value == 0.0 || value.is_normal(), "{value:e}");
+        }
+    }
 
     const AUTOEQ: &str = "Preamp: -6.2 dB\n\
         Filter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.70\n\

@@ -384,7 +384,10 @@ impl Engine {
         self.hardware_bits = match &self.hold {
             Some(hold) => hold.hardware_bits(),
             None => output::device_hardware_bits(&device_id),
-        };
+        }
+        // Where the device does not say, a stream of integers is one of that width
+        // (Android's, say): what is not passed through untouched is dithered for it.
+        .or(stream.integer_bits.map(|bits| (bits, false)));
         // An integer device gets dither for whatever is not passed through untouched.
         self.shared.set_dither_bits(match self.hardware_bits {
             Some((bits, false)) => Some(bits),
@@ -501,6 +504,15 @@ impl Engine {
             self.last_epoch + 1
         };
         let epoch = self.last_epoch;
+        // (The numbers go round: one that drained 65535 feeds ago is not this one.
+        // Only then is it forgotten: the feed that plays on until this one is ready
+        // may have drained a moment ago, and the player is told of that.)
+        if self.shared.drained_epoch() == epoch {
+            self.shared.forget_drained();
+        }
+        if self.reported_drain == epoch {
+            self.reported_drain = 0;
+        }
         let params = FeedParams {
             epoch,
             out_rate,
