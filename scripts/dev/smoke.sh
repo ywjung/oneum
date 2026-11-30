@@ -260,6 +260,22 @@ check pl2.json 'd["rows"] == 4 and d["toast_action"]' "Delete removes a row and 
 check pl3.json 'd["rows"] == 5 and not d["toast_action"]' "Undo puts it back"
 same pl1.json pl3.json first_rows "…in the original order"
 
+echo "== keys while a song's menu is open"
+# A right-click on the second song opens its menu; the arrow keys are then the
+# menu's: the selection, which the menu acts on, stays that song.
+ui 'click 400 93' 'wait 300' 'rclick 400 132' 'wait 400' 'dump mn0.json' 'key ArrowDown' 'wait 300' \
+   'key ArrowDown' 'wait 300' 'dump mn1.json' 'key Escape' 'wait 300' 'key Escape' 'wait 300'
+check mn0.json 'd["selected_titles"] == [d["first_rows"][1]]' "a right-click selects the song its menu is of"
+same mn0.json mn1.json selected_titles "…and the arrows move in the menu, not the selection under it"
+
+echo "== find behind a dialog"
+# Edit ▸ Find while the new playlist's name is being typed: the keyboard stays in
+# the dialog (it once went to the search field behind it, with what was typed).
+ui 'menu new_playlist' 'wait 500' 'menu find' 'wait 300' 'text xy' 'wait 300' 'dump fb1.json' \
+   'key Escape' 'wait 400' 'dump fb2.json'
+check fb1.json 'd["dialog_open"] and d["query"] == ""' "Find does not take the keyboard from a dialog"
+check fb2.json 'not d["dialog_open"] and d["query"] == ""' "…and Escape closes the dialog"
+
 echo "== mute"
 # 0.01 on the volume slider is far below audibility (cubic curve), so this stays silent.
 ui 'volume 0.01' 'wait 300' 'menu toggle_mute' 'wait 300' 'dump mu1.json' 'menu toggle_mute' 'wait 300' 'dump mu2.json' 'volume 0' 'wait 200'

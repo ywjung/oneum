@@ -7,6 +7,8 @@ pub(super) enum Dialog {
     /// Remove a music folder (root id, displayed path).
     RemoveFolder(i64, String),
     DeletePlaylist(i64, String),
+    /// Delete a smart playlist (its name): asked first, as for a playlist.
+    DeleteSmart(String),
     /// Delete a correction profile of the listener's own (its name).
     DeleteCorrection(String),
     /// Remove these songs from the library; `own_copies` if copies the app made of some
@@ -167,7 +169,7 @@ impl OneumApp {
                         s.remove_folder,
                     )
                 }
-                Dialog::DeletePlaylist(_, name) => (
+                Dialog::DeletePlaylist(_, name) | Dialog::DeleteSmart(name) => (
                     s.confirm_delete_playlist_title,
                     format!("“{name}”\n\n{}", s.confirm_delete_playlist_body),
                     s.delete,
@@ -337,6 +339,10 @@ impl OneumApp {
                 self.delete_correction(&name);
                 Ok(())
             }
+            Dialog::DeleteSmart(name) => {
+                self.delete_smart(name);
+                Ok(())
+            }
             Dialog::RemoveTracks { tracks, .. } => {
                 // Where the app keeps copies of its own (Android: music it could not
                 // read where it was), the copies of these songs go with them.
@@ -390,9 +396,21 @@ impl OneumApp {
                     self.warn_toast(self.s().smart_full);
                     return;
                 }
+                // Another one's name: said, and the question stays for another name
+                // (that one would otherwise be lost without a word).
+                if self.settings.smart_name_taken(&name, original.as_deref()) {
+                    self.warn_toast(self.s().smart_name_taken);
+                    self.dialog = Some(Dialog::SmartPlaylist {
+                        name,
+                        query,
+                        original,
+                        focus: true,
+                    });
+                    return;
+                }
                 let list = &mut self.settings.smart_playlists;
                 match original {
-                    // Renamed: it keeps its place; another one of that name gives way.
+                    // Renamed: it keeps its place (another one's name was refused above).
                     Some(old) => {
                         list.retain(|p| p.name != name || p.name == old);
                         if let Some(smart) = list.iter_mut().find(|p| p.name == old) {

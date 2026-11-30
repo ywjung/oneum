@@ -793,6 +793,8 @@ impl OneumApp {
             UiRequest::Settings => self.phone_show_settings(None),
             UiRequest::Equalizer => self.phone_show_settings(Some(SettingsPage::Equalizer)),
             UiRequest::UserGuide => self.phone_show_settings(Some(SettingsPage::Guide)),
+            // (Not behind a question or a sheet that is open: see the desktop's.)
+            UiRequest::Find if self.dialog.is_some() || self.phone.sheet.is_some() => {}
             UiRequest::Find => {
                 self.phone.player_open = false;
                 if self.phone.tab != Tab::Search {
@@ -4602,11 +4604,16 @@ impl OneumApp {
                 theme::accent(ui.visuals().dark_mode)
             },
         );
-        ui.painter().text(
-            pos2(rect.left() + SIDE + 44.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            font(17.0),
+        // (One line, cut off with an ellipsis at the sheet's edge: a long playlist's
+        // name would run off the screen, or past the sheet onto what is dimmed.)
+        let left = rect.left() + SIDE + 44.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font(17.0), color);
+        job.wrap =
+            egui::text::TextWrapping::truncate_at_width((rect.right() - SIDE - left).max(20.0));
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(
+            pos2(left, rect.center().y - galley.size().y / 2.0),
+            galley,
             color,
         );
         response.clicked()
@@ -4683,12 +4690,27 @@ impl OneumApp {
                     actions.push(Action::Go(Nav::Album(track.album_key)));
                     return true;
                 }
-                let artist = if track.album_artist.is_empty() {
-                    track.artist.clone()
+                // The artist as the artist pages group the song (as the desktop's menu
+                // finds it): its album artist, in whatever case, or else its own
+                // artist (a compilation's "Various Artists" has no page).
+                let grouped_under = if track.album_artist.is_empty() {
+                    &track.artist
                 } else {
-                    track.album_artist.clone()
+                    &track.album_artist
                 };
-                if self.snapshot.artists().iter().any(|a| a.name == artist)
+                let artist = self
+                    .snapshot
+                    .artists()
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(grouped_under))
+                    .or_else(|| {
+                        self.snapshot
+                            .artists()
+                            .iter()
+                            .find(|a| a.name.eq_ignore_ascii_case(&track.artist))
+                    })
+                    .map(|a| a.name.clone());
+                if let Some(artist) = artist
                     && Self::sheet_item(ui, Icon::Person, s.go_to_artist, false)
                 {
                     actions.push(Action::Go(Nav::Artist(artist)));

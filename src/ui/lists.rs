@@ -635,6 +635,7 @@ impl OneumApp {
                 .sum()
         };
         state.rows = rows;
+        state.typeahead_forms = None;
         let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
         self.perf.last_rows_build_ms = build_ms;
         self.perf.max_rows_build_ms = self.perf.max_rows_build_ms.max(build_ms);
@@ -859,6 +860,8 @@ impl OneumApp {
         options: TableOptions,
         actions: &mut Vec<Action>,
     ) {
+        // (While a menu is open the keys are its own: moved under it, the selection
+        // would be what the menu then acts on, another song than the one it is of.)
         if self.typing
             || self.widget_focused
             || ui.ctx().text_edit_focused()
@@ -866,6 +869,7 @@ impl OneumApp {
             || self.dialog.is_some()
             || self.form_open()
             || self.sheet_open()
+            || egui::Popup::is_any_open(ui.ctx())
             || state.rows.is_empty()
         {
             return;
@@ -956,6 +960,9 @@ impl OneumApp {
     /// Typing letters selects the first song whose title starts with them (or, failing
     /// that, contains them). The letters accumulate while typing continues.
     fn typeahead(&self, ui: &Ui, state: &mut ListState) {
+        if egui::Popup::is_any_open(ui.ctx()) {
+            return;
+        }
         let typed: String = ui.input(|i| {
             if i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt {
                 return String::new();
@@ -1002,17 +1009,26 @@ impl OneumApp {
             }
         };
         let needle = form(&state.typeahead);
-        let title_of = |row: &Row| form(&self.snapshot.tracks[row.idx as usize].title);
-        let found = state
-            .rows
+        if state
+            .typeahead_forms
+            .as_ref()
+            .is_none_or(|(made_korean, _)| *made_korean != korean)
+        {
+            let forms = state
+                .rows
+                .iter()
+                .map(|row| form(&self.snapshot.tracks[row.idx as usize].title))
+                .collect();
+            state.typeahead_forms = Some((korean, forms));
+        }
+        let forms = state
+            .typeahead_forms
+            .as_ref()
+            .map_or(&[][..], |(_, forms)| forms.as_slice());
+        let found = forms
             .iter()
-            .position(|row| title_of(row).starts_with(&needle))
-            .or_else(|| {
-                state
-                    .rows
-                    .iter()
-                    .position(|row| title_of(row).contains(&needle))
-            });
+            .position(|title| title.starts_with(&needle))
+            .or_else(|| forms.iter().position(|title| title.contains(&needle)));
         if let Some(index) = found {
             let key = state.rows[index].key;
             state.selection.clear();
@@ -1978,7 +1994,7 @@ impl OneumApp {
     }
 
     fn genre_list_view(&mut self, ui: &mut Ui, nav: &Nav, actions: &mut Vec<Action>) {
-        let state = self.views.remove(nav).unwrap_or_default();
+        let mut state = self.views.remove(nav).unwrap_or_default();
         if state.rows.is_empty() {
             self.empty_list_message(ui, nav, !state.query.is_empty());
             self.views.insert(nav.clone(), state);
@@ -1989,7 +2005,13 @@ impl OneumApp {
         let lang = self.lang;
         let list = &self.genre_list;
         let pinned = &self.live_pins();
-        TableBuilder::new(ui)
+        // (Another search or order is shown from its top, as the songs are.)
+        let scroll_to = state.scroll_to.take().filter(|row| *row < state.rows.len());
+        let mut table = TableBuilder::new(ui);
+        if let Some(row) = scroll_to {
+            table = table.scroll_to_row(row, None);
+        }
+        table
             .id_salt("genres")
             .striped(true)
             .sense(Sense::click())
@@ -2031,7 +2053,22 @@ impl OneumApp {
                     if row.response().clicked() {
                         actions.push(Action::Go(Nav::Genre(genre.name.clone())));
                     }
-                    row.response().context_menu(|ui| {
+                    // (The menu stays open by the row's place; when another genre has
+                    // come to it, the menu goes rather than pin that one: see songs.)
+                    let menu_of = egui::Id::unique("oneum-genre-menu-key");
+                    let response = row.response();
+                    if response.secondary_clicked() {
+                        response
+                            .ctx
+                            .data_mut(|d| d.insert_temp(menu_of, genre.name.clone()));
+                    }
+                    response.context_menu(|ui| {
+                        if ui.ctx().data(|d| d.get_temp::<String>(menu_of)).as_deref()
+                            != Some(genre.name.as_str())
+                        {
+                            ui.close();
+                            return;
+                        }
                         super::pin_menu_item(
                             ui,
                             s,
@@ -2046,7 +2083,7 @@ impl OneumApp {
     }
 
     fn artist_list(&mut self, ui: &mut Ui, nav: &Nav, actions: &mut Vec<Action>) {
-        let state = self.views.remove(nav).unwrap_or_default();
+        let mut state = self.views.remove(nav).unwrap_or_default();
         if state.rows.is_empty() {
             self.empty_list_message(ui, nav, !state.query.is_empty());
             self.views.insert(nav.clone(), state);
@@ -2057,7 +2094,13 @@ impl OneumApp {
         let dim = theme::dim(ui);
         let lang = self.lang;
         let pinned = &self.live_pins();
-        TableBuilder::new(ui)
+        // (Another search or order is shown from its top, as the songs are.)
+        let scroll_to = state.scroll_to.take().filter(|row| *row < state.rows.len());
+        let mut table = TableBuilder::new(ui);
+        if let Some(row) = scroll_to {
+            table = table.scroll_to_row(row, None);
+        }
+        table
             .id_salt("artists")
             .striped(true)
             .sense(Sense::click())
@@ -2120,7 +2163,21 @@ impl OneumApp {
                     if row.response().clicked() {
                         actions.push(Action::Go(Nav::Artist(artist.name.clone())));
                     }
-                    row.response().context_menu(|ui| {
+                    // (As for genres: the menu of the artist it was opened on.)
+                    let menu_of = egui::Id::unique("oneum-artist-menu-key");
+                    let response = row.response();
+                    if response.secondary_clicked() {
+                        response
+                            .ctx
+                            .data_mut(|d| d.insert_temp(menu_of, artist.name.clone()));
+                    }
+                    response.context_menu(|ui| {
+                        if ui.ctx().data(|d| d.get_temp::<String>(menu_of)).as_deref()
+                            != Some(artist.name.as_str())
+                        {
+                            ui.close();
+                            return;
+                        }
                         super::pin_menu_item(
                             ui,
                             s,

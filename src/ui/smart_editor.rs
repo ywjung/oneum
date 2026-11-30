@@ -253,9 +253,24 @@ impl OneumApp {
             .map_or(serde_json::Value::Null, SmartEditor::state)
     }
 
+    /// Deletes the smart playlist of that name (asked first: see `Dialog::DeleteSmart`),
+    /// its pin with it; a page that shows it goes back to all songs.
+    pub(super) fn delete_smart(&mut self, name: String) {
+        self.settings
+            .pinned
+            .retain(|pin| *pin != Pin::Smart(name.clone()));
+        self.settings
+            .smart_playlists
+            .retain(|smart| smart.name != name);
+        self.views.remove(&Nav::Smart(name.clone()));
+        if self.nav == Nav::Smart(name) {
+            self.go(Nav::Songs);
+        }
+    }
+
     /// Keeps a smart playlist as the editor leaves it. One that was changed keeps its
-    /// place in the list (and its pin, under a new name too); another one of the name
-    /// it is given gives way, as when a smart playlist is renamed.
+    /// place in the list (and its pin, under a new name too). (A name another one has
+    /// is not taken: the editor does not save it.)
     fn save_smart(&mut self, name: &str, query: &str, original: Option<String>) {
         let name = tidy_text(name, MAX_SMART_NAME_CHARS);
         let query = tidy_text(query, MAX_SMART_QUERY_CHARS);
@@ -308,6 +323,10 @@ impl OneumApp {
         let full = !self
             .settings
             .smart_playlist_fits(&editor.name, editor.original.as_deref());
+        // (Saved under another one's name, that one would be lost without a word.)
+        let taken = self
+            .settings
+            .smart_name_taken(&editor.name, editor.original.as_deref());
         let modal = self.modal(ctx, egui::Id::unique("oneum-smart-editor"));
         let width = 460.0_f32.min(ctx.content_rect().width() - 56.0);
         // What is above and below the conditions (the title, the search and the
@@ -659,8 +678,15 @@ impl OneumApp {
                         .color(ui.visuals().warn_fg_color),
                 );
             }
+            if taken {
+                ui.label(
+                    RichText::new(s.smart_name_taken)
+                        .small()
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
             let can_save =
-                !editor.name.trim().is_empty() && !query.is_empty() && !too_long && !full;
+                !editor.name.trim().is_empty() && !query.is_empty() && !too_long && !full && !taken;
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dark = ui.visuals().dark_mode;

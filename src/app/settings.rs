@@ -297,6 +297,14 @@ impl Settings {
             || list.len() < MAX_SMART_PLAYLISTS
     }
 
+    /// Whether `name` is another smart playlist's than `original` (the one being
+    /// renamed or edited, if any): saved under it, that one would be lost.
+    pub fn smart_name_taken(&self, name: &str, original: Option<&str>) -> bool {
+        let name = tidy_text(name, MAX_SMART_NAME_CHARS);
+        original != Some(name.as_str())
+            && self.smart_playlists.iter().any(|smart| smart.name == name)
+    }
+
     /// Brings the pinned albums along when albums got other keys (`changed`: old and
     /// new, see `library::OpenReport`). Says whether a pin was changed.
     pub fn follow_album_keys(&mut self, changed: &[(u64, u64)]) -> bool {
@@ -579,6 +587,30 @@ mod tests {
     /// A new smart playlist beyond the most that are kept is refused (it would be
     /// dropped without a word); one that is changed, or takes the place of one of
     /// its name, is not.
+    /// A name another smart playlist has is taken: saving under it would lose that
+    /// one. A smart playlist keeps its own name, and a new one may have any free name.
+    #[test]
+    fn a_smart_playlist_name_another_has_is_taken() {
+        let settings = Settings {
+            smart_playlists: vec![
+                SmartPlaylist {
+                    name: "Jazz".into(),
+                    query: "genre:jazz".into(),
+                },
+                SmartPlaylist {
+                    name: "Jazz 70s".into(),
+                    query: "genre:jazz year:1970-1979".into(),
+                },
+            ],
+            ..Settings::default()
+        };
+        assert!(settings.smart_name_taken("Jazz", Some("Jazz 70s")));
+        assert!(settings.smart_name_taken(" Jazz ", None));
+        assert!(!settings.smart_name_taken("Jazz", Some("Jazz")));
+        assert!(!settings.smart_name_taken("Blues", None));
+        assert!(!settings.smart_name_taken("Jazz 1970s", Some("Jazz 70s")));
+    }
+
     #[test]
     fn a_smart_playlist_beyond_the_most_kept_is_refused() {
         let mut settings = Settings {

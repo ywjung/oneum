@@ -1139,6 +1139,15 @@ impl OneumApp {
                                         egui::TextEdit::singleline(text)
                                             .desired_width(f32::INFINITY),
                                     );
+                                    // (Named for a screen reader: what is typed here.)
+                                    let named = format!("{}: {name}", s.rename);
+                                    response.widget_info(move || {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::TextInput,
+                                            true,
+                                            &named,
+                                        )
+                                    });
                                     if *focus {
                                         *focus = false;
                                         response.request_focus();
@@ -2260,6 +2269,7 @@ impl OneumApp {
         queue: &[crate::playback::QueueItem],
         commands: &mut Vec<Command>,
     ) -> Option<usize> {
+        // (While a menu is open the keys are its own: see `list_keys`.)
         if self.key_pane != KeyPane::Queue
             || self.typing
             || self.widget_focused
@@ -2267,6 +2277,7 @@ impl OneumApp {
             || self.dialog.is_some()
             || self.form_open()
             || self.sheet_open()
+            || egui::Popup::is_any_open(ui.ctx())
             || queue.is_empty()
         {
             return None;

@@ -80,6 +80,10 @@ impl OneumApp {
         } else {
             track.album.as_str()
         };
+        // (A button to a screen reader, named for where it goes.)
+        let named = format!("{}: {album}", s.go_to_album);
+        art_response
+            .widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, &named));
         if art_response.on_hover_text(album).clicked() {
             // (From the mini player: the full window comes back to show it.)
             self.mini_toggle |= self.mini.is_some();

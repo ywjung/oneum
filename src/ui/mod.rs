@@ -145,6 +145,10 @@ struct ListState {
     /// Letters typed to jump to a song, and when the last one arrived.
     typeahead: String,
     typeahead_at: Option<Instant>,
+    /// The rows' titles in the form typed letters are compared with (lower case, or
+    /// the keys of the Korean letters), made at the first letter after the rows were
+    /// built: not again for every letter, over every row.
+    typeahead_forms: Option<(bool, Vec<String>)>,
 }
 
 /// Things decided while drawing that are carried out after the frame's borrows end.
@@ -1316,7 +1320,13 @@ impl OneumApp {
             }
             UiRequest::NewSmartPlaylist => self.open_smart_editor(None),
             UiRequest::ImportPlaylist => self.pick_playlist_to_import(),
-            UiRequest::Find => self.focus_search = true,
+            // (Not behind what is open over the window: the keyboard would go to the
+            // search field under it, and what is typed with it.)
+            UiRequest::Find => {
+                if self.dialog.is_none() && !self.form_open() && !self.sheet_open() {
+                    self.focus_search = true;
+                }
+            }
             UiRequest::GoToCurrent => self.go_to_current(),
             UiRequest::ToggleQueue => self.toggle_right_panel(RightPanel::Queue),
             UiRequest::ToggleInfo => self.toggle_right_panel(RightPanel::Info),
@@ -2539,15 +2549,9 @@ impl OneumApp {
                 let live = self.live_pins();
                 toggle_pin(&mut self.settings.pinned, shown(&pin), |p| live.contains(p));
             }
+            // Asked first, as a playlist's deletion is (there is no undo).
             Action::DeleteSmart(name) => {
-                self.settings
-                    .pinned
-                    .retain(|p| *p != Pin::Smart(name.clone()));
-                self.settings.smart_playlists.retain(|p| p.name != name);
-                self.views.remove(&Nav::Smart(name.clone()));
-                if self.nav == Nav::Smart(name) {
-                    self.go(Nav::Songs);
-                }
+                self.dialog = Some(Dialog::DeleteSmart(name));
             }
             Action::EditSmart(name) => self.open_smart_editor(Some(&name)),
             Action::NewSmart => self.open_smart_editor(None),
@@ -2779,7 +2783,7 @@ impl OneumApp {
                         .is_some_and(|at| at.elapsed() < TYPEAHEAD_TIMEOUT)
             });
         // With a control focused, Space presses that control (egui does that itself).
-        if space && !typing && !self.widget_focused && !finding {
+        if space && !typing && !self.widget_focused && !finding && !popup_was_open {
             self.core.player.send(Command::TogglePlayPause);
         }
         if escape && self.phone_mode {
