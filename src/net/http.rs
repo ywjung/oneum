@@ -677,6 +677,10 @@ fn fetch(
     // made to: an address that server sends on to gets none of them.
     let first = url.clone();
     let server = first.server();
+    // A request that does not begin at this device does not end there either: not
+    // by a redirect, and not by a name or a way of writing an address that comes
+    // out as this device once it is looked up.
+    let may_be_here = is_this_device(&first.host);
     let mut redirects = 0;
     // A server that has asked who is there before (since the app started) is told
     // with the request: asked for every piece of a song, it would be asked twice for
@@ -709,6 +713,7 @@ fn fetch(
             authorization.as_deref().filter(|_| here),
             limits,
             pinned,
+            may_be_here,
         )?;
         // A server that takes nothing but the password itself, over a connection
         // that is not encrypted: it is not given, and whoever asked is told why (the
@@ -732,7 +737,7 @@ fn fetch(
             {
                 // The answer to what it had just asked is not taken either (or the
                 // one given ahead, to a question that still stands).
-                auth::note_refused(&server, &head.challenges, user, password);
+                auth::note_refused(&server, &url.path, &head.challenges, user, password);
             } else {
                 // The server asks who is there (or no longer takes the answer to
                 // what it asked before): answered once.
@@ -746,7 +751,7 @@ fn fetch(
                 ) {
                     // (The very words it has just refused are not said twice.)
                     Some(answer) if authorization.as_deref() == Some(answer.as_str()) => {
-                        auth::note_refused(&server, &head.challenges, user, password);
+                        auth::note_refused(&server, &url.path, &head.challenges, user, password);
                     }
                     Some(answer) => {
                         authorization = Some(answer);
@@ -771,7 +776,7 @@ fn fetch(
         url = url.join(location)?;
         // A server on the network does not send the app to this device's own
         // services (a cover's address that leads on to a printer's page there).
-        if is_this_device(&url.host) && !is_this_device(&first.host) {
+        if is_this_device(&url.host) && !may_be_here {
             return Err(NetError::BadResponse("a redirect to this device"));
         }
         // An answer names the address it was made for: another address of the same
@@ -783,14 +788,21 @@ fn fetch(
     }
 }
 
-/// This device itself, by name or address (`localhost`, 127.0.0.1, `::1`, or an
-/// address that stands for any).
+/// This device itself, by name or address (`localhost`, 127.0.0.1, `::1`, an IPv4
+/// address written as IPv6, or an address that stands for any). Other ways of
+/// writing it (`127.1`, a name that is looked up to 127.0.0.1) are found where
+/// the connection is made ([`connect`]).
 pub(super) fn is_this_device(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    let host = host.trim_matches(['[', ']']);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(is_this_address)
+}
+
+/// An address of this device itself (IPv4 written as IPv6 too: `::ffff:127.0.0.1`
+/// reaches 127.0.0.1).
+fn is_this_address(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback() || ip.is_unspecified()
 }
 
 /// One request on one connection, up to the end of the answer's head.
@@ -800,8 +812,9 @@ fn exchange(
     authorization: Option<&str>,
     limits: &Limits,
     pinned: Option<&str>,
+    may_be_here: bool,
 ) -> Result<(Head, Body<Socket>), NetError> {
-    let mut socket = connect(url, limits, pinned)?;
+    let mut socket = connect(url, limits, pinned, may_be_here)?;
     socket
         .stream
         .write_all(&request.bytes(url, authorization))
@@ -820,18 +833,14 @@ fn not_zero(timeout: Duration) -> Duration {
     timeout.max(Duration::from_millis(1))
 }
 
-fn connect(url: &Url, limits: &Limits, pinned: Option<&str>) -> Result<Socket, NetError> {
-    let addresses: Vec<SocketAddr> = match url.host.parse::<IpAddr>() {
-        Ok(address) => vec![SocketAddr::new(address, url.port)],
-        // A name is looked up by the system, which takes the time it takes (there is
-        // no timeout to give it). Media servers announce themselves with addresses.
-        Err(_) => (url.host.as_str(), url.port)
-            .to_socket_addrs()
-            .map_err(NetError::Connect)?
-            .take(MAX_ADDRESSES)
-            .collect(),
-    };
+fn connect(
+    url: &Url,
+    limits: &Limits,
+    pinned: Option<&str>,
+    may_be_here: bool,
+) -> Result<Socket, NetError> {
     let timeout = not_zero(limits.connect);
+    let addresses = addresses_of(url, timeout, may_be_here)?;
     let started = Instant::now();
     let mut failure = None;
     let count = addresses.len();
@@ -860,6 +869,68 @@ fn connect(url: &Url, limits: &Limits, pinned: Option<&str>) -> Result<Socket, N
             "the name stands for no address",
         )),
     })
+}
+
+/// Where a connection to `url` may go: its address, or what its name is looked up
+/// to (in no more than `timeout`). Unless the request began at this device, none
+/// of them is this device (`127.1`, a name that stands for 127.0.0.1).
+fn addresses_of(
+    url: &Url,
+    timeout: Duration,
+    may_be_here: bool,
+) -> Result<Vec<SocketAddr>, NetError> {
+    let addresses: Vec<SocketAddr> = match url.host.parse::<IpAddr>() {
+        Ok(address) => vec![SocketAddr::new(address, url.port)],
+        Err(_) => look_up(&url.host, url.port, timeout)?,
+    };
+    let addresses: Vec<SocketAddr> = addresses
+        .into_iter()
+        .filter(|address| may_be_here || !is_this_address(address.ip()))
+        .take(MAX_ADDRESSES)
+        .collect();
+    if addresses.is_empty() {
+        return Err(NetError::BadResponse(
+            "an address that leads to this device",
+        ));
+    }
+    Ok(addresses)
+}
+
+/// Names being looked up now, by [`look_up`].
+static LOOKING_UP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most names looked up at once: a system whose look-ups do not come back (no
+/// network, a captive portal) holds no more threads than this.
+const MAX_LOOKING_UP: usize = 8;
+
+/// A name looked up by the system, given up after `timeout`. The system takes the
+/// time it takes and cannot be told a timeout, so the look-up is made on a thread
+/// of its own, which is left to finish by itself when it is given up on.
+fn look_up(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>, NetError> {
+    use std::sync::atomic::Ordering;
+    if LOOKING_UP.fetch_add(1, Ordering::AcqRel) >= MAX_LOOKING_UP {
+        LOOKING_UP.fetch_sub(1, Ordering::AcqRel);
+        return Err(NetError::Timeout);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("oneum-lookup".into())
+        .spawn(move || {
+            let found = (name.as_str(), port)
+                .to_socket_addrs()
+                .map(|found| found.take(MAX_ADDRESSES * 4).collect::<Vec<_>>());
+            LOOKING_UP.fetch_sub(1, Ordering::AcqRel);
+            let _ = tx.send(found);
+        });
+    if let Err(error) = spawned {
+        LOOKING_UP.fetch_sub(1, Ordering::AcqRel);
+        return Err(NetError::Connect(error));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(found) => found.map_err(NetError::Connect),
+        Err(_) => Err(NetError::Timeout),
+    }
 }
 
 /// The connection as the answer is read from it: every read gives up after the read
@@ -1408,6 +1479,47 @@ fn read_whole<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This device by the ways an address of it is written, and by what a name is
+    /// looked up to: a request that began elsewhere is not let in by either.
+    #[test]
+    fn this_device_is_known_however_it_is_written() {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "[::1]",
+            "0.0.0.0",
+            "::",
+        ] {
+            assert!(is_this_device(host), "{host}");
+        }
+        for host in [
+            "192.168.0.2",
+            "nas.local",
+            "::ffff:192.168.0.2",
+            "localhost.example",
+        ] {
+            assert!(!is_this_device(host), "{host}");
+        }
+        let second = Duration::from_secs(5);
+        // (As a name it is looked up, and comes out as this device.)
+        let named = Url::parse("http://localhost:9/").unwrap();
+        assert!(matches!(
+            addresses_of(&named, second, false),
+            Err(NetError::BadResponse(_))
+        ));
+        assert!(addresses_of(&named, second, true).is_ok_and(|found| !found.is_empty()));
+        let mapped = Url::parse("http://[::ffff:127.0.0.1]:9/").unwrap();
+        assert!(matches!(
+            addresses_of(&mapped, second, false),
+            Err(NetError::BadResponse(_))
+        ));
+        let elsewhere = Url::parse("http://192.168.0.2:9/").unwrap();
+        assert!(addresses_of(&elsewhere, second, false).is_ok());
+    }
 
     #[test]
     fn dot_segments_are_resolved() {

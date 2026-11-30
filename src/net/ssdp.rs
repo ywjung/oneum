@@ -62,7 +62,25 @@ fn collect(to: SocketAddr, wait: Duration, found: &mut Vec<Found>) -> io::Result
         "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n\
          MX: 2\r\nST: {SEARCH_TARGET}\r\n\r\n"
     );
-    socket.send_to(request.as_bytes(), to)?;
+    // To the group out of every network the device is on, not only the one the
+    // system would pick (a VPN, a virtual machine's bridge, mobile data).
+    let networks = if to == GROUP {
+        crate::platform::multicast::local_networks()
+    } else {
+        Vec::new()
+    };
+    let send = |socket: &UdpSocket| -> io::Result<()> {
+        socket.send_to(request.as_bytes(), to)?;
+        for &network in &networks {
+            let sent = crate::platform::multicast::send_from(socket, network)
+                .and_then(|()| socket.send_to(request.as_bytes(), to));
+            if let Err(error) = sent {
+                tracing::debug!(%error, "a search could not be sent out of one network");
+            }
+        }
+        Ok(())
+    };
+    send(&socket)?;
     let started = Instant::now();
     let mut repeated = false;
     let mut errors = 0;
@@ -77,7 +95,7 @@ fn collect(to: SocketAddr, wait: Duration, found: &mut Vec<Found>) -> io::Result
         if !repeated {
             if elapsed >= REPEAT_AFTER {
                 repeated = true;
-                socket.send_to(request.as_bytes(), to)?;
+                send(&socket)?;
                 continue;
             }
             until = until.min(REPEAT_AFTER.saturating_sub(elapsed));

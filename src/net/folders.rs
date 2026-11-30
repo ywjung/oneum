@@ -86,7 +86,12 @@ impl Folder {
         };
         // (As places: a server may write the folder's own path in another way than
         // it was typed here, and the entries of its listing come as it writes them.)
-        own.origin() == url.origin() && url.place().starts_with(&own.place())
+        // A place with a step in it (`.`, `..`, written plainly or as `%2e`) is no
+        // place in the folder: the server takes it to lead elsewhere.
+        let place = url.place();
+        own.origin() == url.origin()
+            && place.starts_with(&own.place())
+            && !place.split('/').any(|step| step == "." || step == "..")
     }
 }
 
@@ -356,9 +361,16 @@ mod tests {
             "https://nas.example/%EC%9D%8C%EC%95%85/Live%20(2020)%2Fa.flac",
             "http://nas.example/%EC%9D%8C%EC%95%85/Live%20(2020)/a.flac",
             "https://nas.example:8443/%EC%9D%8C%EC%95%85/Live%20(2020)/a.flac",
+            // (A step back up, written plainly or not, leads out of it.)
+            "https://nas.example/%EC%9D%8C%EC%95%85/Live%20(2020)/../../admin/x",
+            "https://nas.example/%EC%9D%8C%EC%95%85/Live%20(2020)/%2e%2e/%2E%2E/admin/x",
+            "https://nas.example/%EC%9D%8C%EC%95%85/Live%20(2020)/./../x",
         ] {
             assert!(!korean.holds(&url(outside)), "{outside}");
         }
+        assert!(korean.holds(&url(
+            "https://nas.example/%EC%9D%8C%EC%95%85/Live%20(2020)/..b/c.flac"
+        )));
         assert_eq!(url("https://h/A%2fB/%ED%95%9C?x=%41").place(), "/a%2fb/한");
     }
 

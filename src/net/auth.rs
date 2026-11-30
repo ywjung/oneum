@@ -1,5 +1,7 @@
 //! Answering a server that asks who is there (HTTP status 401): Digest where the
-//! server offers it, which proves the password without sending it, and Basic
+//! server offers it, which proves the password without sending it (over `http://`
+//! whoever answers at the address still gets a hash of it that a short or common
+//! password can be guessed back from: the form says so), and Basic
 //! otherwise, which sends it: only over `https://`, inside the encrypted connection.
 //! Over `http://` it would go as good as in the open, to whoever answers at that
 //! address, so a server that takes nothing but Basic is not answered there
@@ -270,11 +272,15 @@ struct Asked {
     accepted: bool,
     /// Refusals since the server last took an answer (see [`note_refused`]).
     refusals: u32,
+    /// The address the last of them was for: the same one refused again (a song
+    /// opened ahead, and again when its turn comes) is still one address.
+    refused_path: Option<String>,
 }
 
-/// Refusals in a row, by a server that took the name and password earlier in this
-/// run, that are taken to say the password is no longer right (it was changed on the
-/// server): one alone is a folder the name has no right to.
+/// Refusals in a row of different addresses, by a server that took the name and
+/// password earlier in this run, that are taken to say the password is no longer
+/// right (it was changed on the server): one address alone, however often, is a
+/// folder the name has no right to.
 const REFUSALS_THAT_SAY_THE_PASSWORD: u32 = 2;
 
 /// By server and name ("https://host:port" and who is there as).
@@ -322,11 +328,17 @@ fn is_refused(server: &str, user: &str, password: &str) -> bool {
 ///
 /// Not at once when the server took them earlier in this run: one refusal is then
 /// of one address (a folder the name has no right to), and the rest goes on working.
-/// A second one with nothing taken between them is the password that was changed on
+/// A second address refused with nothing taken between them is the password that was changed on
 /// the server: given on, each song of a queue would be two more failed sign-ins, and
 /// a NAS shuts out a device after ten or so. And not when the server says its
 /// question had grown old (`stale`): the answer was right.
-pub(super) fn note_refused(server: &str, challenges: &[String], user: &str, password: &str) {
+pub(super) fn note_refused(
+    server: &str,
+    path: &str,
+    challenges: &[String],
+    user: &str,
+    password: &str,
+) {
     let key = (server.to_string(), user.to_string());
     let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
     let stale = challenges.iter().flat_map(|c| challenges_of(c)).any(|c| {
@@ -342,13 +354,17 @@ pub(super) fn note_refused(server: &str, challenges: &[String], user: &str, pass
     if let Some(before) = asked.get_mut(&key)
         && before.accepted
     {
-        before.refusals += 1;
+        if before.refused_path.as_deref() != Some(path) {
+            before.refusals += 1;
+            before.refused_path = Some(path.to_string());
+        }
         if before.refusals < REFUSALS_THAT_SAY_THE_PASSWORD {
             return;
         }
         // (From now on as by a server that has taken nothing: see `refused_ahead`.)
         before.accepted = false;
         before.refusals = 0;
+        before.refused_path = None;
     }
     // (What the server asked stays remembered: another password answers it ahead.)
     drop(asked);
@@ -385,6 +401,7 @@ pub(super) fn note_accepted(server: &str, user: &str) {
     if let Some(asked) = asked.get_mut(&(server.to_string(), user.to_string())) {
         asked.accepted = true;
         asked.refusals = 0;
+        asked.refused_path = None;
     }
 }
 
@@ -456,9 +473,13 @@ pub(super) fn answer_asked(
     if asked.len() >= MAX_REMEMBERED {
         asked.clear();
     }
-    let (accepted, refusals) = asked
-        .get(&key)
-        .map_or((false, 0), |before| (before.accepted, before.refusals));
+    let (accepted, refusals, refused_path) = asked.get(&key).map_or((false, 0, None), |before| {
+        (
+            before.accepted,
+            before.refusals,
+            before.refused_path.clone(),
+        )
+    });
     asked.insert(
         key,
         Asked {
@@ -466,6 +487,7 @@ pub(super) fn answer_asked(
             answers: 1,
             accepted,
             refusals,
+            refused_path,
         },
     );
     Some(answer)
@@ -818,52 +840,58 @@ mod tests {
         let server = "https://refusing.test";
         let digest = r#"Digest realm="x", qop="auth", nonce="n1""#;
         assert!(asked(server, digest, "wrong").is_some());
-        note_refused(server, &[digest.to_string()], "me", "wrong");
+        note_refused(server, "/", &[digest.to_string()], "me", "wrong");
         assert_eq!(asked(server, digest, "wrong"), None);
         assert_eq!(answer_ahead(server, "me", "wrong", "GET", "/", true), None);
         // Another password is another try; so is another name.
         assert!(asked(server, digest, "right").is_some());
         assert!(answer_asked(server, &[digest.to_string()], "you", "wrong", "GET", "/").is_some());
         // Refused again with the first one, then tried anew from the form.
-        note_refused(server, &[digest.to_string()], "me", "right");
+        note_refused(server, "/", &[digest.to_string()], "me", "right");
         assert_eq!(asked(server, digest, "right"), None);
         try_anew(server, "me");
         assert!(asked(server, digest, "right").is_some());
     }
 
     /// A server that has taken the answer in this run refuses one address, not the
-    /// name: once, and again after it took the answer once more. Twice in a row it
-    /// says the password was changed there, and the name and password are held back
-    /// (a NAS would shut the device out after a few songs). One that says its
-    /// question had grown old refuses nothing.
+    /// name: once, again after it took the answer once more, and as often as that
+    /// one address is asked for (a song opened ahead and again at its turn). A second
+    /// address in a row says the password was changed there, and the name and
+    /// password are held back (a NAS would shut the device out after a few songs).
+    /// One that says its question had grown old refuses nothing.
     #[test]
     fn a_refusal_counts_only_where_it_says_something_of_the_password() {
         let server = "https://accepting.test";
         let digest = r#"Digest realm="x", qop="auth", nonce="n1""#;
+        let refuse = |path: &str| note_refused(server, path, &[digest.to_string()], "me", "word");
         assert!(asked(server, digest, "word").is_some());
         note_accepted(server, "me");
-        note_refused(server, &[digest.to_string()], "me", "word");
+        refuse("/music/a.flac");
         assert!(answer_ahead(server, "me", "word", "GET", "/", true).is_some());
         // (Asked anew, it is still the server that took the answer.)
         assert!(asked(server, digest, "word").is_some());
         note_accepted(server, "me");
-        note_refused(server, &[digest.to_string()], "me", "word");
+        refuse("/music/a.flac");
+        refuse("/music/a.flac");
+        refuse("/music/a.flac");
         assert!(
             asked(server, digest, "word").is_some(),
-            "taken between the two"
+            "one address, however often"
         );
-        // Refused again with nothing taken since: the password is not right now.
-        note_refused(server, &[digest.to_string()], "me", "word");
+        // Another address refused with nothing taken since: the password is not right now.
+        refuse("/music/b.flac");
         assert_eq!(asked(server, digest, "word"), None);
         assert_eq!(answer_ahead(server, "me", "word", "GET", "/", true), None);
-        // The new password, typed in the folder's form, is tried.
+        // The password typed again in the folder's form is tried again, and so is a
+        // new one.
         try_anew(server, "me");
+        assert!(asked(server, digest, "word").is_some());
         assert!(asked(server, digest, "new word").is_some());
 
         let server = "https://stale.test";
         let stale = r#"Digest realm="x", qop="auth", nonce="n2", stale=true"#;
         assert!(asked(server, digest, "word").is_some());
-        note_refused(server, &[stale.to_string()], "me", "word");
+        note_refused(server, "/", &[stale.to_string()], "me", "word");
         assert!(asked(server, stale, "word").is_some());
     }
 

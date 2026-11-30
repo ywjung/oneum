@@ -2795,6 +2795,7 @@ dependencies = [
  "fastrand",
  "image",
  "jni",
+ "libc",
  "lofty",
  "md-5",
  "muda",

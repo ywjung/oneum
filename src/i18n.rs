@@ -182,7 +182,7 @@ strings! {
     folder_user_hint: "사용자 이름 (없으면 비워 둠)", "User name (empty if none is asked for)";
     folder_password_hint: "비밀번호", "Password";
     folder_password_note: "비밀번호는 이 기기의 비밀번호 보관소(키체인 · 자격 증명 관리자 · Android Keystore)에만 저장됩니다. 설정 파일과 로그에는 남지 않습니다.", "The password is kept only in this device's own store for passwords (the keychain, the Credential Manager, the Android Keystore). It is in neither the settings file nor the log.";
-    folder_plain_warning: "http:// 주소는 암호화되지 않습니다. 이 연결로는 비밀번호를 그대로 보내지 않고 Digest 인증으로만 로그인하므로, 서버가 Digest를 쓰지 않으면 연결되지 않습니다. https:// 주소를 쓰세요.", "An http:// address is not encrypted. Over it the password is never sent as it is: only Digest authentication is used, so a server without Digest cannot be reached this way. Use an https:// address.";
+    folder_plain_warning: "http:// 주소는 암호화되지 않습니다. 이 연결로는 비밀번호를 그대로 보내지 않고 Digest 인증으로만 로그인하므로, 서버가 Digest를 쓰지 않으면 연결되지 않습니다. 그래도 그 주소에서 대신 답하는 기기가 있으면 그 답으로 짧거나 흔한 비밀번호는 알아낼 수 있습니다. https:// 주소를 쓰세요.", "An http:// address is not encrypted. Over it the password is never sent as it is: only Digest authentication is used, so a server without Digest cannot be reached this way. Still, a device that answers at that address in the server's place could work out a short or common password from the reply. Use an https:// address.";
     folder_trying: "서버에 물어보는 중…", "Asking the server…";
     folder_connect: "연결", "Connect";
     folder_trust: "신뢰하고 연결", "Trust and Connect";

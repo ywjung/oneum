@@ -91,6 +91,11 @@ eframe = { version = "0.37", default-features = false, features = ["android-nati
 jni = "0.22"
 ndk-context = "0.1"
 
+# The network interfaces, to search for media servers on each (src/platform/multicast.rs).
+# The version the other crates already use.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # What macOS and iOS share: Foundation, CoreFoundation and the MediaPlayer framework.
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
@@ -116,7 +121,7 @@ objc2-uniform-type-identifiers = "0.3"
 # Windows' media controls (media keys and the system media overlay). The same version
 # cpal and wgpu already use; the features only select the parts that are compiled.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["std", "Foundation", "Media", "Win32_Foundation", "Win32_System_WinRT", "Win32_Security_Credentials"] }
+windows = { version = "0.62", default-features = false, features = ["std", "Foundation", "Media", "Win32_Foundation", "Win32_System_WinRT", "Win32_Security_Credentials", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -15,6 +15,7 @@ pub mod clock;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod dialogs;
 mod menu_action;
+pub mod multicast;
 #[cfg(not(target_os = "macos"))]
 pub mod no_device;
 pub mod secrets;

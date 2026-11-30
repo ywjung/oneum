@@ -155,17 +155,28 @@ mod system {
         use security_framework::access_control::{ProtectionMode, SecAccessControl};
         use security_framework::passwords::{PasswordOptions, set_generic_password_options};
         let refused = |error| format!("the keychain refused: {error}");
-        let access = SecAccessControl::create_with_protection(
-            Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly),
-            0,
-        )
-        .map_err(refused)?;
+        let add = |bytes: &[u8]| {
+            let access = SecAccessControl::create_with_protection(
+                Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly),
+                0,
+            )?;
+            let mut options = PasswordOptions::new_generic_password(SERVICE, id);
+            options.set_access_control(access);
+            set_generic_password_options(bytes, options)
+        };
         // (An item's protection is set when it is made: one that is there is
-        // replaced whole.)
+        // replaced whole. Where the new one cannot be made, the old one is put back:
+        // the folder is not left with no password at all.)
+        let before = get_generic_password(SERVICE, id).ok();
         let _ = delete_generic_password(SERVICE, id);
-        let mut options = PasswordOptions::new_generic_password(SERVICE, id);
-        options.set_access_control(access);
-        set_generic_password_options(secret.as_bytes(), options).map_err(refused)
+        add(secret.as_bytes()).map_err(|error| {
+            if let Some(before) = before
+                && add(&before).is_err()
+            {
+                tracing::warn!("the keychain refused the old password back as well");
+            }
+            refused(error)
+        })
     }
 
     pub(super) fn get(id: &str) -> Option<String> {

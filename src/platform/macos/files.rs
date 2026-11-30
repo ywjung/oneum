@@ -62,7 +62,9 @@ static NOT_KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// The links reached in this run: as they are spelled in the links file, and the URL
 /// whose right to read is given back when the link is forgotten.
-static REACHED: Mutex<Vec<(String, Retained<NSURL>)>> = Mutex::new(Vec::new());
+/// (With the URL the right was asked for with, given back when the link is
+/// forgotten; `None` where the system did not give it: nothing to give back.)
+static REACHED: Mutex<Vec<(String, Option<Retained<NSURL>>)>> = Mutex::new(Vec::new());
 
 /// Locks a mutex whether or not a thread panicked while holding it: what these hold
 /// stays usable.
@@ -283,18 +285,22 @@ fn reach(link: &Link) -> Option<(PathBuf, Option<String>)> {
             return None;
         }
     };
+    let Some(now) = url.path().map(|path| PathBuf::from(path.to_string())) else {
+        return None;
+    };
     // SAFETY: a plain call; the right is kept until the link is forgotten or the app
-    // quits.
-    if !unsafe { url.startAccessingSecurityScopedResource() } {
+    // quits (and given back only where it was given: stopping what was not started
+    // is not allowed).
+    let given = unsafe { url.startAccessingSecurityScopedResource() };
+    if !given {
         tracing::warn!(
             "the system did not let {} be read",
             crate::storage::files::for_log(Path::new(&link.path))
         );
     }
-    let now = PathBuf::from(url.path()?.to_string());
     // A bookmark that has aged is made anew while the place can be reached.
     let fresh = stale.as_bool().then(|| bookmark_of(&now)).flatten();
-    lock(&REACHED).push((link.path.clone(), url));
+    lock(&REACHED).push((link.path.clone(), given.then_some(url)));
     Some((now, fresh))
 }
 
@@ -378,8 +384,8 @@ pub fn forget_linked_folder(folder: &Path) {
     lock(&NOT_KEPT).retain(|path| !same(path));
     lock(&REACHED).retain(|(path, url)| {
         let goes = same(Path::new(path));
-        if goes {
-            // SAFETY: a plain call on the URL the right was asked for with.
+        if goes && let Some(url) = url {
+            // SAFETY: a plain call on the URL the right was given for.
             unsafe { url.stopAccessingSecurityScopedResource() };
         }
         !goes
