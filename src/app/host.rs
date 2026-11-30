@@ -3,7 +3,10 @@ use crate::library::Library;
 use crate::model::TrackId;
 use crate::playback::{PlayableTrack, PlayerHost, QueueItem, QueueState, RepeatMode, Session};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 
 const SESSION_KEY: &str = "playback_session";
 /// The order a shuffled queue had before it was shuffled: written with the queue,
@@ -28,16 +31,157 @@ struct SessionMeta {
     volume: Option<f32>,
 }
 
+impl SessionMeta {
+    /// Read value by value: one this version does not read (written by another
+    /// version: a type that changed, a repeat mode it does not know) is left at its
+    /// default, and the rest is kept. Not read at all, the session would be taken as
+    /// none, and the first save would write an empty queue over the stored one.
+    fn read(json: &str) -> SessionMeta {
+        let Ok(serde_json::Value::Object(values)) = serde_json::from_str(json) else {
+            tracing::warn!("the saved playback session could not be read: its queue is kept");
+            return SessionMeta::default();
+        };
+        fn value<T: serde::de::DeserializeOwned + Default>(
+            values: &serde_json::Map<String, serde_json::Value>,
+            name: &str,
+        ) -> T {
+            values
+                .get(name)
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default()
+        }
+        SessionMeta {
+            current: value(&values, "current"),
+            current_item: value(&values, "current_item"),
+            shuffle: value(&values, "shuffle"),
+            repeat: value(&values, "repeat"),
+            unshuffled: value(&values, "unshuffled"),
+            position_ms: value(&values, "position_ms"),
+            volume: value(&values, "volume"),
+        }
+    }
+}
+
 pub struct LibraryHost {
     library: Arc<Library>,
     on_change: Box<dyn Fn() + Send + Sync>,
+    /// What the player writes (plays, places in long tracks, the session) is
+    /// written by a thread of its own: the database may be held for long by a
+    /// folder being removed or an import, and the player would wait with it (no next
+    /// song, no seek, and after a while "the device does not answer").
+    writer: Mutex<Option<Writer>>,
+    /// The places remembered in long tracks, read once: asked for as a song starts,
+    /// which must not wait for the database either.
+    resume: Mutex<HashMap<TrackId, u64>>,
+}
+
+struct Writer {
+    jobs: Sender<Job>,
+    thread: JoinHandle<()>,
+}
+
+enum Job {
+    Play(TrackId),
+    Listened(TrackId, u64),
+    Resume(TrackId, Option<u64>),
+    Session {
+        queue: Option<Vec<(u64, TrackId)>>,
+        values: Vec<(&'static str, String)>,
+    },
+    /// Says when everything before it has been written.
+    Flush(Sender<()>),
+}
+
+fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl LibraryHost {
     pub fn new(library: Arc<Library>, on_change: impl Fn() + Send + Sync + 'static) -> Self {
+        let resume = library.resume_points();
+        let (jobs, received) = channel::<Job>();
+        let writing = library.clone();
+        let thread = std::thread::Builder::new()
+            .name("oneum-player-writes".into())
+            .spawn(move || write_all(&writing, &received))
+            .ok();
         Self {
             library,
             on_change: Box::new(on_change),
+            writer: Mutex::new(thread.map(|thread| Writer { jobs, thread })),
+            resume: Mutex::new(resume),
+        }
+    }
+
+    /// Writes `job` on the writing thread (or here, where there is none).
+    fn write(&self, job: Job) {
+        let job = match held(&self.writer).as_ref() {
+            Some(writer) => match writer.jobs.send(job) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        write_one(&self.library, job, &mut Pending::default());
+    }
+
+    /// Waits until what was handed to the writing thread has been written.
+    pub fn flush(&self) {
+        let (done, wait) = channel();
+        self.write(Job::Flush(done));
+        let _ = wait.recv();
+    }
+}
+
+impl Drop for LibraryHost {
+    /// What is still to be written is written before the host goes (the app's
+    /// last save of the session, as it quits).
+    fn drop(&mut self) {
+        if let Some(writer) = held(&self.writer).take() {
+            drop(writer.jobs);
+            let _ = writer.thread.join();
+        }
+    }
+}
+
+/// What the writing thread keeps between jobs: a queue that could not be written
+/// (written with the next save that comes, the queue's own or not), and whether the
+/// failure has been told already.
+#[derive(Default)]
+struct Pending {
+    queue: Option<Vec<(u64, TrackId)>>,
+    failing: bool,
+}
+
+fn write_all(library: &Library, jobs: &std::sync::mpsc::Receiver<Job>) {
+    let mut pending = Pending::default();
+    while let Ok(job) = jobs.recv() {
+        write_one(library, job, &mut pending);
+    }
+}
+
+fn write_one(library: &Library, job: Job, pending: &mut Pending) {
+    match job {
+        Job::Play(id) => library.record_play(id),
+        Job::Listened(id, ms) => library.record_listened(id, ms),
+        Job::Resume(id, position) => library.set_resume_point(id, position),
+        Job::Session { queue, values } => {
+            if queue.is_some() {
+                pending.queue = queue;
+            }
+            let values: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            if library.save_session_quietly(pending.queue.as_deref(), &values) {
+                pending.queue = None;
+                if std::mem::take(&mut pending.failing) {
+                    tracing::info!("the playback session is saved again");
+                }
+            } else if !std::mem::replace(&mut pending.failing, true) {
+                // (Told once: the player tries again every few seconds.)
+                tracing::warn!("could not save the playback session: trying again with each save");
+            }
+        }
+        Job::Flush(done) => {
+            let _ = done.send(());
         }
     }
 }
@@ -59,6 +203,10 @@ impl PlayerHost for LibraryHost {
         self.library.track(id).is_some()
     }
 
+    fn merged_into(&self, id: TrackId) -> Option<TrackId> {
+        self.library.merged_into(id)
+    }
+
     fn rating_of(&self, id: TrackId) -> u8 {
         self.library.track(id).map_or(0, |track| track.rating)
     }
@@ -70,11 +218,11 @@ impl PlayerHost for LibraryHost {
     }
 
     fn record_play(&self, id: TrackId) {
-        self.library.record_play(id);
+        self.write(Job::Play(id));
     }
 
     fn record_listened(&self, id: TrackId, listened_ms: u64) {
-        self.library.record_listened(id, listened_ms);
+        self.write(Job::Listened(id, listened_ms));
     }
 
     fn may_sound(&self) -> bool {
@@ -86,11 +234,15 @@ impl PlayerHost for LibraryHost {
     }
 
     fn resume_point(&self, id: TrackId) -> Option<u64> {
-        self.library.resume_point(id)
+        held(&self.resume).get(&id).copied()
     }
 
     fn set_resume_point(&self, id: TrackId, position_ms: Option<u64>) {
-        self.library.set_resume_point(id, position_ms);
+        match position_ms {
+            Some(ms) => held(&self.resume).insert(id, ms),
+            None => held(&self.resume).remove(&id),
+        };
+        self.write(Job::Resume(id, position_ms));
     }
 
     fn radio_picks(&self, seed: TrackId, exclude: &[TrackId], count: usize) -> Vec<TrackId> {
@@ -98,7 +250,9 @@ impl PlayerHost for LibraryHost {
     }
 
     fn load_session(&self) -> Option<Session> {
-        let meta: SessionMeta = serde_json::from_str(&self.library.kv_get(SESSION_KEY)?).ok()?;
+        // (What was saved last is read: written first, where it is still on its way.)
+        self.flush();
+        let meta = SessionMeta::read(&self.library.kv_get(SESSION_KEY)?);
         let items: Vec<QueueItem> = self
             .library
             .load_queue()
@@ -160,13 +314,18 @@ impl PlayerHost for LibraryHost {
             .then(|| serde_json::to_string(&queue.unshuffled))
             .transpose();
         match (serde_json::to_string(&meta), order) {
-            // The queue and the rest go in together, or not at all.
+            // The queue and the rest go in together, or not at all; on the writing
+            // thread, which keeps a queue it could not write until it can.
             (Ok(json), Ok(order)) => {
-                let mut values = vec![(SESSION_KEY, json.as_str())];
-                if let Some(order) = &order {
-                    values.push((SHUFFLE_ORDER_KEY, order.as_str()));
+                let mut values = vec![(SESSION_KEY, json)];
+                if let Some(order) = order {
+                    values.push((SHUFFLE_ORDER_KEY, order));
                 }
-                self.library.save_session(items.as_deref(), &values)
+                self.write(Job::Session {
+                    queue: items,
+                    values,
+                });
+                true
             }
             (Err(err), _) | (_, Err(err)) => {
                 tracing::warn!(%err, "could not encode the playback session");
@@ -177,5 +336,77 @@ impl PlayerHost for LibraryHost {
 
     fn changed(&self) {
         (self.on_change)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::LibraryPaths;
+    use crate::playback::{QueueItem, QueueState};
+    use std::time::Duration;
+
+    fn session(tracks: &[TrackId], position_ms: u64) -> Session {
+        Session {
+            queue: QueueState {
+                items: tracks
+                    .iter()
+                    .enumerate()
+                    .map(|(at, &track)| QueueItem {
+                        id: at as u64 + 1,
+                        track,
+                    })
+                    .collect(),
+                current: Some(0),
+                shuffle: false,
+                repeat: RepeatMode::Off,
+                unshuffled: Vec::new(),
+            },
+            position_ms,
+            volume: 0.5,
+        }
+    }
+
+    /// While the database is held (a folder being removed, an import), what the
+    /// player writes does not keep it waiting: the plays, the places in long tracks
+    /// and the session are written when the database is free, in the order they
+    /// came, and a place asked for is known at once.
+    #[test]
+    fn the_player_does_not_wait_for_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.cache_dir).unwrap();
+        let library = Library::open(paths).unwrap().0;
+        let host = Arc::new(LibraryHost::new(library.clone(), || {}));
+        let held = library.hold_database();
+        let (done, finished) = channel();
+        let player = {
+            let host = host.clone();
+            std::thread::spawn(move || {
+                host.set_resume_point(7, Some(90_000));
+                let known = host.resume_point(7);
+                host.record_play(7);
+                let saved = host.save_session(&session(&[7, 8], 1_000), true);
+                let _ = done.send((known, saved));
+            })
+        };
+        let answered = finished.recv_timeout(Duration::from_secs(3));
+        drop(held);
+        player.join().unwrap();
+        let (known, saved) = answered.expect("the player went on while the database was held");
+        assert_eq!(known, Some(90_000));
+        assert!(saved);
+        // Once free, all of it is there.
+        let loaded = host.load_session().expect("the session was written");
+        assert_eq!(loaded.position_ms, 1_000);
+        assert_eq!(
+            loaded.queue.items.len(),
+            0,
+            "(tracks 7 and 8 are not in this library)"
+        );
     }
 }

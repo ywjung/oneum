@@ -99,6 +99,11 @@ pub trait PlayerHost: Send + Sync + 'static {
     fn has_track(&self, id: TrackId) -> bool {
         self.track(id).is_some()
     }
+    /// The track a track that is gone was taken into (a file found moved, or the
+    /// same file as another track: its row merged into that one's).
+    fn merged_into(&self, _id: TrackId) -> Option<TrackId> {
+        None
+    }
     /// The album a track counts as for shuffling by album: a host that shows albums
     /// tagged inconsistently as one gives that one's key.
     fn album_of(&self, id: TrackId) -> Option<u64> {
@@ -1566,7 +1571,11 @@ impl<H: PlayerHost> Player<H> {
             }
             Command::Stop => {
                 self.remember_position();
-                if self.queue.current().is_some() {
+                // (An ended queue is stopped already: stopped again it would be its
+                // last song paused, and Play would no longer start it over.)
+                if self.queue.current().is_some()
+                    && !matches!(self.state, PlayState::Ended | PlayState::Error)
+                {
                     self.stop_after = None;
                     self.halt();
                 }
@@ -1826,6 +1835,17 @@ impl<H: PlayerHost> Player<H> {
             }
             Command::SaveSession => self.save_session(false),
             Command::LibraryChanged => {
+                // A track taken into another stays in the queue as that one (the
+                // song that plays, found moved during a scan, plays on).
+                let host = &self.host;
+                if self.queue.replace_tracks(|t| {
+                    (!host.has_track(t))
+                        .then(|| host.merged_into(t))
+                        .flatten()
+                        .filter(|merged| host.has_track(*merged))
+                }) {
+                    self.mark_queue_changed();
+                }
                 let before = self.queue.len();
                 let current_removed = self.queue.retain_tracks(|t| self.host.has_track(t));
                 if self.queue.len() != before {
@@ -1877,7 +1897,18 @@ impl<H: PlayerHost> Player<H> {
         if matches!(self.state, PlayState::Ended | PlayState::Error)
             || self.queue.current().is_none()
         {
-            self.queue.rewind();
+            // After the end, what was put in since (to play next, or at the end) is
+            // what plays; with nothing added, the queue again from its start.
+            let added_after_the_end = self.state == PlayState::Ended
+                && self
+                    .queue
+                    .current_index()
+                    .is_some_and(|at| at + 1 < self.queue.len());
+            if added_after_the_end {
+                self.queue.next_manual();
+            } else {
+                self.queue.rewind();
+            }
             self.want_playing = true;
             if let Some((id, ms)) = self.listen.end() {
                 self.host.record_listened(id, ms);
@@ -1997,6 +2028,10 @@ impl<H: PlayerHost> Player<H> {
         if self.chain.is_some() {
             self.start_current(target, true);
         } else {
+            // A place chosen in the last song of an ended queue is where Play goes on.
+            if self.state == PlayState::Ended {
+                self.state = PlayState::Paused;
+            }
             self.resume_ms = target;
             self.dirty = true;
         }

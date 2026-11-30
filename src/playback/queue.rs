@@ -390,11 +390,16 @@ impl Queue {
         let ids: HashSet<ItemId> = ids.iter().copied().collect();
         let current_id = self.current().map(|c| c.id);
         let current_removed = current_id.is_some_and(|id| ids.contains(&id));
-        // The successor of a removed current item is the first survivor after it.
+        // The successor of a removed current item is the first survivor after it
+        // (with "repeat all", from the start again after the last).
         let successor = if current_removed {
             self.current.and_then(|c| {
-                self.items[c + 1..]
+                let after = self.items[c + 1..].iter();
+                let round = self.items[..c]
                     .iter()
+                    .filter(|_| self.repeat == RepeatMode::All);
+                after
+                    .chain(round)
                     .find(|i| !ids.contains(&i.id))
                     .map(|i| i.id)
             })
@@ -406,6 +411,23 @@ impl Queue {
         self.unshuffled.retain(|id| !ids.contains(id));
         self.current = successor.and_then(|id| self.index_of(id));
         current_removed
+    }
+
+    /// Puts `replace(track)` in place of each item's track where it gives one,
+    /// keeping the items (their ids, their places, which is current). Says whether
+    /// anything was replaced.
+    pub fn replace_tracks(&mut self, mut replace: impl FnMut(TrackId) -> Option<TrackId>) -> bool {
+        let mut replaced = false;
+        for item in &mut self.items {
+            if let Some(track) = replace(item.track) {
+                item.track = track;
+                replaced = true;
+            }
+        }
+        if replaced {
+            self.revision += 1;
+        }
+        replaced
     }
 
     /// Removes every item whose track fails `keep`. Same return value as [`Queue::remove`].

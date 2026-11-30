@@ -61,6 +61,8 @@ struct TestHost {
     changes: AtomicUsize,
     /// What the host's "library" has to offer the radio, in order of preference.
     radio_pool: Vec<TrackId>,
+    /// Tracks the "library" no longer has, and those of them it took into another.
+    gone: Mutex<HashMap<TrackId, Option<TrackId>>>,
     /// Seeds the radio was asked about.
     radio_asked: Mutex<Vec<TrackId>>,
     /// While set, something else has the sound (a call): none may be made.
@@ -139,7 +141,13 @@ impl PlayerHost for TestHost {
         while self.hang.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(2));
         }
+        if self.gone.lock().unwrap().contains_key(&id) {
+            return None;
+        }
         self.tracks.get(&id).cloned()
+    }
+    fn merged_into(&self, id: TrackId) -> Option<TrackId> {
+        self.gone.lock().unwrap().get(&id).copied().flatten()
     }
     fn record_play(&self, id: TrackId) {
         self.plays.lock().expect("lock").push(id);
@@ -491,6 +499,88 @@ fn an_ended_queue_stays_ended_through_sleep_and_a_device_change() {
     rig.wait("restart at first item", |s| {
         Rig::track(s) == Some(A) && s.state == PlayState::Playing
     });
+}
+
+/// After the queue has ended, what was put in as "play next" (or added at its end) is
+/// what Play plays: not the queue again from its start, past the songs just chosen.
+/// With nothing added, Play starts over. Stop leaves an ended queue ended; a seek in
+/// its last song is where Play goes on from.
+#[test]
+fn after_the_end_play_goes_on_with_what_was_added() {
+    let rig = Rig::start(TestHost::new());
+    rig.send(play(&[A, B], 1));
+    rig.wait("end", |s| s.state == PlayState::Ended);
+    rig.send(Command::PlayNext(vec![MONO]));
+    rig.wait("added", |s| s.queue.len() == 3);
+    rig.send(Command::Play);
+    let s = rig.wait("playing", |s| s.state == PlayState::Playing);
+    assert_eq!(Rig::track(&s), Some(MONO), "the song chosen to come next");
+
+    let rig = Rig::start(TestHost::new());
+    rig.send(play(&[A, B], 1));
+    rig.wait("end", |s| s.state == PlayState::Ended);
+    rig.send(Command::Stop);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        rig.player.snapshot().state,
+        PlayState::Ended,
+        "stop leaves it ended"
+    );
+    rig.send(Command::Play);
+    rig.wait("from the start", |s| {
+        Rig::track(s) == Some(A) && s.state == PlayState::Playing
+    });
+
+    let rig = Rig::start(TestHost::new());
+    rig.send(play(&[A, B], 1));
+    rig.wait("end", |s| s.state == PlayState::Ended);
+    rig.send(Command::SeekTo(400));
+    rig.wait("at the place", |s| {
+        s.state == PlayState::Paused && s.position_ms == 400
+    });
+    rig.send(Command::Play);
+    rig.wait("the last song from there", |s| {
+        Rig::track(s) == Some(B) && s.state == PlayState::Playing && s.position_ms >= 400
+    });
+}
+
+/// With "repeat all", the song that plays last taken out of the queue goes on to the
+/// first, as its end would have: the music does not stop.
+#[test]
+fn removing_the_last_song_with_repeat_all_goes_round() {
+    let rig = Rig::start(TestHost::new());
+    rig.send(play(&[A, B, MONO], 2));
+    rig.send(Command::SetRepeat(RepeatMode::All));
+    let s = rig.wait("playing the last", |s| {
+        Rig::track(s) == Some(MONO) && s.state == PlayState::Playing
+    });
+    let last = s.queue[2].id;
+    rig.send(Command::RemoveItems(vec![last]));
+    rig.wait("round to the first", |s| {
+        s.queue.len() == 2 && Rig::track(s) == Some(A) && s.state == PlayState::Playing
+    });
+}
+
+/// A song the library took into another while it played (a scan that found its
+/// file moved) stays in the queue as that one, where it was: it plays on, and the
+/// queue does not go on to the next song. One that is gone and taken into nothing
+/// leaves the queue.
+#[test]
+fn a_song_taken_into_another_stays_in_the_queue() {
+    let rig = Rig::start(TestHost::new());
+    rig.send(play(&[A, B, MONO], 0));
+    let s = rig.wait("playing", |s| {
+        s.state == PlayState::Playing && Rig::track(s) == Some(A)
+    });
+    let item = s.queue[0].id;
+    rig.host.gone.lock().unwrap().insert(A, Some(FLAC_A));
+    rig.host.gone.lock().unwrap().insert(MONO, None);
+    rig.send(Command::LibraryChanged);
+    let s = rig.wait("kept as the other", |s| s.queue.len() == 2);
+    assert_eq!(s.queue[0].id, item);
+    assert_eq!(s.queue[0].track, FLAC_A);
+    assert_eq!(s.queue_index, Some(0));
+    assert_eq!(s.state, PlayState::Playing, "it plays on");
 }
 
 #[test]

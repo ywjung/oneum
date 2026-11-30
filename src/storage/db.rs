@@ -1546,6 +1546,20 @@ impl Db {
             .map(|ms| ms.map(|ms| ms.max(0).cast_unsigned()))
     }
 
+    /// Every remembered place, by track.
+    pub fn resume_points(&self) -> SqlResult<Vec<(TrackId, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT track_id, position_ms FROM resume_points")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, TrackId>(0)?,
+                r.get::<_, i64>(1)?.max(0).cast_unsigned(),
+            ))
+        })?;
+        rows.collect()
+    }
+
     /// Remembers where the user left off in a track, or forgets it (`None`).
     pub fn set_resume_point(
         &self,

@@ -1736,6 +1736,7 @@ fn relink_moved(
         for &(keep, take) in chunk {
             match db.relink_track(keep, take) {
                 Ok(Some(row)) => {
+                    super::note_merged(inner, take, keep);
                     let mut state = lock(&inner.state);
                     state.remove(take);
                     state.insert(row.track, row.art_from_folder);
@@ -1754,6 +1755,7 @@ fn relink_moved(
         for &(gone, keep) in chunk {
             match db.absorb_track(keep, gone) {
                 Ok(Some(row)) => {
+                    super::note_merged(inner, gone, keep);
                     let mut state = lock(&inner.state);
                     state.remove(gone);
                     state.insert(row.track, row.art_from_folder);

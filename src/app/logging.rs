@@ -55,12 +55,26 @@ impl Turning {
     }
 
     /// Puts the file aside and begins a new one. (The file is closed first: Windows
-    /// does not rename one that is open.) Where that cannot be done, the same file
-    /// is written on, and the next try is a whole file's length away.
+    /// does not rename one that is open.) Where the one before is in the way (held
+    /// open by a viewer, or by a virus scanner on Windows) it is deleted first; where
+    /// even that cannot be done, this file begins again from nothing: what it held
+    /// is lost, but it does not grow without end.
     fn turn(&mut self) {
         self.file = None;
-        let _ = std::fs::rename(&self.path, &self.previous);
-        self.file = self.append();
+        let turned = std::fs::rename(&self.path, &self.previous).is_ok() || {
+            let _ = std::fs::remove_file(&self.previous);
+            std::fs::rename(&self.path, &self.previous).is_ok()
+        };
+        self.file = if turned {
+            self.append()
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)
+                .ok()
+        };
         self.written = 0;
     }
 }
@@ -201,6 +215,25 @@ pub fn init(log_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the file before cannot be put aside nor deleted, the log begins again
+    /// rather than grow without end.
+    #[test]
+    fn a_log_that_cannot_be_put_aside_does_not_grow_without_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oneum.log");
+        let previous = dir.path().join("oneum.previous.log");
+        // (A folder with something in it: neither renamed over nor deleted.)
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("held"), b"x").unwrap();
+        let mut log = Turning::open_within(path.clone(), previous, 1000).unwrap();
+        for _ in 0..50 {
+            log.write_all(&[b'a'; 300]).unwrap();
+        }
+        log.flush().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size <= 1300, "{size}");
+    }
 
     #[test]
     fn a_log_that_is_handed_out_holds_no_paths() {

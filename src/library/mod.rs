@@ -61,6 +61,18 @@ const RECENT_PLAYS_KEPT: usize = 1000;
 /// How many tracks the history row of their last counted play is remembered for.
 const COUNTED_PLAYS_KEPT: usize = 256;
 
+/// The most merges of tracks kept for the queue (see [`Library::merged_into`]).
+const MERGES_KEPT: usize = 4096;
+
+/// Track `from` was taken into `to`: the queue keeps it as `to`.
+fn note_merged(inner: &Inner, from: TrackId, to: TrackId) {
+    let mut merged = lock(&inner.merged);
+    if merged.len() >= MERGES_KEPT {
+        merged.clear();
+    }
+    merged.insert(from, to);
+}
+
 /// The `kv` key of the record of read CUE sheets (see `Inner::sheets_read`).
 const SHEETS_READ_KEY: &str = "cue_sheets_read";
 
@@ -477,6 +489,9 @@ pub(crate) struct Inner {
     /// The history row of the play counted last for a track in this run, where how
     /// long it was listened to is written ([`Library::record_listened`]).
     counted_plays: Mutex<HashMap<TrackId, i64>>,
+    /// Tracks taken into others in this run (a file found moved; the same file as
+    /// another track): the queue keeps them as the one they went into.
+    pub(crate) merged: Mutex<HashMap<TrackId, TrackId>>,
     /// Files whose songs the user removed from the library while the files stayed on
     /// disk (a CUE sheet's track under its track path). A scan passes them by: without
     /// this a removed song was back as a new one when its folder was scanned again,
@@ -1601,6 +1616,7 @@ impl Library {
             recently_added: Mutex::new(std::collections::VecDeque::new()),
             recent_plays: Mutex::new(recent_plays),
             counted_plays: Mutex::new(HashMap::new()),
+            merged: Mutex::new(HashMap::new()),
             removed: Mutex::new(removed),
             sheets_read: Mutex::new(sheets_read),
             sheets_dirty: AtomicBool::new(false),
@@ -1814,6 +1830,7 @@ impl Library {
             let mut db = lock(&self.inner.db);
             match db.absorb_track(keep, gone) {
                 Ok(Some(row)) => {
+                    note_merged(&self.inner, gone, keep);
                     let mut state = lock(&self.inner.state);
                     state.remove(gone);
                     state.insert(row.track, row.art_from_folder);
@@ -2980,6 +2997,21 @@ impl Library {
         }
     }
 
+    /// The same, leaving it to the caller to say that it failed (and how often).
+    pub fn save_session_quietly(
+        &self,
+        queue: Option<&[(u64, TrackId)]>,
+        values: &[(&str, &str)],
+    ) -> bool {
+        match lock(&self.inner.db).save_session(queue, values) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!(%err, "could not save the playback session");
+                false
+            }
+        }
+    }
+
     /// Where the user left off in a track, if that was remembered.
     pub fn resume_point(&self, track: TrackId) -> Option<u64> {
         lock(&self.inner.db)
@@ -2988,6 +3020,39 @@ impl Library {
                 tracing::warn!(%err, "could not read a resume point");
                 None
             })
+    }
+
+    /// The track `id` was taken into in this run, if it was (and that one's, if it
+    /// went on into another).
+    pub fn merged_into(&self, id: TrackId) -> Option<TrackId> {
+        let merged = lock(&self.inner.merged);
+        let mut at = *merged.get(&id)?;
+        for _ in 0..8 {
+            match merged.get(&at) {
+                Some(next) => at = *next,
+                None => break,
+            }
+        }
+        Some(at)
+    }
+
+    /// Every remembered place in a track (read once, by the player's host, which
+    /// keeps them).
+    pub fn resume_points(&self) -> std::collections::HashMap<TrackId, u64> {
+        lock(&self.inner.db)
+            .resume_points()
+            .map(|points| points.into_iter().collect())
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "could not read the resume points");
+                std::collections::HashMap::new()
+            })
+    }
+
+    /// The database held, as a long write holds it (tests of what must not wait
+    /// for it).
+    #[cfg(test)]
+    pub(crate) fn hold_database(&self) -> std::sync::MutexGuard<'_, crate::storage::db::Db> {
+        lock(&self.inner.db)
     }
 
     /// Remembers where the user left off in a track, or forgets it (`None`).

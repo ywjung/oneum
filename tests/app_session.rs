@@ -150,13 +150,15 @@ fn a_session_is_saved_whole_or_not_at_all() {
     )
     .expect("trigger");
     let second = session(&[ids[1]], 0, 5000);
-    assert!(!host.save_session(&second, true), "the failure is reported");
+    host.save_session(&second, true);
     // Not "the new current item of the old queue": the old session, unchanged.
     assert_eq!(host.load_session(), Some(first));
 
     db.execute_batch("DROP TRIGGER fail_queue")
         .expect("drop trigger");
-    assert!(host.save_session(&second, true));
+    // The queue that could not be written is kept, and written with the next save
+    // that comes, though that one is only of the position.
+    assert!(host.save_session(&second, false));
     assert_eq!(host.load_session(), Some(second));
     library.shutdown();
 }
@@ -213,6 +215,8 @@ fn the_current_song_is_kept_by_itself_and_the_order_with_the_queue() {
     // (Given another order without its queue: it is not what is written.)
     later.queue.unshuffled = vec![1, 2, 3, 4];
     assert!(host.save_session(&later, false));
+    // (Written on the host's own thread: waited for before the file is read here.)
+    host.flush();
     assert!(!meta(&db).contains("unshuffled"), "{}", meta(&db));
     let loaded = host.load_session().expect("session");
     assert_eq!(loaded.queue.unshuffled, vec![4, 3, 2, 1]);
@@ -262,6 +266,7 @@ fn a_session_of_an_earlier_version_keeps_its_shuffled_order() {
         volume: 0.5,
     };
     assert!(host.save_session(&session, true));
+    host.flush();
     // As an earlier version wrote it: the order in the session's own value.
     let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
     db.execute_batch(
@@ -497,4 +502,56 @@ fn a_servers_cover_is_fetched_once_for_all_who_wait_for_it() {
     library.add_remote(&[track(1), track(2), track(3)]);
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// A session written by another version, with a value this one cannot read (a repeat
+/// mode it does not know, a number written as text), is read with that value at its
+/// default and the rest as it was: the stored queue is kept, not taken for none and
+/// written over with an empty one. Not even read as an object, the queue is kept.
+#[test]
+fn a_session_of_another_version_keeps_its_queue() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("music dir");
+    for name in ["a.wav", "b.wav"] {
+        write_wav(&music.join(name), 4000);
+    }
+    let library = open(dir.path());
+    let ids = library.import_files(&[music.join("a.wav"), music.join("b.wav")]);
+    let host = LibraryHost::new(library.clone(), || {});
+    let session = Session {
+        queue: QueueState {
+            items: ids
+                .iter()
+                .enumerate()
+                .map(|(i, &track)| QueueItem {
+                    id: i as u64 + 1,
+                    track,
+                })
+                .collect(),
+            current: Some(1),
+            shuffle: false,
+            repeat: RepeatMode::All,
+            unshuffled: Vec::new(),
+        },
+        position_ms: 3000,
+        volume: 0.5,
+    };
+    assert!(host.save_session(&session, true));
+    host.flush();
+    library.kv_set(
+        "playback_session",
+        r#"{"current":1,"current_item":2,"repeat":"Sometimes","position_ms":"3000","volume":0.5,"new_field":true}"#,
+    );
+    let loaded = host.load_session().expect("read");
+    assert_eq!(loaded.queue.items, session.queue.items);
+    assert_eq!(loaded.queue.current, Some(1));
+    assert_eq!(loaded.queue.repeat, RepeatMode::Off);
+    assert_eq!(loaded.position_ms, 0);
+    assert_eq!(loaded.volume, 0.5);
+
+    library.kv_set("playback_session", "not what this version writes");
+    let loaded = host.load_session().expect("the queue is still read");
+    assert_eq!(loaded.queue.items, session.queue.items);
+    library.shutdown();
 }
