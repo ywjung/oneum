@@ -1273,6 +1273,26 @@ wgpu는 프레임을 보낼 때마다 `vkGetSemaphoreCounterValue`로 장치가 
 
 확인하지 못한 것: 게시된 홈페이지에서의 모습(푸시하지 않음), 앱 안에서 안내를 열어 본 것(글만 바꿈, 안내를 읽는 테스트로 확인), "삼성 폰 한 대"와 릴리스에 든 파일은 변경 기록과 기억에 따른 것으로 GitHub의 릴리스 페이지를 열어 보지는 않음.
 
+## 두 번째 전체 검토에서 나온 고침 (2026-12-01)
+사용자의 말("추가적으로 개선할 부분이 있는지 깊이 검토해줘" → "Fix all of it"). 여섯 부분(앞의 고침 708bb35..ddf972b, 소리 처리, 재생과 저장, 보관함, 화면, 네트워크와 플랫폼)으로 나눈 검토의 지적 약 45건을 코드에서 확인한 뒤 고쳤습니다(`fix/review-2026-12-01`). 고치기 전에 실패하는 것을 본 테스트(옛 코드에서의 결과):
+- `net::auth` `a_refusal_counts_only_where_it_says_something_of_the_password`: 같은 주소의 거절 두 번(미리 열기와 차례가 와서 열기)에 이름과 비밀번호가 10분 동안 막힘(앞의 고침의 부작용). 같은 테스트에서 `try_anew` 뒤 같은 비밀번호를 다시 씀(전에는 아무것도 검사하지 않던 단언).
+- `net::http` `this_device_is_known_however_it_is_written`: `::ffff:127.0.0.1`, `localhost.`, 이름으로 찾은 127.0.0.1이 "이 기기"로 걸리지 않음. `net::folders`: `%2e%2e`가 든 경로에 폴더의 계정을 줌.
+- `audio::{crossfeed,peq}` `silence_leaves_nothing_in_the_filters`: 무음 10초 뒤 상태가 -2.5e-323 · 4e-323(denormal)에 머묾. 이퀄라이저는 이미 0으로 돌아감(테스트는 지킴이로 남김).
+- `tests/net_playback.rs` `a_seek_the_server_cannot_answer_is_an_error_not_the_end`: 서버가 부분 요청에 500을 주면 탐색이 "곡 끝"으로 처리되어 오류 없이 끝남.
+- `audio::output` `integer_samples_are_the_nearest_step`, `audio::dsp` `stereo_by_where_the_speakers_are`(2.1의 LFE가 가운데로, 3.1의 가운데가 왼쪽으로 가던 것).
+- `app::host` `the_player_does_not_wait_for_the_database`: DB를 붙잡은 동안 플레이어 쪽 쓰기가 3초 넘게 멈춤. `tests/app_session.rs`: 다른 버전의 세션(모르는 반복 모드, 글자로 적힌 숫자)이 대기열을 지우지 않음; 쓰지 못한 대기열이 다음(위치만의) 저장 때 쓰임(전의 "실패를 알림" 단언을 바꿈).
+- `tests/player_flow.rs`: 끝난 뒤 "다음에 재생"한 곡부터 재생(전에는 첫 곡), 끝난 뒤의 정지가 상태를 바꿈, 끝난 뒤 탐색한 위치; "모두 반복"에서 마지막 곡을 빼면 멈춤; 스캔이 합친 곡이 대기열에서 빠져 다음 곡으로 넘어감.
+- `app::logging`: 옆으로 옮길 수 없는 로그가 15000바이트까지 자람(한도 1000).
+- `tests/library_scan.rs`: 태그를 고쳐 옮긴 파일의 재생 횟수, 혼자 연 파일을 음악 폴더로 옮김(곡이 둘), 감시 중 대소문자만 바꾼 폴더(곡이 4개), 같은 폴더를 가리키는 링크(곡마다 둘), 권한이 돌아온 파일(다시 켤 때까지 빠짐), 시각을 그대로 둔 태그 편집(다시 스캔해도 옛 제목). 보관함 단위 테스트: 가져온 날짜, Apple Music의 연도, 가사 캐시 정리, 플레이리스트의 BOM · CP949 줄.
+- `library::watch` `events_where_a_link_leads_map_to_the_link`, `app::settings` `a_smart_playlist_name_another_has_is_taken`.
+- Mac 스모크 단계 "keys while a song's menu is open", "find behind a dialog"(스크립트 채널에 `new_playlist` · `find`를 더함). 옛 코드로는 돌리지 않음.
+
+고치지 않은 것: iPhone의 "정지된 앱이 늦게 받는 중단 알림"(Apple이 iOS 16부터 그 사유를 보내지 않고, 앱의 최소 버전이 16), 파일 중간에 샘플레이트 · 채널이 바뀌는 곡(재현해 보니 Symphonia가 거기서 스트림을 끝내, 지적한 오류 경로에 닿지 않음: MP3 무음 프레임으로 확인), 사이드바가 프레임마다 플레이리스트 이름을 복사하는 것(보이지 않는 행은 그리지 않고, 수백 개 이름 복사는 측정할 만한 비용이 아님).
+
+돌린 것: `scripts/check.sh` 918개 통과(새 테스트 25개, 따로 돌리는 5개 제외, 네 대상의 린트 포함). Mac 스모크 테스트: 화면이 잠긴 채 183항목까지 통과한 뒤 "숨긴 창이 다시 그려짐"에서 멈춤(잠긴 화면에서 늘 그러는 단계); 그 단계만 뺀 임시 사본으로 210항목 통과(사본은 지움). iPhone 시뮬레이터 스모크 136항목 통과. Android 에뮬레이터 스모크 134항목 통과(Android 16, 따로 만든 에뮬레이터, 다 쓰고 지움).
+
+확인하지 못한 것: 실제 기기, 실제 NAS · 미디어 서버(여러 네트워크 · VPN에서의 서버 찾기 포함), x86 CPU에서의 실제 CPU 사용량(denormal은 값으로만 확인), Windows에서의 네트워크 인터페이스 목록(린트만), VoiceOver · TalkBack, 잠금이 풀린 화면에서의 "숨긴 창" 단계.
+
 ## 전체 검토에서 나온 고침 (2026-11-27)
 코드 전체를 여섯 부분으로 나눠 살펴본 지적을 하나씩 코드에서 다시 확인한 뒤 고쳤다. 테스트로 재현할 수 있는 것은 고치기 전에 실패하는 테스트를 먼저 만들었다.
 
