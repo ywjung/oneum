@@ -1,6 +1,7 @@
 # Android 지원 계획
 
 상태: 0~4단계를 진행했다(2026-11-15). **Android 16 에뮬레이터에서 확인했고, 실제 기기에는 아직 설치하지 않았다.**
+그 뒤(2026-12-01까지): 실제 휴대폰 한 대(삼성)에서 써 보고 그 폰에서만 나던 문제를 고쳤고(2026-11-22), Google Play에 앱을 만들어 비공개 테스트로 냈다(2026-11-29, [PLAY_STORE.md](PLAY_STORE.md)). 지금의 확인 범위는 [TESTING.md](TESTING.md)의 "Android"에 있다.
 작성 2026-11-15 · 계획 기준: `feature/ios`(커밋 7180c2f) · 작업 브랜치 `feature/android` · iPhone 때의 계획과 결과는 [IOS_PLAN.md](IOS_PLAN.md), 확인 범위는 [TESTING.md](TESTING.md)의 "Android".
 
 ## 진행 결과 (2026-11-15)
