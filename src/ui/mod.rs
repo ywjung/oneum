@@ -1053,11 +1053,18 @@ impl OneumApp {
                     });
                 }
                 AppEvent::PlaylistImported(Ok(result)) => {
-                    self.info_toast(self.lang.playlist_import_result(
+                    let text = self.lang.playlist_import_result(
                         &result.name,
                         result.matched,
                         result.missing.len(),
-                    ));
+                        result.stopped_at,
+                    );
+                    // (A list that is not whole is a warning, and stays longer.)
+                    if result.stopped_at.is_some() {
+                        self.warn_toast(text);
+                    } else {
+                        self.info_toast(text);
+                    }
                     self.playlists_generation = self.core.library.playlists_generation();
                     self.playlists = self.core.library.playlists();
                     self.go(Nav::Playlist(result.playlist_id));

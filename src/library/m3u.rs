@@ -51,15 +51,31 @@ pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 ///
 /// A playlist is a file from anywhere, so what it names is not trusted: lines that
 /// point at another machine are not followed (see [`is_remote`]), and no more than
-/// [`MAX_ENTRIES`] lines are taken.
+/// [`MAX_ENTRIES`] lines are taken ([`parse_telling`] says when there were more).
+#[cfg(test)]
 pub(crate) fn parse(text: &str, base_dir: &Path) -> Vec<M3uEntry> {
+    parse_telling(text, base_dir).entries
+}
+
+/// What [`parse_telling`] read.
+pub(crate) struct Parsed {
+    pub entries: Vec<M3uEntry>,
+    /// The file named more than [`MAX_ENTRIES`] songs: reading stopped there, and
+    /// what follows is in no list. (Blank lines and comments after the last entry
+    /// that was taken are not "more".)
+    pub cut_short: bool,
+}
+
+/// [`parse`], telling whether the file had more entries than are taken.
+pub(crate) fn parse_telling(text: &str, base_dir: &Path) -> Parsed {
+    parse_up_to(text, base_dir, MAX_ENTRIES)
+}
+
+fn parse_up_to(text: &str, base_dir: &Path, most: usize) -> Parsed {
     let exists = |path: &Option<PathBuf>| path.as_deref().is_some_and(Path::exists);
     let mut entries = Vec::new();
+    let mut cut_short = false;
     for raw in text.split('\n') {
-        if entries.len() >= MAX_ENTRIES {
-            tracing::warn!("playlist has more than {MAX_ENTRIES} entries; the rest is ignored");
-            break;
-        }
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim();
         if trimmed.is_empty() || is_directive(trimmed) {
@@ -75,12 +91,17 @@ pub(crate) fn parse(text: &str, base_dir: &Path) -> Vec<M3uEntry> {
         if trimmed.starts_with('#') && !exists(&path) {
             continue; // a comment
         }
+        if entries.len() >= most {
+            tracing::warn!("playlist has more than {most} entries; the rest is ignored");
+            cut_short = true;
+            break;
+        }
         entries.push(M3uEntry {
             raw: trimmed.to_string(),
             path,
         });
     }
-    entries
+    Parsed { entries, cut_short }
 }
 
 /// The most entries taken from one playlist. Every entry costs a look at the disk; a
@@ -333,6 +354,31 @@ mod tests {
     /// A file that is mostly UTF-8, with a byte order mark and one line of another
     /// code page: the mark is no part of the first line, and the line is read as
     /// what it is (Korean of old Windows, or the Western code page).
+    /// A file with more entries than are taken: reading stops, and that is told.
+    /// Blank lines and comments after the last entry that fits are not more entries.
+    #[test]
+    fn more_entries_than_are_taken_is_told() {
+        let base = Path::new("/nowhere/at/all");
+        let read = |text: &str| {
+            let parsed = parse_up_to(text, base, 3);
+            (parsed.entries.len(), parsed.cut_short)
+        };
+        assert_eq!(read("a.mp3\nb.mp3\n"), (2, false));
+        assert_eq!(read("a.mp3\nb.mp3\nc.mp3"), (3, false));
+        assert_eq!(
+            read("a.mp3\nb.mp3\nc.mp3\n\n# the end\n#EXTINF:1,x\n  \r\n"),
+            (3, false)
+        );
+        assert_eq!(read("a.mp3\nb.mp3\nc.mp3\nd.mp3\n"), (3, true));
+        assert_eq!(
+            read("#EXTM3U\na.mp3\n\nb.mp3\nc.mp3\n# note\nd.mp3\ne.mp3"),
+            (3, true)
+        );
+        // The limit of real files is the one that is told of.
+        let parsed = parse_telling("a.mp3\n", base);
+        assert_eq!((parsed.entries.len(), parsed.cut_short), (1, false));
+    }
+
     #[test]
     fn a_mixed_file_keeps_each_line_as_written() {
         let mut bytes = b"\xEF\xBB\xBF#EXTM3U\n".to_vec();

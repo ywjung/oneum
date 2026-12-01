@@ -263,6 +263,10 @@ pub struct M3uImport {
     pub matched: usize,
     /// Entries (as written in the file) that could not be found or read.
     pub missing: Vec<String>,
+    /// The file named more songs than are read from one playlist: reading stopped
+    /// after this many entries, and what follows them is not in the list (and not
+    /// among `missing`: it was never looked for).
+    pub stopped_at: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2709,7 +2713,8 @@ impl Library {
         let bytes = read_playlist_file(src)?;
         let src = std::path::absolute(src)?;
         let base = src.parent().unwrap_or(Path::new("/"));
-        let entries = m3u::parse(&m3u::decode(&bytes), base);
+        let m3u::Parsed { entries, cut_short } = m3u::parse_telling(&m3u::decode(&bytes), base);
+        let stopped_at = cut_short.then_some(entries.len());
         let name = src
             .file_stem()
             .map(|stem| stem.to_string_lossy().trim().to_string())
@@ -2777,6 +2782,7 @@ impl Library {
             name,
             matched: added,
             missing,
+            stopped_at,
         })
     }
 

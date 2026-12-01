@@ -603,6 +603,34 @@ fn m3u8_import_handles_awkward_names_duplicates_and_many_new_files() {
     );
 }
 
+/// A playlist with one entry more than are read from one file: the list has the
+/// entries that were read, and the result says that reading stopped there. The
+/// entry that was not read is not among those that were not found.
+#[test]
+fn m3u8_import_tells_when_it_stopped_reading() {
+    const MOST: usize = 100_000;
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 1_000, "A", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    let lists = env.dir.path().join("lists");
+    fs::create_dir_all(&lists).unwrap();
+    let line = format!("{}\n", music.join("a.wav").display());
+
+    let exact = lists.join("exact.m3u8");
+    fs::write(&exact, format!("#EXTM3U\n{}\n\n", line.repeat(MOST))).unwrap();
+    let imported = library.import_m3u8(&exact).unwrap();
+    assert_eq!((imported.matched, imported.missing.len()), (MOST, 0));
+    assert_eq!(imported.stopped_at, None, "all of it was read");
+
+    let over = lists.join("over.m3u8");
+    fs::write(&over, line.repeat(MOST + 1)).unwrap();
+    let imported = library.import_m3u8(&over).unwrap();
+    assert_eq!((imported.matched, imported.missing.len()), (MOST, 0));
+    assert_eq!(imported.stopped_at, Some(MOST));
+    assert_eq!(track_ids(&library, imported.playlist_id).len(), MOST);
+}
+
 #[test]
 fn m3u8_import_refuses_files_too_large_to_be_playlists() {
     let env = TestEnv::new();

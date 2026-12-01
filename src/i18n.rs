@@ -1258,7 +1258,33 @@ impl Lang {
         }
     }
 
-    pub fn playlist_import_result(self, name: &str, matched: usize, missing: usize) -> String {
+    /// `stopped_at`: the file named more songs than are read from one playlist, and
+    /// reading stopped after that many. That is said apart from what was not found:
+    /// the rest of the file was not looked for at all.
+    pub fn playlist_import_result(
+        self,
+        name: &str,
+        matched: usize,
+        missing: usize,
+        stopped_at: Option<usize>,
+    ) -> String {
+        let mut text = self.playlist_imported(name, matched, missing);
+        if let Some(entries) = stopped_at {
+            text += &match self {
+                Lang::Ko => format!(
+                    " 항목 {}개에서 가져오기를 중단했습니다: 그 뒤의 항목은 읽지 않았습니다.",
+                    group_digits(entries)
+                ),
+                Lang::En => format!(
+                    " Stopped after {} entries: what follows them was not read.",
+                    group_digits(entries)
+                ),
+            };
+        }
+        text
+    }
+
+    fn playlist_imported(self, name: &str, matched: usize, missing: usize) -> String {
         match (self, missing) {
             (Lang::Ko, 0) => format!(
                 "“{name}” 플레이리스트를 가져왔습니다 ({}).",
@@ -1679,8 +1705,17 @@ mod tests {
         assert_eq!(Lang::Ko.total_time(54_000), "54초");
         assert_eq!(Lang::En.total_time(600_000), "10 min");
         assert_eq!(
-            Lang::En.playlist_import_result("Mix", 1, 1),
+            Lang::En.playlist_import_result("Mix", 1, 1, None),
             "Imported playlist “Mix” (1 song, 1 entry not found)."
+        );
+        // A file with more entries than are read: said apart from what was not found.
+        assert_eq!(
+            Lang::En.playlist_import_result("Mix", 100_000, 0, Some(100_000)),
+            "Imported playlist “Mix” (100,000 songs). Stopped after 100,000 entries: what follows them was not read."
+        );
+        assert_eq!(
+            Lang::Ko.playlist_import_result("Mix", 100_000, 2, Some(100_000)),
+            "“Mix” 플레이리스트를 가져왔습니다 (100,000곡, 찾지 못한 항목 2개). 항목 100,000개에서 가져오기를 중단했습니다: 그 뒤의 항목은 읽지 않았습니다."
         );
         assert_eq!(
             Lang::En.scan_finished(1, 1, 2000),
