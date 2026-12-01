@@ -239,6 +239,22 @@ pub fn tidy_text(text: &str, max: usize) -> String {
         .to_string()
 }
 
+/// A search as it is kept as a smart playlist: on one line, without the blanks around
+/// it. `Err` with its length where it is longer than one that is kept
+/// ([`MAX_SMART_QUERY_CHARS`]): a search cut short is another search (the `limit:` or
+/// `sort:` at its end is gone, and the list has other songs than the search showed),
+/// so it is not kept at all, and the one who asked is told. Both search fields and
+/// the editor ask here. (A settings file that was damaged is another matter: what is
+/// read from it is cut to the lengths that are kept.)
+pub fn kept_search(text: &str) -> Result<String, usize> {
+    let tidy: String = text.chars().filter(|c| !c.is_control()).collect();
+    let tidy = tidy.trim();
+    match tidy.chars().count() {
+        length if length > MAX_SMART_QUERY_CHARS => Err(length),
+        _ => Ok(tidy.to_string()),
+    }
+}
+
 /// `name` with a number behind it ("Rock (2)"), for a name that is taken. No longer
 /// than a name is kept ([`MAX_SMART_NAME_CHARS`]): a long name gives up its end for
 /// the number. (Cut at the next start, the number would be what went, and the name
@@ -708,6 +724,30 @@ mod tests {
             MAX_SMART_QUERY_CHARS
         );
         assert!(s.list_columns.year && !s.list_columns.genre);
+    }
+
+    /// A search is kept as it was written or not at all: cut at the length that is
+    /// kept, its end (`limit:1`) would be gone and the list another one.
+    #[test]
+    fn a_search_is_kept_whole_or_not_at_all() {
+        let words = "genre:jazz ".repeat(26); // 286 characters
+        let fits = format!("{words}limit:1");
+        assert!(fits.chars().count() <= MAX_SMART_QUERY_CHARS);
+        assert_eq!(kept_search(&format!("  {fits}\n ")), Ok(fits.clone()));
+        let long = format!("{words}artist:\"somebody\" limit:1");
+        let length = long.chars().count();
+        assert!(length > MAX_SMART_QUERY_CHARS);
+        assert_eq!(kept_search(&long), Err(length));
+        // (What cutting did: the search that was kept had lost its end.)
+        assert!(!tidy_text(&long, MAX_SMART_QUERY_CHARS).ends_with("limit:1"));
+        // The length is counted in characters, after the blanks around it are gone.
+        let hangul = "가".repeat(MAX_SMART_QUERY_CHARS);
+        assert_eq!(kept_search(&format!(" {hangul} ")), Ok(hangul.clone()));
+        assert_eq!(
+            kept_search(&format!("{hangul}나")),
+            Err(MAX_SMART_QUERY_CHARS + 1)
+        );
+        assert_eq!(kept_search("  "), Ok(String::new()));
     }
 
     #[test]

@@ -748,11 +748,7 @@ impl OneumApp {
                     );
                     self.search_had_focus = has_focus;
                     if let Some(query) = save_search {
-                        let query = crate::app::settings::tidy_text(
-                            &query,
-                            crate::app::settings::MAX_SMART_QUERY_CHARS,
-                        );
-                        self.dialog = Some(Dialog::smart_playlist(&query, query.clone(), None));
+                        self.offer_to_keep_search(&query);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

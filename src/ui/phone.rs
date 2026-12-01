@@ -2357,9 +2357,8 @@ impl OneumApp {
             self.phone.focus_search = true;
         }
         if save {
-            use crate::app::settings::{MAX_SMART_QUERY_CHARS, tidy_text};
-            let query = tidy_text(&self.phone.query, MAX_SMART_QUERY_CHARS);
-            self.dialog = Some(Dialog::smart_playlist(&query, query.clone(), None));
+            let typed = self.phone.query.clone();
+            self.offer_to_keep_search(&typed);
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {

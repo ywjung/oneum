@@ -4,7 +4,8 @@
 //! stands in the upper part of the screen and scrolls above the keyboard.
 use super::{Nav, OneumApp, theme};
 use crate::app::settings::{
-    MAX_SMART_NAME_CHARS, MAX_SMART_PLAYLISTS, MAX_SMART_QUERY_CHARS, Pin, SmartPlaylist, tidy_text,
+    MAX_SMART_NAME_CHARS, MAX_SMART_PLAYLISTS, MAX_SMART_QUERY_CHARS, Pin, SmartPlaylist,
+    kept_search, tidy_text,
 };
 use crate::i18n::Lang;
 use crate::library::SortKey;
@@ -141,7 +142,15 @@ fn text_field(
 
 /// Whether a search is longer than one can be kept.
 fn too_long(query: &str) -> bool {
-    query.chars().count() > MAX_SMART_QUERY_CHARS
+    kept_search(query).is_err()
+}
+
+/// What is said of a search that is too long to keep, with its length.
+fn too_long_text(lang: Lang, length: usize) -> String {
+    format!(
+        "{} ({length} / {MAX_SMART_QUERY_CHARS})",
+        lang.strings().smart_too_long
+    )
 }
 
 /// What a row of choices says for a number of days.
@@ -253,6 +262,20 @@ impl OneumApp {
             .map_or(serde_json::Value::Null, SmartEditor::state)
     }
 
+    /// The ＋ of a search field (on a desk and on a phone): asks under which name the
+    /// search is to be kept as a smart playlist. The search is kept as it was typed:
+    /// one that is too long is not cut to fit (the list would hold other songs than
+    /// the search showed), it stays in the field and its length is told.
+    pub(super) fn offer_to_keep_search(&mut self, typed: &str) {
+        match kept_search(typed) {
+            Ok(query) if query.is_empty() => {}
+            Ok(query) => {
+                self.dialog = Some(super::Dialog::smart_playlist(&query, query.clone(), None));
+            }
+            Err(length) => self.warn_toast(too_long_text(self.lang, length)),
+        }
+    }
+
     /// Deletes the smart playlist of that name (asked first: see `Dialog::DeleteSmart`),
     /// its pin with it; a page that shows it goes back to all songs.
     pub(super) fn delete_smart(&mut self, name: String) {
@@ -273,7 +296,10 @@ impl OneumApp {
     /// is not taken: the editor does not save it.)
     fn save_smart(&mut self, name: &str, query: &str, original: Option<String>) {
         let name = tidy_text(name, MAX_SMART_NAME_CHARS);
-        let query = tidy_text(query, MAX_SMART_QUERY_CHARS);
+        // (A search that is too long is not cut to fit: the editor does not save it.)
+        let Ok(query) = kept_search(query) else {
+            return;
+        };
         if name.is_empty() || query.is_empty() {
             return;
         }
@@ -660,15 +686,11 @@ impl OneumApp {
                 ui.label(RichText::new(lang.song_count(songs)).small().color(dim(ui)));
             }
             let too_long = too_long(&query);
-            if too_long {
-                let length = query.chars().count();
+            if let Err(length) = kept_search(&query) {
                 ui.label(
-                    RichText::new(format!(
-                        "{} ({length} / {MAX_SMART_QUERY_CHARS})",
-                        s.smart_too_long
-                    ))
-                    .small()
-                    .color(ui.visuals().warn_fg_color),
+                    RichText::new(too_long_text(lang, length))
+                        .small()
+                        .color(ui.visuals().warn_fg_color),
                 );
             }
             if full {

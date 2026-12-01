@@ -397,6 +397,16 @@ check co1.json 'd["columns"]["year"] and d["columns"]["plays"] and not d["column
 check co2.json 'not d["columns"]["year"] and not d["columns"]["plays"]' "…and off again"
 check sm1.json 'd["nav"] == "Smart(\"Late\")" and d["rows"] == 4 and d["smart_playlists"] == [["Late", "year:2019-2020"]]' "a search is kept as a smart playlist and opens with its songs"
 check sm2.json 'd["nav"] == "Songs" and d["rows"] == 20 and d["query"] == ""' "back to all songs"
+# A search that is longer than one that is kept (300 characters) is not cut to fit:
+# cut, it would lose the "limit:1" at its end and the list would hold other songs
+# than the search showed. It stays in the field, and its length is told.
+LONG="$(printf 'year:1900-2100 %.0s' $(seq 1 21))limit:1"
+ui 'click 200 20' 'wait 200' "text $LONG" 'wait 500' 'dump sl1.json' \
+   'click 365 24' 'wait 500' 'dump sl2.json' \
+   'click 200 20' 'wait 100' 'key Escape' 'wait 300' 'dump sl3.json'
+check sl1.json 'len(d["query"]) == 322 and d["rows"] == 1' "a search of 322 characters that ends with \"limit:1\" shows one song"
+check sl2.json 'not d["dialog_open"] and "322 / 300" in (d["toast"] or "") and len(d["query"]) == 322 and d["rows"] == 1' "…its + does not ask for a name: the length is told and the search stays as it was typed"
+check sl3.json 'd["query"] == "" and d["rows"] == 20 and d["smart_playlists"] == [["Late", "year:2019-2020"]]' "…and nothing was kept"
 
 echo "== headphone correction"
 # A correction file as AutoEq writes them, and one with a filter type that is not
