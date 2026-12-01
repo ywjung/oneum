@@ -64,11 +64,15 @@ pub(crate) struct TrackIndex {
     genre: String,
     /// Choseong form of the four fields joined by [`FIELD_SEP`]; empty without Hangul.
     cho: String,
+    /// The disc the track is of (`ident::disc_of`: its tag, or the number of a disc's
+    /// folder it lies in), worked out once: the order by track number asks for it of
+    /// every track, and a folder's name is not read fifty thousand times a sort.
+    disc: u32,
 }
 
 impl TrackIndex {
-    /// (Made from the title, artist, album, album artist and genre: `State::insert`
-    /// keeps an index while those stay the same.)
+    /// (Made from the title, artist, album, album artist and genre, and from the disc
+    /// number and the path: `State::insert` keeps an index while those stay the same.)
     pub(crate) fn new(track: &Track) -> Self {
         let title = normalize(&track.title);
         let artist = normalize(&track.artist);
@@ -92,6 +96,7 @@ impl TrackIndex {
             album_artist,
             genre: normalize(&track.genre),
             cho,
+            disc: super::ident::disc_of(track),
         }
     }
 
@@ -517,10 +522,9 @@ impl LibrarySnapshot {
                 self.field(i, |t| t.duration_ms).filter(|ms| *ms > 0)
             }),
             SortKey::TrackNo => sort_known(indices, ascending, |i| {
-                self.field(i, |t| {
-                    t.track_no.map(|number| (super::ident::disc_of(t), number))
-                })
-                .flatten()
+                let disc = self.index.per_track.get(i as usize)?.disc;
+                self.field(i, |t| t.track_no.map(|number| (disc, number)))
+                    .flatten()
             }),
             SortKey::Year => {
                 sort_known(indices, ascending, |i| self.field(i, |t| t.year).flatten())

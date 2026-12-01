@@ -380,7 +380,9 @@ impl State {
                     && old.track.album == track.album
                     && old.track.album_artist == track.album_artist
                     && old.track.genre == track.genre;
-                same_text.then(|| Arc::clone(&old.index))
+                // (The disc: what the tag says, or the folder the file lies in.)
+                let same_disc = old.track.disc_no == track.disc_no && old.track.path == track.path;
+                (same_text && same_disc).then(|| Arc::clone(&old.index))
             }
             None => None,
         };
@@ -3430,6 +3432,51 @@ mod tests {
         assert!(library.wait_for_scan(Duration::from_secs(30)));
         assert_eq!(library.snapshot().len(), 1);
         assert_eq!(library.scan_status().errors, 0);
+    }
+
+    /// The order by track number goes by the disc first: by the tag, or by the folder
+    /// of a disc the file lies in. The disc is worked out when a track comes into the
+    /// library, and again when its tag or its place changes (what was worked out for
+    /// the file where it lay before is not what it is now).
+    #[test]
+    fn the_disc_of_a_track_follows_its_tag_and_its_folder() {
+        let order = |state: &State| -> Vec<TrackId> {
+            let snapshot = LibrarySnapshot::build(
+                state
+                    .tracks
+                    .values()
+                    .map(|entry| (Arc::clone(&entry.track), Arc::clone(&entry.index)))
+                    .collect(),
+            );
+            let mut indices: Vec<u32> = (0..snapshot.len() as u32).collect();
+            snapshot.sort(&mut indices, SortKey::TrackNo, true);
+            indices
+                .iter()
+                .map(|&i| snapshot.tracks[i as usize].id)
+                .collect()
+        };
+        let at = |id: TrackId, path: &str, number: u32| {
+            let mut track = crate::model::test_track(id);
+            track.path = PathBuf::from(path);
+            track.track_no = Some(number);
+            track.disc_no = None;
+            track
+        };
+        let mut state = State::default();
+        state.insert(at(1, "/m/Album/CD1/02.flac", 2), false);
+        state.insert(at(2, "/m/Album/CD2/01.flac", 1), false);
+        state.insert(at(3, "/m/Album/CD1/01.flac", 1), false);
+        assert_eq!(order(&state), [3, 1, 2], "the first disc's songs first");
+
+        // The same song, moved into the second disc's folder: nothing of its text
+        // changed, and it is of the second disc now.
+        state.insert(at(1, "/m/Album/CD2/02.flac", 2), false);
+        assert_eq!(order(&state), [3, 2, 1]);
+        // A tag says more than a folder.
+        let mut tagged = at(2, "/m/Album/CD2/01.flac", 1);
+        tagged.disc_no = Some(3);
+        state.insert(tagged, false);
+        assert_eq!(order(&state), [3, 1, 2]);
     }
 
     #[test]
