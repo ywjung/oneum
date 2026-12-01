@@ -5,7 +5,7 @@ OnEum plays the music that is in its own folder. There are three ways to put mus
 
 - **In the Files app**: move or copy music folders or files into **Browse → On My iPhone → OnEum**.
 - **From a Mac**: connect the iPhone with a cable, choose it in Finder, and drag music folders onto **OnEum** in the **Files** tab.
-- **In OnEum**: **Settings → Library → Import Files** (or **Import Folder**) copies music from elsewhere, such as iCloud Drive, into OnEum's folder. A folder in iCloud Drive has to have its files downloaded to the iPhone first.
+- **In OnEum**: **Settings → Library → Import Files** (or **Import Folder**) copies music from elsewhere, such as iCloud Drive, into OnEum's folder. A folder in iCloud Drive has to have its files downloaded to the iPhone first. If some files could not be brought in, the app says how many of how many came and names the ones that did not. Press **Import Again** and choose the same thing: only what is missing is added.
 
 - Music that was added appears by itself within half a minute or so while OnEum is on the screen. To read it at once, press **Settings → Library → Rescan**.
 - **Link Folder**: **Settings → Library → Link Folder** reads a folder in iCloud Drive or on a drive that is plugged in where it is, without copying. After plugging a drive in again, press **Rescan**. Of the songs in iCloud Drive only those downloaded to the iPhone are read. **Unlink** leaves the files as they are. If the link cannot be kept, a message says that the folder can be read until the app is closed: press **Try Again**, or link the folder again after the app is opened again.
@@ -69,14 +69,14 @@ Stop :: With nothing to follow, playback stops
 - Below the field, choose what to look for: **Songs · Albums · Artists**. Moving the results up or down puts the keyboard away.
 - A search can be narrowed to a field: `artist:beatles` · `album:…` · `genre:jazz` · `year:1990-1999` · `format:flac` · `length:>=10` (minutes) · `fav:yes` · `plays:>=5` · `added:30d` · `played:>6m` (not heard for six months) · `format:hires` · `check:damaged` · `dr:<8`.
 - A search can also say the order and the number of what it finds: `sort:plays` (most played first) · `sort:added` · `sort:rating` · `sort:-title` (`-` turns the order round) · `limit:50`. Kept as a smart playlist it makes a list such as "the 25 most played of four stars and more" (`rating:>=4 sort:plays limit:25`).
-- **Keeping a search**: search for songs, press **＋** in the search field and give it a name: the search becomes a smart playlist.
+- **Keeping a search**: search for songs, press **Save** in the search field and give it a name: the search becomes a smart playlist. A search longer than 300 characters is not cut to fit: its length is told and nothing is saved.
 
 ## Playlists
 - **＋** at the top right of the **Playlists** tab makes a new playlist. So does ⋯ → **Add to Playlist** on a song.
 - Open a playlist and press **⋯** at the top right (or press and hold it in the list): Play · Play Next · Add to Queue · Pin · Rename · Export as M3U8 · Delete.
 - Inside a playlist, drag the **≡** handle at the right of a song to move it. A song taken out with ⋯ → **Remove from Playlist** comes back with **Undo** in the message below.
 - A **smart playlist** is a saved search. It gathers the songs that match each time it is opened. The magnifier button at the top of the Playlists tab makes a new one, and ⋯ → **Edit Conditions** changes one: type a name and set words, artist, genre, format, years, length, rating, favorites, times played, added within, played within, last played over, order and number of songs; below them it shows the search they make and how many songs it finds now. A condition without a button stays in the "Words" field as it was typed. Rename and Delete are under ⋯ too. A name another smart playlist has is not saved over, and deleting one asks first.
-- **Settings → Library → Import Playlist** reads an M3U8 file. A playlist that lies in OnEum's folder finds the music files beside it.
+- **Settings → Library → Import Playlist** reads an M3U8 file. At most 100,000 entries are read from one file; where there are more, the app says that it stopped there. A playlist that lies in OnEum's folder finds the music files beside it.
 
 ## Media servers on the network
 - **Library → Network** looks for media servers on the same network (the DLNA server of a NAS, say). OnEum talks to the network only when this page is opened and when a server is added. While the library has no music, the **Media Servers on the Network** button of the first page opens it. The first time, you are asked whether OnEum may find devices on the local network.
