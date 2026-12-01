@@ -92,35 +92,62 @@ pub fn get(id: &str) -> Option<Secret> {
     system::get(id).map(Secret)
 }
 
-/// Forgets the password kept under `id`.
-pub fn remove(id: &str) {
+/// Forgets the password kept under `id`. `Ok` when none is kept under it afterwards
+/// (also when none was); `Err` with the system's word when the system would not
+/// remove it: the password is still in its store then, and whoever asked has to say
+/// so and try again.
+pub fn remove(id: &str) -> Result<(), String> {
     if !plain(id) {
-        return;
+        return Ok(());
     }
     if let Some(mut store) = memory() {
+        #[cfg(test)]
+        if REFUSED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id)
+        {
+            return Err("refused (a test)".into());
+        }
         if let Some(mut gone) = store.remove(id) {
             gone.zeroize();
         }
-        return;
+        return Ok(());
     }
-    system::remove(id);
+    system::remove(id)
 }
+
+/// For tests: the store refuses to remove what is kept under `id` from now on (or,
+/// with `false`, removes it again).
+#[cfg(test)]
+pub(crate) fn refuse_removal(id: &str, refuse: bool) {
+    let mut refused = REFUSED.lock().unwrap_or_else(|p| p.into_inner());
+    if refuse {
+        refused.insert(id.to_string());
+    } else {
+        refused.remove(id);
+    }
+}
+
+#[cfg(test)]
+static REFUSED: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 /// Tries the system's own store with a password made for the purpose: kept, read
 /// back, replaced, removed. For verification (also in a run that otherwise keeps
 /// passwords in memory); `Ok` says what was done.
 pub fn try_system_store() -> Result<&'static str, String> {
     const ID: &str = "oneum-selftest";
-    system::remove(ID);
+    system::remove(ID)?;
     system::put(ID, "first word")?;
     let read = system::get(ID);
     if read.as_deref() != Some("first word") {
-        system::remove(ID);
+        let _ = system::remove(ID);
         return Err("what was kept was not read back".into());
     }
     system::put(ID, "second wörd 암호")?;
     let read = system::get(ID);
-    system::remove(ID);
+    system::remove(ID)?;
     if read.as_deref() != Some("second wörd 암호") {
         return Err("a replaced password was not read back".into());
     }
@@ -183,8 +210,15 @@ mod system {
         String::from_utf8(get_generic_password(SERVICE, id).ok()?).ok()
     }
 
-    pub(super) fn remove(id: &str) {
-        let _ = delete_generic_password(SERVICE, id);
+    /// (`errSecItemNotFound`: there was none, which is what was asked for.)
+    pub(super) fn remove(id: &str) -> Result<(), String> {
+        const NOT_FOUND: i32 = -25300;
+        match delete_generic_password(SERVICE, id) {
+            Err(error) if error.code() != NOT_FOUND => {
+                Err(format!("the keychain refused: {error}"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -252,10 +286,17 @@ mod system {
         }
     }
 
-    pub(super) fn remove(id: &str) {
+    /// (`ERROR_NOT_FOUND`: there was none, which is what was asked for.)
+    pub(super) fn remove(id: &str) -> Result<(), String> {
+        use windows::Win32::Foundation::ERROR_NOT_FOUND;
         let target = target(id);
         // SAFETY: `target` ends with a zero.
-        let _ = unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) };
+        match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
+            Err(error) if error.code() != ERROR_NOT_FOUND.to_hresult() => {
+                Err(format!("the credential manager refused: {error}"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -275,8 +316,12 @@ mod system {
         android::secret_get(id)
     }
 
-    pub(super) fn remove(id: &str) {
-        android::secret_remove(id);
+    pub(super) fn remove(id: &str) -> Result<(), String> {
+        if android::secret_remove(id) {
+            Ok(())
+        } else {
+            Err("the phone's key store refused".into())
+        }
     }
 }
 
@@ -293,7 +338,9 @@ mod system {
         None
     }
 
-    pub(super) fn remove(_id: &str) {}
+    pub(super) fn remove(_id: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -308,10 +355,24 @@ mod tests {
         assert_eq!(get("folder-1").unwrap().reveal(), "word");
         put("folder-1", &Secret::new("new word")).unwrap();
         assert_eq!(get("folder-1").unwrap().reveal(), "new word");
-        remove("folder-1");
+        remove("folder-1").unwrap();
         assert_eq!(get("folder-1"), None);
         assert_eq!(get("folder-2").unwrap().reveal(), "another");
-        remove("folder-2");
+        remove("folder-2").unwrap();
+        // One that is not there is gone.
+        assert_eq!(remove("folder-2"), Ok(()));
+    }
+
+    /// A store that will not remove a password says so, and the password is there.
+    #[test]
+    fn a_removal_that_is_refused_is_told() {
+        put("folder-kept", &Secret::new("word")).unwrap();
+        refuse_removal("folder-kept", true);
+        assert!(remove("folder-kept").is_err());
+        assert_eq!(get("folder-kept").unwrap().reveal(), "word");
+        refuse_removal("folder-kept", false);
+        assert_eq!(remove("folder-kept"), Ok(()));
+        assert_eq!(get("folder-kept"), None);
     }
 
     #[test]

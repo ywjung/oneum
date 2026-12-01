@@ -203,6 +203,7 @@ strings! {
     folder_full: "네트워크 폴더는 32개까지 둘 수 있습니다. 쓰지 않는 폴더를 목록에서 지운 뒤 추가하세요.",
         "Up to 32 network folders are kept. Remove one you do not use from the list, then add this one.";
     folder_refused_later: "서버가 저장된 이름과 비밀번호를 받아들이지 않습니다. 목록에서 지우고 다시 추가하세요.", "The server no longer accepts the kept name and password. Remove the folder from the list and add it again.";
+    network_password_kept: "폴더는 목록에서 뺐지만, 저장된 비밀번호를 시스템의 보관소에서 지우지 못했습니다. 다음에 앱을 시작할 때 다시 지웁니다.", "The folder is off the list, but its saved password could not be removed from the system's store. It will be tried again the next time the app starts.";
     folder_untrusted_later: "서버의 인증서를 믿을 수 없어 연결하지 않았습니다(기간이 지났거나 다른 이름의 인증서입니다). 목록에서 지우고 다시 추가하면 인증서를 확인할 수 있습니다.", "The server's certificate cannot be trusted, so nothing was sent to it (it has run out, or it is for another name). Remove the folder from the list and add it again to look at the certificate.";
     folder_changed_certificate: "서버가 전에 신뢰한 것과 다른 인증서를 보여 연결하지 않았습니다. 인증서를 바꾼 것이 맞다면 목록에서 지우고 다시 추가하세요.", "The server shows another certificate than the one that was trusted, so nothing was sent to it. If the certificate was replaced on purpose, remove the folder from the list and add it again.";
     network_reload: "다시 읽기", "Reload";

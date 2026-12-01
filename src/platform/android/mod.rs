@@ -81,8 +81,8 @@ pub fn secret_get(id: &str) -> Option<String> {
     java::secret_get(id)
 }
 
-pub fn secret_remove(id: &str) {
-    java::secret_remove(id);
+pub fn secret_remove(id: &str) -> bool {
+    java::secret_remove(id)
 }
 
 /// A line the system shows for a moment, also once the app is gone.

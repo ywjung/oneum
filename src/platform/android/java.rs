@@ -429,15 +429,16 @@ pub(super) fn secret_get(id: &str) -> Option<String> {
     .flatten()
 }
 
-pub(super) fn secret_remove(id: &str) {
+pub(super) fn secret_remove(id: &str) -> bool {
     with_activity("secretRemove", |env, activity| {
         let id = env.new_string(id)?;
         env.call_method(
             activity,
             jni_str!("secretRemove"),
-            jni_sig!("(Ljava/lang/String;)V"),
+            jni_sig!("(Ljava/lang/String;)Z"),
             &[JValue::Object(&id)],
-        )?;
-        Ok(())
-    });
+        )?
+        .z()
+    })
+    .unwrap_or(false)
 }

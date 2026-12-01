@@ -434,6 +434,9 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         platform::secrets::use_memory();
     }
     crate::net::folders::set_known(&settings.network_folders);
+    // Passwords of folders that are gone, which the system's store would not remove
+    // when they went: tried again now.
+    crate::net::folders::forget_passwords_left(&mut settings.passwords_to_forget);
     let system_prefers_korean = platform::locale::prefers_korean();
     let lang = settings.language.resolve(system_prefers_korean);
 

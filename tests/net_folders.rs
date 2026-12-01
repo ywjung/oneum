@@ -754,7 +754,7 @@ fn a_song_of_a_folder_plays_with_the_folders_account() {
         assert!(decode(decoder) == expected, "in memory: {in_memory}");
     }
 
-    folders::forget_password(&folder.id);
+    folders::forget_password(&folder.id).unwrap();
     assert!(secrets::get(&folder.id).is_none());
     let refused = RemoteFile::open(&url)
         .err()

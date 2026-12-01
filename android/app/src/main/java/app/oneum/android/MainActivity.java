@@ -460,9 +460,9 @@ public final class MainActivity extends NativeActivity {
         return Secrets.get(getApplicationContext(), id);
     }
 
-    /** For the app: forgets the password kept under this name. */
-    public void secretRemove(String id) {
-        Secrets.remove(getApplicationContext(), id);
+    /** For the app: forgets the password kept under this name; false if it is still kept. */
+    public boolean secretRemove(String id) {
+        return Secrets.remove(getApplicationContext(), id);
     }
 
     /** For the app: puts a text on the system's clipboard (the app has none of its own). */

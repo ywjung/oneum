@@ -147,12 +147,30 @@ pub fn keep_password(id: &str, password: &Secret) -> Result<(), String> {
     Ok(())
 }
 
-/// Forgets a folder's password, here and in the system's store.
-pub fn forget_password(id: &str) {
+/// Forgets a folder's password, here and in the system's store. `Err` when the
+/// system's store would not remove it: it is still kept there (see
+/// [`forget_passwords_left`]).
+pub fn forget_password(id: &str) -> Result<(), String> {
     if let Some(held) = passwords().as_mut() {
         held.remove(id);
     }
-    secrets::remove(id);
+    secrets::remove(id).inspect_err(|error| {
+        tracing::warn!("a network folder's password could not be removed: {error}");
+    })
+}
+
+/// Tries again to remove the passwords that could not be removed when their folders
+/// were taken off the list (`left`: the folders' ids, kept in the settings), and
+/// leaves in `left` those the system's store still would not remove. A folder that
+/// is on the list again under that id keeps its password.
+pub fn forget_passwords_left(left: &mut Vec<String>) {
+    let known: Vec<String> = KNOWN
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|folder| folder.id.clone())
+        .collect();
+    left.retain(|id| !known.contains(id) && forget_password(id).is_err());
 }
 
 fn password_of(id: &str) -> Option<Secret> {
@@ -308,11 +326,33 @@ mod tests {
             of("https://nas.local:5006/music/kids/x.mp3").unwrap().0,
             "me"
         );
-        forget_password("folder-a");
+        forget_password("folder-a").unwrap();
         // (Without its password the folder is asked as nobody.)
         assert_eq!(of("https://nas.local:5006/music/a.flac"), None);
         assert!(secrets::get("folder-a").is_none());
-        secrets::remove("folder-b");
+        secrets::remove("folder-b").unwrap();
+        set_known(&[]);
+
+        // A password the system's store will not remove: the folder's id is kept
+        // and tried again, until the store removes it. An id that names a folder
+        // of the list again is let go of with its password kept.
+        for id in ["folder-x", "folder-y", "folder-z"] {
+            secrets::put(id, &Secret::new("word")).unwrap();
+        }
+        secrets::refuse_removal("folder-x", true);
+        assert!(forget_password("folder-x").is_err());
+        let mut left = vec!["folder-x".to_string(), "folder-y".into(), "folder-z".into()];
+        set_known(&[folder("folder-z", "https://nas.local/z/", "me")]);
+        forget_passwords_left(&mut left);
+        assert_eq!(left, ["folder-x"]);
+        assert!(secrets::get("folder-x").is_some());
+        assert!(secrets::get("folder-y").is_none());
+        assert!(secrets::get("folder-z").is_some(), "a folder of the list");
+        secrets::refuse_removal("folder-x", false);
+        forget_passwords_left(&mut left);
+        assert!(left.is_empty());
+        assert!(secrets::get("folder-x").is_none());
+        secrets::remove("folder-z").unwrap();
         set_known(&[]);
 
         // A folder whose password the system's store does not hand out is asked as
@@ -332,7 +372,7 @@ mod tests {
         let found = credentials_for("https://locked.example/share/a.flac");
         assert!(!found.lacks_password());
         assert_eq!(found.access().account, Some(("me", "word")));
-        forget_password("folder-locked");
+        forget_password("folder-locked").unwrap();
     }
 
     /// A server writes the places in a folder its own way: the hex digits of an

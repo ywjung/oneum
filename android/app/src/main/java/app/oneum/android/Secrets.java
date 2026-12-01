@@ -89,7 +89,7 @@ final class Secrets {
         }
     }
 
-    static synchronized void remove(Context context, String id) {
-        file(context).edit().remove(id).commit();
+    static synchronized boolean remove(Context context, String id) {
+        return file(context).edit().remove(id).commit();
     }
 }

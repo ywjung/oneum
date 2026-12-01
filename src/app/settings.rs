@@ -74,6 +74,11 @@ pub struct Settings {
     /// to be there. Never a password: those are in the system's store for passwords.
     #[serde(deserialize_with = "lenient_list")]
     pub network_folders: Vec<crate::net::folders::Folder>,
+    /// The ids of network folders that were taken off the list while the system's
+    /// store would not remove their passwords: tried again at every start (see
+    /// `net::folders::forget_passwords_left`). Ids only, never a password.
+    #[serde(deserialize_with = "lenient_list")]
+    pub passwords_to_forget: Vec<String>,
     /// How fast songs go, in percent of their own speed (100, the default: as they
     /// are; see `audio::pace`).
     #[serde(deserialize_with = "lenient_number")]
@@ -406,6 +411,17 @@ impl Settings {
             .filter(|folder| ids.insert(folder.id.clone()) && addresses.insert(folder.url.clone()))
             .take(crate::net::folders::MAX_FOLDERS)
             .collect();
+        // (Ids as the app makes them, each once, not those of folders of the list.)
+        let mut left = std::collections::HashSet::new();
+        self.passwords_to_forget.retain(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !ids.contains(id)
+                && left.insert(id.clone())
+        });
+        self.passwords_to_forget
+            .truncate(crate::net::folders::MAX_FOLDERS);
         self.network_servers.truncate(MAX_NETWORK_SERVERS);
         let mut locations = std::collections::HashSet::new();
         for server in &mut self.network_servers {
@@ -480,6 +496,7 @@ impl Default for Settings {
             crossfeed: Crossfeed::Off,
             crossfade_secs: 0,
             network_folders: Vec::new(),
+            passwords_to_forget: Vec::new(),
             speed_percent: 100,
             corrections: Vec::new(),
             correction: None,
@@ -748,6 +765,22 @@ mod tests {
             Err(MAX_SMART_QUERY_CHARS + 1)
         );
         assert_eq!(kept_search("  "), Ok(String::new()));
+    }
+
+    /// The ids of folders whose passwords are still to be removed: only ids as the
+    /// app makes them, each once, and none of a folder that is on the list.
+    #[test]
+    fn the_passwords_still_to_forget_are_ids_only() {
+        let json = r#"{"network_folders":[
+            {"id":"folder-1","name":"NAS","url":"https://nas.local/music/","user":"me"}],
+            "passwords_to_forget":["folder-9","folder-9","../etc","","folder-1",7,"folder-8"]}"#;
+        let read = |json: &str| {
+            serde_json::from_str::<Settings>(json)
+                .expect("parses")
+                .sanitized()
+        };
+        assert_eq!(read(json).passwords_to_forget, ["folder-9", "folder-8"]);
+        assert!(read("{}").passwords_to_forget.is_empty());
     }
 
     #[test]

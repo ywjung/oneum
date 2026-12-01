@@ -422,7 +422,7 @@ impl OneumApp {
                     .map(|known| known.id.clone())
                     .collect();
                 for id in &gone {
-                    folders::forget_password(id);
+                    self.forget_folder_password(id);
                 }
                 self.settings
                     .network_folders
@@ -446,8 +446,27 @@ impl OneumApp {
             return;
         }
         let folder = self.settings.network_folders.remove(index);
-        folders::forget_password(&folder.id);
+        self.forget_folder_password(&folder.id);
         folders::set_known(&self.settings.network_folders);
+    }
+
+    /// Forgets the password of a folder that is leaving the list. Where the system's
+    /// store will not remove it, that is said (the folder is gone from the list, its
+    /// password is not gone from the store), and the folder's id is kept to try
+    /// again at the next start.
+    fn forget_folder_password(&mut self, id: &str) {
+        if folders::forget_password(id).is_ok() {
+            return;
+        }
+        if !self
+            .settings
+            .passwords_to_forget
+            .iter()
+            .any(|left| left == id)
+        {
+            self.settings.passwords_to_forget.push(id.to_string());
+        }
+        self.warn_toast(self.s().network_password_kept);
     }
 }
 
