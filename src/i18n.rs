@@ -90,6 +90,7 @@ strings! {
     queue_save_hint: "지금 대기열을 플레이리스트로 저장합니다.", "Saves the queue as a playlist.";
     smart_playlist: "스마트 플레이리스트", "Smart Playlist";
     smart_save: "이 검색을 스마트 플레이리스트로 저장", "Save this search as a smart playlist";
+    smart_save_short: "저장", "Save";
     smart_name: "스마트 플레이리스트 이름", "Smart playlist name";
     smart_edit: "조건 편집", "Edit Conditions";
     smart_new: "새 스마트 플레이리스트", "New Smart Playlist";

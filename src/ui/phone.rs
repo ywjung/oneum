@@ -44,6 +44,14 @@ const MENU_ROW: f32 = 54.0;
 const SIDE: f32 = 16.0;
 /// The smallest thing a finger is asked to hit.
 const TOUCH: f32 = 44.0;
+/// The least size of the buttons that lie side by side in the search field, each of
+/// which does another thing to what was typed (keep it, throw it away): what the
+/// systems ask of a touch target, 44 points on an iPhone and 48 dp on Android.
+const FIELD_BUTTON: f32 = if cfg!(target_os = "android") {
+    48.0
+} else {
+    TOUCH
+};
 /// The least width the full player's controls need beside the cover (five buttons of
 /// the transport, each to be hit by a finger).
 const CONTROLS_MIN_WIDTH: f32 = 260.0;
@@ -2302,8 +2310,13 @@ impl OneumApp {
         // A search for songs can be kept as a smart playlist, as on a desk.
         let savable =
             self.phone.search_kind == SearchKind::Songs && !self.phone.query.trim().is_empty();
-        // The field: a rounded box with the looking glass, the text and a way to empty it.
-        let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        // The field: a rounded box with the looking glass, the text, a way to keep the
+        // search and a way to empty the field.
+        let save_text = egui::WidgetText::from(RichText::new(s.smart_save_short).font(font(15.0)))
+            .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+        let save_width = (save_text.size().x + 16.0).max(FIELD_BUTTON);
+        let (outer, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), FIELD_BUTTON), Sense::hover());
         let field = outer.shrink2(vec2(SIDE, 0.0));
         ui.painter()
             .rect_filled(field, 12.0, ui.visuals().faint_bg_color);
@@ -2322,13 +2335,14 @@ impl OneumApp {
                 Icon::Search,
                 ui.visuals().weak_text_color(),
             );
+            let gap = ui.spacing().item_spacing.x;
             let room = ui.available_width()
                 - if self.phone.query.is_empty() {
                     0.0
                 } else {
-                    40.0
+                    FIELD_BUTTON + gap
                 }
-                - if savable { 40.0 } else { 0.0 };
+                - if savable { save_width + gap } else { 0.0 };
             let edit = egui::TextEdit::singleline(&mut self.phone.query)
                 .hint_text(s.search_hint)
                 .font(font(17.0))
@@ -2342,14 +2356,42 @@ impl OneumApp {
             if std::mem::take(&mut self.phone.focus_search) {
                 response.request_focus();
             }
-            if savable && widgets::icon_button(ui, Icon::Plus, s.smart_save, 32.0, false).clicked()
-            {
-                save = true;
+            // Keeping the search is said in a word ("Save"): a plus beside the cross
+            // told nobody what it adds. Each of the two is as large as a finger needs.
+            if savable {
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(save_width, FIELD_BUTTON), Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, s.smart_save)
+                });
+                let color = if response.is_pointer_button_down_on() {
+                    ui.visuals().strong_text_color()
+                } else {
+                    theme::accent(ui.visuals().dark_mode)
+                };
+                let at = rect.center() - save_text.size() / 2.0;
+                ui.painter().galley(at, save_text, color);
+                if response.clicked() {
+                    save = true;
+                }
             }
-            if !self.phone.query.is_empty()
-                && widgets::icon_button(ui, Icon::Close, s.clear_search, 32.0, false).clicked()
-            {
-                clear = true;
+            if !self.phone.query.is_empty() {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::Vec2::splat(FIELD_BUTTON), Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, s.clear_search)
+                });
+                let color = if response.is_pointer_button_down_on() {
+                    ui.visuals().strong_text_color()
+                } else {
+                    ui.visuals().text_color()
+                };
+                // (The cross as large as it was: the button around it grew.)
+                let glyph = Rect::from_center_size(rect.center(), egui::Vec2::splat(19.0));
+                icons::paint(ui.painter(), glyph, Icon::Close, color);
+                if response.clicked() {
+                    clear = true;
+                }
             }
         }
         if clear {

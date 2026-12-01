@@ -283,9 +283,10 @@ ui "click $TAB_SEARCH $TABS" 'wait 500' 'dump s0.json' "tap 150 $((TOP + 72))" '
 check s0.json 'p["tab"] == "Search" and not d["text_focus"]' "the search tab opens without the keyboard"
 check s1.json 'p["tab"] == "Search" and p["search_rows"] == 4' "a tap in the field and a Korean search find 4 songs"
 check s2.json 'd["state"] == "Playing" and d["queue_len"] == 4' "a tap on a result plays what was found"
-# The search is kept as a smart playlist (the plus in the field), under the name offered.
-ui "tap $((W - 82)) $((TOP + 72))" 'wait 700' 'dump s3.json' 'key Enter' 'wait 1200' 'dump s4.json'
-check s3.json 'd["dialog_open"]' "the plus in the search field asks for a smart playlist's name"
+# The search is kept as a smart playlist ("Save" in the field: the cross beside it is
+# 44 points wide and ends 26 points from the edge), under the name offered.
+ui "tap $((W - 100)) $((TOP + 72))" 'wait 700' 'dump s3.json' 'key Enter' 'wait 1200' 'dump s4.json'
+check s3.json 'd["dialog_open"]' "Save in the search field asks for a smart playlist's name"
 check s4.json 'len(d["smart_playlists"]) == 1 and p["page"] == "List(Smart(\"꽃\"))" and p["tab"] == "Playlists"' "the search is kept as a smart playlist and opens"
 
 echo "== playlists"
