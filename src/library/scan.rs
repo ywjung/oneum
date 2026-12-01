@@ -270,6 +270,20 @@ pub(crate) fn run_scan_thread(inner: Arc<Inner>) {
                 lock(&inner.art_jobs).failed.clear();
                 inner.scan.changed.notify_all();
                 inner.notify();
+                // The prints of what came or changed (and, the first time, of the
+                // whole library), until a scan is asked for: it goes first.
+                if added > 0 || updated > 0 {
+                    inner.prints_due.store(true, Ordering::Relaxed);
+                }
+                if inner.prints_due.load(Ordering::Relaxed) {
+                    let through = fill_prints(&inner, &|| {
+                        let state = lock(&inner.scan.state);
+                        state.stopped || !state.pending.is_empty()
+                    });
+                    if through {
+                        inner.prints_due.store(false, Ordering::Relaxed);
+                    }
+                }
             }
             Next::Job(job, cancel) => {
                 // A panic in a scan must not leave the queue marked as running forever
@@ -297,6 +311,57 @@ pub(crate) fn run_scan_thread(inner: Arc<Inner>) {
                 state.current_root = None;
             }
         }
+    }
+}
+
+/// How many files' prints are written to the database at a time.
+const PRINT_BATCH: usize = 200;
+
+/// Makes the prints (`audio::decoder::sound_print`) of the files that have none of
+/// the state they are in, and returns whether it got through all of them (`stop` is
+/// asked before every file). A file that changed since its track was read is left
+/// for the scan that reads it again; a file no print can be made of is recorded as
+/// such, and not tried again until it changes.
+pub(crate) fn fill_prints(inner: &Inner, stop: &dyn Fn() -> bool) -> bool {
+    let mut after: TrackId = 0;
+    loop {
+        let wanted = match lock(&inner.db).tracks_without_print(after, PRINT_BATCH) {
+            Ok(wanted) => wanted,
+            Err(err) => {
+                tracing::warn!(%err, "could not list the files without a print");
+                return false;
+            }
+        };
+        let Some(last) = wanted.last().map(|(id, ..)| *id) else {
+            return true;
+        };
+        let mut rows = Vec::with_capacity(wanted.len());
+        let mut stopped = false;
+        for (id, path, of_mtime, of_size) in wanted {
+            if stop() {
+                stopped = true;
+                break;
+            }
+            let print = if super::cue::resolve(&path).is_some() {
+                None // a stretch of a file that many tracks share
+            } else {
+                let as_read = fs::metadata(&path)
+                    .is_ok_and(|meta| meta.len() == of_size && mtime_ns(&meta) == of_mtime);
+                if !as_read {
+                    continue;
+                }
+                crate::audio::decoder::sound_print(&path)
+            };
+            rows.push((id, of_mtime, of_size, print));
+        }
+        if let Err(err) = lock(&inner.db).set_prints(&rows) {
+            tracing::warn!(%err, "could not store prints");
+            return false;
+        }
+        if stopped {
+            return false;
+        }
+        after = last;
     }
 }
 
@@ -1697,14 +1762,18 @@ pub(super) fn match_relinks(missing: &[Arc<Track>], new: &[Arc<Track>]) -> Vec<(
 
 /// Like [`match_relinks`], and then by sound alone for what that leaves: a file a
 /// tagger gave new tags and moved in one go is another size with other tags, but
-/// still the one that went where it is the only one of that sound on both sides (and
-/// long enough not to be one of a few stings of one length). Only for what one scan
-/// found gone (`gone_now`) and new: among a whole library's songs one of a sound is
-/// no sign.
+/// still the one that went. It is looked for where it is the only one of its shape
+/// on both sides (the same length to the millisecond, codec, rate, channels and
+/// bits; long enough not to be one of a few stings of one length), and taken only if
+/// `same_sound` says that the two hold the same audio: another song of the same
+/// shape is another song, and must not get the stars and plays of the one that went.
+/// Only for what one scan found gone (`gone_now`) and new: among a whole library's
+/// songs one of a shape is no sign.
 pub(super) fn match_relinks_and_retagged(
     missing: &[Arc<Track>],
     new: &[Arc<Track>],
     gone_now: impl Fn(TrackId) -> bool,
+    same_sound: impl Fn(&Track, &Track) -> bool,
 ) -> Vec<(TrackId, TrackId)> {
     type Group<'a> = (Vec<&'a Arc<Track>>, Vec<&'a Arc<Track>>);
     let mut pairs = match_relinks(missing, new);
@@ -1725,7 +1794,7 @@ pub(super) fn match_relinks_and_retagged(
         }
     }
     for (gone, found) in by_sound.into_values() {
-        if gone.len() == 1 && found.len() == 1 {
+        if gone.len() == 1 && found.len() == 1 && same_sound(gone[0], found[0]) {
             pairs.push((gone[0].id, found[0].id));
         }
     }
@@ -1735,7 +1804,9 @@ pub(super) fn match_relinks_and_retagged(
 /// Shorter than this, a song is not known by its sound alone.
 const SOUND_ALONE_FROM_MS: u64 = 10_000;
 
-/// What a file's sound is, whatever its tags say: what new tags leave as it was.
+/// The shape of a file's sound, whatever its tags say: what new tags leave as it
+/// was. Two songs can have one shape; whether they are one recording is told by
+/// their prints (`audio::decoder::sound_print`).
 #[derive(PartialEq, Eq, Hash)]
 struct SoundKey {
     duration_ms: u64,
@@ -1910,8 +1981,17 @@ fn relink_moved(
     let paths: HashMap<TrackId, &Path> = gone.iter().map(|t| (t.id, t.path.as_path())).collect();
     // Tracks from elsewhere in the library are only taken if their file is really gone
     // (the "unavailable" flag may be stale); this scan's own were checked already.
+    // The same sound: the print made of the file that went while it was there, and
+    // the print of the file that came. A song whose file went before a print of it
+    // was made is not taken for another by its shape alone.
+    let same_sound = |gone: &Track, new: &Track| {
+        let Ok(Some(print)) = lock(&inner.db).print_of(gone.id) else {
+            return false;
+        };
+        crate::audio::decoder::sound_print(&new.path) == Some(print)
+    };
     let pairs: Vec<(TrackId, TrackId)> =
-        match_relinks_and_retagged(&gone, &found, |id| confirmed.contains(&id))
+        match_relinks_and_retagged(&gone, &found, |id| confirmed.contains(&id), same_sound)
             .into_iter()
             .filter(|(keep, _)| {
                 confirmed.contains(keep) || paths.get(keep).is_some_and(|path| file_is_gone(path))
@@ -2592,6 +2672,28 @@ mod tests {
         assert!(match_relinks(&missing, &other_title).is_empty());
         let other_duration = [track(9, "/m/b/new.mp3", "Song", 100, 5001)];
         assert!(match_relinks(&missing, &other_duration).is_empty());
+    }
+
+    /// A file of another size with other tags, of the same shape as the one that
+    /// went: it is that one only if the two sound the same.
+    #[test]
+    fn a_file_of_the_same_shape_is_taken_only_if_it_sounds_the_same() {
+        let missing = [track(1, "/m/a/old.mp3", "Song", 100, 20_000)];
+        let other = [track(9, "/m/b/new.mp3", "Other", 150, 20_000)];
+        let now = |_: TrackId| true;
+        assert_eq!(
+            match_relinks_and_retagged(&missing, &other, now, |_, _| true),
+            [(1, 9)]
+        );
+        assert!(match_relinks_and_retagged(&missing, &other, now, |_, _| false).is_empty());
+        // What the size and the tags tell already is not asked about.
+        let moved = [track(9, "/m/b/new.mp3", "Song", 100, 20_000)];
+        assert_eq!(
+            match_relinks_and_retagged(&missing, &moved, now, |_, _| unreachable!()),
+            [(1, 9)]
+        );
+        // A song that went in an earlier scan is not looked for by its shape.
+        assert!(match_relinks_and_retagged(&missing, &other, |_| false, |_, _| true).is_empty());
     }
 
     #[test]

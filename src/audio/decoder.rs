@@ -103,6 +103,103 @@ fn sort_of<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Result<Sort, Pla
     })
 }
 
+/// How much of a file's audio its print is made of: enough that two songs do not
+/// begin alike, little enough to be read from every file of a library.
+const PRINT_BYTES: usize = 64 * 1024;
+
+/// The most silence left out in front of what a print is made of (see
+/// [`sound_print`]): a file that is silent longer has no print.
+const PRINT_SILENCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// A print of the sound in a file, which stays the same when the file's tags are
+/// rewritten, the file is renamed or moved: an MD5 of the first [`PRINT_BYTES`] of
+/// its audio as it is stored (the packets a demuxer reads, not decoded; for DSD,
+/// WavPack and Monkey's Audio the first decoded samples). Audio that begins with
+/// plain silence (packets of zero bytes: unpacked PCM) is taken from where the
+/// silence ends, and how long it was is part of the print: many songs begin with a
+/// third of a second of nothing.
+///
+/// Two files with one print hold the same audio at their start. Together with a
+/// length that is the same to the millisecond, that is the same recording. `None`
+/// for a file that cannot be read, one of a kind that is not played, and a track of
+/// a CUE sheet (a stretch of a file many tracks share).
+pub fn sound_print(path: &Path) -> Option<[u8; 16]> {
+    use md5::{Digest as _, Md5};
+    if crate::library::cue::resolve(path).is_some() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash = Md5::new();
+    let mut taken = 0usize;
+    let mut silent = 0usize;
+    match sort_of(&mut file).ok()? {
+        Sort::Media => {
+            hash.update(b"packets");
+            let mss =
+                MediaSourceStream::new(after_leading_tags(Box::new(file)), Default::default());
+            let mut hint = Hint::new();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                hint.with_extension(ext);
+            }
+            let mut format = symphonia::default::get_probe()
+                .probe(
+                    &hint,
+                    mss,
+                    FormatOptions::default(),
+                    MetadataOptions::default(),
+                )
+                .ok()?;
+            let track_id = format.default_track(TrackType::Audio)?.id;
+            while taken < PRINT_BYTES {
+                let Ok(Some(packet)) = format.next_packet() else {
+                    break;
+                };
+                if packet.track_id != track_id {
+                    continue;
+                }
+                if taken == 0 && packet.data.iter().all(|byte| *byte == 0) {
+                    silent += packet.data.len();
+                    if silent > PRINT_SILENCE_BYTES {
+                        return None;
+                    }
+                    continue;
+                }
+                let part = &packet.data[..packet.data.len().min(PRINT_BYTES - taken)];
+                hash.update(part);
+                taken += part.len();
+            }
+        }
+        Sort::Dsd | Sort::Blocks(_) => {
+            hash.update(b"samples");
+            drop(file);
+            let mut decoder = TrackDecoder::open(path).ok()?;
+            let mut samples = Vec::new();
+            while taken < PRINT_BYTES {
+                if !decoder.next(&mut samples).ok()? {
+                    break;
+                }
+                if taken == 0 && samples.iter().all(|sample| *sample == 0.0) {
+                    silent += samples.len() * 4;
+                    if silent > PRINT_SILENCE_BYTES {
+                        return None;
+                    }
+                    continue;
+                }
+                for sample in samples.iter().take((PRINT_BYTES - taken) / 4) {
+                    hash.update(sample.to_le_bytes());
+                    taken += 4;
+                }
+            }
+        }
+    }
+    if taken == 0 {
+        return None;
+    }
+    hash.update((silent as u64).to_le_bytes());
+    hash.update((taken as u64).to_le_bytes());
+    Some(hash.finalize().into())
+}
+
 /// What Symphonia decodes.
 struct MediaDecoder {
     format: Box<dyn FormatReader>,

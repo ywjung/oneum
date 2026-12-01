@@ -505,6 +505,9 @@ pub(crate) struct Inner {
     sheets_read: Mutex<HashMap<String, SheetRecord>>,
     /// `sheets_read` changed since it was last saved.
     sheets_dirty: AtomicBool,
+    /// There may be files without a print of their sound (see `scan::fill_prints`):
+    /// when the library is opened, and after a scan that brought or changed files.
+    prints_due: AtomicBool,
     /// Makes the next folder scan panic (tests of the scan thread's containment).
     #[cfg(test)]
     panic_in_next_scan: AtomicBool,
@@ -1620,6 +1623,7 @@ impl Library {
             removed: Mutex::new(removed),
             sheets_read: Mutex::new(sheets_read),
             sheets_dirty: AtomicBool::new(false),
+            prints_due: AtomicBool::new(true),
             #[cfg(test)]
             panic_in_next_scan: AtomicBool::new(false),
             publish_interval_ms: AtomicU64::new(scan::PUBLISH_INTERVAL.as_millis() as u64),
@@ -1905,6 +1909,14 @@ impl Library {
     /// first. Not for the UI thread; meant for tools and tests.
     pub fn wait_for_scan(&self, timeout: Duration) -> bool {
         self.inner.scan.wait_idle(timeout)
+    }
+
+    /// Makes the prints of the sound of every file that has none (see
+    /// `audio::decoder::sound_print`), and returns when all are made. The scan thread
+    /// does this by itself when it has nothing else to do; this is for tools and
+    /// tests, which cannot wait for that. Not for the UI thread.
+    pub fn fill_sound_prints(&self) {
+        scan::fill_prints(&self.inner, &|| false);
     }
 
     /// Starts the file watcher and the periodic folder online/offline check. Calling it

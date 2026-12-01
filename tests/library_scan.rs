@@ -11,6 +11,7 @@ use oneum::model::Track;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -908,6 +909,203 @@ fn moved_file_is_relinked() {
     assert!(library.track(a.id).unwrap().favorite);
 }
 
+/// Another song in the place of one that went is not that song, however alike the
+/// two files are in everything but their sound (the same length to the millisecond,
+/// codec, rate, channels and bits): what the listener did with the old one (stars, a
+/// heart, plays, a place in a playlist) stays with the old one, which is missing, and
+/// the new one begins with nothing.
+#[test]
+fn another_song_of_the_same_shape_does_not_take_over_the_plays() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(
+        &music.join("x/old.wav"),
+        12_000,
+        "Old Song",
+        "Old Artist",
+        "Album",
+    );
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let old = by_title(&library, "Old Song");
+    library.record_play(old.id);
+    library.set_favorite(&[old.id], true).unwrap();
+    library.set_rating(&[old.id], 5).unwrap();
+    let playlist = library.create_playlist("Kept").unwrap();
+    library.add_to_playlist(playlist, &[old.id]).unwrap();
+
+    fs::remove_file(music.join("x/old.wav")).unwrap();
+    write_wav_of(
+        &music.join("x/new.wav"),
+        12_000,
+        20,
+        &[
+            ("INAM", "New Song"),
+            ("IART", "New Artist"),
+            ("IPRD", "Album"),
+        ],
+    );
+    rescan(&library);
+
+    let new = by_title(&library, "New Song");
+    assert_ne!(new.id, old.id, "another song is a song of its own");
+    assert_eq!(new.play_count, 0);
+    assert!(!new.favorite);
+    assert_eq!(new.rating, 0);
+    let kept = library
+        .track(old.id)
+        .expect("the old song is kept: it has stars");
+    assert_eq!(kept.title, "Old Song");
+    assert!(!kept.available);
+    assert_eq!((kept.play_count, kept.favorite, kept.rating), (1, true, 5));
+    let listed: Vec<_> = library
+        .playlist_items(playlist)
+        .iter()
+        .map(|i| i.track_id)
+        .collect();
+    assert_eq!(listed, vec![old.id]);
+}
+
+/// The print of a file's sound is the same whatever its tags say and wherever it
+/// lies, and another for another sound. Silence in front is not what it is made of.
+#[test]
+fn a_sound_print_is_of_the_sound_alone() {
+    use oneum::audio::decoder::sound_print;
+    let env = TestEnv::new();
+    let dir = env.music();
+    write_tagged_wav(&dir.join("a.wav"), 12_000, "One", "Artist", "Album");
+    write_tagged_wav(&dir.join("sub/b.wav"), 12_000, "Two", "Another", "Else");
+    write_wav(&dir.join("c.wav"), 12_000, &[]);
+    write_wav_of(&dir.join("d.wav"), 12_000, 20, &[("INAM", "One")]);
+    let print = sound_print(&dir.join("a.wav")).expect("a print");
+    assert_eq!(sound_print(&dir.join("sub/b.wav")), Some(print));
+    assert_eq!(sound_print(&dir.join("c.wav")), Some(print));
+    assert_ne!(sound_print(&dir.join("d.wav")), Some(print));
+
+    // Eight seconds of silence in front of two different sounds: more than a print
+    // is made of. The prints are of what follows, and of how long the silence was.
+    let silent_then = |name: &str, period: u32, silence_ms: usize| {
+        let tone = dir.join("tone.wav");
+        write_wav_of(&tone, 4_000, period, &[]);
+        let mut bytes = fs::read(&tone).unwrap();
+        fs::remove_file(&tone).unwrap();
+        let silence = vec![0u8; 8_000 * 2 * silence_ms / 1_000];
+        let data_at = bytes.len() - 4_000 * 8 * 2;
+        bytes.splice(data_at..data_at, silence.iter().copied());
+        let (riff, data) = (bytes.len() as u32 - 8, (bytes.len() - data_at) as u32);
+        bytes[4..8].copy_from_slice(&riff.to_le_bytes());
+        bytes[data_at - 4..data_at].copy_from_slice(&data.to_le_bytes());
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        sound_print(&path).expect("a print")
+    };
+    let one = silent_then("s1.wav", 40, 8_000);
+    assert_ne!(one, silent_then("s2.wav", 20, 8_000));
+    assert_ne!(one, silent_then("s3.wav", 40, 9_000));
+    assert_eq!(one, silent_then("s4.wav", 40, 8_000));
+
+    // No print: a file that is not there, one that is no audio, silence alone.
+    assert_eq!(sound_print(&dir.join("none.wav")), None);
+    fs::write(dir.join("text.flac"), b"not audio at all").unwrap();
+    assert_eq!(sound_print(&dir.join("text.flac")), None);
+    let tone = dir.join("z.wav");
+    write_wav(&tone, 1_000, &[]);
+    let mut bytes = fs::read(&tone).unwrap();
+    let data_at = bytes.len() - 8_000 * 2;
+    bytes[data_at..].fill(0);
+    fs::write(&tone, bytes).unwrap();
+    assert_eq!(sound_print(&tone), None);
+}
+
+/// The same for the formats whose tags lie around or among the audio in other ways:
+/// a copy with other tags (the audio copied as it is, as a tagger leaves it) has the
+/// print of the first, another tone of the same length has another.
+#[test]
+fn a_sound_print_survives_new_tags_in_every_format() {
+    use oneum::audio::decoder::sound_print;
+    if !ffmpeg_or_skip("a_sound_print_survives_new_tags_in_every_format") {
+        return;
+    }
+    let env = TestEnv::new();
+    let dir = env.music();
+    let ffmpeg = |args: &[&str]| {
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ffmpeg");
+        assert!(
+            output.status.success(),
+            "ffmpeg {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mut formats: Vec<(&str, Vec<&str>)> = vec![
+        ("flac", vec!["-c:a", "flac"]),
+        ("mp3", vec!["-c:a", "libmp3lame", "-b:a", "128k"]),
+        ("m4a", vec!["-c:a", "aac", "-b:a", "128k"]),
+        ("aiff", vec!["-c:a", "pcm_s16be"]),
+        ("opus", vec!["-c:a", "libopus", "-b:a", "96k"]),
+        // (Decoded by the app's own reader: the print is of its first samples.)
+        ("wv", vec!["-c:a", "wavpack"]),
+    ];
+    if let Some(vorbis) = vorbis_args() {
+        formats.push(("ogg", vorbis));
+    }
+    let mut checked = 0;
+    for (extension, codec) in formats {
+        let encoder = codec[1];
+        if !has_encoder(encoder) {
+            eprintln!("note: {extension} left out: ffmpeg has no {encoder} encoder");
+            continue;
+        }
+        let path = |name: &str| dir.join(format!("{name}.{extension}"));
+        let text = |name: &str| path(name).to_string_lossy().into_owned();
+        for (name, frequency) in [("first", 440), ("other", 660)] {
+            let tone = format!("sine=frequency={frequency}:duration=12:sample_rate=48000");
+            let mut args = vec!["-f", "lavfi", "-i", tone.as_str()];
+            args.extend(codec.iter().copied());
+            let (title, to) = (format!("title={name}"), text(name));
+            args.extend(["-metadata", title.as_str(), to.as_str()]);
+            ffmpeg(&args);
+        }
+        let (from, to) = (text("first"), text("retagged"));
+        ffmpeg(&[
+            "-i",
+            from.as_str(),
+            "-c",
+            "copy",
+            "-metadata",
+            "title=A much longer title than the first one had, to move what follows",
+            "-metadata",
+            "artist=Somebody Else",
+            "-metadata",
+            "album=Another Album",
+            to.as_str(),
+        ]);
+        let print = sound_print(&path("first"));
+        assert!(print.is_some(), "{extension}: no print");
+        assert_ne!(
+            fs::read(path("first")).unwrap(),
+            fs::read(path("retagged")).unwrap(),
+            "{extension}: the copy is the same file"
+        );
+        assert_eq!(
+            sound_print(&path("retagged")),
+            print,
+            "{extension}: new tags"
+        );
+        assert_ne!(
+            sound_print(&path("other")),
+            print,
+            "{extension}: another tone"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 2, "only {checked} formats could be made");
+}
+
 /// A file a tagger has given new tags and moved in one go (Picard, say) is another
 /// size with another title: by its sound (the same length to the millisecond, codec,
 /// rate, channels and bits) it is still found to be the song that went, where it is
@@ -921,6 +1119,7 @@ fn a_file_retagged_and_moved_keeps_its_plays() {
     write_tagged_wav(&music.join("x/d.wav"), 13_000, "Song D", "Artist", "Album");
     write_tagged_wav(&music.join("x/e.wav"), 13_000, "Song E", "Artist", "Album");
     let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
     let c = by_title(&library, "Song C");
     let d = by_title(&library, "Song D");
     library.record_play(c.id);

@@ -28,6 +28,7 @@ const USAGE: &str = "usage:
   oneum-libtool scan <folder> [--verbose]
   oneum-libtool loudness <file-or-folder>…
   oneum-libtool loudness-vs-tags <folder>
+  oneum-libtool sound-prints [--verbose] <file-or-folder>…
   oneum-libtool leveled <folder> [--count N] [--ab <out.wav>]
   oneum-libtool audio-devices
   oneum-libtool audio-probe <device-id> <rate> [--exclusive]
@@ -35,6 +36,94 @@ const USAGE: &str = "usage:
 
 /// Root of the synthetic library. It does not exist, so the app shows it as offline.
 const FAKE_ROOT: &str = "/Volumes/OnEumBench/Music";
+
+/// The audio files in `path` (a file, or a folder with all that is in it), in order.
+fn collect_audio(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+            .map(|dir| dir.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        entries.sort();
+        for entry in entries {
+            collect_audio(&entry, out);
+        }
+    } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        let e = e.to_ascii_lowercase();
+        [
+            "flac", "mp3", "m4a", "wav", "aiff", "aif", "ogg", "mp2", "dsf", "dff", "mka", "webm",
+            "opus", "wv", "ape",
+        ]
+        .contains(&e.as_str())
+    }) {
+        out.push(path.to_path_buf());
+    }
+}
+
+/// Makes the print of every file's sound (`audio::decoder::sound_print`, what the
+/// library tells a retagged and moved file by) and says how long that took, how many
+/// files have none, and how many share a print with another file: files of one print
+/// and one length are one recording to the library. With `--verbose` the files that
+/// share a print are named. Read-only.
+fn sound_prints(paths: &[&str], verbose: bool) -> Result<(), String> {
+    use oneum::audio::decoder::sound_print;
+    let mut files = Vec::new();
+    for path in paths {
+        collect_audio(Path::new(path), &mut files);
+    }
+    if files.is_empty() {
+        return Err("no audio files found".to_string());
+    }
+    let started = Instant::now();
+    let mut slowest = 0.0f64;
+    let mut none = 0usize;
+    let mut by_print: std::collections::HashMap<[u8; 16], Vec<&PathBuf>> =
+        std::collections::HashMap::new();
+    for file in &files {
+        let one = Instant::now();
+        match sound_print(file) {
+            Some(print) => by_print.entry(print).or_default().push(file),
+            None => {
+                none += 1;
+                if verbose {
+                    println!("no print\t{}", file.display());
+                }
+            }
+        }
+        slowest = slowest.max(one.elapsed().as_secs_f64());
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let size = |file: &PathBuf| std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    let (mut groups, mut shared, mut other_size) = (0usize, 0usize, 0usize);
+    for same in by_print.values().filter(|same| same.len() > 1) {
+        groups += 1;
+        shared += same.len();
+        let differ = same.iter().any(|file| size(file) != size(same[0]));
+        other_size += usize::from(differ);
+        if verbose {
+            println!(
+                "one print{}",
+                if differ {
+                    " (files of different sizes)"
+                } else {
+                    ""
+                }
+            );
+            for file in same {
+                println!("\t{}\t{}", size(file), file.display());
+            }
+        }
+    }
+    eprintln!(
+        "{} files in {:.2} s on one thread ({:.2} ms a file, the slowest {:.0} ms); {none} without a print; \
+         {} prints, {shared} files in {groups} groups share one ({other_size} groups with files of different sizes)",
+        files.len(),
+        elapsed,
+        elapsed * 1_000.0 / files.len() as f64,
+        slowest * 1_000.0,
+        by_print.len(),
+    );
+    Ok(())
+}
 
 /// Measures the loudness of files the way the app does for songs without ReplayGain
 /// tags, one line per file (tab-separated: LUFS, gain in dB, peak, seconds of audio,
@@ -44,30 +133,9 @@ fn loudness(paths: &[&str]) -> Result<(), String> {
     use oneum::audio::loudness::{gain_db, measure_file};
     use std::sync::atomic::AtomicBool;
 
-    fn collect(path: &Path, out: &mut Vec<PathBuf>) {
-        if path.is_dir() {
-            let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
-                .map(|dir| dir.flatten().map(|e| e.path()).collect())
-                .unwrap_or_default();
-            entries.sort();
-            for entry in entries {
-                collect(&entry, out);
-            }
-        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-            let e = e.to_ascii_lowercase();
-            [
-                "flac", "mp3", "m4a", "wav", "aiff", "aif", "ogg", "mp2", "dsf", "dff", "mka",
-                "webm", "opus", "wv", "ape",
-            ]
-            .contains(&e.as_str())
-        }) {
-            out.push(path.to_path_buf());
-        }
-    }
-
     let mut files = Vec::new();
     for path in paths {
-        collect(Path::new(path), &mut files);
+        collect_audio(Path::new(path), &mut files);
     }
     if files.is_empty() {
         return Err("no audio files found".to_string());
@@ -454,6 +522,8 @@ fn main() -> ExitCode {
         }
         ["loudness", paths @ ..] if !paths.is_empty() => loudness(paths),
         ["loudness-vs-tags", folder] => loudness_vs_tags(Path::new(folder)),
+        ["sound-prints", "--verbose", paths @ ..] if !paths.is_empty() => sound_prints(paths, true),
+        ["sound-prints", paths @ ..] if !paths.is_empty() => sound_prints(paths, false),
         ["leveled", folder, options @ ..] => leveled(Path::new(folder), options),
         ["audio-devices"] => audio_devices(),
         ["audio-probe", id, rate] => audio_probe(id, rate, false),

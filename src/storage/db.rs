@@ -22,6 +22,7 @@ const HISTORY_KEEP_ROWS: i64 = 20_000;
 /// the current version is stored in `PRAGMA user_version`.
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+    SCHEMA_V9,
 ];
 
 const SCHEMA_V1: &str = "
@@ -174,6 +175,19 @@ ALTER TABLE tracks ADD COLUMN rating INTEGER NOT NULL DEFAULT 0;
 /// plays that were counted before there was this column have none.
 const SCHEMA_V8: &str = "
 ALTER TABLE history ADD COLUMN listened_ms INTEGER;
+";
+
+/// A print of each file's sound (see `audio::decoder::sound_print`), made of one
+/// state of the file like a check: by it a file that went and one that came are told
+/// to be the same recording, whatever their tags and names say. No print (NULL) for a
+/// file none could be made of.
+const SCHEMA_V9: &str = "
+CREATE TABLE prints (
+    track_id     INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    of_mtime_ns  INTEGER NOT NULL,
+    of_file_size INTEGER NOT NULL,
+    print        BLOB
+) WITHOUT ROWID;
 ";
 
 /// Tracks of media servers on the network (see `library::remote`). They are not part of
@@ -980,6 +994,72 @@ impl Db {
             }
         }
         tx.commit()
+    }
+
+    /// The files that are there and have no print of the state they are in, in the
+    /// order of their tracks from the one after `after`, at most `limit` of them:
+    /// `(track, path, modification time, size)`.
+    pub fn tracks_without_print(
+        &self,
+        after: TrackId,
+        limit: usize,
+    ) -> SqlResult<Vec<(TrackId, PathBuf, i64, u64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT t.id, t.path, t.mtime_ns, t.file_size FROM tracks t \
+             LEFT JOIN prints p ON p.track_id = t.id \
+             WHERE t.id > ?1 AND t.available = 1 AND (p.track_id IS NULL \
+                 OR p.of_mtime_ns != t.mtime_ns OR p.of_file_size != t.file_size) \
+             ORDER BY t.id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after, to_i64(limit as u64)], |row| {
+            Ok((
+                row.get::<_, TrackId>(0)?,
+                blob_to_path(row.get(1)?),
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?.cast_unsigned(),
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// Stores prints, each of the state of the file it was made of (`None`: none could
+    /// be made of that state). Rows of tracks that no longer exist are skipped.
+    pub fn set_prints(&mut self, rows: &[(TrackId, i64, u64, Option<[u8; 16]>)]) -> SqlResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO prints (track_id, of_mtime_ns, of_file_size, print) \
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?1)",
+            )?;
+            for (id, mtime_ns, file_size, print) in rows {
+                stmt.execute(params![
+                    id,
+                    mtime_ns,
+                    file_size.cast_signed(),
+                    print.as_ref().map(|print| print.as_slice()),
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// The print of the track's file as the track describes it (the print of an
+    /// earlier state of the file is none).
+    pub fn print_of(&self, id: TrackId) -> SqlResult<Option<[u8; 16]>> {
+        let found: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT p.print FROM prints p JOIN tracks t ON t.id = p.track_id \
+                 WHERE p.track_id = ?1 AND p.of_mtime_ns = t.mtime_ns \
+                   AND p.of_file_size = t.file_size",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.flatten().and_then(|bytes| bytes.try_into().ok()))
     }
 
     /// Forgets everything that was measured.
@@ -2957,6 +3037,51 @@ mod tests {
             .map(|t| t.track.id)
             .collect();
         assert_eq!(left, vec![ids[1], ids[2]]);
+    }
+
+    /// A print is of one state of a file: when the track is read again from a file
+    /// that changed, the print is none until a new one is made.
+    #[test]
+    fn a_print_is_of_one_state_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let mut first = sample_track("/m/a.flac", None);
+        first.track.mtime_ns = 5;
+        first.track.file_size = 100;
+        let a = db.upsert_tracks(&[first.clone()]).unwrap()[0];
+        let b = db
+            .upsert_tracks(&[sample_track("/m/b.flac", None)])
+            .unwrap()[0];
+        let wanted: Vec<TrackId> = db
+            .tracks_without_print(0, 10)
+            .unwrap()
+            .iter()
+            .map(|(id, ..)| *id)
+            .collect();
+        assert_eq!(wanted, [a, b]);
+        assert_eq!(db.tracks_without_print(a, 10).unwrap().len(), 1);
+        assert_eq!(db.print_of(a).unwrap(), None);
+
+        // (A row for a track that is not there is passed over.)
+        db.set_prints(&[(a, 5, 100, Some([7; 16])), (b + 100, 1, 1, Some([9; 16]))])
+            .unwrap();
+        assert_eq!(db.print_of(a).unwrap(), Some([7; 16]));
+        let wanted = db.tracks_without_print(0, 10).unwrap();
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].0, b);
+
+        // The file changed: its print is of what it was.
+        first.track.mtime_ns = 6;
+        assert_eq!(db.upsert_tracks(&[first]).unwrap()[0], a);
+        assert_eq!(db.print_of(a).unwrap(), None);
+        assert_eq!(db.tracks_without_print(0, 10).unwrap().len(), 2);
+        // A file no print can be made of is not asked for again.
+        db.set_prints(&[(a, 6, 100, None)]).unwrap();
+        assert_eq!(db.print_of(a).unwrap(), None);
+        assert_eq!(db.tracks_without_print(0, 10).unwrap().len(), 1);
+        // With the track its print goes.
+        db.delete_tracks(&[a]).unwrap();
+        assert_eq!(db.print_of(a).unwrap(), None);
     }
 
     #[test]

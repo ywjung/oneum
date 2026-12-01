@@ -81,6 +81,13 @@ pub fn wait_until(what: &str, timeout: Duration, mut condition: impl FnMut() -> 
 /// RIFF INFO tags by chunk id, e.g. `("INAM", "title")`, `("IART", "artist")`,
 /// `("IPRD", "album")`.
 pub fn write_wav(path: &Path, millis: u32, info: &[(&str, &str)]) {
+    write_wav_of(path, millis, 40, info);
+}
+
+/// [`write_wav`] with another sound: the triangle wave's period in samples (40 is
+/// that of `write_wav`). Files of one length and format with different periods are
+/// different music in the same shape.
+pub fn write_wav_of(path: &Path, millis: u32, period: u32, info: &[(&str, &str)]) {
     const SAMPLE_RATE: u32 = 8000;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -89,8 +96,8 @@ pub fn write_wav(path: &Path, millis: u32, info: &[(&str, &str)]) {
     let mut data = Vec::with_capacity(samples as usize * 2);
     for i in 0..samples {
         // A quiet triangle wave; the content only has to be valid PCM.
-        let phase = (i % 40) as i32;
-        let value = ((phase - 20).abs() - 10) * 800;
+        let (phase, half) = ((i % period) as i32, (period / 2) as i32);
+        let value = ((phase - half).abs() - half / 2) * (16_000 / half);
         data.extend_from_slice(&(value as i16).to_le_bytes());
     }
 
