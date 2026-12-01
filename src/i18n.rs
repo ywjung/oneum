@@ -746,6 +746,27 @@ strings! {
     menu_add_folder: "음악 폴더 추가…", "Add Music Folder…";
     menu_new_playlist: "새 플레이리스트", "New Playlist";
     menu_new_smart_playlist: "새 스마트 플레이리스트…", "New Smart Playlist…";
+    menu_relink_missing: "사라진 곡 다시 연결…", "Relink Missing Songs…";
+    relink_title: "사라진 곡 다시 연결", "Relink Missing Songs";
+    relink_song: "다시 연결…", "Relink…";
+    relink_section: "사라진 곡", "Missing Songs";
+    relink_open: "열기", "Open";
+    relink_none: "파일이 없어진 곡이 없습니다.", "No song is missing its file.";
+    relink_hint: "파일을 찾을 수 없는 곡입니다. 곡을 고르면 보관함에서 그 곡의 파일로 보이는 것을 찾아 줍니다.", "The files of these songs cannot be found. Choose a song to see the files in the library that may be its file.";
+    relink_note: "연결하면 고른 파일이 그 곡의 별점 · 즐겨찾기 · 재생 기록 · 플레이리스트 자리를 이어받습니다. 연결한 뒤 앱을 끄기 전에는 되돌릴 수 있습니다.", "Linking hands the song's stars, heart, plays and places in playlists over to the file you choose. It can be taken back until the app is quit.";
+    relink_back: "목록", "List";
+    relink_missing_song: "사라진 곡", "Missing song";
+    relink_candidates: "후보 파일", "Candidate files";
+    relink_searching: "찾는 중…", "Looking…";
+    relink_no_candidates: "이 곡의 파일로 보이는 것이 보관함에 없습니다. 파일을 음악 폴더에 넣고 다시 스캔한 뒤 열어 보세요.", "Nothing in the library looks like this song's file. Put the file into a music folder, rescan, and look again.";
+    relink_same_sound: "같은 소리", "Same sound";
+    relink_same_file: "크기와 길이가 같음", "Same size and length";
+    relink_same_shape: "길이와 형식이 같음", "Same length and format";
+    relink_same_title: "제목과 아티스트가 같음", "Same title and artist";
+    relink_preview: "미리 듣기", "Listen";
+    relink_link: "이 파일에 기록 연결", "Link the Record to This File";
+    relink_undone: "연결을 되돌렸습니다.", "The link was taken back.";
+    relink_undo_failed: "되돌릴 수 없습니다.", "It cannot be taken back.";
     menu_close_window: "윈도우 닫기", "Close Window";
     menu_undo: "실행 취소", "Undo";
     menu_redo: "실행 복귀", "Redo";
@@ -1445,6 +1466,22 @@ impl Lang {
         match self {
             Lang::Ko => format!("“{name}” 폴더를 추가했습니다. 스캔을 시작합니다."),
             Lang::En => format!("Added “{name}”. Scanning has started."),
+        }
+    }
+
+    /// A missing song was linked to a file.
+    pub fn relinked(self, title: &str) -> String {
+        match self {
+            Lang::Ko => format!("“{title}”의 기록을 고른 파일에 연결했습니다."),
+            Lang::En => format!("Linked the record of “{title}” to the file."),
+        }
+    }
+
+    /// How many songs are missing their file.
+    pub fn missing_songs(self, count: usize) -> String {
+        match self {
+            Lang::Ko => format!("파일이 없어진 곡 {}개", group_digits(count)),
+            Lang::En => en_count(count, "song without its file", "songs without their files"),
         }
     }
 

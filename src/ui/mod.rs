@@ -25,6 +25,7 @@ mod network_folders;
 mod panels;
 mod phone;
 mod player_bar;
+mod relink;
 pub mod renderer;
 mod settings_window;
 mod smart_editor;
@@ -175,6 +176,8 @@ enum Action {
     DeleteSmart(String),
     /// Open the editor for a new smart playlist.
     NewSmart,
+    /// Open the window in which a missing song is linked to a file, on this song.
+    RelinkMissing(TrackId),
     /// Put a smart playlist's search into the search field of the song list.
     EditSmart(String),
     /// Pin to the sidebar, or unpin if pinned.
@@ -223,12 +226,20 @@ enum ToastAction {
     ImportAgain {
         folder: bool,
     },
+    /// Takes back a link the listener made between a missing song and a file.
+    UndoRelink(std::sync::Arc<crate::library::relink::Relinked>),
 }
 
 /// Results of background work started by the UI.
 enum AppEvent {
     FilesImported(Vec<TrackId>),
     PlaylistImported(Result<crate::library::M3uImport, LibraryError>),
+    /// The files a missing song may have gone to were found.
+    RelinkCandidates(TrackId, Vec<crate::library::relink::Candidate>),
+    /// A missing song was linked to a file.
+    Relinked(Box<crate::library::relink::Relinked>),
+    /// A link was taken back (or could not be).
+    RelinkUndone(bool),
     /// A library edit (see `background.rs`) failed.
     EditFailed(LibraryError),
     AddedToPlaylist {
@@ -306,6 +317,7 @@ enum UiRequest {
     AddFolder,
     NewPlaylist,
     NewSmartPlaylist,
+    RelinkMissing,
     ImportPlaylist,
     Find,
     GoToCurrent,
@@ -483,6 +495,13 @@ pub struct OneumApp {
     folder_form: Option<network_folders::FolderForm>,
     /// The editor of a smart playlist, while it is open.
     smart_editor: Option<smart_editor::SmartEditor>,
+    /// Where the button of the notice that shows was drawn in the last frame (for
+    /// verification: a script presses it where it is, whatever its words are).
+    toast_button_at: Option<egui::Rect>,
+    /// The window in which a missing song is linked to a file, while it is open.
+    relink: Option<relink::RelinkWindow>,
+    /// The songs whose file is gone, and the library generation they are of.
+    missing: (Option<u64>, Vec<Arc<Track>>),
     renaming: Option<(i64, String, bool)>,
     settings_open: bool,
     settings_tab: settings_window::Tab,
@@ -673,6 +692,9 @@ impl OneumApp {
             dialog_shown: false,
             folder_form: None,
             smart_editor: None,
+            toast_button_at: None,
+            relink: None,
+            missing: (None, Vec::new()),
             renaming: None,
             settings_open: false,
             guide_open: false,
@@ -845,6 +867,7 @@ impl OneumApp {
                 MenuAction::AddFolder => UiRequest::AddFolder,
                 MenuAction::NewPlaylist => UiRequest::NewPlaylist,
                 MenuAction::NewSmartPlaylist => UiRequest::NewSmartPlaylist,
+                MenuAction::RelinkMissing => UiRequest::RelinkMissing,
                 MenuAction::ImportPlaylist => UiRequest::ImportPlaylist,
                 MenuAction::Find => UiRequest::Find,
                 MenuAction::GoToCurrent => UiRequest::GoToCurrent,
@@ -1068,6 +1091,15 @@ impl OneumApp {
                     self.playlists_generation = self.core.library.playlists_generation();
                     self.playlists = self.core.library.playlists();
                     self.go(Nav::Playlist(result.playlist_id));
+                }
+                AppEvent::RelinkCandidates(song, found) => self.relink_found(song, found),
+                AppEvent::Relinked(linked) => self.relinked(*linked),
+                AppEvent::RelinkUndone(done) => {
+                    if done {
+                        self.info_toast(self.s().relink_undone);
+                    } else {
+                        self.warn_toast(self.s().relink_undo_failed);
+                    }
                 }
                 AppEvent::PlaylistImported(Err(error)) => {
                     tracing::warn!("playlist import failed: {error}");
@@ -1340,6 +1372,7 @@ impl OneumApp {
                 self.dialog = Some(Dialog::new_playlist(self.s().untitled_playlist, Vec::new()))
             }
             UiRequest::NewSmartPlaylist => self.open_smart_editor(None),
+            UiRequest::RelinkMissing => self.open_relink(None),
             UiRequest::ImportPlaylist => self.pick_playlist_to_import(),
             // (Not behind what is open over the window: the keyboard would go to the
             // search field under it, and what is typed with it.)
@@ -2614,6 +2647,7 @@ impl OneumApp {
             }
             Action::EditSmart(name) => self.open_smart_editor(Some(&name)),
             Action::NewSmart => self.open_smart_editor(None),
+            Action::RelinkMissing(song) => self.open_relink(Some(song)),
             Action::Sort(key) => {
                 let state = self.views.entry(self.nav.clone()).or_default();
                 state.sort = match state.sort {
@@ -3264,6 +3298,7 @@ impl OneumApp {
                         "song_info" => Some(UiRequest::SongInfo),
                         "toggle_mute" => Some(UiRequest::ToggleMute),
                         "new_smart_playlist" => Some(UiRequest::NewSmartPlaylist),
+                        "relink_missing" => Some(UiRequest::RelinkMissing),
                         "playlist_rename" => Some(UiRequest::PlaylistRename),
                         "playlist_delete" => Some(UiRequest::PlaylistDelete),
                         "toggle_queue" => Some(UiRequest::ToggleQueue),
@@ -3473,6 +3508,20 @@ impl OneumApp {
             "last_played": self.settings.list_columns.last_played,
         });
         state["smart_editor"] = self.smart_editor_state();
+        state["relink"] = self.relink_state();
+        // (Of the notice that shows now, if it has a button.)
+        let has_button = self
+            .toast
+            .as_ref()
+            .or(self.alert.as_ref())
+            .is_some_and(|toast| toast.action.is_some());
+        state["toast_button"] =
+            serde_json::json!(self.toast_button_at.filter(|_| has_button).map(|at| [
+                at.left(),
+                at.top(),
+                at.width(),
+                at.height()
+            ]));
         state["smart_playlists"] = serde_json::json!(
             self.settings
                 .smart_playlists
@@ -4175,6 +4224,7 @@ impl eframe::App for OneumApp {
             self.dialogs(&ctx);
             self.folder_form_window(&ctx);
             self.smart_editor_window(&ctx);
+            self.relink_window(&ctx);
             for action in actions {
                 self.apply(action);
             }

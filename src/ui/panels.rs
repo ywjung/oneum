@@ -1264,6 +1264,8 @@ impl OneumApp {
         let s = self.s();
         let mut dismiss = false;
         let mut run: Option<ToastAction> = None;
+        // (Where the notice's button was drawn: for verification.)
+        let mut button_at = None;
         let dark = ui.visuals().dark_mode;
         let fill = match (toast.warning, dark) {
             (true, true) => egui::Color32::from_rgb(0x4A, 0x39, 0x1A),
@@ -1292,10 +1294,12 @@ impl OneumApp {
                         if widgets::icon_button(ui, Icon::Close, s.dismiss, 22.0, false).clicked() {
                             dismiss = true;
                         }
-                        if let Some((label, action)) = &toast.action
-                            && ui.button(label).clicked()
-                        {
-                            run = Some(action.clone());
+                        if let Some((label, action)) = &toast.action {
+                            let button = ui.button(label);
+                            button_at = Some(button.rect);
+                            if button.clicked() {
+                                run = Some(action.clone());
+                            }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(&toast.text).wrap());
@@ -1303,6 +1307,7 @@ impl OneumApp {
                     });
                 });
             });
+        self.toast_button_at = button_at;
         if let Some(action) = run {
             let mut run_left_a_toast = false;
             match action {
@@ -1316,6 +1321,12 @@ impl OneumApp {
                     // (What comes of it takes the strip's place.)
                     self.toast = None;
                     self.keep_links_again();
+                    run_left_a_toast = true;
+                }
+                ToastAction::UndoRelink(linked) => {
+                    // (What comes of it takes the strip's place.)
+                    self.toast = None;
+                    self.undo_relink(linked);
                     run_left_a_toast = true;
                 }
                 ToastAction::ImportAgain { folder } => {

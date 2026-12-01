@@ -30,7 +30,7 @@ The name is the Korean word **온음** ("on-eum"): a whole, unaltered sound, and
 - Where resampling is needed it is flat to 20 kHz (±0.001 dB; the measurements are in docs/ARCHITECTURE.md), and peaks above full scale are held down for that moment instead of being clipped (peak protection).
 - Drag songs and albums to playlists and the queue; select, play and tidy with the keyboard alone; type to find a song.
 - Media keys and the system's Now Playing, opening files from Finder, Korean and English, light and dark.
-- A file moved or renamed within the music folders is linked to its song again at the next scan, so its play history, rating and playlists stay. A file whose tags were changed as it was moved is linked too, when its sound is found to be that of the song that went (the same length and format, and the same print of its sound, which the app keeps of every file). Another song of the same length and format comes in as a new song.
+- A file moved or renamed within the music folders is linked to its song again at the next scan, so its play history, rating and playlists stay. A file whose tags were changed as it was moved is linked too, when its sound is found to be that of the song that went (the same length and format, and the same print of its sound, which the app keeps of every file). Another song of the same length and format comes in as a new song. A song that was not linked by itself can be linked by hand in **Relink Missing Songs**: look at the candidate files, listen, link, and take it back if it was the wrong one.
 - No account, no server, no advertising, no usage data. Music files are read and never changed.
 
 ## Requirements

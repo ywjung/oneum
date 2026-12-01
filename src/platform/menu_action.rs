@@ -9,6 +9,8 @@ pub enum MenuAction {
     NewPlaylist,
     /// Open the editor for a new smart playlist.
     NewSmartPlaylist,
+    /// Open the window in which missing songs are linked to files.
+    RelinkMissing,
     ImportPlaylist,
     Find,
     PlayPause,

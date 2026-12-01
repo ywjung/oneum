@@ -783,6 +783,7 @@ impl OneumApp {
         self.dialogs(&ctx);
         self.folder_form_window(&ctx);
         self.smart_editor_window(&ctx);
+        self.relink_window(&ctx);
         for action in actions {
             match action {
                 Action::Go(nav) => self.phone_open(nav),
@@ -817,6 +818,10 @@ impl OneumApp {
                     self.phone.show_tab(Tab::Playlists);
                 }
                 self.dialog = Some(Dialog::new_playlist(self.s().untitled_playlist, Vec::new()));
+            }
+            UiRequest::RelinkMissing => {
+                self.phone.player_open = false;
+                self.open_relink(None);
             }
             UiRequest::NewSmartPlaylist => {
                 self.phone.player_open = false;
@@ -2729,6 +2734,9 @@ impl OneumApp {
         let mut show_damaged = false;
         let mut import_apple = false;
         let (mut export_data, mut import_data) = (false, false);
+        let mut open_relink = false;
+        let missing = self.missing_songs().len();
+        let missing_text = self.lang.missing_songs(missing);
         let mut link_folder = false;
         let mut open_files = false;
         let mut show_folder: Option<std::path::PathBuf> = None;
@@ -3012,10 +3020,31 @@ impl OneumApp {
                             );
                         });
                         widgets::section_note(ui, s.phone_data_hint);
+                        // Songs whose file is gone, and the way to link them to
+                        // files: shown while there are any (the last of the page, so
+                        // that nothing above it moves).
+                        if missing > 0 {
+                            ui.add_space(14.0);
+                            widgets::section_title(ui, s.relink_section);
+                            widgets::card(ui, |ui| {
+                                widgets::setting_row(
+                                    ui,
+                                    s.relink_title,
+                                    Some(&missing_text),
+                                    true,
+                                    |ui| {
+                                        open_relink = ui.button(s.relink_open).clicked();
+                                    },
+                                );
+                            });
+                        }
                     });
                 });
                 ui.add_space(16.0);
             });
+        if open_relink {
+            self.open_relink(None);
+        }
         if show_damaged {
             self.phone_show_search("check:damaged");
         }
@@ -4379,6 +4408,8 @@ impl OneumApp {
         };
         let mut dismiss = false;
         let mut run: Option<ToastAction> = None;
+        // (Where the notice's button was drawn: for verification.)
+        let mut button_at = None;
         let width = safe.width() - 2.0 * 12.0;
         egui::Area::new(egui::Id::unique("phone-toast"))
             .order(egui::Order::Foreground)
@@ -4398,10 +4429,12 @@ impl OneumApp {
                                 {
                                     dismiss = true;
                                 }
-                                if let Some((label, action)) = &toast.action
-                                    && ui.button(label).clicked()
-                                {
-                                    run = Some(action.clone());
+                                if let Some((label, action)) = &toast.action {
+                                    let button = ui.button(label);
+                                    button_at = Some(button.rect);
+                                    if button.clicked() {
+                                        run = Some(action.clone());
+                                    }
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.add(
@@ -4415,6 +4448,7 @@ impl OneumApp {
                         });
                     });
             });
+        self.toast_button_at = button_at;
         if let Some(action) = run {
             let mut run_left_a_toast = false;
             match action {
@@ -4434,6 +4468,12 @@ impl OneumApp {
                     // (What comes of it takes the strip's place.)
                     self.toast = None;
                     self.keep_links_again();
+                    run_left_a_toast = true;
+                }
+                ToastAction::UndoRelink(linked) => {
+                    // (What comes of it takes the strip's place.)
+                    self.toast = None;
+                    self.undo_relink(linked);
                     run_left_a_toast = true;
                 }
                 ToastAction::ImportAgain { folder } => {
@@ -4705,6 +4745,14 @@ impl OneumApp {
                 };
                 Self::sheet_heading(ui, &track.title, artist_line(&track, s.unknown_artist));
                 let ids = vec![track.id];
+                // A song whose file is gone: first, the way to link it to a file.
+                if !track.available
+                    && !crate::library::Library::is_remote(track.id)
+                    && Self::sheet_item(ui, Icon::Search, s.relink_song, false)
+                {
+                    actions.push(Action::RelinkMissing(track.id));
+                    return true;
+                }
                 if Self::sheet_item(ui, Icon::Play, s.play_next, false) {
                     actions.push(Action::PlayNext(ids));
                     return true;

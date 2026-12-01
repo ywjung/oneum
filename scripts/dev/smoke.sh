@@ -687,4 +687,40 @@ if not ok:
     print("       before:", a["state"], a["current"], a["position_ms"], a["queue_index"]); print("       after: ", b["state"], b["current"], b["position_ms"], b["queue_index"], b["volume"])
     sys.exit(1)
 PY
+echo "== a missing song is linked to a file by hand"
+# A song that was given a heart loses its file, and a file comes with its title by its
+# artist in another format: nothing a scan links by itself. The window offers the
+# file; linked, the song is no longer missing, and the notice's button takes it back.
+RELINK="$MUSIC/relink"
+mkdir -p "$RELINK"
+ffmpeg -v error -y -f lavfi -i "sine=frequency=330:duration=12:sample_rate=44100" \
+  -metadata title="Relink Me" -metadata artist="Smoke" "$RELINK/gone.flac"
+# shellcheck disable=SC2086
+scripts/dev/run.sh "$PROFILE" $MODE >/dev/null
+ui 'front' 'resize 1180 760' 'wait 400' 'menu rescan' 'wait 2500' \
+   'click 200 20' 'wait 200' 'text Relink Me' 'wait 500' 'click 500 96' 'wait 300' 'menu song_toggle_favorite' 'wait 500' \
+   'dump rl0.json' 'click 200 20' 'wait 100' 'key Escape' 'wait 300'
+rm "$RELINK/gone.flac"
+ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=15:sample_rate=44100" -c:a libmp3lame \
+  -metadata title="Relink Me" -metadata artist="Smoke" "$RELINK/kept.mp3"
+press_relink() { # press_relink <name, or the start of one>
+  ui 'dump rl.json'
+  ui "$(python3 -c 'import json, sys
+shown = json.load(open(sys.argv[1]))["relink"]["shown"]
+x, y, w, h = next(at for name, at in sorted(shown.items()) if name.startswith(sys.argv[2]))
+print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/rl.json" "$1")" 'wait 300'
+}
+ui 'menu rescan' 'wait 3000' 'menu relink_missing' 'wait 800' 'dump rl1.json'
+press_relink song-
+ui 'wait 900' 'dump rl2.json'
+press_relink link-0
+ui 'wait 1200' 'dump rl3.json' 'key Escape' 'wait 400' 'dump rl4.json'
+ui "$(python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))["toast_button"]
+print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/rl4.json")" 'wait 1500' 'menu relink_missing' 'wait 800' 'dump rl5.json' 'key Escape' 'wait 300' 'quit'
+check rl0.json 'd["library_tracks"] == 21 and d["rows"] == 1' "a new song is in the library, and has a heart"
+check rl1.json 'd["library_tracks"] == 22 and len(d["relink"]["missing"]) == 1 and d["relink"]["chosen"] is None' "its file gone, File → Relink Missing Songs lists it"
+check rl2.json 'd["relink"]["chosen"] == d["relink"]["missing"][0] and [c[1] for c in d["relink"]["candidates"]] == ["SameTitle"]' "…and offers the file with its title by its artist"
+check rl3.json 'd["library_tracks"] == 21 and d["relink"]["missing"] == [] and "Relink Me" in d["toast"] and d["toast_button"] is not None' "linked to that file, the song is missing no more, and the notice has a button"
+check rl5.json 'd["library_tracks"] == 22 and len(d["relink"]["missing"]) == 1' "…which takes the link back: the song is missing again"
 echo "SMOKE TEST PASSED"

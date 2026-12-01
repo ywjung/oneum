@@ -11,6 +11,7 @@ const ACTIONS: &[(&str, MenuAction)] = &[
     ("add_folder", MenuAction::AddFolder),
     ("new_playlist", MenuAction::NewPlaylist),
     ("new_smart_playlist", MenuAction::NewSmartPlaylist),
+    ("relink_missing", MenuAction::RelinkMissing),
     ("import_playlist", MenuAction::ImportPlaylist),
     ("find", MenuAction::Find),
     ("play_pause", MenuAction::PlayPause),
@@ -142,6 +143,7 @@ impl AppMenu {
                 &item(MenuAction::PlaylistDelete, s.menu_playlist_delete, None),
                 &sep(),
                 &item(MenuAction::Rescan, s.menu_rescan, cmd(Code::KeyR)),
+                &item(MenuAction::RelinkMissing, s.menu_relink_missing, None),
                 &sep(),
                 &PredefinedMenuItem::close_window(Some(s.menu_close_window)),
             ])?;
