@@ -58,6 +58,24 @@ const CONTROLS_MIN_WIDTH: f32 = 260.0;
 /// Below this a cover in the full player is no cover any more.
 const COVER_MIN_SIDE: f32 = 72.0;
 
+/// What shows behind a button of the search field that the pointer is over or that
+/// has the keyboard, as the icon buttons show it (`widgets::icon_button`).
+fn field_button_ground(ui: &Ui, rect: Rect, response: &egui::Response) {
+    let visuals = ui.visuals();
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, 6.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            visuals.selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 fn font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
@@ -2369,6 +2387,7 @@ impl OneumApp {
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, s.smart_save)
                 });
+                field_button_ground(ui, rect, &response);
                 let color = if response.is_pointer_button_down_on() {
                     ui.visuals().strong_text_color()
                 } else {
@@ -2391,6 +2410,7 @@ impl OneumApp {
                 } else {
                     ui.visuals().text_color()
                 };
+                field_button_ground(ui, rect, &response);
                 // (The cross as large as it was: the button around it grew.)
                 let glyph = Rect::from_center_size(rect.center(), egui::Vec2::splat(19.0));
                 icons::paint(ui.painter(), glyph, Icon::Close, color);
@@ -4746,8 +4766,7 @@ impl OneumApp {
                 Self::sheet_heading(ui, &track.title, artist_line(&track, s.unknown_artist));
                 let ids = vec![track.id];
                 // A song whose file is gone: first, the way to link it to a file.
-                if !track.available
-                    && !crate::library::Library::is_remote(track.id)
+                if self.is_missing_song(track.id)
                     && Self::sheet_item(ui, Icon::Search, s.relink_song, false)
                 {
                     actions.push(Action::RelinkMissing(track.id));

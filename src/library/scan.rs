@@ -347,7 +347,9 @@ pub(crate) fn fill_prints(inner: &Inner, stop: &dyn Fn() -> bool) -> bool {
             } else {
                 let as_read = fs::metadata(&path)
                     .is_ok_and(|meta| meta.len() == of_size && mtime_ns(&meta) == of_mtime);
-                if !as_read {
+                // (Nor is a file that cannot be opened at the moment recorded as one
+                // without a print: it is asked again another time.)
+                if !as_read || fs::File::open(&path).is_err() {
                     continue;
                 }
                 crate::audio::decoder::sound_print(&path)

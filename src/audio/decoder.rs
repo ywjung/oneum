@@ -151,8 +151,16 @@ pub fn sound_print(path: &Path) -> Option<[u8; 16]> {
                 .ok()?;
             let track_id = format.default_track(TrackType::Audio)?.id;
             while taken < PRINT_BYTES {
-                let Ok(Some(packet)) = format.next_packet() else {
-                    break;
+                let packet = match format.next_packet() {
+                    Ok(Some(packet)) => packet,
+                    // The end of the file (some readers tell it as an error).
+                    Ok(None) | Err(SymError::ResetRequired) => break,
+                    Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        break;
+                    }
+                    // A file that could not be read to where a print ends has none:
+                    // a print of the part that came would be another file's.
+                    Err(_) => return None,
                 };
                 if packet.track_id != track_id {
                     continue;

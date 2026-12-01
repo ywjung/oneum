@@ -16,6 +16,9 @@ pub(super) struct RelinkWindow {
     chosen: Option<TrackId>,
     /// The candidates of `chosen`, once they were found.
     candidates: Option<Vec<Candidate>>,
+    /// A link was asked for and has not come back yet: no other is asked for
+    /// meanwhile (a second press would ask for a song that is gone by then).
+    linking: bool,
     /// What shows is shown from its top in the first frame after it changed.
     from_top: bool,
     /// Where what can be pressed was drawn last, by a name (for verification).
@@ -52,11 +55,18 @@ impl OneumApp {
         &self.missing.1
     }
 
+    /// Whether a song is one of the missing songs (as of the library that shows):
+    /// not a song of a folder that is away, which comes back with its folder.
+    pub(super) fn is_missing_song(&self, id: TrackId) -> bool {
+        self.missing.1.iter().any(|track| track.id == id)
+    }
+
     /// Opens the window: on the list of the missing songs, or on one of them.
     pub(super) fn open_relink(&mut self, song: Option<TrackId>) {
         self.relink = Some(RelinkWindow {
             chosen: None,
             candidates: None,
+            linking: false,
             from_top: true,
             shown: Vec::new(),
         });
@@ -96,28 +106,58 @@ impl OneumApp {
         }
     }
 
-    /// A link was made (or could not be): it is said, with a way to take it back.
+    /// A link was made: it is said, with a way to take it back. The link is kept
+    /// too, so that the window can take it back when the notice is gone (another
+    /// notice takes its place, or it is put away).
     pub(super) fn relinked(&mut self, linked: Relinked) {
+        let linked = Arc::new(linked);
         let text = self.lang.relinked(&linked.title);
         self.toast = Some(Toast {
             text,
             warning: false,
             action: Some((
                 self.s().undo.into(),
-                ToastAction::UndoRelink(Arc::new(linked)),
+                ToastAction::UndoRelink(Arc::clone(&linked)),
             )),
             expires: None,
         });
+        self.last_relink = Some(linked);
         if let Some(window) = self.relink.as_mut() {
             window.chosen = None;
             window.candidates = None;
+            window.linking = false;
             window.from_top = true;
         }
     }
 
-    /// The button of [`Self::relinked`]'s notice.
+    /// A link could not be made (the song or the file is not what it was when the
+    /// window listed it): that is said, and the window shows what there is now.
+    pub(super) fn relink_failed(&mut self, error: &crate::library::LibraryError) {
+        tracing::warn!("a missing song could not be linked: {error}");
+        self.warn_toast(self.s().relink_failed);
+        if let Some(window) = self.relink.as_mut() {
+            window.chosen = None;
+            window.candidates = None;
+            window.linking = false;
+            window.from_top = true;
+        }
+    }
+
+    /// Takes a link back: the button of [`Self::relinked`]'s notice, and of the
+    /// window.
     pub(super) fn undo_relink(&mut self, linked: Arc<Relinked>) {
         self.edit(move |library| Some(AppEvent::RelinkUndone(library.unlink(&linked).is_ok())));
+    }
+
+    /// A link was taken back (or could not be: either way there is none to take
+    /// back any more).
+    pub(super) fn relink_undone(&mut self, done: bool) {
+        self.last_relink = None;
+        if done {
+            self.info_toast(self.s().relink_undone);
+        } else {
+            self.warn_toast(self.s().relink_undo_failed);
+        }
     }
 
     /// What a dump of the app's state tells of the window (`null`: not open).
@@ -145,6 +185,7 @@ impl OneumApp {
         });
         serde_json::json!({
             "missing": missing,
+            "last": self.last_relink.as_ref().map(|linked| linked.gone),
             "chosen": window.chosen,
             "candidates": candidates,
             "shown": shown,
@@ -193,6 +234,8 @@ impl OneumApp {
         .max(120.0);
         let row = if touch { 58.0 } else { 46.0 };
         let (mut close, mut back) = (false, false);
+        let last = self.last_relink.clone();
+        let mut undo = false;
         let mut choose = None;
         let mut preview = None;
         let mut link = None;
@@ -242,9 +285,25 @@ impl OneumApp {
             let chosen = window
                 .chosen
                 .and_then(|id| missing.iter().find(|t| t.id == id).cloned());
+            // The link made last, and the way to take it back: here for as long as
+            // the app runs, whatever became of the notice that said it.
+            let last_link =
+                |ui: &mut egui::Ui, shown: &mut Vec<(String, egui::Rect)>, undo: &mut bool| {
+                    let Some(linked) = &last else {
+                        return;
+                    };
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(self.lang.relink_last(&linked.title)).small());
+                        let take_back = ui.button(s.undo);
+                        shown.push(("undo".into(), take_back.rect));
+                        *undo = take_back.clicked();
+                    });
+                };
             match chosen {
                 None if missing.is_empty() => {
                     ui.label(RichText::new(s.relink_none).color(dim(ui)));
+                    last_link(ui, &mut window.shown, &mut undo);
                     ui.add_space(8.0);
                 }
                 None => {
@@ -315,6 +374,7 @@ impl OneumApp {
                         egui::Label::new(RichText::new(s.relink_note).small().color(dim(ui)))
                             .wrap(),
                     );
+                    last_link(ui, &mut window.shown, &mut undo);
                 }
                 Some(track) => {
                     let list = ui.button(format!("‹ {}", s.relink_back));
@@ -379,7 +439,10 @@ impl OneumApp {
                                             if listen.clicked() {
                                                 preview = Some(candidate.track.id);
                                             }
-                                            let take = ui.button(s.relink_link);
+                                            let take = ui.add_enabled(
+                                                !window.linking,
+                                                egui::Button::new(s.relink_link),
+                                            );
                                             window.shown.push((format!("link-{index}"), take.rect));
                                             if take.clicked() {
                                                 link = Some((track.id, candidate.track.id));
@@ -414,8 +477,14 @@ impl OneumApp {
             window.candidates = None;
             window.from_top = true;
         }
+        if link.is_some() {
+            window.linking = true;
+        }
         if !close {
             self.relink = Some(window);
+        }
+        if undo && let Some(linked) = last {
+            self.undo_relink(linked);
         }
         if let Some(song) = choose {
             self.relink_choose(song);
@@ -427,10 +496,9 @@ impl OneumApp {
         }
         if let Some((gone, to)) = link {
             self.edit(move |library| {
-                Some(match library.link_missing(gone, to) {
-                    Ok(linked) => AppEvent::Relinked(Box::new(linked)),
-                    Err(error) => AppEvent::EditFailed(error),
-                })
+                Some(AppEvent::Relinked(
+                    library.link_missing(gone, to).map(Box::new),
+                ))
             });
         }
     }

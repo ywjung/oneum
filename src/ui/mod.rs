@@ -236,8 +236,8 @@ enum AppEvent {
     PlaylistImported(Result<crate::library::M3uImport, LibraryError>),
     /// The files a missing song may have gone to were found.
     RelinkCandidates(TrackId, Vec<crate::library::relink::Candidate>),
-    /// A missing song was linked to a file.
-    Relinked(Box<crate::library::relink::Relinked>),
+    /// A missing song was linked to a file (or could not be).
+    Relinked(Result<Box<crate::library::relink::Relinked>, LibraryError>),
     /// A link was taken back (or could not be).
     RelinkUndone(bool),
     /// A library edit (see `background.rs`) failed.
@@ -502,6 +502,8 @@ pub struct OneumApp {
     relink: Option<relink::RelinkWindow>,
     /// The songs whose file is gone, and the library generation they are of.
     missing: (Option<u64>, Vec<Arc<Track>>),
+    /// The link the listener made last in this run, which can be taken back.
+    last_relink: Option<Arc<crate::library::relink::Relinked>>,
     renaming: Option<(i64, String, bool)>,
     settings_open: bool,
     settings_tab: settings_window::Tab,
@@ -695,6 +697,7 @@ impl OneumApp {
             toast_button_at: None,
             relink: None,
             missing: (None, Vec::new()),
+            last_relink: None,
             renaming: None,
             settings_open: false,
             guide_open: false,
@@ -921,6 +924,8 @@ impl OneumApp {
         if generation != self.lib_generation {
             self.lib_generation = generation;
             self.snapshot = self.core.library.snapshot();
+            // (The songs whose file is gone, for the menus that offer to link them.)
+            self.missing = (Some(generation), self.core.library.missing_tracks());
             self.art.library_changed();
         }
         let remote_generation = self.core.library.remote_generation();
@@ -1093,14 +1098,9 @@ impl OneumApp {
                     self.go(Nav::Playlist(result.playlist_id));
                 }
                 AppEvent::RelinkCandidates(song, found) => self.relink_found(song, found),
-                AppEvent::Relinked(linked) => self.relinked(*linked),
-                AppEvent::RelinkUndone(done) => {
-                    if done {
-                        self.info_toast(self.s().relink_undone);
-                    } else {
-                        self.warn_toast(self.s().relink_undo_failed);
-                    }
-                }
+                AppEvent::Relinked(Ok(linked)) => self.relinked(*linked),
+                AppEvent::Relinked(Err(error)) => self.relink_failed(&error),
+                AppEvent::RelinkUndone(done) => self.relink_undone(done),
                 AppEvent::PlaylistImported(Err(error)) => {
                     tracing::warn!("playlist import failed: {error}");
                     self.warn_toast(self.s().notice_import_failed);

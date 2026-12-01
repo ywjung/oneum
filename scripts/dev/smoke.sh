@@ -717,10 +717,19 @@ press_relink link-0
 ui 'wait 1200' 'dump rl3.json' 'key Escape' 'wait 400' 'dump rl4.json'
 ui "$(python3 -c 'import json, sys
 x, y, w, h = json.load(open(sys.argv[1]))["toast_button"]
-print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/rl4.json")" 'wait 1500' 'menu relink_missing' 'wait 800' 'dump rl5.json' 'key Escape' 'wait 300' 'quit'
+print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/rl4.json")" 'wait 1500' 'menu relink_missing' 'wait 800' 'dump rl5.json'
+# Linked again: the window itself takes the link back, whatever became of the notice.
+press_relink song-
+ui 'wait 900'
+press_relink link-0
+ui 'wait 1200' 'dump rl6.json'
+press_relink undo
+ui 'wait 1500' 'dump rl7.json' 'key Escape' 'wait 300' 'quit'
 check rl0.json 'd["library_tracks"] == 21 and d["rows"] == 1' "a new song is in the library, and has a heart"
 check rl1.json 'd["library_tracks"] == 22 and len(d["relink"]["missing"]) == 1 and d["relink"]["chosen"] is None' "its file gone, File → Relink Missing Songs lists it"
 check rl2.json 'd["relink"]["chosen"] == d["relink"]["missing"][0] and [c[1] for c in d["relink"]["candidates"]] == ["SameTitle"]' "…and offers the file with its title by its artist"
 check rl3.json 'd["library_tracks"] == 21 and d["relink"]["missing"] == [] and "Relink Me" in d["toast"] and d["toast_button"] is not None' "linked to that file, the song is missing no more, and the notice has a button"
 check rl5.json 'd["library_tracks"] == 22 and len(d["relink"]["missing"]) == 1' "…which takes the link back: the song is missing again"
+check rl6.json 'd["relink"]["missing"] == [] and d["relink"]["last"] is not None and "undo" in d["relink"]["shown"]' "linked once more, the window names the link and has a button to take it back"
+check rl7.json 'd["library_tracks"] == 22 and len(d["relink"]["missing"]) == 1 and d["relink"]["last"] is None' "…and that button takes it back as well"
 echo "SMOKE TEST PASSED"

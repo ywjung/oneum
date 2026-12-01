@@ -753,7 +753,8 @@ strings! {
     relink_open: "열기", "Open";
     relink_none: "파일이 없어진 곡이 없습니다.", "No song is missing its file.";
     relink_hint: "파일을 찾을 수 없는 곡입니다. 곡을 고르면 보관함에서 그 곡의 파일로 보이는 것을 찾아 줍니다.", "The files of these songs cannot be found. Choose a song to see the files in the library that may be its file.";
-    relink_note: "연결하면 고른 파일이 그 곡의 별점 · 즐겨찾기 · 재생 기록 · 플레이리스트 자리를 이어받습니다. 연결한 뒤 앱을 끄기 전에는 되돌릴 수 있습니다.", "Linking hands the song's stars, heart, plays and places in playlists over to the file you choose. It can be taken back until the app is quit.";
+    relink_note: "연결하면 고른 파일이 그 곡의 별점 · 즐겨찾기 · 재생 기록 · 플레이리스트 자리를 이어받습니다. 가장 최근의 연결은 앱을 끄기 전까지 이 창에서 되돌릴 수 있습니다.", "Linking hands the song's stars, heart, plays and places in playlists over to the file you choose. The latest link can be taken back in this window until the app is quit.";
+    relink_failed: "연결하지 못했습니다. 그 곡이나 파일의 상태가 바뀌었습니다.", "It could not be linked: the song or the file is not as it was.";
     relink_back: "목록", "List";
     relink_missing_song: "사라진 곡", "Missing song";
     relink_candidates: "후보 파일", "Candidate files";
@@ -1474,6 +1475,14 @@ impl Lang {
         match self {
             Lang::Ko => format!("“{title}”의 기록을 고른 파일에 연결했습니다."),
             Lang::En => format!("Linked the record of “{title}” to the file."),
+        }
+    }
+
+    /// The link that was made last (in the window, beside the way to take it back).
+    pub fn relink_last(self, title: &str) -> String {
+        match self {
+            Lang::Ko => format!("방금 연결한 곡: “{title}”"),
+            Lang::En => format!("Linked last: “{title}”"),
         }
     }
 

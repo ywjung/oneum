@@ -163,13 +163,25 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
             let path = entry?.path();
             if let Err(error) = bring_in(&path, &to, top, told) {
                 tracing::warn!("left out {}: {error}", for_log(&path));
-                // (A folder that cannot be read is named as one thing.)
-                let named = path.strip_prefix(top).unwrap_or(&path);
+                // (A folder that cannot be read is named as one thing; a file that
+                // is not downloaded, by its own name and not by its stub's.)
+                let mut named = path.strip_prefix(top).unwrap_or(&path).to_path_buf();
+                if let Some(real) = path.file_name().and_then(not_downloaded) {
+                    named.set_file_name(real);
+                }
                 told.left_out.push(named.to_string_lossy().into_owned());
             }
         }
         Ok(to)
     } else if kind.is_file() {
+        // A stub is no music: copied, it would be a file nobody can play, and the
+        // song it stands for would be missing without a word.
+        if not_downloaded(name).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "not downloaded from the cloud drive yet",
+            ));
+        }
         let to = free_name(into, name, Some(from))?;
         if !to.exists() {
             // (What a copy that failed half-way left is not a song.)
@@ -185,6 +197,15 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
             "neither a file nor a folder",
         ))
     }
+}
+
+/// The name of the file that `name` stands for, if `name` is the stub iCloud Drive
+/// leaves in a folder for a file it has not downloaded (".02 Song.flac.icloud" for
+/// "02 Song.flac").
+fn not_downloaded(name: &std::ffi::OsStr) -> Option<String> {
+    let name = name.to_str()?;
+    let real = name.strip_prefix('.')?.strip_suffix(".icloud")?;
+    (!real.is_empty()).then(|| real.to_string())
 }
 
 /// Puts what is in `from` (the sample music that comes with the app) into the folder
@@ -399,6 +420,17 @@ mod tests {
             std::fs::read(folder.join("Disc 2/03 three.flac")).unwrap(),
             b"three"
         );
+
+        // A file the cloud drive has not downloaded is in the folder as a stub: the
+        // stub is not brought in, and the file is named as left out by its own name.
+        std::fs::write(album.join("Disc 2/.04 four.flac.icloud"), b"stub").unwrap();
+        let mut told = BroughtIn::default();
+        take_in_telling(&album, &inside, &mut told).unwrap();
+        assert_eq!(told.files, 3);
+        assert_eq!(told.left_out, ["Album/Disc 2/04 four.flac"]);
+        assert!(!folder.join("Disc 2/.04 four.flac.icloud").exists());
+        assert_eq!(not_downloaded(std::ffi::OsStr::new(".icloud")), None);
+        assert_eq!(not_downloaded(std::ffi::OsStr::new("song.icloud")), None);
 
         // What the screen is told adds up over what was brought in, and is told once.
         let _ = brought_in();

@@ -1479,7 +1479,7 @@ impl OneumApp {
         }
         ui.set_min_width(210.0);
         // A song whose file is gone: first, the way to link it to a file.
-        if !clicked_track.available && !crate::library::Library::is_remote(clicked_track.id) {
+        if self.is_missing_song(clicked_track.id) {
             if ui.button(s.relink_song).clicked() {
                 actions.push(Action::RelinkMissing(clicked_track.id));
                 ui.close();

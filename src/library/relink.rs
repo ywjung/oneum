@@ -57,6 +57,24 @@ fn folded(text: &str) -> String {
     text.trim().to_lowercase()
 }
 
+/// The music folders that are away (a drive that is unplugged).
+fn folders_away(state: &super::State) -> HashSet<i64> {
+    state
+        .roots
+        .iter()
+        .filter(|root| !root.online)
+        .map(|root| root.id)
+        .collect()
+}
+
+/// Whether a track is a missing song: its file is gone, and not with a folder that
+/// is away (such a song comes back with its folder, and is nobody's to link).
+fn is_missing(track: &Track, away: &HashSet<i64>) -> bool {
+    !track.available
+        && !Library::is_remote(track.id)
+        && track.root_id.is_none_or(|root| !away.contains(&root))
+}
+
 impl Library {
     /// The songs whose file is gone: kept because the listener did something with
     /// them (stars, a heart, a playlist), and not there to be played. Not the songs
@@ -64,18 +82,12 @@ impl Library {
     /// it. In the order of their artists, albums and titles.
     pub fn missing_tracks(&self) -> Vec<Arc<Track>> {
         let state = lock(&self.inner.state);
-        let away: HashSet<i64> = state
-            .roots
-            .iter()
-            .filter(|root| !root.online)
-            .map(|root| root.id)
-            .collect();
+        let away = folders_away(&state);
         let mut missing: Vec<Arc<Track>> = state
             .tracks
             .values()
             .map(|entry| &entry.track)
-            .filter(|track| !track.available)
-            .filter(|track| track.root_id.is_none_or(|root| !away.contains(&root)))
+            .filter(|track| is_missing(track, &away))
             .cloned()
             .collect();
         missing.sort_by(|a, b| {
@@ -97,17 +109,21 @@ impl Library {
         missing
     }
 
+    /// The track `id`, if it is a missing song (see [`Library::missing_tracks`]).
+    fn missing_track(&self, id: TrackId) -> Option<Arc<Track>> {
+        let state = lock(&self.inner.state);
+        let track = &state.tracks.get(&id)?.track;
+        is_missing(track, &folders_away(&state)).then(|| Arc::clone(track))
+    }
+
     /// The files in the library that the missing song `gone` may have gone to, the
     /// likeliest first (see [`Likeness`]), at most [`MAX_CANDIDATES`]. None for a
     /// song that is not missing. Reads the database and, for a few files, the
     /// start of their audio: not for the UI thread.
     pub fn relink_candidates(&self, gone: TrackId) -> Vec<Candidate> {
-        let Some(missing) = self.track(gone).filter(|track| !track.available) else {
+        let Some(missing) = self.missing_track(gone) else {
             return Vec::new();
         };
-        if Library::is_remote(gone) {
-            return Vec::new();
-        }
         let (print, same_sound): (Option<[u8; 16]>, HashSet<TrackId>) = {
             let db = lock(&self.inner.db);
             let print = db.print_of(gone).ok().flatten();
@@ -186,13 +202,20 @@ impl Library {
     /// track it is. Asked for by the listener, who chose the file; what is returned
     /// takes it back ([`Library::unlink`]). Blocking.
     pub fn link_missing(&self, gone: TrackId, to: TrackId) -> Result<Relinked, LibraryError> {
-        if gone == to || Library::is_remote(gone) || Library::is_remote(to) {
+        if gone == to || Library::is_remote(to) {
             return Err(LibraryError::NotFound);
         }
-        let (Some(missing), Some(target)) = (self.track(gone), self.track(to)) else {
+        let (Some(missing), Some(target)) = (self.missing_track(gone), self.track(to)) else {
             return Err(LibraryError::NotFound);
         };
-        if missing.available || !target.available {
+        if !target.available {
+            return Err(LibraryError::NotFound);
+        }
+        // What the library says of a file is as of its last scan: a file that is
+        // back where it was is no missing song (the scan that is asked for here
+        // finds it), and is not handed over to another.
+        if super::cue::backing_file(&missing.path).exists() {
+            self.rescan();
             return Err(LibraryError::NotFound);
         }
         let undo = {

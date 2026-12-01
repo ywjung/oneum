@@ -160,6 +160,68 @@ fn without_a_print_a_song_is_offered_the_files_of_its_shape() {
     assert_eq!(offered, [("Loud".to_string(), Likeness::SameShape)]);
 }
 
+/// What is not a missing song: a song of a folder that is away (it comes back with
+/// its folder), and a song whose file is back where it was though no scan has seen
+/// it yet. Neither is handed over to another file.
+#[test]
+fn a_song_that_will_come_back_is_not_linked_away() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let elsewhere = env.dir.path().join("drive");
+    write_tagged_wav(&music.join("a.wav"), 12_000, "Stays", "Artist", "Album");
+    write_tagged_wav(
+        &elsewhere.join("b.wav"),
+        12_000,
+        "On the Drive",
+        "Artist",
+        "Album",
+    );
+    write_tagged_wav(&music.join("c.wav"), 9_000, "Comes Back", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    library.add_folder(&elsewhere).unwrap();
+    wait_scan(&library);
+    library.fill_sound_prints();
+    let stays = by_title(&library, "Stays");
+    let on_drive = by_title(&library, "On the Drive");
+    let comes_back = by_title(&library, "Comes Back");
+    kept_missing(&library, on_drive.id);
+    kept_missing(&library, comes_back.id);
+
+    // The drive is unplugged: its song cannot be played, and is not missing.
+    let parked = env.dir.path().join("parked");
+    fs::rename(&elsewhere, &parked).unwrap();
+    rescan(&library);
+    assert!(!library.track(on_drive.id).unwrap().available);
+    assert!(library.missing_tracks().is_empty());
+    assert!(library.relink_candidates(on_drive.id).is_empty());
+    assert!(matches!(
+        library.link_missing(on_drive.id, stays.id),
+        Err(LibraryError::NotFound)
+    ));
+    fs::rename(&parked, &elsewhere).unwrap();
+    rescan(&library);
+    assert!(library.track(on_drive.id).unwrap().available);
+
+    // A file that went and came back before a scan saw it come: asked to link the
+    // song to another file, the library looks again, and the song is there.
+    let aside = env.dir.path().join("c.wav");
+    fs::rename(music.join("c.wav"), &aside).unwrap();
+    rescan(&library);
+    assert_eq!(library.missing_tracks().len(), 1);
+    fs::rename(&aside, music.join("c.wav")).unwrap();
+    assert!(matches!(
+        library.link_missing(comes_back.id, stays.id),
+        Err(LibraryError::NotFound)
+    ));
+    wait_scan(&library);
+    let back = library
+        .track(comes_back.id)
+        .expect("it was not handed over");
+    assert!(back.available && back.favorite);
+    assert!(library.missing_tracks().is_empty());
+    assert!(!library.track(stays.id).unwrap().favorite);
+}
+
 /// Linking by hand: the file that is chosen takes over the heart, the stars, the
 /// plays and the place in a playlist, and the missing song is gone. Taken back, the
 /// song is missing again with all of it, and the file is as it was; what was done
