@@ -10,7 +10,7 @@
 | 별도 위치에 설치해 실행 | 완료 (docs/TESTING.md "패키지 검증") |
 | Developer ID 서명 + Hardened Runtime | 완료(2026-11-23) — Xcode에 로그인된 계정으로(`ONEUM_MAC_TEAM`, 4절 "가"). 키체인의 인증서로 하는 길(4절 "나")은 **검증 대기** |
 | 공증, 티켓 붙이기, `spctl` 평가 | 완료(2026-11-23) — `scripts/package.sh --dmg --notarize`(5절 "가"): 앱이 `Notarized Developer ID`로 받아들여짐. 디스크 이미지 자체는 서명 없음. notarytool로 하는 길(5절 "나")과 **다른 Mac에서 내려받아 여는 것은 검증 대기** |
-| 라이선스 전문 묶음 | 완료 — `THIRD_PARTY_LICENSES.txt`(`scripts/gen-licenses.py`, 패키징 때 자동 생성) |
+| 라이선스 전문 묶음 | 완료 — `THIRD_PARTY_LICENSES.txt`(`scripts/gen-licenses.py`, 패키징 때 자동 생성). iPhone 앱에는 2026-12-01의 빌드부터 들어감(App Store의 0.2.0에는 없음) |
 | 검증 채널 제외 | 완료 — 배포 빌드에는 `automation` 기능이 없음 |
 | Windows 실제 실행 확인 | **검증 대기** — 실제 Windows 필요 |
 | Windows 코드 서명 | 서명하는 길과 검사는 준비됨(2026-11-23, `scripts/windows-sign.sh`, 시험용 인증서로 확인). **인증서가 없어 배포물은 서명되지 않음**. 무료 서명(SignPath Foundation) 신청 준비: 정책 페이지(게시됨)와 GitHub 러너 빌드 워크플로(2026-11-23 세 번째 실행에서 통과). **2026-11-24에 신청함, 심사 대기** — 아래 "Windows 코드 서명" |
@@ -301,7 +301,7 @@ stapling 후에는 체크섬이 바뀌므로 `SHA256SUMS.txt`를 다시 만듭�
 
 ## 7. 공개
 - 공개 업로드는 권한이 있는 사람이 수행합니다. 공개 전에 결과물(`dist/*.dmg`, `SHA256SUMS.txt`)과 `CHANGELOG.md`를 검토합니다.
-- 라이선스 전문 묶음(`THIRD_PARTY_LICENSES.txt`)이 번들 `Resources`와 Windows zip에 들어 있는지 확인합니다. 각 crate 패키지에 든 LICENSE·COPYING·NOTICE 파일을 모은 것이고,
+- 라이선스 전문 묶음(`THIRD_PARTY_LICENSES.txt`)이 번들 `Resources`와 Windows zip에 들어 있는지 확인합니다(Android는 APK의 assets, iPhone은 앱 묶음 안: 각각 `scripts/android-release.sh`와 `scripts/ios-archive.sh`의 검사가 봅니다). 각 crate 패키지에 든 LICENSE·COPYING·NOTICE 파일을 모은 것이고,
   파일이 없는 crate는 목록과 함께 표준 본문이 묶음 안에 있는지 스크립트가 검사합니다(없으면 실패).
 - 판매·공개 전 남은 일: 서명 · 공증한 dmg를 다른 Mac에서 내려받아 여는 확인(v0.1.0 시험판의 dmg는 2026-11-23에 서명 · 공증한 빌드 153으로 바꿈), Windows 실제 실행 확인(docs/TESTING.md "Windows"), 그리고 가능하면 Windows 코드 서명(없으면 SmartScreen 경고).
 

@@ -2,6 +2,10 @@
 
 ## 다음 버전 (아직 내지 않음)
 
+### iPhone 앱에 라이선스 전문 · 남은 작업 목록 고침 (2026-12-01)
+- **iPhone 앱에 라이선스 전문이 들어갑니다.** Mac · Windows · Android의 패키지에는 쓰인 오픈 소스의 라이선스 전문 묶음(`THIRD_PARTY_LICENSES.txt`)이 들어 있었지만 iPhone 앱에는 crate 이름과 라이선스 이름의 목록(설정 → 정보)만 있었습니다. Xcode의 빌드 단계(`ios/build-rust.sh`)가 서명 전에 OnEum의 라이선스(`LICENSE.txt`)와 전문 묶음을 앱 안에 쓰고, 시뮬레이터용 묶음(`scripts/ios-sim.sh`)에도 넣고, 아카이브 검사(`scripts/ios-archive.sh`)가 두 파일이 있는지 봅니다. **지금 App Store에 있는 0.2.0에는 없고 다음 업데이트부터 들어갑니다.** 전문은 앱 묶음 안의 파일이고(Android도 같음) 화면에서 열어 보는 기능은 없습니다.
+- `docs/STATUS.md`의 "남은 작업"을 검토해 고쳤습니다: GitHub에서 12번부터가 목록이 아니라 한 문단으로 보이던 것, 옮기다 빠진 줄(5만 곡 분석을 끝까지 돌리기, Windows 시작 오류가 보고된 PC에서 고쳐졌는지와 로그의 위치, 휴대폰에서 손가락으로 볼 것), 이미 한 실제 음악 검증을 남은 일로 적은 줄, 목록에 없던 미확인(실제 NAS · DLNA 서버, 샌드박스로 도는 Mac 스토어 빌드, Play의 남은 일 둘).
+
 ### 문서: README와 홈페이지를 지금 상태에 맞춤 (2026-12-01)
 - README(한 · 영)와 홈페이지의 "확인한 범위" · "받기"에 지금의 배포 상태를 적었습니다: iPhone은 App Store에 0.2.0, Mac App Store는 심사에 냈지만 아직 없음, Google Play는 비공개 테스트뿐, GitHub 릴리스는 v0.1.0 시험판에 Android APK만 0.2.0.
 - README에 iPhone · Android의 위젯, 검색 조건 `length:` · `format:hires`, 음악 폴더 안에서 옮긴 파일의 기록이 이어지는 것, Android 에뮬레이터 스모크, 빠졌던 문서(Google Play · Microsoft Store · 네트워크 계획)를 더했습니다.
