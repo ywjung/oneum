@@ -1816,6 +1816,12 @@ struct SoundKey {
     bit_depth: Option<u8>,
 }
 
+/// Whether two files are of one shape (see [`SoundKey`]; none is of a shape with a
+/// file too short to be told by it).
+pub(super) fn same_shape(a: &Track, b: &Track) -> bool {
+    sound_key(a).is_some_and(|key| Some(key) == sound_key(b))
+}
+
 fn sound_key(track: &Track) -> Option<SoundKey> {
     (track.duration_ms >= SOUND_ALONE_FROM_MS).then(|| SoundKey {
         duration_ms: track.duration_ms,

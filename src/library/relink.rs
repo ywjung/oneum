@@ -1,0 +1,240 @@
+//! A song whose file is gone, the files in the library it may have gone to, and the
+//! listener's choice of one of them: the file that is chosen takes over what was done
+//! with the song (stars, a heart, plays, places in playlists), and the choice can be
+//! taken back.
+//!
+//! A scan links a moved file by itself only where nothing can be mistaken (the same
+//! size and tags, or the same sound: see `scan::relink_moved`). What it leaves is
+//! here: a file that was encoded anew, a song bought again in another format, a
+//! file whose print was never made. Nothing is linked without the listener.
+use super::{Library, LibraryError, lock, note_merged, scan};
+use crate::model::{Track, TrackId};
+use crate::storage::db::AbsorbUndo;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// The most candidates that are offered for one song.
+pub const MAX_CANDIDATES: usize = 12;
+
+/// Why a file may be the one a missing song's file went to, the surest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Likeness {
+    /// The same audio: the print that was made of the missing file while it was
+    /// there is this file's (`audio::decoder::sound_print`), and the two are of one
+    /// length. The same recording under other tags or another name.
+    SameSound,
+    /// The same size, length and codec, where the sound of the missing file is not
+    /// known (no print of it was made): most likely a copy.
+    SameFile,
+    /// The same length, codec, rate, channels and bits, where the sound of the
+    /// missing file is not known.
+    SameShape,
+    /// The same title by the same artist: another edition, another format.
+    SameTitle,
+}
+
+/// A file a missing song may have gone to.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub track: Arc<Track>,
+    pub likeness: Likeness,
+}
+
+/// A link the listener made ([`Library::link_missing`]), with what it takes to take
+/// it back ([`Library::unlink`]) while the app runs.
+#[derive(Debug, Clone)]
+pub struct Relinked {
+    /// The song that was missing (it is gone from the library now).
+    pub gone: TrackId,
+    /// The file that took over what was done with it.
+    pub kept: TrackId,
+    /// The missing song's title, for what is said of the link.
+    pub title: String,
+    undo: AbsorbUndo,
+}
+
+fn folded(text: &str) -> String {
+    text.trim().to_lowercase()
+}
+
+impl Library {
+    /// The songs whose file is gone: kept because the listener did something with
+    /// them (stars, a heart, a playlist), and not there to be played. Not the songs
+    /// of a folder that is away (a drive that is unplugged): those come back with
+    /// it. In the order of their artists, albums and titles.
+    pub fn missing_tracks(&self) -> Vec<Arc<Track>> {
+        let state = lock(&self.inner.state);
+        let away: HashSet<i64> = state
+            .roots
+            .iter()
+            .filter(|root| !root.online)
+            .map(|root| root.id)
+            .collect();
+        let mut missing: Vec<Arc<Track>> = state
+            .tracks
+            .values()
+            .map(|entry| &entry.track)
+            .filter(|track| !track.available)
+            .filter(|track| track.root_id.is_none_or(|root| !away.contains(&root)))
+            .cloned()
+            .collect();
+        missing.sort_by(|a, b| {
+            (
+                folded(&a.artist),
+                folded(&a.album),
+                a.track_no,
+                folded(&a.title),
+                a.id,
+            )
+                .cmp(&(
+                    folded(&b.artist),
+                    folded(&b.album),
+                    b.track_no,
+                    folded(&b.title),
+                    b.id,
+                ))
+        });
+        missing
+    }
+
+    /// The files in the library that the missing song `gone` may have gone to, the
+    /// likeliest first (see [`Likeness`]), at most [`MAX_CANDIDATES`]. None for a
+    /// song that is not missing. Reads the database and, for a few files, the
+    /// start of their audio: not for the UI thread.
+    pub fn relink_candidates(&self, gone: TrackId) -> Vec<Candidate> {
+        let Some(missing) = self.track(gone).filter(|track| !track.available) else {
+            return Vec::new();
+        };
+        if Library::is_remote(gone) {
+            return Vec::new();
+        }
+        let (print, same_sound): (Option<[u8; 16]>, HashSet<TrackId>) = {
+            let db = lock(&self.inner.db);
+            let print = db.print_of(gone).ok().flatten();
+            let same = print
+                .and_then(|print| db.tracks_with_print(&print).ok())
+                .unwrap_or_default();
+            (print, same.into_iter().collect())
+        };
+        let (title, artist) = (folded(&missing.title), folded(&missing.artist));
+        let same_title = |track: &Track| {
+            !title.is_empty()
+                && !artist.is_empty()
+                && folded(&track.title) == title
+                && folded(&track.artist) == artist
+        };
+        let snapshot = self.snapshot();
+        let mut found: Vec<Candidate> = Vec::new();
+        for track in snapshot
+            .tracks
+            .iter()
+            .filter(|t| t.available && t.id != gone)
+        {
+            let same_length = track.duration_ms == missing.duration_ms;
+            let by_file =
+                same_length && track.file_size == missing.file_size && track.codec == missing.codec;
+            let mut likeness = if same_length && same_sound.contains(&track.id) {
+                Likeness::SameSound
+            } else if by_file {
+                Likeness::SameFile
+            } else if scan::same_shape(&missing, track) {
+                Likeness::SameShape
+            } else if same_title(track) {
+                Likeness::SameTitle
+            } else {
+                continue;
+            };
+            // Where the sound of the missing file is known, a file that is alike in
+            // size or shape only is asked for its own: the same makes it the same
+            // recording, another makes it another song (which may still be the same
+            // title in another edition).
+            if let (Some(print), Likeness::SameFile | Likeness::SameShape) = (print, likeness) {
+                let kept = lock(&self.inner.db).print_of(track.id).ok().flatten();
+                let its = kept.or_else(|| crate::audio::decoder::sound_print(&track.path));
+                likeness = match its {
+                    Some(its) if its == print => Likeness::SameSound,
+                    Some(_) if same_title(track) => Likeness::SameTitle,
+                    Some(_) => continue,
+                    None => likeness,
+                };
+            }
+            found.push(Candidate {
+                track: Arc::clone(track),
+                likeness,
+            });
+        }
+        found.sort_by(|a, b| {
+            let key = |c: &Candidate| {
+                (
+                    c.likeness,
+                    c.track.duration_ms.abs_diff(missing.duration_ms),
+                    std::cmp::Reverse(c.track.is_lossless()),
+                    std::cmp::Reverse(c.track.sample_rate),
+                    c.track.path.clone(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        found.truncate(MAX_CANDIDATES);
+        found
+    }
+
+    /// Links the missing song `gone` to the file `to`: `to` takes over what the
+    /// listener did with the song (its heart, its stars where it has none of its
+    /// own, its plays, the earlier of the two dates added, its places in playlists
+    /// and in the history), and the missing song leaves the library. `to` stays the
+    /// track it is. Asked for by the listener, who chose the file; what is returned
+    /// takes it back ([`Library::unlink`]). Blocking.
+    pub fn link_missing(&self, gone: TrackId, to: TrackId) -> Result<Relinked, LibraryError> {
+        if gone == to || Library::is_remote(gone) || Library::is_remote(to) {
+            return Err(LibraryError::NotFound);
+        }
+        let (Some(missing), Some(target)) = (self.track(gone), self.track(to)) else {
+            return Err(LibraryError::NotFound);
+        };
+        if missing.available || !target.available {
+            return Err(LibraryError::NotFound);
+        }
+        let undo = {
+            let mut db = lock(&self.inner.db);
+            let Some((row, undo)) = db.absorb_track_undoable(to, gone)? else {
+                return Err(LibraryError::NotFound);
+            };
+            note_merged(&self.inner, gone, to);
+            let mut state = lock(&self.inner.state);
+            state.remove(gone);
+            state.insert(row.track, row.art_from_folder);
+            undo
+        };
+        self.inner.reload_playlists();
+        self.inner.publish();
+        tracing::info!("a missing song was linked to a file by hand");
+        Ok(Relinked {
+            gone,
+            kept: to,
+            title: missing.title.clone(),
+            undo,
+        })
+    }
+
+    /// Takes a link back: the song is missing again, with what was done with it, and
+    /// the file it was linked to is as it was (what was done with that file since
+    /// stays). `NotFound` when there is nothing to take back: it was taken back
+    /// already, the file left the library, or the app was started anew since.
+    pub fn unlink(&self, relinked: &Relinked) -> Result<(), LibraryError> {
+        {
+            let mut db = lock(&self.inner.db);
+            let Some((back, kept)) = db.undo_absorb(&relinked.undo)? else {
+                return Err(LibraryError::NotFound);
+            };
+            lock(&self.inner.merged).remove(&relinked.gone);
+            let mut state = lock(&self.inner.state);
+            state.insert(back.track, back.art_from_folder);
+            state.insert(kept.track, kept.art_from_folder);
+        }
+        self.inner.reload_playlists();
+        self.inner.publish();
+        tracing::info!("a link made by hand was taken back");
+        Ok(())
+    }
+}

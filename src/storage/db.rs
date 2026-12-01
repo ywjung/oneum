@@ -223,6 +223,34 @@ CREATE TABLE remote_queue (
 CREATE INDEX remote_queue_track ON remote_queue(remote_id);
 ";
 
+/// What the listener did with a track, as [`Db::absorb_track`] merges it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeptState {
+    favorite: bool,
+    play_count: u32,
+    last_played_at: Option<i64>,
+    rating: u8,
+    added_at: i64,
+}
+
+/// What [`Db::absorb_track_undoable`] changed (see [`Db::undo_absorb`]).
+#[derive(Debug, Clone)]
+pub struct AbsorbUndo {
+    /// The row that took over, and the one that went.
+    pub keep: TrackId,
+    pub gone: TrackId,
+    /// The row that took over, before and after.
+    before: KeptState,
+    merged: KeptState,
+    /// The plays of the row that went.
+    gone_plays: u32,
+    /// The rows that named the track that went.
+    playlist_items: Vec<i64>,
+    history: Vec<i64>,
+    /// The print of the file that went (with the state of the file it is of).
+    print: Option<(i64, u64, [u8; 16])>,
+}
+
 /// A track of a media server on the network, as stored (see `library::remote`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteRow {
@@ -964,6 +992,159 @@ impl Db {
         )?;
         tx.commit()?;
         self.get_track(keep)
+    }
+
+    /// [`Db::absorb_track`], remembering what it changes so that it can be changed
+    /// back ([`Db::undo_absorb`]) for as long as this connection is open: for a link
+    /// the listener made by hand, who may have chosen the wrong file. The row that
+    /// goes is kept aside whole (in a table of this connection only).
+    pub fn absorb_track_undoable(
+        &mut self,
+        keep: TrackId,
+        gone: TrackId,
+    ) -> SqlResult<Option<(StoredTrack, AbsorbUndo)>> {
+        let (Some(source), Some(target)) = (self.get_track(gone)?, self.get_track(keep)?) else {
+            return Ok(None);
+        };
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS gone_tracks AS SELECT * FROM tracks WHERE 0",
+        )?;
+        self.conn
+            .execute("DELETE FROM temp.gone_tracks WHERE id = ?1", params![gone])?;
+        self.conn.execute(
+            "INSERT INTO temp.gone_tracks SELECT * FROM tracks WHERE id = ?1",
+            params![gone],
+        )?;
+        let ids = |conn: &Connection, table: &str| -> SqlResult<Vec<i64>> {
+            let mut stmt = conn.prepare(&format!("SELECT id FROM {table} WHERE track_id = ?1"))?;
+            let rows = stmt.query_map(params![gone], |row| row.get(0))?;
+            rows.collect()
+        };
+        let playlist_items = ids(&self.conn, "playlist_items")?;
+        let history = ids(&self.conn, "history")?;
+        let print = self.print_of(gone)?;
+        let state_of = |row: &StoredTrack| KeptState {
+            favorite: row.track.favorite,
+            play_count: row.track.play_count,
+            last_played_at: row.track.last_played_at,
+            rating: row.track.rating,
+            added_at: row.track.added_at,
+        };
+        let before = state_of(&target);
+        let Some(kept) = self.absorb_track(keep, gone)? else {
+            return Ok(None);
+        };
+        let undo = AbsorbUndo {
+            keep,
+            gone,
+            before,
+            merged: state_of(&kept),
+            gone_plays: source.track.play_count,
+            playlist_items,
+            history,
+            print: print.map(|print| (source.track.mtime_ns, source.track.file_size, print)),
+        };
+        Ok(Some((kept, undo)))
+    }
+
+    /// Changes back what [`Db::absorb_track_undoable`] changed: the row that went is
+    /// there again under its own id, with its places in playlists and its plays, and
+    /// the row that took them over is as it was. What the listener did with that row
+    /// since (played it, gave it stars) stays. Returns the two rows (the one that is
+    /// back first); `None` when there is nothing to change back (the row that went
+    /// is there, the other one is not, or this connection was not the one).
+    pub fn undo_absorb(
+        &mut self,
+        undo: &AbsorbUndo,
+    ) -> SqlResult<Option<(StoredTrack, StoredTrack)>> {
+        let (keep, gone) = (undo.keep, undo.gone);
+        let kept_aside: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_temp_master WHERE name = 'gone_tracks'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !kept_aside || self.get_track(gone)?.is_some() {
+            return Ok(None);
+        }
+        let Some(now) = self.get_track(keep)? else {
+            return Ok(None);
+        };
+        let tx = self.conn.transaction()?;
+        let back = tx.execute(
+            "INSERT INTO tracks SELECT * FROM temp.gone_tracks WHERE id = ?1",
+            params![gone],
+        )?;
+        if back == 0 {
+            return Ok(None);
+        }
+        for (table, rows) in [
+            ("playlist_items", &undo.playlist_items),
+            ("history", &undo.history),
+        ] {
+            let mut stmt = tx.prepare(&format!(
+                "UPDATE {table} SET track_id = ?1 WHERE id = ?2 AND track_id = ?3"
+            ))?;
+            for row in rows {
+                stmt.execute(params![gone, row, keep])?;
+            }
+        }
+        // Of the row that stays, what the merge made of it goes back to what it was;
+        // what was changed since stays as it is now.
+        let (was, merged, is) = (&undo.before, &undo.merged, &now.track);
+        tx.execute(
+            "UPDATE tracks SET favorite = ?2, play_count = ?3, last_played_at = ?4, \
+             rating = ?5, added_at = ?6 WHERE id = ?1",
+            params![
+                keep,
+                if is.favorite == merged.favorite {
+                    was.favorite
+                } else {
+                    is.favorite
+                },
+                is.play_count.saturating_sub(undo.gone_plays),
+                if is.last_played_at == merged.last_played_at {
+                    was.last_played_at
+                } else {
+                    is.last_played_at
+                },
+                if is.rating == merged.rating {
+                    was.rating
+                } else {
+                    is.rating
+                },
+                if is.added_at == merged.added_at {
+                    was.added_at
+                } else {
+                    is.added_at
+                },
+            ],
+        )?;
+        if let Some((mtime_ns, file_size, print)) = &undo.print {
+            tx.execute(
+                "INSERT OR REPLACE INTO prints (track_id, of_mtime_ns, of_file_size, print) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![gone, mtime_ns, file_size.cast_signed(), print.as_slice()],
+            )?;
+        }
+        tx.execute("DELETE FROM temp.gone_tracks WHERE id = ?1", params![gone])?;
+        tx.commit()?;
+        Ok(self.get_track(gone)?.zip(self.get_track(keep)?))
+    }
+
+    /// The tracks whose files are there and have this print (see
+    /// [`Db::set_prints`]): the files that hold the same audio at their start.
+    pub fn tracks_with_print(&self, print: &[u8; 16]) -> SqlResult<Vec<TrackId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.track_id FROM prints p JOIN tracks t ON t.id = p.track_id \
+             WHERE p.print = ?1 AND t.available = 1 \
+               AND p.of_mtime_ns = t.mtime_ns AND p.of_file_size = t.file_size",
+        )?;
+        let rows = stmt.query_map(params![print.as_slice()], |row| row.get(0))?;
+        rows.collect()
     }
 
     /// Stores what was measured for tracks, replacing earlier measurements. Each entry
