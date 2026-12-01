@@ -185,30 +185,30 @@ It is not a streaming service. You need music files of your own.
 • Open-source software (0BSD)
 ```
 
-## 업데이트 0.2.0의 "이 버전의 새로운 기능" (2026-11-26에 넣음)
+## 업데이트 0.3.0의 "이 버전의 새로운 기능" (초안, 2026-12-01: 아직 넣지 않음)
 
-**2026-11-26에 iPhone 0.2.0 (213)의 한국어 · 영어(미국) 칸에 아래 글 그대로 넣어 제출했습니다**(저장 뒤 다시 읽어 해시로 대조). 다음 업데이트 때는 이 블록의 글을 그 버전의 것으로 바꿉니다.
-
-App Store는 업데이트를 낼 때마다 이 칸을 요구합니다(첫 버전에는 없음). 아래는 iPhone 앱의 빌드 147(2026-11-22 ~ 23의 코드) 뒤에 들어간 것 가운데 쓰는 사람에게 보이는 변경입니다. Mac 앱의 첫 업데이트에도 같은 글을 쓸 수 있습니다. 업데이트를 낼 때 CHANGELOG.md를 다시 보고, 그 사이에 더 들어간 것을 더하세요.
+App Store는 업데이트를 낼 때마다 이 칸을 요구합니다(첫 버전에는 없음). 아래는 0.2.0 (빌드 213) 뒤에 들어간 것 가운데 쓰는 사람에게 보이는 변경입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.3.0). **넣거나 제출한 적은 없습니다.** 업데이트를 낼 때 한국어 · 영어(미국) 칸에 넣고, 넣은 날짜와 빌드를 이 줄에 적습니다. 0.2.0 때 넣은 글은 이 파일의 2026-11-26 판(git 기록)에 있습니다.
 
 <!-- field ko.whatsnew chars=4000 -->
 ```text
-• 스마트 플레이리스트 편집 창: 장르, 연도, 별점, 즐겨찾기, 재생 횟수, 순서, 곡 수 같은 조건을 눌러서 만들고 고칩니다
-• 통계의 들은 시간이 실제로 들은 시간이 되었습니다. 이 버전부터 듣는 것에 적용되고, 그 전의 재생은 전처럼 곡의 길이로 셉니다
-• 보관함 데이터 가져오기가 도중에 실패해도 반만 들어가지 않습니다. 다시 가져와도 플레이리스트가 두 번 생기지 않습니다
-• 이름이 긴 스마트 플레이리스트 둘을 가져오면 다음에 열 때 하나로 합쳐지던 문제를 고쳤습니다
-• 로그에 파일과 폴더의 경로를 적지 않고, 저장하는 로그 사본에서도 뺍니다
-• 크로스페이드: 다음 곡이 늦게 정해져도 겹치는 길이가 줄지 않고, 같은 곡이 두 번 재생되지 않습니다
+• 사라진 곡 다시 연결: 파일이 없어진 곡에 보관함의 후보 파일을 보여 줍니다. 들어 본 뒤 고르면 그 파일이 별점, 즐겨찾기, 재생 기록, 플레이리스트 자리를 이어받고, 되돌릴 수 있습니다
+• 태그를 고치면서 옮긴 파일도 같은 곡으로 이어집니다(소리가 같을 때만)
+• 폴더를 가져올 때 빠진 파일이 있으면 몇 개 중 몇 개를 가져왔는지와 파일 이름을 알려 줍니다
+• 검색 조건이 늘었습니다: 길이(length:3-5), 하이레조(format:hires), 오래 안 들은 곡(played:>6m). 스마트 플레이리스트 편집 창에도 포맷과 길이가 생겼습니다
+• 검색 칸의 저장 단추를 글자로 바꾸고 누르기 쉽게 넓혔습니다
+• 별점을 화면 낭독기로 줄 수 있습니다
+• 고침: 길이와 형식만 같은 다른 곡이 떠난 곡의 기록을 이어받던 문제, 300자를 넘는 검색을 저장하면 잘리던 문제, 네트워크 폴더를 지워도 비밀번호가 남을 수 있던 문제, 재생 목록이 끝난 뒤 마지막 곡부터 다시 시작하던 문제
 ```
 
 <!-- field en.whatsnew chars=4000 -->
 ```text
-• An editor for smart playlists: make and change them by choosing conditions such as genre, years, rating, favorites, times played, order and number of songs
-• The time listened in Statistics is now the time you really listened. It applies to what you play from this version on; earlier plays count with their songs' lengths as before
-• Importing library data no longer leaves half of a file behind when it fails, and importing again does not make a playlist twice
-• Fixed: two imported smart playlists with long names became one at the next start
-• The log no longer holds paths of files and folders, and they are left out of a copy of the log you save
-• Crossfade: the overlap is no longer shortened when the next song is known late, and a song is no longer played twice
+• Relink Missing Songs: a song whose file is gone is shown the files in the library that may be its file. Listen, choose one, and it takes over the song's stars, heart, plays and places in playlists. It can be taken back
+• A file whose tags were changed as it was moved is linked to its song (only where the sound is the same)
+• Importing a folder tells how many files came and names the ones that did not
+• More search conditions: length (length:3-5), hi-res (format:hires), not played lately (played:>6m). The smart playlist editor has format and length too
+• The button that saves a search is a word now, and easier to hit
+• Stars can be given with a screen reader
+• Fixed: another song of the same length and format took over the record of a song that went; saving a search longer than 300 characters cut it; a network folder's password could stay after the folder was removed; playback began from the last song after the queue had ended
 ```
 
 ## Mac (Mac App Store)

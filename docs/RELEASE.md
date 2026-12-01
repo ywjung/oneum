@@ -2,7 +2,7 @@
 
 기본 배포 형태는 직접 내려받는 `.dmg`(안에 `OnEum.app`)입니다. Mac App Store에 내는 준비는 [MAC_APP_STORE.md](MAC_APP_STORE.md)에 있고, 자동 업데이트는 범위 밖입니다. iPhone 앱을 App Store에 내는 절차는 [APP_STORE.md](APP_STORE.md)에, Android 앱을 Google Play에 내는 절차는 [PLAY_STORE.md](PLAY_STORE.md)에 있습니다.
 
-## 현재 상태 (2026-12-01, 버전 0.2.0)
+## 현재 상태 (2026-12-01, 버전 0.3.0: 빌드만 만들어 둠. 나와 있는 것은 0.2.0)
 | 단계 | 상태 |
 |---|---|
 | 재현 가능한 빌드·번들·DMG | 완료 (`scripts/package.sh --dmg`) |

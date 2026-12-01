@@ -1,0 +1,68 @@
+# OnEum release notes
+
+What changes for the person using the app, version by version. The detailed log by date (what was fixed and why, what was checked and what was not) is in [CHANGELOG.md](CHANGELOG.md) (in Korean); the present state and what is left is in [docs/STATUS.md](docs/STATUS.md) (in Korean). [한국어](RELEASE_NOTES.md)
+
+| Version | Date | Where it is |
+|---|---|---|
+| [0.3.0](#030--2026-12-01) | 2026-12-01 | Built for each platform. Not in the stores or on the GitHub release yet. |
+| [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: in review for the Mac App Store. Android: closed test on Google Play, and the APK of the GitHub release. |
+| [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
+
+## 0.3.0 — 2026-12-01
+
+The fixes of three whole-code reviews since 0.2.0, and new features.
+
+### New
+- **Relink Missing Songs.** The songs whose file is gone (⚠) are listed in **File → Relink Missing Songs…** (on a phone: a song's ⋯ → **Relink…**, and Settings → Library). For a song, the files in the library that may be its file are shown, those with the same sound first, each with its path, album, length and quality. Listen, and the file you choose takes over the song's stars, heart, plays and places in playlists; the latest link can be taken back until the app is quit.
+- **Search conditions**: `length:3-5` (minutes), `format:hires`, `played:>6m` (not played for a long time), `added:>1y`. The smart playlist editor has buttons for format, length, hi-res and songs not played lately.
+- **A file whose tags were changed as it was moved is linked to its song** (a tagger such as Picard). The app keeps a print of each file's sound and links only where the sound is the same.
+- **iPhone: importing a folder tells which files did not come** ("Imported 11 of 12", the names, and **Import Again**).
+- Stars can be given with the keyboard and with a screen reader.
+
+### Fixed
+- **Another song of the same length and format took over the stars and plays** of a song that went.
+- Return on a delete button in Settings deleted without asking; a headphone correction that was being edited was thrown away without a word.
+- Saving from the search field cut a search longer than 300 characters without a word, so that the saved list differed from what the search showed.
+- A network folder's password stayed in the system's store when the store refused to remove it (now it is said, and tried again at the next start); one song without access made a whole WebDAV share refuse for ten minutes.
+- A playlist with more than 100,000 entries was cut without a word.
+- With a right-click menu open, the arrow keys made the menu act on another song.
+- After the end of the queue, sleep or a change of output device made playback start from the last song; a song added with "Play Next" was passed over.
+- At speeds other than 1×, the sound dipped for a moment between songs; a linear-phase room correction came out late.
+- A song whose genre was changed was still found under the old genre; "newest first" began with the songs without a year; names beginning with accented letters were sorted after Z.
+- Renaming a folder in letter case only doubled its songs; moving a file that was opened alone into a music folder lost its record.
+- Phone: songs chosen earlier came back chosen; the plus in the search field said nothing of what it does (it is the word **Save** now, and the buttons are as large as a finger).
+- The rest of the fixes: see "전체 검토에서 나온 고침" (2026-11-27 and 2026-12-01) in [CHANGELOG.md](CHANGELOG.md).
+
+### Faster
+- Sorting by track number: 15 ms → 2 ms for 50,000 songs.
+- Playback controls no longer wait while the database is busy for long (removing a folder, an import).
+
+### To know
+- The library's database gets a new format (version 9). A library opened with this version cannot be opened with 0.2.0 or earlier (a copy from before the upgrade is kept as `library.db.bak-v8`).
+- At its first start, after the scan, the app makes the print of every file's sound once (about a second for 1,674 real files). Files moved before that are not linked by themselves.
+- The iPhone app carries the full texts of the open-source licenses.
+
+## 0.2.0 — 2026-11-26
+
+The changes since the 0.1.0 that went to the App Store.
+
+- **A smart playlist editor**: conditions are made and changed with buttons and fields, without typing a search.
+- **The time listened in Statistics is the time really listened** (it was counted by the songs' lengths).
+- Importing library data that fails half-way leaves nothing half in.
+- Smart playlists with long names were merged into one when imported: fixed.
+- The log holds no paths of files or folders.
+- A crossfade keeps its length when the next song is known late.
+- Android: a build for Google Play (it reads with the "Music and audio" permission, without all files access). Windows: a package for the Microsoft Store was prepared. Mac: a sandboxed build for the Mac App Store.
+- The database is version 8: a library opened with 0.2.0 cannot be opened with 0.1.0.
+
+## 0.1.0 — 2026-11-12
+
+The first version. It began on macOS and grew to Windows, iPhone and Android; the build that went to the App Store was made on 2026-11-24.
+
+- Plays local music files: FLAC, MP3, AAC, ALAC, WAV, AIFF, Ogg Vorbis, Opus, WavPack, Monkey's Audio and DSD, gapless, CUE sheets.
+- Library: folder scanning and watching, search by Korean initial consonants and by conditions, smart playlists, stars, favourites and statistics, M3U8 import and export, import of an Apple Music library, export and import of the library's data.
+- Sound: volume leveling (ReplayGain and the app's own analysis), equalizer, headphone correction profiles, crossfeed, room correction, upsampling, playback speed, crossfade, matching the output device's sample rate and exclusive output (macOS).
+- Network: music of DLNA media servers and WebDAV folders, and lyrics from the internet that work only when switched on.
+- Screen: lyrics (synced ones too), VU meter and spectrum, mini player, Korean and English, phone screens and widgets.
+
+The whole list of features is in [README.en.md](README.en.md).

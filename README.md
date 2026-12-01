@@ -147,7 +147,8 @@ cargo build --release --locked
 | [docs/USER_GUIDE_WINDOWS.md](docs/USER_GUIDE_WINDOWS.md) · [docs/USER_GUIDE_WINDOWS.en.md](docs/USER_GUIDE_WINDOWS.en.md) | Windows 사용 안내 |
 | [docs/USER_GUIDE_IOS.md](docs/USER_GUIDE_IOS.md) · [docs/USER_GUIDE_IOS.en.md](docs/USER_GUIDE_IOS.en.md) | iPhone 사용 안내 |
 | [docs/USER_GUIDE_ANDROID.md](docs/USER_GUIDE_ANDROID.md) · [docs/USER_GUIDE_ANDROID.en.md](docs/USER_GUIDE_ANDROID.en.md) | Android 사용 안내 |
-| [CHANGELOG.md](CHANGELOG.md) | 바뀐 것 |
+| [RELEASE_NOTES.md](RELEASE_NOTES.md) | 버전별 변경 이력 |
+| [CHANGELOG.md](CHANGELOG.md) | 날짜별로 적은 자세한 변경 기록 |
 | [docs/PRD.md](docs/PRD.md) | 사용자, 범위, 완료 조건 |
 | [docs/UX.md](docs/UX.md) | 화면, 조작, 재생 동작 정의 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 모듈, 스레드, 오디오 경로, 저장 |

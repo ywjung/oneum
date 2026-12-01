@@ -156,7 +156,8 @@ The user guides are in Korean and English; the other documents are in Korean.
 | [docs/USER_GUIDE_WINDOWS.en.md](docs/USER_GUIDE_WINDOWS.en.md) · [docs/USER_GUIDE_WINDOWS.md](docs/USER_GUIDE_WINDOWS.md) | User guide for Windows |
 | [docs/USER_GUIDE_IOS.en.md](docs/USER_GUIDE_IOS.en.md) · [docs/USER_GUIDE_IOS.md](docs/USER_GUIDE_IOS.md) | User guide for iPhone |
 | [docs/USER_GUIDE_ANDROID.en.md](docs/USER_GUIDE_ANDROID.en.md) · [docs/USER_GUIDE_ANDROID.md](docs/USER_GUIDE_ANDROID.md) | User guide for Android |
-| [CHANGELOG.md](CHANGELOG.md) | What changed |
+| [RELEASE_NOTES.en.md](RELEASE_NOTES.en.md) | Release notes, version by version |
+| [CHANGELOG.md](CHANGELOG.md) | The detailed log of changes, by date (in Korean) |
 | [docs/PRD.md](docs/PRD.md) | Users, scope, what "done" means |
 | [docs/UX.md](docs/UX.md) | Screens, interaction, how playback behaves |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Modules, threads, the audio path, storage |
