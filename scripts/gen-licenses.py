@@ -6,6 +6,7 @@ crates' own packages (the LICENSE/COPYING/NOTICE files they ship). Uses only
     python3 scripts/gen-licenses.py <output file>             # macOS arm64 build
     python3 scripts/gen-licenses.py --windows <output file>   # Windows x86_64 build
     python3 scripts/gen-licenses.py --android <output file>   # Android arm64 build
+    python3 scripts/gen-licenses.py --ios <output file>       # iPhone build
 
 Identical texts are written once, with the list of crates they apply to. Crates that
 ship no license file are listed at the end with their license expression and source.
@@ -22,6 +23,7 @@ args = sys.argv[1:]
 builds = {
     "--windows": ("x86_64-pc-windows-gnu", "Windows x86_64"),
     "--android": ("aarch64-linux-android", "Android arm64"),
+    "--ios": ("aarch64-apple-ios", "iPhone"),
 }
 platform, build_name = "aarch64-apple-darwin", "macOS arm64"
 if args and args[0] in builds:

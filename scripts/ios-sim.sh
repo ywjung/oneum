@@ -71,6 +71,10 @@ plutil -insert CFBundleIcons -json \
 cp ios/PrivacyInfo.xcprivacy "$APP/"
 cp -R ios/ko.lproj ios/en.lproj "$APP/"
 cp -R assets/samples "$APP/samples"
+# What Xcode's build phase writes (ios/build-rust.sh): the license and the license
+# texts of the crates.
+cp LICENSE "$APP/LICENSE.txt"
+python3 scripts/gen-licenses.py --ios "$APP/THIRD_PARTY_LICENSES.txt" >/dev/null
 # An iPhone app (Xcode writes this from TARGETED_DEVICE_FAMILY).
 plutil -insert UIDeviceFamily -json '[1]' "$APP/Info.plist"
 plutil -lint "$APP/Info.plist" >/dev/null

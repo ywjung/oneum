@@ -135,6 +135,10 @@ check_app() {
   for file in PrivacyInfo.xcprivacy ko.lproj/InfoPlist.strings en.lproj/InfoPlist.strings Assets.car; do
     [ -f "$APP/$file" ] || bad "$file is not in the app"
   done
+  # What has to come with the app (ios/build-rust.sh writes them).
+  for file in LICENSE.txt THIRD_PARTY_LICENSES.txt; do
+    [ -s "$APP/$file" ] || bad "$file is not in the app"
+  done
   if [ -z "$(find "$APP/samples" -type f 2>/dev/null | head -1)" ]; then
     bad "the sample music (samples) is not in the app"
   fi

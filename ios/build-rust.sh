@@ -33,6 +33,15 @@ env -i HOME="$HOME" USER="${USER:-}" \
   ONEUM_IOS_SIM_ENTITLEMENTS="$TARGET_TEMP_DIR/$PRODUCT_NAME.app-Simulated.xcent" \
   cargo build --locked --bin oneum --target "$TARGET" $MODE
 cp "target/$TARGET/$DIR/oneum" "$TARGET_BUILD_DIR/$EXECUTABLE_PATH"
+# What has to come with the app: OnEum's own license and the license texts of the
+# crates in it (made here, not kept in git, as the Mac and Android packages make
+# theirs). Before the signing below and Xcode's own, which seal them.
+RESOURCES="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+cp LICENSE "$RESOURCES/LICENSE.txt"
+# shellcheck disable=SC2086
+env -i HOME="$HOME" ${DEVELOPER_DIR:+DEVELOPER_DIR="$DEVELOPER_DIR"} \
+  PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  python3 scripts/gen-licenses.py --ios "$RESOURCES/THIRD_PARTY_LICENSES.txt" >/dev/null
 # The signature Xcode made in an earlier build is of the executable that was just
 # replaced. Xcode signs again only when something it knows of has changed, and this
 # copy is not among that: a second build with nothing else changed left the app
