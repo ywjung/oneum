@@ -218,6 +218,11 @@ enum ToastAction {
     RestorePlaylist(i64, Vec<TrackId>),
     /// Tries again to keep the links of folders that are linked for this run only.
     KeepLinks,
+    /// Asks again for the music to bring in (files, or a folder), after some of it
+    /// did not come: what is there already is not brought twice.
+    ImportAgain {
+        folder: bool,
+    },
 }
 
 /// Results of background work started by the UI.
@@ -368,6 +373,11 @@ pub struct OneumApp {
     player_stuck: bool,
     scan_was_running: bool,
     announce_scan: bool,
+    /// On a phone: what the music that was just brought in left out, told when the
+    /// scan of it is through (in the place of the scan's own line).
+    import_left_out: Option<crate::storage::files::BroughtIn>,
+    /// Whether the music asked for last was a folder (see `ToastAction::ImportAgain`).
+    import_was_folder: bool,
     scan_started_at: Option<Instant>,
 
     nav: Nav,
@@ -613,6 +623,8 @@ impl OneumApp {
             player,
             scan_was_running: false,
             announce_scan: false,
+            import_left_out: None,
+            import_was_folder: false,
             scan_started_at: None,
             nav: Nav::Songs,
             history: Vec::new(),
@@ -976,6 +988,8 @@ impl OneumApp {
                     action: None,
                     expires: None,
                 });
+            } else if let Some(told) = self.import_left_out.take() {
+                self.tell_left_out(&told, true);
             } else {
                 let text =
                     self.lang
@@ -1480,6 +1494,25 @@ impl OneumApp {
         });
     }
 
+    /// Says that some of the music that was to be brought into the app's folder did
+    /// not come, how many files did and which did not: it stays until it is put
+    /// away. `again`: with a button that asks for the music again.
+    fn tell_left_out(&mut self, told: &crate::storage::files::BroughtIn, again: bool) {
+        let action = again.then(|| {
+            let folder = self.import_was_folder;
+            (
+                self.s().phone_import_again.to_string(),
+                ToastAction::ImportAgain { folder },
+            )
+        });
+        self.toast = Some(Toast {
+            text: self.lang.import_left_out(told.files, &told.left_out),
+            warning: true,
+            action,
+            expires: None,
+        });
+    }
+
     /// The button of [`Self::tell_links_not_kept`].
     fn keep_links_again(&mut self) {
         if files::keep_links_again() {
@@ -1603,9 +1636,17 @@ impl OneumApp {
             // On a phone what was chosen has been copied into the app's own music
             // folder, which is in the library already: it only has to be read.
             PickFor::ImportMusic if crate::platform::PHONE => {
-                if paths.is_empty() {
+                // (What could not be copied: a file that is not downloaded from a
+                // cloud drive yet, one the app was given no right to.)
+                let told = crate::storage::files::brought_in();
+                if paths.is_empty() && told.left_out.is_empty() {
                     self.warn_toast(self.s().phone_import_failed);
+                } else if paths.is_empty() {
+                    self.tell_left_out(&told, true);
                 } else {
+                    if !told.left_out.is_empty() {
+                        self.import_left_out = Some(told);
+                    }
                     self.announce_scan = true;
                     self.core.library.rescan();
                 }
@@ -1675,6 +1716,9 @@ impl OneumApp {
     /// On a phone: asks for music files, or for a folder of music, to bring into the
     /// app's folder.
     fn import_music(&mut self, kind: PickKind) {
+        self.import_was_folder = matches!(kind, PickKind::Folder);
+        // (What an earlier bringing-in left untold is not this one's.)
+        let _ = crate::storage::files::brought_in();
         self.pick(PickFor::ImportMusic, PickRequest::new(kind));
     }
 
@@ -2320,6 +2364,14 @@ impl OneumApp {
     /// Handles paths from Finder, the Dock, drag-and-drop or the open panel: folders
     /// become music folders, playlists are imported, audio files are played.
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        // On a phone what another app handed over was copied into the app's folder
+        // before it came here: what of it did not come is told.
+        if crate::platform::PHONE {
+            let told = crate::storage::files::brought_in();
+            if !told.left_out.is_empty() {
+                self.tell_left_out(&told, false);
+            }
+        }
         // A Mac app in the sandbox may read what it was handed until it quits: the
         // right is kept for later runs while it is there.
         #[cfg(target_os = "macos")]

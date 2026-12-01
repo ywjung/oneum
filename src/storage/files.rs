@@ -88,8 +88,64 @@ impl std::fmt::Display for ForLog {
 /// the same thing in again (the same song opened twice from another app, a folder
 /// chosen again after three songs were put into it) adds what is new and no more.
 ///
-/// A file inside a folder that cannot be brought in is left out; the rest still comes.
+/// A file inside a folder that cannot be brought in is left out; the rest still comes
+/// ([`take_in_telling`] says which).
 pub fn take_in(from: &Path, into: &Path) -> io::Result<PathBuf> {
+    take_in_telling(from, into, &mut BroughtIn::default())
+}
+
+/// What came of bringing files in (see [`take_in_telling`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BroughtIn {
+    /// The files that are in the folder now: copied, or there already.
+    pub files: usize,
+    /// The files that could not be brought in, as they are named from the folder that
+    /// was asked for ("Album/Disc 2/02 Song.flac").
+    pub left_out: Vec<String>,
+}
+
+impl BroughtIn {
+    /// How many files were asked for.
+    pub fn asked(&self) -> usize {
+        self.files + self.left_out.len()
+    }
+
+    fn add(&mut self, more: BroughtIn) {
+        self.files += more.files;
+        self.left_out.extend(more.left_out);
+    }
+}
+
+/// [`take_in`], counting in `told` the files that are in the folder afterwards and
+/// naming those that could not be brought in (one that cannot be read: not downloaded
+/// from a cloud drive yet, no right to it, a disk that fails). Half an album is told
+/// as half an album.
+pub fn take_in_telling(from: &Path, into: &Path, told: &mut BroughtIn) -> io::Result<PathBuf> {
+    let top = from.parent().unwrap_or(Path::new(""));
+    bring_in(from, into, top, told)
+}
+
+/// The files that music brought into the app's folder left out since this was asked
+/// last, with how many came (see [`note_brought_in`]).
+pub fn brought_in() -> BroughtIn {
+    std::mem::take(&mut *BROUGHT_IN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Records what came of bringing music in, for the screen to tell ([`brought_in`]):
+/// the copying is done where the system hands the files over, away from the screen.
+pub fn note_brought_in(told: BroughtIn) {
+    BROUGHT_IN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .add(told);
+}
+
+static BROUGHT_IN: std::sync::Mutex<BroughtIn> = std::sync::Mutex::new(BroughtIn {
+    files: 0,
+    left_out: Vec::new(),
+});
+
+fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::Result<PathBuf> {
     let name = from
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing to name it by"))?;
@@ -104,17 +160,24 @@ pub fn take_in(from: &Path, into: &Path) -> io::Result<PathBuf> {
         };
         std::fs::create_dir_all(&to)?;
         for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            if let Err(error) = take_in(&entry.path(), &to) {
-                tracing::warn!("left out {}: {error}", for_log(&entry.path()));
+            let path = entry?.path();
+            if let Err(error) = bring_in(&path, &to, top, told) {
+                tracing::warn!("left out {}: {error}", for_log(&path));
+                // (A folder that cannot be read is named as one thing.)
+                let named = path.strip_prefix(top).unwrap_or(&path);
+                told.left_out.push(named.to_string_lossy().into_owned());
             }
         }
         Ok(to)
     } else if kind.is_file() {
         let to = free_name(into, name, Some(from))?;
         if !to.exists() {
-            std::fs::copy(from, &to)?;
+            // (What a copy that failed half-way left is not a song.)
+            std::fs::copy(from, &to).inspect_err(|_| {
+                let _ = std::fs::remove_file(&to);
+            })?;
         }
+        told.files += 1;
         Ok(to)
     } else {
         Err(io::Error::new(
@@ -295,6 +358,61 @@ mod tests {
         );
         assert!(same_content(&album.join("one.flac"), &folder.join("one.flac")).unwrap());
         assert!(!same_content(&first, &second).unwrap());
+    }
+
+    /// A folder of which a file cannot be read: the rest comes, and what was left
+    /// out is named, with how many came. Asked again when the file can be read, only
+    /// that file is added.
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_brought_in_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (album, inside) = (dir.path().join("out/Album"), dir.path().join("in"));
+        std::fs::create_dir_all(album.join("Disc 2")).unwrap();
+        std::fs::write(album.join("01 one.flac"), b"one").unwrap();
+        std::fs::write(album.join("Disc 2/02 two.flac"), b"two").unwrap();
+        let locked = album.join("Disc 2/03 three.flac");
+        std::fs::write(&locked, b"three").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            eprintln!("note: skipped: this user reads files it has no right to");
+            return;
+        }
+
+        let mut told = BroughtIn::default();
+        let folder = take_in_telling(&album, &inside, &mut told).unwrap();
+        assert_eq!(folder, inside.join("Album"));
+        assert_eq!(told.files, 2);
+        assert_eq!(told.left_out, ["Album/Disc 2/03 three.flac"]);
+        assert_eq!(told.asked(), 3);
+        assert!(
+            !folder.join("Disc 2/03 three.flac").exists(),
+            "no empty file"
+        );
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut told = BroughtIn::default();
+        take_in_telling(&album, &inside, &mut told).unwrap();
+        assert_eq!((told.files, told.left_out.len()), (3, 0));
+        assert_eq!(
+            std::fs::read(folder.join("Disc 2/03 three.flac")).unwrap(),
+            b"three"
+        );
+
+        // What the screen is told adds up over what was brought in, and is told once.
+        let _ = brought_in();
+        note_brought_in(BroughtIn {
+            files: 2,
+            left_out: vec!["a.flac".into()],
+        });
+        note_brought_in(BroughtIn {
+            files: 1,
+            left_out: vec!["b.flac".into()],
+        });
+        let all = brought_in();
+        assert_eq!((all.files, all.left_out.len(), all.asked()), (3, 2, 5));
+        assert_eq!(brought_in(), BroughtIn::default());
     }
 
     #[test]

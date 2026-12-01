@@ -1322,6 +1322,14 @@ impl OneumApp {
                     self.keep_links_again();
                     run_left_a_toast = true;
                 }
+                ToastAction::ImportAgain { folder } => {
+                    let kind = if folder {
+                        crate::platform::PickKind::Folder
+                    } else {
+                        crate::platform::PickKind::Files
+                    };
+                    self.import_music(kind);
+                }
             }
             dismiss = !run_left_a_toast;
         }

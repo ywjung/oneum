@@ -278,24 +278,31 @@ fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
         return if keep == Keep::Music && is_inside(&path, &temporary) {
             // (A file that is there already with the same bytes is that file: the
             // same song chosen again is not there twice afterwards.)
-            let imported = documents.join(IMPORTED);
-            std::fs::create_dir_all(&imported)
-                .inspect_err(|error| {
-                    tracing::warn!("cannot make the folder for imported files: {error}")
-                })
-                .ok()?;
-            let to = crate::storage::files::free_name(&imported, path.file_name()?, Some(&path))
-                .inspect_err(|error| tracing::warn!("cannot keep an imported file: {error}"))
-                .ok()?;
-            if to.exists() {
-                let _ = std::fs::remove_file(&path);
-                return Some(to);
-            }
-            std::fs::rename(&path, &to)
-                .or_else(|_| std::fs::copy(&path, &to).map(|_| ()))
-                .inspect_err(|error| tracing::warn!("cannot keep an imported file: {error}"))
-                .ok()?;
-            Some(to)
+            let kept = (|| {
+                let imported = documents.join(IMPORTED);
+                std::fs::create_dir_all(&imported)
+                    .inspect_err(|error| {
+                        tracing::warn!("cannot make the folder for imported files: {error}")
+                    })
+                    .ok()?;
+                let to =
+                    crate::storage::files::free_name(&imported, path.file_name()?, Some(&path))
+                        .inspect_err(|error| {
+                            tracing::warn!("cannot keep an imported file: {error}")
+                        })
+                        .ok()?;
+                if to.exists() {
+                    let _ = std::fs::remove_file(&path);
+                    return Some(to);
+                }
+                std::fs::rename(&path, &to)
+                    .or_else(|_| std::fs::copy(&path, &to).map(|_| ()))
+                    .inspect_err(|error| tracing::warn!("cannot keep an imported file: {error}"))
+                    .ok()?;
+                Some(to)
+            })();
+            note_one(&path, kept.is_some());
+            kept
         } else {
             Some(path)
         };
@@ -327,20 +334,42 @@ fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
                     .ok()
                     .map(|()| to)
             }),
-        Keep::Music | Keep::InPlace => crate::storage::files::take_in(&path, &into)
-            .inspect_err(|error| {
-                tracing::warn!(
-                    "cannot bring in {}: {error}",
-                    crate::storage::files::for_log(&path)
-                )
-            })
-            .ok(),
+        Keep::Music | Keep::InPlace => {
+            // (What was left out of a folder, or the file itself, is told on the
+            // screen: `storage::files::brought_in`.)
+            let mut told = crate::storage::files::BroughtIn::default();
+            let taken = crate::storage::files::take_in_telling(&path, &into, &mut told)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        "cannot bring in {}: {error}",
+                        crate::storage::files::for_log(&path)
+                    )
+                })
+                .ok();
+            if taken.is_some() {
+                crate::storage::files::note_brought_in(told);
+            } else {
+                note_one(&path, false);
+            }
+            taken
+        }
     };
     if scoped {
         // SAFETY: see above.
         unsafe { url.stopAccessingSecurityScopedResource() };
     }
     copied
+}
+
+/// Notes for the screen that one file was brought in, or could not be.
+fn note_one(path: &Path, brought: bool) {
+    let mut told = crate::storage::files::BroughtIn::default();
+    if brought {
+        told.files = 1;
+    } else if let Some(name) = path.file_name() {
+        told.left_out.push(name.to_string_lossy().into_owned());
+    }
+    crate::storage::files::note_brought_in(told);
 }
 
 // ----- linked folders -------------------------------------------------------------------

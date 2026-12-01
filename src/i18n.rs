@@ -826,6 +826,7 @@ strings! {
     phone_smart: "스마트 플레이리스트", "Smart Playlists";
     phone_app_volume: "앱 볼륨", "App volume";
     phone_import_failed: "가져오지 못했습니다.", "Could not import.";
+    phone_import_again: "다시 가져오기", "Import Again";
     phone_eq_note: "조절한 소리는 1초 안에 들립니다. 슬라이더를 두 번 탭하면 0 dB로 돌아갑니다. 대역을 올린 만큼 프리앰프를 내려 두면 소리가 최대 음량을 넘지 않습니다(기본 프리셋은 그렇게 맞춰져 있습니다). 그래도 넘는 순간은 잘리지 않고 피크 보호가 눌러 줍니다.",
         "Changes are heard within a second. Double-tap a slider to return it to 0 dB. Lowering the pre-amp by as much as the highest band is raised keeps the sound within full scale (the built-in presets are set that way). What still goes over is not clipped: peak protection brings it down.";
     phone_stats_note: "재생은 곡의 절반(긴 곡은 4분)을 넘게 들었을 때 셉니다. 기록은 이 휴대폰에만 있습니다. 연도(올해·작년)는 이 기기의 시간대로 가릅니다. 재생 하나하나의 기록은 최근 2만 번까지 보관하므로, 그보다 많이 들은 기간은 최근 것만 나옵니다.", "A play counts once half of a song (4 minutes of a long one) has been heard. The history stays on this phone. The years (this one and the last) are those of this device's time zone. The plays themselves are kept for the last 20,000, so a period with more than that shows only the latest of them.";
@@ -1419,6 +1420,44 @@ impl Lang {
         }
     }
 
+    /// Some of what was to be brought into the app's folder did not come: how many
+    /// did, and the names of those that did not (the first three, and how many more).
+    pub fn import_left_out(self, brought: usize, left_out: &[String]) -> String {
+        const NAMED: usize = 3;
+        let asked = brought + left_out.len();
+        let names = left_out
+            .iter()
+            .take(NAMED)
+            .map(|name| name.rsplit('/').next().unwrap_or(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = left_out.len().saturating_sub(NAMED);
+        match self {
+            Lang::Ko => {
+                let mut text = format!(
+                    "{}개 중 {}개를 가져왔습니다. 가져오지 못한 파일: {names}",
+                    group_digits(asked),
+                    group_digits(brought)
+                );
+                if more > 0 {
+                    text += &format!(" 외 {}개", group_digits(more));
+                }
+                text
+            }
+            Lang::En => {
+                let mut text = format!(
+                    "Imported {} of {}. Not imported: {names}",
+                    group_digits(brought),
+                    group_digits(asked)
+                );
+                if more > 0 {
+                    text += &format!(" and {} more", group_digits(more));
+                }
+                text
+            }
+        }
+    }
+
     pub fn scan_finished(self, total: usize, unsupported: u64, errors: u64) -> String {
         let mut text = match self {
             Lang::Ko => format!("스캔 완료 · 라이브러리 {}곡", group_digits(total)),
@@ -1582,6 +1621,29 @@ mod tests {
         assert_eq!(LanguageChoice::System.resolve(false), Lang::En);
         assert_eq!(LanguageChoice::English.resolve(true), Lang::En);
         assert_eq!(LanguageChoice::Korean.resolve(false), Lang::Ko);
+    }
+
+    #[test]
+    fn what_an_import_left_out_is_named() {
+        let left =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(
+            Lang::Ko.import_left_out(1, &left(&["Album/Disc 2/02 two.flac"])),
+            "2개 중 1개를 가져왔습니다. 가져오지 못한 파일: 02 two.flac"
+        );
+        assert_eq!(
+            Lang::En.import_left_out(1, &left(&["Album/Disc 2/02 two.flac"])),
+            "Imported 1 of 2. Not imported: 02 two.flac"
+        );
+        let many = left(&["a.flac", "b.flac", "c.flac", "d.flac", "e.flac"]);
+        assert_eq!(
+            Lang::Ko.import_left_out(7, &many),
+            "12개 중 7개를 가져왔습니다. 가져오지 못한 파일: a.flac, b.flac, c.flac 외 2개"
+        );
+        assert_eq!(
+            Lang::En.import_left_out(0, &many),
+            "Imported 0 of 5. Not imported: a.flac, b.flac, c.flac and 2 more"
+        );
     }
 
     #[test]
