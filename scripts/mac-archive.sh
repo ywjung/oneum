@@ -5,7 +5,11 @@
 # under Xcode ▸ Settings ▸ Accounts: Xcode then signs with certificates that it keeps at
 # Apple (automatic signing). Nothing is put in the keychain, no password is asked for,
 # and nothing of the account is kept in the repository. The screen has to be unlocked
-# while they run.
+# while they run, and somebody has to be at the Mac: a window of the system may come up
+# during the signing and wait for an answer (seen 2026-12-02 with the store's export:
+# codesign waited for the keychain to sign, with no line in the log, until the person at
+# the Mac answered; a run that morning with nobody there waited over ten minutes,
+# probably for the same).
 #   ONEUM_MAC_TEAM    the team's identifier (ten characters). An account that belongs to
 #                     several teams has to name its own here: the team that is named signs.
 

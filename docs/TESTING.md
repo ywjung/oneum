@@ -1315,9 +1315,9 @@ wgpu는 프레임을 보낼 때마다 `vkGetSemaphoreCounterValue`로 장치가 
 
 체크섬은 `dist/SHA256SUMS.txt` · `SHA256SUMS-windows.txt` · `SHA256SUMS-android.txt`.
 
-**스토어에 올린 빌드(같은 날, `a41b79f`: 빌드 277)**: iPhone `dist/ios/OnEum-0.3.0-277.ipa`(스토어용 서명, 검사 통과, App Store Connect에 올려 심사에 냄), Google Play `dist/play/OnEum-0.3.0-277-play.aab`와 같은 빌드의 APK(업로드 키, 검사 일곱 가지씩 통과, 내부 · 비공개 테스트 트랙에 올림). Play 빌드를 만드는 스크립트가 직접 설치용 `dist/OnEum-0.3.0-android-arm64.apk`도 버전 코드 277로 다시 만들어, 위 표의 276은 이 파일에 한해 277로 바뀌었습니다. 276과 277의 차이는 기록 문서뿐입니다(코드 같음). Mac App Store용 패키지는 만들지 못했습니다(docs/MAC_APP_STORE.md 3절).
+**스토어에 올린 빌드(같은 날, `a41b79f`: 빌드 277)**: iPhone `dist/ios/OnEum-0.3.0-277.ipa`(스토어용 서명, 검사 통과, App Store Connect에 올려 심사에 냄), Google Play `dist/play/OnEum-0.3.0-277-play.aab`와 같은 빌드의 APK(업로드 키, 검사 일곱 가지씩 통과, 내부 · 비공개 테스트 트랙에 올림). Play 빌드를 만드는 스크립트가 직접 설치용 `dist/OnEum-0.3.0-android-arm64.apk`도 버전 코드 277로 다시 만들어, 위 표의 276은 이 파일에 한해 277로 바뀌었습니다. 276과 277의 차이는 기록 문서뿐입니다(코드 같음). Mac App Store용 패키지는 오전에는 만들지 못했고 같은 날 저녁에 만들었습니다: `dist/mas/OnEum-0.3.0-277.pkg`(오전에 만든 임시 서명의 샌드박스 앱 277을 다시 빌드하지 않고 서명, 검사 12항목 통과, App Store Connect에 올려 심사에 냄). 서명 전에 그 샌드박스 앱(`dist/mas/OnEum.app`)을 열어 8초 뒤에도 실행 중인 것을 확인하고 끝냈습니다. 창과 소리를 본 것은 아닙니다(docs/MAC_APP_STORE.md 3절).
 
-만들지 않은 것: Developer ID로 서명 · 공증한 dmg, App Store용 서명 아카이브와 `.ipa`, Mac App Store용 `.pkg`, Google Play용 번들(`.aab`), Microsoft Store 패키지. Apple 계정으로 서명하는 빌드는 화면이 잠기지 않은 채로 있어야 해서(잠긴 화면에서 서명하다 Xcode가 계정을 잃은 적이 있음) 사용자가 자리에 있을 때 말을 듣고 만든다. 만든 앱을 실행해 본 것은 아니다: 같은 코드의 검증용 빌드로 스모크를 돌렸다(위 "헤드폰용 가상 스피커"의 스모크 줄).
+만들지 않은 것: Developer ID로 서명 · 공증한 dmg, Microsoft Store 패키지(위 표를 만들 때는 App Store용 `.ipa`, Mac App Store용 `.pkg`, Google Play용 번들도 없었고, 바로 위 문단대로 같은 날 뒤에 만들었습니다). Apple 계정으로 서명하는 빌드는 화면이 잠기지 않은 채로 있어야 해서(잠긴 화면에서 서명하다 Xcode가 계정을 잃은 적이 있음) 사용자가 자리에 있을 때 말을 듣고 만든다. 만든 앱을 실행해 본 것은 아니다: 같은 코드의 검증용 빌드로 스모크를 돌렸다(위 "헤드폰용 가상 스피커"의 스모크 줄).
 
 ## 사라진 곡 다시 연결 (2026-12-01)
 세 번째 검토가 새 기능의 1순위로 꼽은 것을 만들었다(CHANGELOG "사라진 곡 다시 연결"). 만든 뒤 올리지 않은 변경 전체를 다시 리뷰해 8건을 고쳤다(아래 "리뷰").

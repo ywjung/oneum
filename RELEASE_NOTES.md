@@ -4,8 +4,8 @@
 
 | 버전 | 날짜 | 어디에 나와 있나 |
 |---|---|---|
-| [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: App Store 심사에 냄(2026-12-02). Android: Google Play 내부 테스트에 나감, 비공개 테스트는 검토 중. Mac · Windows: 빌드만 만들어 둠(Mac App Store에는 아직 0.2.0이 심사 대기 중). GitHub 릴리스에는 아직 없습니다. |
-| [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store(2026-11-27부터). Mac: Mac App Store 심사 중. Android: Google Play 비공개 테스트, GitHub 릴리스의 APK. |
+| [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: App Store 심사에 냄(2026-12-02). Android: Google Play 내부 테스트에 나감, 비공개 테스트는 검토 중. Mac: Mac App Store 심사에 냄(2026-12-02, 대기 중이던 0.2.0을 바꿔 냄), 내려받는 dmg는 빌드만 만들어 둠. Windows: 빌드만 만들어 둠. GitHub 릴리스에는 아직 없습니다. |
+| [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store(2026-11-27부터). Mac: Mac App Store 심사에 냈으나 결과가 나오기 전에 0.3.0으로 바꿔 냄(스토어에 나오지 않음). Android: Google Play 비공개 테스트, GitHub 릴리스의 APK. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | 첫 버전. GitHub 릴리스 v0.1.0(시험판, 2026-11-22: macOS · Windows), iPhone: App Store(2026-11-25). |
 
 ## 0.3.0 — 2026-12-01

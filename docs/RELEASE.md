@@ -2,7 +2,7 @@
 
 기본 배포 형태는 직접 내려받는 `.dmg`(안에 `OnEum.app`)입니다. Mac App Store에 내는 준비는 [MAC_APP_STORE.md](MAC_APP_STORE.md)에 있고, 자동 업데이트는 범위 밖입니다. iPhone 앱을 App Store에 내는 절차는 [APP_STORE.md](APP_STORE.md)에, Android 앱을 Google Play에 내는 절차는 [PLAY_STORE.md](PLAY_STORE.md)에 있습니다.
 
-## 현재 상태 (2026-12-01, 버전 0.3.0: 빌드만 만들어 둠. 나와 있는 것은 0.2.0)
+## 현재 상태 (2026-12-02, 버전 0.3.0: 스토어 심사와 테스트 트랙에 냄. 나와 있는 것은 0.2.0)
 | 단계 | 상태 |
 |---|---|
 | 재현 가능한 빌드·번들·DMG | 완료 (`scripts/package.sh --dmg`) |
@@ -24,6 +24,7 @@
 | Mac App Store용 패키지 | 준비됨(2026-11-24) — `scripts/package.sh --app-store`: App Sandbox 안에서 도는 앱, 스토어용 서명, 설치 패키지, 검사(처음 11항목). 샌드박스 동작은 시험용 앱으로 확인. 2026-11-24에 0.1.0 (174)를 App Store Connect에 올림(처리 끝, TestFlight에 있음). 스토어 정보와 스크린샷을 넣고 같은 날 심사에 냄(수동 출시). **2026-11-26에 자동 검사에서 돌아옴**: 공개되지 않은 함수의 이름(`CGSSetWindowBackgroundBlurRadius`, winit의 것 — `vendor/winit`으로 뺌)과 "네트워크 듣기" 권한의 쓰임(필요한 권한이라 설명으로 답함). 검사는 12항목이 됨. 같은 날 0.1.0 (196)을 올려 회신과 함께 **다시 냄**(심사 대기 중, 수동 출시). **심사 결과와 TestFlight로 써 보기는 남음**([MAC_APP_STORE.md](MAC_APP_STORE.md) 3절) |
 | iPhone: App Store용 아카이브 | 서명된 아카이브 · `.ipa` · 검사 · 업로드까지 완료(2026-11-23, 유료 팀, 0.1.0 빌드 147이 App Store Connect에 올라감). Apple의 처리가 끝나 사용자가 TestFlight로 본인 iPhone에 설치했고 위젯에 곡이 나옴. 스토어 정보를 넣고 **2026-11-24에 심사에 제출**(무료, 147개 국가, 수동 출시). 같은 날 Apple이 지침 2.1 "Information Needed"로 돌려보냄: 실제 iPhone의 화면 녹화와 다섯 가지 설명을 넣어 같은 날 **다시 제출**. **2026-11-25에 승인되어 사용자가 출시함**(상태 "배포 준비됨"). 약 한 시간 뒤 **App Store에 나옴**(한국 포함, 앱 페이지로 확인. [APP_STORE.md](APP_STORE.md) 12 · 14절) |
 | 0.2.0의 스토어 제출 | 2026-11-26 — iPhone 0.2.0 (213) 업데이트 제출, Mac은 0.1.0 (196)의 제출을 취소하고 0.2.0 (213)으로 다시 제출. 둘 다 심사 대기 중, 같은 날 자동 출시로 바꿈. **iPhone 0.2.0은 2026-11-27(한국 시간)에 App Store에 나옴. Mac은 2026-12-01에 확인했을 때 아직 Mac App Store에 없음**(docs/APP_STORE.md 15절, docs/MAC_APP_STORE.md 3절) |
+| 0.3.0의 스토어 제출 | 2026-12-02 — iPhone 0.3.0 (277) 업데이트 제출(자동 출시). Mac은 엿새째 심사 대기 중이던 0.2.0 (213)의 제출을 취소하고 0.3.0 (277)으로 다시 제출(자동 출시: Mac의 첫 출시가 0.3.0이 됨). Google Play는 0.3.0 (277)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. 결과는 아직 보지 못함(docs/APP_STORE.md 16절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 15절) |
 
 서명·공증되지 않은 빌드를 정식 배포물로 취급하지 마세요. 다른 Mac에서는 Gatekeeper가 실행을 막습니다.
 
@@ -241,6 +242,7 @@ ONEUM_MAC_TEAM=<팀 ID> scripts/package.sh --dmg
 - `scripts/package.sh`가 앱을 만든 뒤 `scripts/mac-developer-id.sh`를 부릅니다. 이 스크립트는 앱을 아카이브로 싸서 `xcodebuild -exportArchive`(`method=developer-id`)로 다시 서명하게 하고, 돌아온 앱을 검사한 뒤 `dist/OnEum.app`을 바꿉니다. 검사: 서명이 내용과 맞는지, Developer ID 인증서인지, 지정한 팀인지, Hardened Runtime, 타임스탬프, 검증 채널 없음.
 - **계정이 여러 팀에 속해 있으면 본인 팀의 ID를 줍니다.** 지정한 팀이 서명합니다. 다른 조직의 팀을 주면 그 팀의 계정 소유자만 할 수 있는 일이라 Xcode가 거절합니다(Developer ID 인증서는 계정 소유자만 만듭니다).
 - **화면 잠금이 풀려 있어야 합니다.** 잠긴 채 돌린 한 번(2026-11-23)은 Xcode가 키체인에서 계정을 읽지 못해 15분쯤 뒤 `No Accounts`로 끝났고, 그 뒤 Xcode의 계정 목록이 비어 **다시 로그인해야 했습니다.** 그래서 스크립트가 먼저 확인하고, 잠겨 있으면 `xcodebuild`를 부르지 않고 끝냅니다. 서명이 끝날 때까지 화면이 잠기지 않게 둡니다.
+- **서명하는 동안 Mac 앞에 있어야 합니다.** 2026-12-02의 Mac App Store용 서명에서 `codesign`이 키체인의 답을 기다리며 로그 없이 멈췄고, 화면에 뜬 시스템 보안 창에 사용자가 답하자 이어졌습니다(docs/MAC_APP_STORE.md 3절). 자리를 비운 채 돌리면 답할 사람이 없어 그대로 기다리다 화면이 잠깁니다.
 - 디버그 빌드와 검증 채널이 든 빌드(`ONEUM_AUTOMATION=1`)는 거절합니다.
 - 이 방법에서는 **디스크 이미지 자체는 서명되지 않습니다**(서명할 인증서가 이 Mac에 없습니다). 안의 앱이 서명 · 공증되어 있으면 Gatekeeper는 앱을 통과시킵니다.
 

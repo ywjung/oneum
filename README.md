@@ -54,7 +54,7 @@ open dist/OnEum.app
 설치용 디스크 이미지는 `scripts/package.sh --dmg`로 만듭니다(`dist/OnEum-<버전>-arm64.dmg`).
 이렇게 직접 만든 것은 Developer ID로 서명·공증하지 않은 빌드이므로 다른 Mac에서는 Gatekeeper 경고가 나옵니다(릴리스 페이지의 dmg는 서명·공증한 것입니다).
 자세한 내용은 [docs/RELEASE.md](docs/RELEASE.md).
-Mac App Store판(App Sandbox 안에서 도는 같은 프로그램)은 0.2.0을 2026-11-26에 심사에 냈고, 2026-12-01에 확인했을 때 스토어에는 아직 없었습니다: [docs/MAC_APP_STORE.md](docs/MAC_APP_STORE.md).
+Mac App Store판(App Sandbox 안에서 도는 같은 프로그램)은 2026-12-02에 0.3.0을 심사에 냈고(먼저 냈던 0.2.0은 결과가 나오기 전에 바꿔 냈습니다), 스토어에는 아직 없습니다: [docs/MAC_APP_STORE.md](docs/MAC_APP_STORE.md).
 
 ## Windows
 ```bash
