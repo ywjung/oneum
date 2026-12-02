@@ -809,7 +809,7 @@ impl Worker {
             .map(|impulse| super::room::Convolver::new(impulse, out_rate));
         // How late the room's correction lets the music out (see `Convolver::delay_frames`).
         let room_delay = room.as_ref().map_or(0, |room| room.delay_frames() as u64);
-        let mut gain_now;
+        let mut gain_now = 1.0f32;
         // The next track's decoder when it was opened early: a DSD track's last frames
         // are computed with the beginning of the one after it.
         let mut opened: Option<Result<TrackDecoder, PlaybackError>> = None;
@@ -830,6 +830,14 @@ impl Worker {
         // give of the end of a song is under the beginning of the next), and are made
         // anew for a song of another kind.
         let mut speakers: Option<super::spatial::Renderer> = None;
+        // What speakers that were let go for a song of another kind still gave of the
+        // end of the song before (see `Renderer::finish`), where the two songs have
+        // one sample rate: it lies under the beginning of the song that follows, frame
+        // for frame, as it would have with speakers that went on. (The sound of a
+        // speaker arrives a couple of milliseconds after it was played: dropped with
+        // the speakers, the end of the song was missing and the next one began from
+        // silence.)
+        let mut carry: Vec<f32> = Vec::new();
         // The stages that run over the joined stream, and into the ring: the settings
         // may change while playing (the equalizer glides, the others fade over).
         macro_rules! stages {
@@ -899,7 +907,7 @@ impl Worker {
         // of the track that was taken once the slot has been asked for it (from then
         // on the slot speaks of what follows that one).
         macro_rules! deliver {
-            ($ready:expr, $info:expr, $left_ms:expr, $hold:expr) => {{
+            ($ready:expr, $left_ms:expr, $hold:expr) => {{
                 let ready: &mut Vec<f32> = $ready;
                 // What is still to come of the track, where that is known.
                 let left_ms: Option<u64> = $left_ms;
@@ -912,11 +920,8 @@ impl Worker {
                 }
                 // The end of this track is held back while the next one is to be
                 // mixed with it (not that of a DSD track, whose last frames are
-                // made with the next track's first ones).
-                let hold_ms: u32 = match $info.dsd_rate {
-                    None => $hold,
-                    Some(_) => 0,
-                };
+                // made with the next track's first ones: see `held_of`).
+                let hold_ms: u32 = $hold;
                 // Only the end is held. Far from it (where the track's length is
                 // known) everything goes on at once: held from its first frame, a
                 // track would be heard only when as much of it as the fade is long
@@ -941,6 +946,51 @@ impl Worker {
                 if !ready.is_empty() {
                     stages!(ready);
                 }
+            }};
+        }
+
+        // What the virtual speakers still give of a song when its last frame has gone
+        // in (see `Renderer::finish`; at the song's gain already), on the way the song
+        // went: through its rate conversion and the pacer, and on behind what was held
+        // back of it. For where nothing of another song comes over it: the end of the
+        // feed, and a song at another sample rate. (A conversion that fails here costs
+        // these milliseconds and no more.)
+        macro_rules! tail_out {
+            ($tail:expr) => {{
+                let tail: &mut Vec<f32> = $tail;
+                let converted = match resampler.as_mut() {
+                    Some(rs) => {
+                        resampled.clear();
+                        if rs.process(tail, &mut resampled).is_err() {
+                            resampled.clear();
+                        }
+                        &mut resampled
+                    }
+                    None => tail,
+                };
+                let ready = match pacer.as_mut() {
+                    Some(pacer) => {
+                        // (At the end of the feed nothing reads the count any more.)
+                        #[allow(unused_assignments)]
+                        {
+                            pace_fed += (converted.len() / 2) as u64;
+                        }
+                        paced.clear();
+                        pacer.process(converted, &mut paced);
+                        match raiser.as_mut() {
+                            Some(raiser) => {
+                                raised.clear();
+                                if raiser.process(&paced, &mut raised).is_err() {
+                                    raised.clear();
+                                }
+                                &mut raised
+                            }
+                            None => &mut paced,
+                        }
+                    }
+                    None => converted,
+                };
+                deliver!(ready, Some(0), 0);
             }};
         }
 
@@ -969,6 +1019,22 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|s| s.is_for(info.sample_rate, info.channels, info.layout));
             if self.params.spatial && !same_kind {
+                // The speakers of the song before are let go, and what they still give
+                // of its end is not: under the beginning of this song where the two
+                // have one sample rate (as with speakers that go on), and behind the
+                // song before, on its own way, where they have not.
+                if let Some(mut before) = speakers.take() {
+                    let mut tail = Vec::new();
+                    before.finish(&mut tail);
+                    for sample in &mut tail {
+                        *sample *= gain_now;
+                    }
+                    if before.rate() == info.sample_rate {
+                        carry = tail;
+                    } else {
+                        tail_out!(&mut tail);
+                    }
+                }
                 // (`None` for channels no arrangement of speakers is known for: the
                 // plain mix below.)
                 speakers =
@@ -1144,6 +1210,13 @@ impl Worker {
                             *s *= gain_now;
                         }
                     }
+                    // The end of the song before, as its speakers still gave it.
+                    if !carry.is_empty() {
+                        let under = carry.len().min(stereo.len());
+                        for (sample, before) in stereo.iter_mut().zip(carry.drain(..under)) {
+                            *sample += before;
+                        }
+                    }
                     let converted = match resampler.as_mut() {
                         Some(rs) => {
                             resampled.clear();
@@ -1184,14 +1257,19 @@ impl Worker {
                     };
                     deliver!(
                         ready,
-                        info,
                         left_ms(&info, begun_at, taken, speed),
-                        self.params.next.hold_ms()
+                        held_of(&info, self.params.next.hold_ms())
                     );
                 }
                 if last {
                     break;
                 }
+            }
+            // (A song that was over before the end of the song before it had come all
+            // the way under it: the rest of that end, behind the song.)
+            if !carry.is_empty() {
+                let mut rest = std::mem::take(&mut carry);
+                tail_out!(&mut rest);
             }
             let next = match followed.take() {
                 Some(next) => next,
@@ -1200,9 +1278,23 @@ impl Worker {
             let mix_ms = next.as_ref().map_or(0, |next| next.crossfade_ms);
             // The end of a song that is mixed with the next one is whole as it is: what
             // the speakers still held of it would come under the beginning of the next
-            // song, as long before that end as the two overlap.
+            // song, as long before that end as the two overlap. (So the last couple of
+            // milliseconds of its sound are not heard: they would lie where the song
+            // has faded to nothing.)
             if mix_ms > 0 {
                 speakers = None;
+            }
+            // Nothing follows: the feed ends with this song, and the song with what
+            // its speakers still give of it.
+            if next.is_none()
+                && let Some(mut last) = speakers.take()
+            {
+                let mut tail = Vec::new();
+                last.finish(&mut tail);
+                for sample in &mut tail {
+                    *sample *= gain_now;
+                }
+                tail_out!(&mut tail);
             }
             // At another speed, the end of the song where it is mixed with the next
             // one or nothing follows: what the rate conversion in front of the pacer
@@ -1235,7 +1327,7 @@ impl Worker {
                 };
                 // (Held back by the fade of the song that was taken above, not by
                 // what the slot says now: that is about the song after it.)
-                deliver!(ready, info, Some(0), mix_ms);
+                deliver!(ready, Some(0), held_of(&info, mix_ms));
             }
             // A track that ended before the end of the one before it had faded out
             // under it (a track shorter than the fade, or one that broke off): what
@@ -1296,6 +1388,17 @@ impl Worker {
         // one that was playing, are played as they are.
         // (In the order they are in time: what was held back was mixed with the
         // beginning of that end.)
+        // And what the speakers still give of the song that was playing (they are
+        // still there only on this way out: at the end of a feed's last song they
+        // were let go above), behind what was held back of it.
+        if let Some(mut last) = speakers.take() {
+            let mut tail = Vec::new();
+            last.finish(&mut tail);
+            for sample in &mut tail {
+                *sample *= gain_now;
+            }
+            tail_out!(&mut tail);
+        }
         release_held!();
         // (A pacer that went on into a song that could not be opened: what it holds
         // of the song before, and what the converters around it hold.)
@@ -1365,6 +1468,16 @@ const HOLD_AHEAD_MS: u64 = 2000;
 /// How many milliseconds of a track are still to be heard when `taken` of its frames
 /// have been decoded from frame `begun_at` on, at `speed` times its own speed. `None`
 /// when the track's length is not known.
+/// How much of the end of a track is held back for the track that follows, where
+/// `hold_ms` is asked for: nothing of a DSD track, whose last frames are made with the
+/// next track's first ones.
+fn held_of(info: &SourceInfo, hold_ms: u32) -> u32 {
+    match info.dsd_rate {
+        None => hold_ms,
+        Some(_) => 0,
+    }
+}
+
 fn left_ms(info: &SourceInfo, begun_at: u64, taken: u64, speed: f32) -> Option<u64> {
     let left = info
         .total_frames?

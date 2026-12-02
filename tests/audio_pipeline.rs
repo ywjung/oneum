@@ -3751,6 +3751,30 @@ fn through_speakers(path: &std::path::Path) -> Vec<f32> {
     out
 }
 
+/// Files of one kind, one after the other through one set of speakers, and what the
+/// speakers still give when the last frame has gone in: the sound to its end. Returns
+/// it, and how many frames of it come after the last file's last frame.
+fn through_speakers_to_the_end(paths: &[PathBuf]) -> (Vec<f32>, usize) {
+    let mut speakers: Option<oneum::audio::spatial::Renderer> = None;
+    let (mut out, mut piece) = (Vec::new(), Vec::new());
+    for path in paths {
+        let mut decoder = TrackDecoder::open(path).expect("opens");
+        let info = decoder.info().clone();
+        let speakers = speakers.get_or_insert_with(|| {
+            oneum::audio::spatial::Renderer::new(info.sample_rate, info.channels, info.layout)
+                .expect("speakers for these channels")
+        });
+        assert!(speakers.is_for(info.sample_rate, info.channels, info.layout));
+        while decoder.next(&mut piece).expect("decodes") {
+            speakers.process(&piece, &mut out);
+        }
+    }
+    let mut speakers = speakers.expect("a file");
+    let tail = speakers.tail_frames();
+    speakers.finish(&mut out);
+    (out, tail)
+}
+
 /// By how many decibels the virtual speakers of a stereo file at `rate` change a
 /// steady tone of `hz` that is the same in both channels, worked out apart from the
 /// engine: the tone through a renderer of its own, once it has settled.
@@ -3790,8 +3814,19 @@ fn virtual_speakers_play_what_they_make_of_the_file_and_keep_songs_joined() {
         heard.limited, 0,
         "what is in the middle gets no louder than it was"
     );
-    assert_eq!(heard.frames(), plain.frames(), "no frame more or less");
+    // Every frame of the songs, and what the speakers still give of the last one's
+    // end: the sound of a speaker arrives a couple of milliseconds after it was played.
+    let (to_the_end, tail) = through_speakers_to_the_end(&songs);
+    assert_eq!(
+        tail, 352,
+        "eight milliseconds of response at 44.1 kHz, less a frame"
+    );
+    assert_eq!(heard.frames(), plain.frames() + tail);
     assert_eq!(heard.started(), plain.started());
+    // The whole of it is the two files through one set of speakers, to the end of
+    // the sound.
+    assert_eq!(to_the_end.len(), heard.pcm.len());
+    assert!(max_abs_diff(&heard.pcm[FADE_GUARD * 2..], &to_the_end[FADE_GUARD * 2..]) < 1e-6);
     // The fixtures have the same tone on both channels: the same in both ears.
     assert!(
         heard
@@ -3847,8 +3882,12 @@ fn virtual_speakers_play_what_they_make_of_the_file_and_keep_songs_joined() {
     // To a device at another rate: the speakers work at the file's rate, and what
     // they give is converted like any other sound.
     let converted = play_set_up(&songs, 48_000, 0, |engine| engine.set_spatial(true));
-    let expected = (plain.frames() as u64 * 48_000).div_ceil(44_100) as usize;
-    assert!(converted.frames().abs_diff(expected) <= 1);
+    let expected = ((plain.frames() + tail) as u64 * 48_000).div_ceil(44_100) as usize;
+    assert!(
+        converted.frames().abs_diff(expected) <= 1,
+        "{} frames, {expected} expected",
+        converted.frames()
+    );
     let middle = 24_000..expected - 24_000;
     let level = level_at(&converted.left()[middle], 441.0, 48_000);
     let here = level_at(&left[20_000..boundary - 2_000], 441.0, 44_100);
@@ -3858,7 +3897,7 @@ fn virtual_speakers_play_what_they_make_of_the_file_and_keep_songs_joined() {
     // they begin without the speakers.
     let mixed_plain = play_crossfaded(&["gap_a.flac", "gap_b.flac"], 44_100, 500);
     let mixed = play_set_up(&songs, 44_100, 500, |engine| engine.set_spatial(true));
-    assert_eq!(mixed.frames(), mixed_plain.frames());
+    assert_eq!(mixed.frames(), mixed_plain.frames() + tail);
     assert_eq!(mixed.started(), mixed_plain.started());
     assert!(mixed.pcm.iter().all(|sample| sample.is_finite()));
 }
@@ -3881,8 +3920,8 @@ fn virtual_speakers_play_every_channel_of_a_surround_file_from_its_side() {
         });
         assert_eq!(heard.underruns, 0, "{name}");
         assert_eq!(heard.limited, 0, "{name}");
-        assert_eq!(heard.frames(), 4 * 48_000, "{name}");
-        let expected = through_speakers(&path);
+        let (expected, tail) = through_speakers_to_the_end(std::slice::from_ref(&path));
+        assert_eq!(heard.frames(), 4 * 48_000 + tail, "{name}");
         assert_eq!(expected.len(), heard.pcm.len(), "{name}");
         assert!(
             max_abs_diff(&heard.pcm[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]) < 1e-6,
@@ -3903,4 +3942,120 @@ fn virtual_speakers_play_every_channel_of_a_surround_file_from_its_side() {
             }
         }
     }
+}
+
+/// A stereo file of `frames` frames of silence at `rate` with one click in it, in
+/// its last frame.
+fn write_wav_that_ends_with_a_click(path: &std::path::Path, rate: u32, frames: usize) {
+    let mut samples = vec![0i16; frames];
+    *samples.last_mut().expect("a frame") = 16_000;
+    write_wav(path, rate, &samples);
+}
+
+/// The end of the music comes out of the virtual speakers: the sound of a speaker
+/// arrives a couple of milliseconds after it was played, and a feed does not end
+/// before the last of it has. (The speakers gave a frame for a frame and were let go
+/// with the last one: of a click in a file's last frame nothing was heard at all.)
+#[test]
+fn virtual_speakers_let_the_end_of_the_last_song_out() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("click.wav");
+    write_wav_that_ends_with_a_click(&path, 48_000, 24_000);
+    let songs = [path];
+    let heard = play_set_up(&songs, 48_000, 0, |engine| engine.set_spatial(true));
+    let (expected, tail) = through_speakers_to_the_end(&songs);
+    assert_eq!(heard.frames(), 24_000 + tail);
+    assert!(max_abs_diff(&heard.pcm, &expected) < 1e-6);
+    // The click is there: as loud as a click through the front pair is.
+    let loudest = heard.pcm.iter().fold(0.0f32, |most, s| most.max(s.abs()));
+    assert!(loudest > 0.05, "the click was heard: {loudest}");
+    // To a device at another rate the end goes through the conversion like the rest.
+    let converted = play_set_up(&songs, 44_100, 0, |engine| engine.set_spatial(true));
+    let loudest = converted
+        .pcm
+        .iter()
+        .fold(0.0f32, |most, s| most.max(s.abs()));
+    assert!(loudest > 0.05, "the click was heard: {loudest}");
+    // At another speed the end goes through the pacer, and the feed ends as it does
+    // without the speakers: as many frames (the pacer gives whole pieces) and no
+    // break. (What is heard of a click in a file's very last frame at another speed
+    // is not asked here: the pacer itself gives next to nothing of it, with the
+    // speakers and without them, 0.0000013 of full scale for this file without.)
+    let paced = play_set_up(&songs, 48_000, 0, |engine| {
+        engine.set_spatial(true);
+        engine.set_speed(1.25);
+    });
+    let plain_paced = play_set_up(&songs, 48_000, 0, |engine| engine.set_speed(1.25));
+    assert_eq!(paced.underruns, 0);
+    assert!(
+        paced.frames() >= plain_paced.frames() && paced.frames() < plain_paced.frames() + 4_800,
+        "{} frames, {} without the speakers",
+        paced.frames(),
+        plain_paced.frames()
+    );
+}
+
+/// A song of another kind follows without a gap (one channel, then two, at one sample
+/// rate): the speakers are made anew for it, and what the speakers of the song before
+/// still give of its end lies under its beginning, frame for frame. Nothing of the
+/// first song is missing and no frame is put in between. (It was dropped with the
+/// speakers, and the second song began from silence: a hole of two milliseconds.)
+#[test]
+fn virtual_speakers_of_another_kind_take_over_with_nothing_missing() {
+    let songs = [fixture("tone_mono.wav"), fixture("gap_a.wav")];
+    let rate = {
+        let (first, second) = (
+            TrackDecoder::open(&songs[0]).expect("opens").info().clone(),
+            TrackDecoder::open(&songs[1]).expect("opens").info().clone(),
+        );
+        assert_eq!((first.channels, second.channels), (1, 2));
+        assert_eq!(first.sample_rate, second.sample_rate);
+        first.sample_rate
+    };
+    let plain = play_set_up(&songs, rate, 0, |_| {});
+    let heard = play_set_up(&songs, rate, 0, |engine| engine.set_spatial(true));
+    assert_eq!(heard.underruns, 0);
+    assert_eq!(
+        heard.started(),
+        plain.started(),
+        "no frame between the songs"
+    );
+    // Each song through speakers of its own, the first one's end under the second.
+    let (first, tail) = through_speakers_to_the_end(&songs[..1]);
+    let (second, _) = through_speakers_to_the_end(&songs[1..]);
+    let boundary = first.len() - tail * 2;
+    assert_eq!(boundary, plain.started()[1].1 as usize * 2);
+    let mut expected = first[..boundary].to_vec();
+    expected.extend_from_slice(&second);
+    for (sample, under) in expected[boundary..].iter_mut().zip(&first[boundary..]) {
+        *sample += under;
+    }
+    assert_eq!(heard.pcm.len(), expected.len());
+    assert!(max_abs_diff(&heard.pcm[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]) < 1e-6);
+}
+
+/// A song at another sample rate follows: what the speakers of the song before still
+/// give of its end is played behind it (it cannot lie under a song at another rate),
+/// and the next song begins after that.
+#[test]
+fn virtual_speakers_end_a_song_before_one_at_another_rate() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let click = dir.path().join("click.wav");
+    write_wav_that_ends_with_a_click(&click, 44_100, 22_050);
+    let songs = [click, fixture("tone_48k.wav")];
+    let plain = play_set_up(&songs, 48_000, 0, |_| {});
+    let heard = play_set_up(&songs, 48_000, 0, |engine| engine.set_spatial(true));
+    assert_eq!(heard.underruns, 0);
+    // The second song begins later than without the speakers by the end of the first
+    // one's sound (352 frames at 44.1 kHz, at the device's rate).
+    let (begins_plain, begins) = (plain.started()[1].1, heard.started()[1].1);
+    let tail = (352u64 * 48_000).div_ceil(44_100);
+    assert!(
+        begins.abs_diff(begins_plain + tail) <= 2,
+        "the second song at {begins}, at {begins_plain} without the speakers"
+    );
+    // The click of the first song's last frame is heard before it.
+    let before = &heard.pcm[FADE_GUARD * 2..begins as usize * 2];
+    let loudest = before.iter().fold(0.0f32, |most, s| most.max(s.abs()));
+    assert!(loudest > 0.05, "the click was heard: {loudest}");
 }

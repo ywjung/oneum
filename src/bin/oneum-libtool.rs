@@ -557,6 +557,8 @@ fn bench_speakers() -> Result<(), String> {
             "release build"
         }
     );
+    // The rates the responses were made ready for by an earlier row.
+    let mut made_before: Vec<u32> = Vec::new();
     for (rate, channels) in [
         (44_100u32, 2usize),
         (96_000, 2),
@@ -575,11 +577,16 @@ fn bench_speakers() -> Result<(), String> {
                 ((state >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * 0.1
             })
             .collect();
-        // (Making the responses ready for a rate is done once; it is timed apart.)
+        // (Making the responses ready for a rate is done once and kept: timed apart,
+        // and told as that only on the first row of a rate. On the later rows of the
+        // rate the time is that of the speakers alone: their level for this
+        // arrangement, which is worked out once as well.)
         let begun = Instant::now();
         let mut speakers =
             Renderer::new(rate, channels, None).ok_or("no speakers for these channels")?;
         let made_ready = begun.elapsed();
+        let first_of_rate = !made_before.contains(&rate);
+        made_before.push(rate);
         let mut out = Vec::with_capacity(rate as usize * SECONDS * 2);
         let begun = Instant::now();
         for piece in input.chunks(4096 * channels) {
@@ -587,9 +594,14 @@ fn bench_speakers() -> Result<(), String> {
         }
         let took = begun.elapsed();
         println!(
-            "  {channels} channels at {rate} Hz: {:.3} s ({:.0} times as fast as it plays), ready in {:.1} ms",
+            "  {channels} channels at {rate} Hz: {:.3} s ({:.0} times as fast as it plays), {} in {:.1} ms",
             took.as_secs_f64(),
             SECONDS as f64 / took.as_secs_f64(),
+            if first_of_rate {
+                "the rate made ready"
+            } else {
+                "the rate was ready, the speakers made"
+            },
             made_ready.as_secs_f64() * 1000.0
         );
     }

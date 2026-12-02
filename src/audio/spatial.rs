@@ -574,6 +574,21 @@ impl Renderer {
         self.longest.saturating_sub(1)
     }
 
+    /// The sample rate of the audio this renderer is for.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Lets the end of the sound out: appends to `dst` what is still to come of what
+    /// was given, [`Self::tail_frames`] frames of it (what `process` gives for as much
+    /// silence). For where the music ends, or goes on without this renderer: the
+    /// sound of a speaker arrives a couple of milliseconds after it was played, so
+    /// that much of the music's end is still to come when its last frame has gone in.
+    pub fn finish(&mut self, dst: &mut Vec<f32>) {
+        let quiet = vec![0.0; self.tail_frames() * self.channels.max(1)];
+        self.process(&quiet, dst);
+    }
+
     /// Takes interleaved audio of the file's channels and appends what the two ears
     /// hear to `dst`, interleaved. Nothing is held back: as many frames come out as
     /// went in.

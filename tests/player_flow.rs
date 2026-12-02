@@ -2435,10 +2435,37 @@ fn virtual_speakers_start_the_song_over_where_it_is_and_count_as_processing() {
         "told what they are already, nothing starts over"
     );
     rig.send(Command::SetSpatial(false));
-    rig.wait("off again", |s| {
+    let off = rig.wait("off again", |s| {
         !s.spatial && s.dither_bits.is_none() && rig.feeds() >= 3
     });
     assert_eq!(rig.feeds(), 3);
+    // And it is the sound that went through them, not the word alone: the tone, the
+    // same in both channels, is turned down by the speakers (by two and a half
+    // decibels: so far that nothing in the middle gets louder) in the feed that
+    // played while they were on, and is what it was in the feeds before and after.
+    rig.wait("the song goes on without them", |s| {
+        s.state == PlayState::Playing && s.position_ms >= off.position_ms + 300
+    });
+    let level = |pcm: &[f32]| {
+        // (Past where a feed fades in, and no further than it has played by now.)
+        let heard = &pcm[FADE_GUARD * 2..pcm.len().min(FADE_GUARD * 2 + 8_820)];
+        (heard.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / heard.len() as f64).sqrt()
+    };
+    let levels: Vec<f64> = rig
+        .audio
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(_, pcm)| level(pcm))
+        .collect();
+    assert_eq!(levels.len(), 3);
+    let through = 20.0 * (levels[1] / levels[0]).log10();
+    assert!(
+        (-3.0..-2.0).contains(&through),
+        "through the speakers the tone is {through:.2} dB of what it was"
+    );
+    let after = 20.0 * (levels[2] / levels[0]).log10();
+    assert!(after.abs() < 0.1, "without them again: {after:.2} dB");
 }
 
 /// A queue edit can leave the song that is playing as the last one: the radio is asked
