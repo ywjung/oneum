@@ -4,9 +4,28 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
+| [0.3.1](#031--2026-12-02) | 2026-12-02 | Built only (it is noted here when it goes to the stores). |
 | [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: submitted to App Review (2026-12-02). Android: out on Google Play's internal test, the closed test is in review. Mac: submitted to review for the Mac App Store (2026-12-02, in place of the waiting 0.2.0); the dmg to download is built only. Windows: built only. Not on the GitHub release yet. |
 | [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: submitted to the Mac App Store, and replaced by 0.3.0 before a result came (never in the store). Android: closed test on Google Play, and the APK of the GitHub release. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
+
+## 0.3.1 — 2026-12-02
+
+Fixes from another review of the virtual speakers for headphones and of playback, both of which came with 0.3.0. Nothing new.
+
+### Fixed
+- **With the virtual speakers on, stereo music came out louder than it was at some pitches.** On music mastered up to full scale, peak protection set in. Everything is now turned down so far that no pitch gets louder than it was: with them on, stereo music is about 2.5 dB quieter (5.1 is turned down by 10.7 dB, 7.1 by 11.0 dB).
+- Virtual speakers: **the last 2 ms of a song were not played** at the end of the queue and where a song with another number of channels or another sample rate follows. The side speakers of a 6.1 file that names no positions (±90° → ±110°).
+- **The channels of 5.1 and 7.1 Opus files were out of order** (the voice in the centre came from the right, the rear left channel was left out). Opus with 3, 5, 6, 7 and 8 channels was affected.
+- **Files with 4, 5, 7 or 8 channels that name no positions** (WAV with a plain header, CAF and the like) had channels in the wrong place or left out. They are placed by the number of their channels.
+- **After a repeated section (A–B) was given up, the next song followed without the crossfade.**
+- **A song that was next in the queue was skipped when its file was moved while music played.**
+- A gap, or a missing crossfade, between very short songs (about a second), and the same after going back to the song before with "Stop after this song" on.
+
+### Good to know
+- Switching the virtual speakers changes the volume (see above). The tone is as it was.
+- A WAV file whose mask of positions is exactly 3.1 (0xF) or 7.1 wide (0xFF) cannot be told from one that names no positions: it is played as a pair in front and a pair behind, or as ordinary 7.1.
+- The details are in [CHANGELOG.md](CHANGELOG.md) (in Korean), "검토에서 나온 고침 (2026-12-02)".
 
 ## 0.3.0 — 2026-12-01
 

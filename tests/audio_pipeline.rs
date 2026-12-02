@@ -2004,7 +2004,16 @@ fn channels_a_file_names_no_positions_for_are_placed_by_their_number() {
         let heard = play_set_up(std::slice::from_ref(&path), 48_000, 0, |engine| {
             engine.set_spatial(true)
         });
-        assert_eq!(heard.frames(), 2 * 48_000, "{name}");
+        // (The file's frames, and what the speakers still give of its end.)
+        let tail = oneum::audio::spatial::Renderer::new(48_000, channels, None)
+            .expect("speakers for these channels")
+            .tail_frames();
+        assert_eq!(heard.frames(), 2 * 48_000 + tail, "{name}");
+        // (The tones are measured over the file's own frames, a whole number of
+        // their periods: with the end of the sound behind them, a little of each
+        // tone would be taken for another.)
+        let mut heard = heard;
+        heard.pcm.truncate(2 * 48_000 * 2);
         let in_ears = tones_in(&heard, channels);
         for (index, ((left, right), (to_left, to_right))) in
             in_ears.iter().zip(&by_number).enumerate()
@@ -3927,9 +3936,11 @@ fn virtual_speakers_play_every_channel_of_a_surround_file_from_its_side() {
             max_abs_diff(&heard.pcm[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]) < 1e-6,
             "{name}"
         );
+        // (Measured over the file's own frames, a whole number of the tones' periods.)
+        let of_the_file = &heard.pcm[..4 * 48_000 * 2];
         for (index, tone) in CHANNEL_TONES[..channels].iter().enumerate() {
-            let left = tone_amplitude(&heard.pcm, 2, 0, 48_000, *tone);
-            let right = tone_amplitude(&heard.pcm, 2, 1, 48_000, *tone);
+            let left = tone_amplitude(of_the_file, 2, 0, 48_000, *tone);
+            let right = tone_amplitude(of_the_file, 2, 1, 48_000, *tone);
             let what = format!("{name}: channel {index}: {left:.4} left, {right:.4} right");
             match index {
                 // The centre.
