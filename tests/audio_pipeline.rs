@@ -1588,6 +1588,22 @@ fn have_ffmpeg() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// Whether the ffmpeg installed here can write Opus with more than two channels: its
+/// own Opus encoder writes two at most, more need the libopus one, which not every
+/// build of ffmpeg has.
+fn have_libopus() -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|line| line.split_whitespace().nth(1) == Some("libopus"))
+        })
+}
+
 /// Writes a file whose channels each carry their own tone at −14 dBFS.
 fn write_multichannel(path: &std::path::Path, layout: &str, channels: usize, codec: &[&str]) {
     let tones: Vec<String> = CHANNEL_TONES[..channels]
@@ -1638,8 +1654,24 @@ fn decode_file(path: &std::path::Path) -> (u32, usize, Vec<f32>) {
     (rate, channels, all)
 }
 
+/// A file of more than two channels to make: its name, ffmpeg's name for the layout,
+/// the number of channels and what ffmpeg is told to encode it with.
+type MultichannelFormat = (&'static str, &'static str, usize, &'static [&'static str]);
+
 /// The formats that can hold more than two channels and that the decoder plays.
-const MULTICHANNEL_FORMATS: [(&str, &str, usize, &[&str]); 7] = [
+///
+/// The Opus files are written with the channel mapping of surround sound named
+/// (family 1): it stores the channels in an order of its own (FL FC FR, the
+/// surrounds, the LFE last), which is what these rows are here for.
+///
+/// Opus does not give back the samples it was given. At these bit rates it still
+/// stays within what the tests below allow the other formats, so nothing is asked
+/// less exactly of it. Measured with libopus 1.6.1 (ffmpeg 9.0.2), with what is
+/// allowed in brackets: a channel holds its own tone within 0.0017 of the 0.2 it
+/// was written at (0.005) and 0.0009 of another channel's tone at most (0.002); in
+/// the mix a tone is within 0.0004 of where it belongs (0.002); through the virtual
+/// speakers the centre differs by 0.00003 between the ears (0.0001).
+const MULTICHANNEL_FORMATS: [MultichannelFormat; 9] = [
     ("51.flac", "5.1", 6, &["-c:a", "flac"]),
     ("51.wav", "5.1", 6, &["-c:a", "pcm_s16le"]),
     ("51side.wav", "5.1(side)", 6, &["-c:a", "pcm_s24le"]),
@@ -1647,7 +1679,32 @@ const MULTICHANNEL_FORMATS: [(&str, &str, usize, &[&str]); 7] = [
     ("51.alac.m4a", "5.1", 6, &["-c:a", "alac"]),
     ("71.flac", "7.1", 8, &["-c:a", "flac"]),
     ("71.wav", "7.1", 8, &["-c:a", "pcm_s16le"]),
+    (
+        "51.opus",
+        "5.1",
+        6,
+        &["-c:a", "libopus", "-b:a", "256k", "-mapping_family", "1"],
+    ),
+    (
+        "71.opus",
+        "7.1",
+        8,
+        &["-c:a", "libopus", "-b:a", "384k", "-mapping_family", "1"],
+    ),
 ];
+
+/// Those of [`MULTICHANNEL_FORMATS`] the ffmpeg installed here can write: all of
+/// them, or all but the Opus ones (with a note) where it has no libopus encoder.
+fn multichannel_formats() -> Vec<MultichannelFormat> {
+    let opus = have_libopus();
+    if !opus {
+        eprintln!("note: the Opus files are skipped, ffmpeg has no libopus encoder");
+    }
+    MULTICHANNEL_FORMATS
+        .into_iter()
+        .filter(|(name, ..)| opus || !name.ends_with(".opus"))
+        .collect()
+}
 
 /// 5.1 and 7.1 files come out of the decoder with their channels in the standard
 /// order (FL FR FC LFE, surrounds), whatever order the format stores them in — the
@@ -1659,28 +1716,76 @@ fn multichannel_files_are_decoded_in_the_standard_channel_order() {
         return;
     }
     let dir = tempfile::tempdir().expect("temp dir");
-    for (name, layout, channels, codec) in MULTICHANNEL_FORMATS {
+    for (name, layout, channels, codec) in multichannel_formats() {
         let path = dir.path().join(name);
         write_multichannel(&path, layout, channels, codec);
         let (rate, decoded_channels, audio) = decode_file(&path);
         assert_eq!((rate, decoded_channels), (48_000, channels), "{name}");
         assert_eq!(audio.len() / channels, 4 * 48_000, "{name}");
-        for channel in 0..channels {
-            for (tone_of, tone) in CHANNEL_TONES[..channels].iter().enumerate() {
-                let amplitude = tone_amplitude(&audio, channels, channel, rate, *tone);
-                if tone_of == channel {
-                    assert!(
-                        (amplitude - 0.2).abs() < 0.005,
-                        "{name}: channel {channel} holds its own tone at {amplitude:.3}"
-                    );
-                } else {
-                    assert!(
-                        amplitude < 0.002,
-                        "{name}: channel {channel} holds the tone of channel {tone_of} ({amplitude:.4})"
-                    );
-                }
+        assert_every_channel_holds_its_own_tone(name, &audio, channels, rate);
+    }
+}
+
+/// Every channel of a file written by [`write_multichannel`] and decoded holds the
+/// tone it was given, and the tone of no other channel.
+fn assert_every_channel_holds_its_own_tone(name: &str, audio: &[f32], channels: usize, rate: u32) {
+    for channel in 0..channels {
+        for (tone_of, tone) in CHANNEL_TONES[..channels].iter().enumerate() {
+            let amplitude = tone_amplitude(audio, channels, channel, rate, *tone);
+            if tone_of == channel {
+                assert!(
+                    (amplitude - 0.2).abs() < 0.005,
+                    "{name}: channel {channel} holds its own tone at {amplitude:.3}"
+                );
+            } else {
+                assert!(
+                    amplitude < 0.002,
+                    "{name}: channel {channel} holds the tone of channel {tone_of} ({amplitude:.4})"
+                );
             }
         }
+    }
+}
+
+/// Opus stores three, five, six, seven and eight channels in an order of its own (FL
+/// FC FR, the surrounds, the LFE last) and four in the standard one: every number of
+/// channels comes out of the decoder in the standard order, from every kind of file
+/// Opus is read from. (Matroska names no positions for the channels, and neither it
+/// nor MP4 says how much of the first and the last packet is music: the length is
+/// not asked for here.)
+#[test]
+fn opus_of_any_number_of_channels_is_decoded_in_the_standard_channel_order() {
+    if !have_ffmpeg() || !have_libopus() {
+        eprintln!("note: skipped, ffmpeg with a libopus encoder is not installed");
+        return;
+    }
+    const OPUS: &[&str] = &["-c:a", "libopus", "-b:a", "384k", "-mapping_family", "1"];
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, layout, channels) in [
+        ("30.opus", "3.0", 3),
+        ("quad.opus", "quad", 4),
+        ("50.opus", "5.0", 5),
+        ("61.opus", "6.1", 7),
+        ("51.opus.mka", "5.1", 6),
+        ("71.opus.mka", "7.1", 8),
+        ("51.opus.mp4", "5.1", 6),
+    ] {
+        let path = dir.path().join(name);
+        write_multichannel(&path, layout, channels, OPUS);
+        let (rate, decoded_channels, audio) = decode_file(&path);
+        assert_eq!((rate, decoded_channels), (48_000, channels), "{name}");
+        assert_every_channel_holds_its_own_tone(name, &audio, channels, rate);
+        // From another place in the file too: the decoder begins anew there, and
+        // what it decodes in front of the place is left out.
+        let mut decoder = TrackDecoder::open(&path).expect("opens");
+        decoder.seek(48_000).expect("seeks");
+        let (mut rest, mut piece) = (Vec::new(), Vec::new());
+        while decoder.next(&mut piece).expect("decodes") {
+            rest.extend_from_slice(&piece);
+        }
+        assert!(rest.len() / channels >= 3 * 48_000, "{name}");
+        let sought = format!("{name}, sought in");
+        assert_every_channel_holds_its_own_tone(&sought, &rest, channels, rate);
     }
 }
 
@@ -1699,7 +1804,7 @@ fn multichannel_files_are_mixed_down_as_documented_and_measured_as_played() {
     }
     let dir = tempfile::tempdir().expect("temp dir");
     let c = std::f64::consts::FRAC_1_SQRT_2;
-    for (name, layout, channels, codec) in MULTICHANNEL_FORMATS {
+    for (name, layout, channels, codec) in multichannel_formats() {
         let path = dir.path().join(name);
         write_multichannel(&path, layout, channels, codec);
         let played = play_file(&path, 48_000);
@@ -3516,7 +3621,7 @@ fn virtual_speakers_play_every_channel_of_a_surround_file_from_its_side() {
         return;
     }
     let dir = tempfile::tempdir().expect("temp dir");
-    for (name, layout, channels, codec) in MULTICHANNEL_FORMATS {
+    for (name, layout, channels, codec) in multichannel_formats() {
         let path = dir.path().join(name);
         write_multichannel(&path, layout, channels, codec);
         let heard = play_set_up(std::slice::from_ref(&path), 48_000, 0, |engine| {

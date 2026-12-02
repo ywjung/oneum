@@ -218,6 +218,9 @@ struct MediaDecoder {
     /// For AAC in an MP4 file: which frames of the decoded stream are the music (the
     /// reader does not act on the file's edit list or Apple's gapless note itself).
     trim: Option<Trim>,
+    /// For Opus with channels that are not decoded in the standard order: where in a
+    /// decoded frame each channel of the standard order is (see [`opus_channel_order`]).
+    reorder: Option<&'static [usize]>,
     /// After a seek: source frame the output must start at. Decoded audio before it is
     /// dropped using packet timestamps. `Some(u64::MAX)` means "at end of stream".
     drop_until: Option<u64>,
@@ -263,6 +266,59 @@ pub(crate) fn sanitize(samples: &mut [f32]) {
             *s = 0.0;
         } else if s.abs() > MAX_SAMPLE {
             *s = MAX_SAMPLE.copysign(*s);
+        }
+    }
+}
+
+/// The most channels Opus has in an order that is known (its surround mapping).
+const OPUS_MAX_CHANNELS: usize = 8;
+
+/// Opus with more than two channels stores them in the order Vorbis has them in (RFC
+/// 7845, 5.1.1.2: front left, centre, front right, the surrounds, the LFE last), and
+/// its decoder gives them as they are stored. Everything after the decoder takes the
+/// channels to be in the standard order, that of their position bits (FL FR FC LFE,
+/// then the surrounds: see [`SourceInfo::layout`]), which is how the library's own
+/// decoders give them (its Vorbis decoder turns the same order into it).
+///
+/// For a file of `channels`: where in a decoded frame each channel of the standard
+/// order is. `None` where there is nothing to do: one, two and four channels are
+/// stored in the standard order. (Opus of more than two channels is never in another
+/// order than this, and never has more than eight: the decoder refuses every channel
+/// mapping but the one for mono and stereo and this one for surround sound.)
+///
+/// Mind this when the Opus decoder changes: it is a crate of its own
+/// (`symphonia-opus`), not part of the library. Should a later version of it put the
+/// channels into the standard order itself, or the library bring a decoder that does
+/// (see [`codecs`]), the channels would be put out of order here. The tests of
+/// surround Opus files in `tests/audio_pipeline.rs` find every channel's tone in its
+/// place and fail in either case: when nobody puts the channels in order, and when
+/// both do.
+fn opus_channel_order(channels: usize) -> Option<&'static [usize]> {
+    Some(match channels {
+        // Stored as FL FC FR.
+        3 => &[0, 2, 1],
+        // FL FC FR RL RR.
+        5 => &[0, 2, 1, 3, 4],
+        // FL FC FR RL RR LFE.
+        6 => &[0, 2, 1, 5, 3, 4],
+        // FL FC FR SL SR RC LFE.
+        7 => &[0, 2, 1, 6, 5, 3, 4],
+        // FL FC FR SL SR RL RR LFE.
+        8 => &[0, 2, 1, 7, 5, 6, 3, 4],
+        _ => return None,
+    })
+}
+
+/// Puts the channels of every frame in `samples` (interleaved, `from.len()` channels,
+/// [`OPUS_MAX_CHANNELS`] at most) into another order: channel `c` of a frame becomes
+/// what its channel `from[c]` was.
+fn reorder_channels(samples: &mut [f32], from: &[usize]) {
+    let mut decoded = [0.0f32; OPUS_MAX_CHANNELS];
+    let decoded = &mut decoded[..from.len()];
+    for frame in samples.chunks_exact_mut(from.len()) {
+        decoded.copy_from_slice(frame);
+        for (sample, &at) in frame.iter_mut().zip(from) {
+            *sample = decoded[at];
         }
     }
 }
@@ -897,6 +953,9 @@ impl MediaDecoder {
             u64::try_from(frames).ok().filter(|f| *f > 0)
         });
         let codec = decoder.codec_info().short_name.to_string();
+        let reorder = (codec == "opus")
+            .then(|| opus_channel_order(channels))
+            .flatten();
         // AAC's priming and padding: the reader passes them on as audio. What the file
         // says about them is read here and applied while decoding.
         let trim = (codec == "aac" && !has_gapless_info)
@@ -944,6 +1003,7 @@ impl MediaDecoder {
                 layout,
             },
             trim,
+            reorder,
             drop_until: None,
             consecutive_errors: 0,
             skipped_packets: 0,
@@ -1079,6 +1139,12 @@ impl MediaDecoder {
                         continue;
                     }
                     buf.copy_to_vec_interleaved::<f32>(out);
+                    // Here, where `out` holds what was decoded of this packet and
+                    // nothing else, every frame once: before frames are left out
+                    // below (the priming, what lies before the place sought).
+                    if let Some(from) = self.reorder {
+                        reorder_channels(out, from);
+                    }
                     // Float files can carry NaN/infinity; those would poison the
                     // resampler and every gain stage after it.
                     sanitize(out);
@@ -1149,7 +1215,48 @@ impl MediaDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize;
+    use super::{opus_channel_order, reorder_channels, sanitize};
+
+    /// Opus frames come out in the order of the channels' position bits, whatever
+    /// the number of channels: checked against the order Opus stores them in, written
+    /// here as those bits.
+    #[test]
+    fn opus_channels_are_put_into_the_order_of_their_position_bits() {
+        // Symphonia's bits: front left, front right, front centre, LFE, rear left,
+        // rear right, rear centre, side left, side right.
+        let (fl, fr, fc, lfe, rl, rr, rc, sl, sr) = (0u8, 1, 2, 3, 4, 5, 8, 9, 10);
+        // RFC 7845, 5.1.1.2 (one channel is "mono", here the first bit).
+        let stored: [&[u8]; 8] = [
+            &[fl],
+            &[fl, fr],
+            &[fl, fc, fr],
+            &[fl, fr, rl, rr],
+            &[fl, fc, fr, rl, rr],
+            &[fl, fc, fr, rl, rr, lfe],
+            &[fl, fc, fr, sl, sr, rc, lfe],
+            &[fl, fc, fr, sl, sr, rl, rr, lfe],
+        ];
+        // Three frames, each sample telling its frame and its channel's bit.
+        let frames = |bits: &[u8]| -> Vec<f32> {
+            (0u8..3)
+                .flat_map(|frame| bits.iter().map(move |bit| f32::from(frame * 100 + bit)))
+                .collect()
+        };
+        for bits in stored {
+            let channels = bits.len();
+            let mut samples = frames(bits);
+            if let Some(from) = opus_channel_order(channels) {
+                assert_eq!(from.len(), channels);
+                reorder_channels(&mut samples, from);
+            }
+            let mut standard = bits.to_vec();
+            standard.sort_unstable();
+            assert_eq!(samples, frames(&standard), "{channels} channels");
+        }
+        // No order is known for more.
+        assert_eq!(opus_channel_order(9), None);
+        assert_eq!(opus_channel_order(0), None);
+    }
 
     #[test]
     fn non_finite_samples_become_silence() {
