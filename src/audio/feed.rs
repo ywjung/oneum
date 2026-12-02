@@ -265,6 +265,10 @@ pub struct FeedParams {
     /// Room correction: the impulse response everything is filtered with, last of
     /// all. One for the whole feed.
     pub room: Option<Arc<super::room::Impulse>>,
+    /// Virtual speakers for headphones (`spatial`): every channel of a file through
+    /// a speaker of its own, in place of the plain mix to two channels and of the
+    /// crossfeed. One for the whole feed.
+    pub spatial: bool,
 }
 
 impl FeedHandle {
@@ -711,8 +715,12 @@ impl Worker {
         // The equalizer, in front of the limiter and like it one for the whole feed.
         let mut eq_version = self.params.eq.version();
         let mut eq = Equalizer::new(out_rate, self.params.eq.get());
-        let crossfeed_now =
-            |params: &FeedParams| Crossfeed::from_u8(params.crossfeed.load(Ordering::Relaxed));
+        // (Virtual speakers give each ear its part of the other channel themselves:
+        // with them there is no crossfeed.)
+        let crossfeed_now = |params: &FeedParams| match params.spatial {
+            true => Crossfeed::Off,
+            false => Crossfeed::from_u8(params.crossfeed.load(Ordering::Relaxed)),
+        };
         let mut crossfeed = Crossfeeder::new(out_rate, crossfeed_now(&self.params));
         // The parametric correction, between the equalizer and the crossfeed.
         let mut peq_version = self.params.peq.version();
@@ -740,6 +748,11 @@ impl Worker {
         // the current one: its samples, and how many of its frames are mixed already.
         let mut mixing: Option<(Vec<f32>, usize)> = None;
         let mut released: Vec<f32> = Vec::new();
+        // The virtual speakers, while a file is played through them. They go on from
+        // one song into the next of the same kind as the audio does (what they still
+        // give of the end of a song is under the beginning of the next), and are made
+        // anew for a song of another kind.
+        let mut speakers: Option<super::spatial::Renderer> = None;
         // The stages that run over the joined stream, and into the ring: the settings
         // may change while playing (the equalizer glides, the others fade over).
         macro_rules! stages {
@@ -872,6 +885,15 @@ impl Worker {
             };
             dec.defer_tail();
             let info = dec.info().clone();
+            let same_kind = speakers
+                .as_ref()
+                .is_some_and(|s| s.is_for(info.sample_rate, info.channels, info.layout));
+            if self.params.spatial && !same_kind {
+                // (`None` for channels no arrangement of speakers is known for: the
+                // plain mix below.)
+                speakers =
+                    super::spatial::Renderer::new(info.sample_rate, info.channels, info.layout);
+            }
             if start_ms > 0 {
                 let frame = start_ms.saturating_mul(u64::from(info.sample_rate)) / 1000;
                 if let Err(e) = dec.seek(frame) {
@@ -1019,7 +1041,12 @@ impl Worker {
                 if !decoded.is_empty() {
                     taken += (decoded.len() / info.channels.max(1)) as u64;
                     stereo.clear();
-                    to_stereo_laid_out(&decoded, info.channels, info.layout, &mut stereo);
+                    match speakers.as_mut() {
+                        Some(speakers) => speakers.process(&decoded, &mut stereo),
+                        None => {
+                            to_stereo_laid_out(&decoded, info.channels, info.layout, &mut stereo)
+                        }
+                    }
                     // Settings may change while playing: ramp towards the new gain.
                     let target = replaygain_factor(&req.replaygain, &self.params.rg.get());
                     if (gain_now - target).abs() > f32::EPSILON {
@@ -1086,6 +1113,12 @@ impl Worker {
                 None => self.wait_next(),
             };
             let mix_ms = next.as_ref().map_or(0, |next| next.crossfade_ms);
+            // The end of a song that is mixed with the next one is whole as it is: what
+            // the speakers still held of it would come under the beginning of the next
+            // song, as long before that end as the two overlap.
+            if mix_ms > 0 {
+                speakers = None;
+            }
             // At another speed, the end of the song where it is mixed with the next
             // one or nothing follows: what the rate conversion in front of the pacer
             // still holds, what the pacer holds, and what the conversion after it
@@ -1341,6 +1374,7 @@ mod tests {
             speed: 1.0,
             filter: Default::default(),
             room: None,
+            spatial: false,
             kept: Arc::default(),
             events,
             memory: false,

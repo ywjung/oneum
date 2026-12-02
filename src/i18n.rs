@@ -494,6 +494,13 @@ strings! {
     crossfeed_hint: "악기가 한쪽 귀에만 몰린 옛 녹음을 헤드폰으로 들을 때 피로를 줄여 줍니다. 스피커로 들을 때는 꺼 두세요. 켜면 가운데 소리의 고음이 최대 2dB 낮아집니다.",
         "Eases listening on headphones to older recordings with instruments hard on one side. Leave it off for speakers. While on, the highs of what is in the centre are up to 2 dB lower.";
     info_proc_crossfeed: "크로스피드", "Crossfeed";
+    // Virtual speakers
+    spatial_row: "가상 스피커", "Virtual Speakers";
+    spatial_desc: "헤드폰에서, 앞에 놓인 스피커로 듣는 것처럼 두 귀에 들려줍니다.",
+        "On headphones, lets both ears hear the music as from speakers in front.";
+    spatial_hint: "가상 스피커는 더미 헤드의 두 귀에서 측정한 응답으로 만듭니다(SADIE II 데이터베이스). 5.1 · 7.1 파일은 채널마다 제자리에 놓인 스피커에서 들립니다. 켜 두는 동안은 크로스피드 대신 적용됩니다. 가운데에 있는 소리(보컬)는 1.6kHz 부근이 최대 8dB쯤 약해지는데, 스피커 두 개 사이에서 들을 때 생기는 것과 같은 현상입니다. 머리를 돌려도 소리가 따라 돌지는 않습니다. 스피커로 들을 때는 꺼 두세요.",
+        "Virtual speakers are made of responses measured at the two ears of a dummy head (the SADIE II database). Each channel of a 5.1 or 7.1 file is heard from where its speaker stands. While on, they take the place of the crossfeed. What is in the middle of a recording (a voice) is up to about 8 dB weaker around 1.6 kHz, as it is between two real speakers. The sound does not follow when you turn your head. Leave them off for speakers.";
+    info_proc_spatial: "가상 스피커", "Virtual speakers";
     crossfade: "크로스페이드", "Crossfade";
     crossfade_row: "곡이 바뀔 때 겹치기", "Overlap Between Songs";
     crossfade_desc: "앞 곡의 끝과 다음 곡의 처음을 섞어 넘어갑니다.", "Blends the end of a song into the beginning of the next.";
@@ -1426,6 +1433,18 @@ impl Lang {
     }
 
     /// The crossfade as the signal path tells of it.
+    /// What the virtual speakers do to a file of `channels` channels: how many
+    /// speakers play it.
+    pub fn virtual_speakers(self, channels: usize, speakers: usize) -> String {
+        match (self, channels) {
+            (Lang::Ko, 2) => format!("스피커 {speakers}개"),
+            (Lang::Ko, _) => format!("{channels}채널 → 스피커 {speakers}개"),
+            (Lang::En, 2) => format!("{speakers} speakers"),
+            (Lang::En, _) if speakers == 1 => format!("{channels} ch → 1 speaker"),
+            (Lang::En, _) => format!("{channels} ch → {speakers} speakers"),
+        }
+    }
+
     pub fn crossfade_detail(self, secs: u8) -> String {
         match self {
             Lang::Ko => format!("곡이 바뀔 때 {secs}초"),

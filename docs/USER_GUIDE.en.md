@@ -155,6 +155,7 @@ File :: Read from the disk or the server (from memory, with Memory Playback on)
 Decoding :: The compressed data becomes samples. Lossless formats give the samples of the original
 ~ DSD to PCM :: DSD files only
 ~ Channel mapping :: Mono and 5.1/7.1 files only, to stereo
++ Virtual speakers :: For headphones. While on, in place of channel mapping and crossfeed: each channel from where its speaker stands
 + Volume leveling :: Each song is turned up or down by its own amount (see "Volume Leveling")
 ~ Resampling · upsampling :: Only when the song's sample rate is not the output device's (see "Output Quality")
 + Playback speed :: At any speed but 1×
@@ -228,6 +229,14 @@ Switch it on in Settings → Playback → **Headphones** (off at first).
 - Mixes a little of each channel's low end into the other, so that headphones sound more like sitting in front of speakers. It eases listening to older recordings with instruments hard on one side.
 - Choose **Light · Medium · Strong**. Sounds in the centre (such as vocals) hardly change.
 - Leave it off for speakers.
+
+## Virtual Speakers
+Switch them on in Settings → Playback → **Headphones** (off at first). On headphones, they let both ears hear the music as from speakers standing in front.
+- A speaker is heard by both ears. The far ear hears it a little later, quieter, and in the shadow of the head, and those differences tell where a sound comes from. Virtual speakers put the differences that were measured at the two ears of a dummy head (a model of a head with microphones in its ears) on every channel of a song.
+- A stereo song is heard from two speakers 30° left and right in front, and each channel of a 5.1 or 7.1 file from where its speaker stands (centre, sides, behind). Without them a 5.1 or 7.1 file is mixed to stereo.
+- While they are on they take the place of crossfeed (its setting is kept). The **Signal Path** in Song Info shows "Virtual speakers" and how many there are.
+- Sounds in the centre (such as vocals) keep their level and are a little weaker around 1.6 kHz. That is what really happens between two speakers.
+- The sound does not follow when you turn your head, and no room is added. Leave them off for speakers.
 
 ## VU Meter
 Open it with the meter button at the top right or with ⌘⇧U (View → Show/Hide VU Meter). Analog meters for the left and right channels appear side by side above the player bar, their needles showing the level of the music playing.
@@ -326,7 +335,7 @@ Under **Library Data** in Settings → Library, **Export…** saves one file; in
 The gear button at the top right opens them too. Close them with Esc, the close (×) button, or a click outside. Changes apply and are saved at once.
 - **General**: language (Follow System / 한국어 / English), appearance (Follow System / Light / Dark), and the Format column.
 - **Library**: each music folder with its number of songs and when it was last scanned. The magnifier button opens the folder in Finder, and the trash button removes the folder from the library (you are asked first, and the original files stay where they are). Where the same files are in another music folder as well (copied to a new disk, say), the songs there take over the plays, favorites, ratings and playlists. **Add Music Folder**, **Rescan**. Below them, the file check and moving over from Apple Music.
-- **Playback**, from the top: output device (with the device and sample rate in use), output quality, volume leveling and the analysis of songs without tags, room correction, playing order (shuffle by album, resume long tracks, a shuffle that favors higher ratings), crossfade, playback speed, equalizer, headphone crossfeed, headphone correction and radio.
+- **Playback**, from the top: output device (with the device and sample rate in use), output quality, volume leveling and the analysis of songs without tags, room correction, playing order (shuffle by album, resume long tracks, a shuffle that favors higher ratings), crossfade, playback speed, equalizer, headphone crossfeed and virtual speakers, headphone correction and radio.
 - **Shortcuts**: the keyboard shortcuts.
 - **About**: version, opening this guide, showing the log and data folders, and the open source licenses. Click **Show** next to the licenses to unfold the list of components as a table below it; click a source address to open it in the browser.
 
@@ -364,7 +373,7 @@ MP3, MP2 (.mp2), FLAC, WAV (ADPCM included), AIFF, ALAC (.m4a), AAC (.m4a), Ogg 
 | The time listened in Statistics is not what you expect | The time adds up how long the plays that were counted (half of a song, or four minutes of it) were really listened to. A song you left quickly adds no time, and a play counted before this was noted counts with its song's length. |
 | A smart playlist is empty | No songs match it at the moment. Right-click → **Edit Conditions** to check the search. A value that cannot be understood (`year:abc`, `fav:maybe`) finds nothing. |
 | A correction file cannot be imported | The notice says why. "a filter that is not supported" means it contains filters other than PK, LSC and HSC; "this line could not be understood" means that line has another form (it should look like `Filter 1: ON PK Fc 105 Hz Gain -3.5 dB Q 0.70`). Choose `ParametricEQ.txt`, not the file for graphic equalizers (`GraphicEQ.txt`). |
-| The sound is odd (too much bass, a narrow stereo image) | Check whether the equalizer, headphone correction or headphone crossfeed is on. The **Signal Path** in Song Info lists everything that is being applied. |
+| The sound is odd (too much bass, a narrow stereo image) | Check whether the equalizer, headphone correction, headphone crossfeed or virtual speakers are on. The **Signal Path** in Song Info lists everything that is being applied. |
 | No lyrics are shown | The file's tags hold no lyrics, and there is no `.lrc` or `.txt` with the song's name in its folder. Switch on Settings → General → Lyrics → Find Lyrics Online, or name the lyrics file exactly like the song file, with only the extension different. |
 | An album appears split in two | When an album's files are spread over several folders and only some of them have an "album artist" tag, the album can be split. Make the tags match or put the files in one folder, and it comes together. |
 | Titles or artists look garbled, like `°¡»ç` | The tags were written on older Korean Windows. OnEum reads such text as Korean; if songs scanned by an earlier version still look garbled, **Rescan** (⌘R) puts them right. Songs that still look garbled may be in an old encoding of a language other than Korean. |

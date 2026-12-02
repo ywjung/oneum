@@ -3374,3 +3374,176 @@ fn room_correction_that_delays_the_music_plays_all_of_it_in_its_place() {
         );
     }
 }
+
+// ----- virtual speakers ---------------------------------------------------------------------
+
+/// Plays the files at `paths` one after the other with `setup` done to the engine
+/// first, every one after the first mixed into the end of the one before it over
+/// `crossfade_ms`.
+fn play_set_up(
+    paths: &[PathBuf],
+    rate: u32,
+    crossfade_ms: u32,
+    setup: impl Fn(&mut Engine),
+) -> Played {
+    let (mut engine, mut renderer) = Engine::new_offline(rate, 1.0, ReplayGainSettings::default());
+    setup(&mut engine);
+    let queue: Vec<TrackRequest> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| TrackRequest {
+            item_id: i as u64 + 1,
+            track_id: i as i64 + 1,
+            path: path.clone(),
+            replaygain: ReplayGainTags::default(),
+            crossfade_ms: if i == 0 { 0 } else { crossfade_ms },
+        })
+        .collect();
+    let slot = NextSlot::new();
+    slot.set(
+        queue
+            .get(1)
+            .cloned()
+            .map_or(NextTrack::End, NextTrack::Track),
+    );
+    engine
+        .start_feed(queue[0].clone(), 0, slot.clone())
+        .expect("feed starts");
+    engine.set_playing(true);
+    pump(&mut engine, &mut renderer, &queue, &slot)
+}
+
+/// What the virtual speakers make of a whole file, worked out apart from the engine.
+fn through_speakers(path: &std::path::Path) -> Vec<f32> {
+    let mut decoder = TrackDecoder::open(path).expect("opens");
+    let info = decoder.info().clone();
+    let mut speakers =
+        oneum::audio::spatial::Renderer::new(info.sample_rate, info.channels, info.layout)
+            .expect("speakers for these channels");
+    let (mut out, mut piece) = (Vec::new(), Vec::new());
+    while decoder.next(&mut piece).expect("decodes") {
+        speakers.process(&piece, &mut out);
+    }
+    out
+}
+
+/// Virtual speakers: what plays is the file through them, frame for frame; what is in
+/// the middle stays there; a tone cut in two files is still one tone where they meet;
+/// and with them there is no crossfeed.
+#[test]
+fn virtual_speakers_play_what_they_make_of_the_file_and_keep_songs_joined() {
+    let songs = [fixture("gap_a.flac"), fixture("gap_b.flac")];
+    let plain = play(&["gap_a.flac", "gap_b.flac"], 44_100);
+    let heard = play_set_up(&songs, 44_100, 0, |engine| engine.set_spatial(true));
+    assert_eq!(heard.underruns, 0);
+    assert_eq!(
+        heard.limited, 0,
+        "what is in the middle gets no louder than it was"
+    );
+    assert_eq!(heard.frames(), plain.frames(), "no frame more or less");
+    assert_eq!(heard.started(), plain.started());
+    // The fixtures have the same tone on both channels: the same in both ears.
+    assert!(
+        heard
+            .pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|frame| frame[0] == frame[1])
+    );
+    // The first song is the file through the speakers.
+    let first = through_speakers(&songs[0]);
+    let boundary = plain.started()[1].1 as usize;
+    assert_eq!(first.len(), boundary * 2);
+    assert!(
+        max_abs_diff(
+            &heard.pcm[FADE_GUARD * 2..boundary * 2],
+            &first[FADE_GUARD * 2..]
+        ) < 1e-6
+    );
+    // The tone is 441 Hz at 44.1 kHz, a hundred frames a cycle: where the two files
+    // meet it goes on as it was (speakers that began anew there would begin from
+    // silence, and the first milliseconds of the second file would be another sound).
+    let left = heard.left();
+    for n in boundary - 2_000..boundary + 2_000 {
+        assert!(
+            (left[n] - left[n - 100]).abs() < 1e-4,
+            "at {n}, {} frames from where the files meet",
+            n as i64 - boundary as i64
+        );
+    }
+    // A sound in the middle at 441 Hz: as loud as it was.
+    let settled = 20_000..boundary - 2_000;
+    let change = 20.0
+        * (level_at(&left[settled.clone()], 441.0, 44_100)
+            / level_at(&plain.left()[settled], 441.0, 44_100))
+        .log10();
+    assert!(change.abs() < 0.5, "{change:.3} dB");
+
+    // With them there is no crossfeed, whatever it is set to.
+    let with_crossfeed = play_set_up(&songs, 44_100, 0, |engine| {
+        engine.set_spatial(true);
+        engine.set_crossfeed(oneum::audio::Crossfeed::Strong);
+    });
+    assert_eq!(with_crossfeed.pcm, heard.pcm);
+
+    // To a device at another rate: the speakers work at the file's rate, and what
+    // they give is converted like any other sound.
+    let converted = play_set_up(&songs, 48_000, 0, |engine| engine.set_spatial(true));
+    let expected = (plain.frames() as u64 * 48_000).div_ceil(44_100) as usize;
+    assert!(converted.frames().abs_diff(expected) <= 1);
+    let middle = 24_000..expected - 24_000;
+    let level = level_at(&converted.left()[middle], 441.0, 48_000);
+    let here = level_at(&left[20_000..boundary - 2_000], 441.0, 44_100);
+    assert!((level / here - 1.0).abs() < 0.01, "{level} and {here}");
+
+    // Songs that are mixed into each other: as many frames, and beginning where
+    // they begin without the speakers.
+    let mixed_plain = play_crossfaded(&["gap_a.flac", "gap_b.flac"], 44_100, 500);
+    let mixed = play_set_up(&songs, 44_100, 500, |engine| engine.set_spatial(true));
+    assert_eq!(mixed.frames(), mixed_plain.frames());
+    assert_eq!(mixed.started(), mixed_plain.started());
+    assert!(mixed.pcm.iter().all(|sample| sample.is_finite()));
+}
+
+/// A surround file through virtual speakers: every channel is heard from its side
+/// (louder in the ear on that side), the centre the same in both ears, the low
+/// frequency channel not at all; and what plays is the file through the speakers.
+#[test]
+fn virtual_speakers_play_every_channel_of_a_surround_file_from_its_side() {
+    if !have_ffmpeg() {
+        eprintln!("note: skipped, ffmpeg is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, layout, channels, codec) in MULTICHANNEL_FORMATS {
+        let path = dir.path().join(name);
+        write_multichannel(&path, layout, channels, codec);
+        let heard = play_set_up(std::slice::from_ref(&path), 48_000, 0, |engine| {
+            engine.set_spatial(true)
+        });
+        assert_eq!(heard.underruns, 0, "{name}");
+        assert_eq!(heard.limited, 0, "{name}");
+        assert_eq!(heard.frames(), 4 * 48_000, "{name}");
+        let expected = through_speakers(&path);
+        assert_eq!(expected.len(), heard.pcm.len(), "{name}");
+        assert!(
+            max_abs_diff(&heard.pcm[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]) < 1e-6,
+            "{name}"
+        );
+        for (index, tone) in CHANNEL_TONES[..channels].iter().enumerate() {
+            let left = tone_amplitude(&heard.pcm, 2, 0, 48_000, *tone);
+            let right = tone_amplitude(&heard.pcm, 2, 1, 48_000, *tone);
+            let what = format!("{name}: channel {index}: {left:.4} left, {right:.4} right");
+            match index {
+                // The centre.
+                2 => assert!((left - right).abs() < 1e-4 && left > 0.01, "{what}"),
+                // The low frequency channel.
+                3 => assert!(left < 0.002 && right < 0.002, "{what}"),
+                // Left speakers have the even numbers, right ones the odd.
+                i if i % 2 == 0 => assert!(left > right * 1.08 && right > 0.005, "{what}"),
+                _ => assert!(right > left * 1.08 && left > 0.005, "{what}"),
+            }
+        }
+    }
+}

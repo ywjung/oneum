@@ -109,7 +109,7 @@ struct Ready {
 }
 
 /// One channel's filter, as every convolver for it uses it.
-struct Taps {
+pub(super) struct Taps {
     /// The first taps, newest sample last (so they meet the samples in the order
     /// those are held in).
     head: Vec<f32>,
@@ -411,7 +411,7 @@ impl Plan {
 }
 
 impl Taps {
-    fn new(taps: &[f32], planner: &mut FftPlanner<f32>) -> Self {
+    pub(super) fn new(taps: &[f32], planner: &mut FftPlanner<f32>) -> Self {
         let first = taps.len().min(BLOCKS[0]);
         let head: Vec<f32> = taps[..first].iter().rev().copied().collect();
         let mut plans = Vec::new();
@@ -510,7 +510,7 @@ impl Stage {
 }
 
 /// One channel's filter at work.
-struct Channel {
+pub(super) struct Channel {
     taps: Arc<Taps>,
     /// The last samples that went by (one fewer than the head has taps), then those
     /// being worked on.
@@ -520,7 +520,7 @@ struct Channel {
 }
 
 impl Channel {
-    fn new(taps: &Arc<Taps>) -> Self {
+    pub(super) fn new(taps: &Arc<Taps>) -> Self {
         Channel {
             held: vec![0.0; taps.head.len().saturating_sub(1)],
             stages: taps.plans.iter().map(Stage::new).collect(),
@@ -530,7 +530,7 @@ impl Channel {
     }
 
     /// Filters `samples` (one channel) in place.
-    fn process(&mut self, samples: &mut [f32]) {
+    pub(super) fn process(&mut self, samples: &mut [f32]) {
         let head = &self.taps.head;
         if head.is_empty() {
             samples.fill(0.0);

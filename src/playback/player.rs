@@ -187,6 +187,9 @@ pub enum Command {
     /// Room correction: everything is filtered with this impulse response (or with
     /// none). What plays starts over at the place it is at.
     SetRoom(Option<Arc<crate::audio::room::Impulse>>),
+    /// Virtual speakers for headphones on or off. What plays starts over at the
+    /// place it is at.
+    SetSpatial(bool),
     /// Radio on or off: when the queue runs out, go on with songs like the last one.
     SetRadio(bool),
     /// Shuffle whole albums instead of single tracks.
@@ -351,6 +354,8 @@ pub struct PlayerSnapshot {
     /// turned down so that it makes nothing louder than it was (a factor; 1.0: not
     /// at all).
     pub room: Option<(String, f32)>,
+    /// Files are played through virtual speakers (see `Command::SetSpatial`).
+    pub spatial: bool,
     /// Radio is on (see `Command::SetRadio`).
     pub radio: bool,
     /// Playback stops when the current song ends (see `Command::SetStopAfterCurrent`).
@@ -401,6 +406,7 @@ impl PlayerSnapshot {
             crossfeed: Crossfeed::Off,
             correction: None,
             room: None,
+            spatial: false,
             radio: false,
             stop_after_current: false,
             sleep_at: None,
@@ -441,6 +447,8 @@ pub struct PlayerConfig {
     pub correction: Option<PeqProfile>,
     /// The room correction to start with.
     pub room: Option<Arc<crate::audio::room::Impulse>>,
+    /// Virtual speakers for headphones.
+    pub spatial: bool,
     pub radio: bool,
     pub shuffle_by_album: bool,
     /// Shuffle by stars (see `Command::SetShuffleByRating`).
@@ -464,6 +472,7 @@ impl Default for PlayerConfig {
             speed_percent: 100,
             correction: None,
             room: None,
+            spatial: false,
             radio: false,
             shuffle_by_album: false,
             shuffle_by_rating: false,
@@ -792,6 +801,8 @@ struct Player<H: PlayerHost> {
     /// The room correction that is applied, if one is: its name, and how far it is
     /// turned down.
     room: Option<(String, f32)>,
+    /// Files are played through virtual speakers.
+    spatial: bool,
     radio: bool,
     /// Start long tracks where they were left off (see `start_fresh`).
     resume_long_tracks: bool,
@@ -851,6 +862,7 @@ impl<H: PlayerHost> Player<H> {
     ) -> Self {
         engine.set_speed(f32::from(crate::audio::pace::speed_of(config.speed_percent)) / 100.0);
         engine.set_room(config.room.clone());
+        engine.set_spatial(config.spatial);
         let (mut queue, resume_ms) = match session {
             Some(s) => {
                 let mut queue = Queue::from_state(s.queue);
@@ -902,6 +914,7 @@ impl<H: PlayerHost> Player<H> {
                 .filter(|p| !p.is_flat())
                 .map(|p| p.name.clone()),
             room: config.room.as_deref().map(room_in_words),
+            spatial: config.spatial,
             radio: config.radio,
             resume_long_tracks: config.resume_long_tracks,
             stop_after: None,
@@ -1191,6 +1204,7 @@ impl<H: PlayerHost> Player<H> {
             || self.crossfeed != Crossfeed::Off
             || self.correction.is_some()
             || self.room.is_some()
+            || self.spatial
             || !integer_pcm
             || !fits
             || info.channels != 2
@@ -1716,6 +1730,18 @@ impl<H: PlayerHost> Player<H> {
                     self.start_current(position, true);
                 }
                 self.review_processed();
+            }
+            Command::SetSpatial(on) => {
+                if self.spatial != on {
+                    let position = self.position_ms();
+                    self.spatial = on;
+                    self.engine.set_spatial(on);
+                    self.dirty = true;
+                    if self.chain.is_some() {
+                        self.start_current(position, true);
+                    }
+                    self.review_processed();
+                }
             }
             Command::SetCorrection(profile) => {
                 let profile = profile.map(PeqProfile::sanitized);
@@ -2523,6 +2549,7 @@ impl<H: PlayerHost> Player<H> {
             crossfeed: self.crossfeed,
             correction: self.correction.clone(),
             room: self.room.clone(),
+            spatial: self.spatial,
             radio: self.radio,
             stop_after_current: self.stop_after.is_some(),
             sleep_at: self.sleep_at,

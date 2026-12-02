@@ -505,6 +505,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         speed_percent: settings.speed_percent,
         correction: settings.active_correction().cloned(),
         room,
+        spatial: settings.spatial,
         radio: settings.radio,
         shuffle_by_album: settings.shuffle_by_album,
         shuffle_by_rating: settings.shuffle_by_rating,

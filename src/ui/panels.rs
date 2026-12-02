@@ -91,6 +91,8 @@ struct PathInputs<'a> {
     correction: Option<&'a str>,
     /// Strength of the headphone crossfeed while it is on.
     crossfeed: Option<&'a str>,
+    /// While the song is played through virtual speakers: how many, in words.
+    speakers: Option<String>,
     /// The crossfade between songs in words, while it is on.
     crossfade: Option<String>,
     /// The playback speed in words, while it is not the song's own.
@@ -119,8 +121,8 @@ fn decibels(gain: f32) -> String {
     }
 }
 
-/// The stages in the order the audio passes them (`audio::feed`): channel mapping and
-/// volume leveling at the file's rate, then the rate conversion, another speed and the
+/// The stages in the order the audio passes them (`audio::feed`): channel mapping
+/// (or the virtual speakers that take its place) and volume leveling at the file's rate, then the rate conversion, another speed and the
 /// crossfade between two songs, then what runs over the joined stream (the equalizer,
 /// the headphone correction, the crossfeed, the room correction, peak protection), all
 /// in the decode thread; the app volume and dither in the output callback.
@@ -145,7 +147,10 @@ fn path_stages(input: &PathInputs) -> Vec<Stage> {
             ),
         );
     }
-    if input.channels != 2 {
+    // Virtual speakers stand where the channels become two, also for a file of two.
+    if let Some(speakers) = &input.speakers {
+        add(StageKind::Adjustment, s.info_proc_spatial, speakers.clone());
+    } else if input.channels != 2 {
         add(
             StageKind::Conversion,
             s.info_proc_channels,
@@ -1699,12 +1704,21 @@ impl OneumApp {
             leveling: replaygain_factor(&track.leveling(), &self.player.replaygain),
             equalizer,
             correction: self.player.correction.as_deref(),
+            // (Virtual speakers take the crossfeed's place for the whole of what
+            // plays, also for a song they have no arrangement for.)
             crossfeed: match self.player.crossfeed {
+                _ if self.player.spatial => None,
                 crate::audio::Crossfeed::Off => None,
                 crate::audio::Crossfeed::Light => Some(s.crossfeed_light),
                 crate::audio::Crossfeed::Medium => Some(s.crossfeed_medium),
                 crate::audio::Crossfeed::Strong => Some(s.crossfeed_strong),
             },
+            speakers: self
+                .player
+                .spatial
+                .then(|| crate::audio::spatial::speakers(source.channels, source.layout))
+                .flatten()
+                .map(|speakers| self.lang.virtual_speakers(source.channels, speakers)),
             crossfade: (self.player.crossfade_secs > 0)
                 .then(|| self.lang.crossfade_detail(self.player.crossfade_secs)),
             speed: (self.player.speed_percent != 100)
@@ -2815,6 +2829,7 @@ mod tests {
             equalizer: None,
             correction: None,
             crossfeed: None,
+            speakers: None,
             crossfade: None,
             speed: None,
             pacing_rate: None,
@@ -2824,6 +2839,53 @@ mod tests {
             volume: 1.0,
             dither_bits: None,
         }
+    }
+
+    #[test]
+    fn virtual_speakers_stand_where_the_channels_become_two() {
+        // A file of six channels through five speakers: that, and no channel mapping
+        // beside it; first of all that is done.
+        let surround = path_stages(&PathInputs {
+            channels: 6,
+            leveling: 0.5,
+            speakers: Some(crate::i18n::Lang::Ko.virtual_speakers(6, 5)),
+            ..plain_path()
+        });
+        let told: Vec<(&str, &str)> = surround
+            .iter()
+            .map(|stage| (stage.name.as_str(), stage.detail.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (KO.info_proc_spatial, "6채널 → 스피커 5개"),
+                (KO.info_proc_replaygain, "−6.0 dB")
+            ]
+        );
+        // A file of two channels is played through them as well: the listener asked
+        // for it, and the sound is no longer the file's.
+        let stereo = path_stages(&PathInputs {
+            speakers: Some(crate::i18n::Lang::Ko.virtual_speakers(2, 2)),
+            ..plain_path()
+        });
+        assert_eq!(stereo.len(), 1);
+        assert_eq!(stereo[0].detail, "스피커 2개");
+        assert_eq!(path_summary(&stereo), PathSummary::Adjusted);
+        // Without them a file of six channels is mapped as it was.
+        let mapped = path_stages(&PathInputs {
+            channels: 6,
+            ..plain_path()
+        });
+        assert_eq!(mapped[0].name, KO.info_proc_channels);
+        assert_eq!(
+            crate::i18n::Lang::En.virtual_speakers(6, 5),
+            "6 ch → 5 speakers"
+        );
+        assert_eq!(crate::i18n::Lang::En.virtual_speakers(2, 2), "2 speakers");
+        assert_eq!(
+            crate::i18n::Lang::En.virtual_speakers(1, 1),
+            "1 ch → 1 speaker"
+        );
     }
 
     #[test]

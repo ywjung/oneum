@@ -265,6 +265,7 @@ lyrics_checks 127.0.0.1 127.0.0.1 "$PROFILE"
 # (The Simulator reads this computer's files.)
 room_file "$WORK/room.wav"
 room_checks "$WORK/room.wav"
+speakers_checks
 ui "tap $VIEW_LYRICS $HEAD" 'wait 500' 'dump v3.json'
 check v3.json 'p["player_view"] == "Cover"' "a second tap brings the cover back"
 ui "click 28 $HEAD" 'wait 600' 'dump p9.json'

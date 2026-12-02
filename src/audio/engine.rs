@@ -84,6 +84,8 @@ pub struct Engine {
     speed: f32,
     /// The room correction of the feeds started from now on (see `FeedParams::room`).
     room: Option<Arc<super::room::Impulse>>,
+    /// Virtual speakers for headphones: for the feeds started after it is set.
+    spatial: bool,
     /// The file of the track that plays, while it is in memory (see `KeptFile`).
     kept: Arc<super::source::KeptFile>,
     sink: Sink,
@@ -144,6 +146,7 @@ impl Engine {
             crossfeed: Arc::new(AtomicU8::new(0)),
             speed: 1.0,
             room: None,
+            spatial: false,
             kept: Arc::default(),
             peq: PeqShared::new(None),
             sink: Sink::Closed,
@@ -529,6 +532,7 @@ impl Engine {
             speed: self.speed,
             filter: self.settings.filter,
             room: self.room.clone(),
+            spatial: self.spatial,
             kept: self.kept.clone(),
         };
         let handle = FeedHandle::spawn(params)
@@ -637,6 +641,12 @@ impl Engine {
     /// started after this.
     pub fn set_room(&mut self, room: Option<Arc<super::room::Impulse>>) {
         self.room = room;
+    }
+
+    /// Sets whether files are played through virtual speakers. Like the room
+    /// correction it holds for the feeds started after this.
+    pub fn set_spatial(&mut self, on: bool) {
+        self.spatial = on;
     }
 
     /// `(epoch, frames)` played by the callback, compensated for output latency.

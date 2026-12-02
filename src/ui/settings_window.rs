@@ -1053,25 +1053,44 @@ impl OneumApp {
         ui.add_space(14.0);
         widgets::section_title(ui, s.crossfeed);
         let crossfeed_before = self.settings.crossfeed;
+        // Virtual speakers take the crossfeed's place while they are on: its row
+        // keeps what it is set to, and cannot be changed meanwhile.
+        let mut spatial = self.settings.spatial;
         widgets::card(ui, |ui| {
-            widgets::setting_row(ui, s.crossfeed_row, Some(s.crossfeed_desc), true, |ui| {
-                use crate::audio::Crossfeed;
-                widgets::segmented(
-                    ui,
-                    "crossfeed",
-                    &mut self.settings.crossfeed,
-                    &[
-                        (Crossfeed::Off, s.rg_off),
-                        (Crossfeed::Light, s.crossfeed_light),
-                        (Crossfeed::Medium, s.crossfeed_medium),
-                        (Crossfeed::Strong, s.crossfeed_strong),
-                    ],
-                );
+            widgets::setting_row(
+                ui,
+                s.crossfeed_row,
+                Some(s.crossfeed_desc),
+                !spatial,
+                |ui| {
+                    use crate::audio::Crossfeed;
+                    ui.add_enabled_ui(!spatial, |ui| {
+                        widgets::segmented(
+                            ui,
+                            "crossfeed",
+                            &mut self.settings.crossfeed,
+                            &[
+                                (Crossfeed::Off, s.rg_off),
+                                (Crossfeed::Light, s.crossfeed_light),
+                                (Crossfeed::Medium, s.crossfeed_medium),
+                                (Crossfeed::Strong, s.crossfeed_strong),
+                            ],
+                        );
+                    });
+                },
+            );
+            widgets::row_divider(ui);
+            widgets::setting_row(ui, s.spatial_row, Some(s.spatial_desc), true, |ui| {
+                widgets::toggle(ui, &mut spatial, s.spatial_row);
             });
         });
         widgets::section_note(ui, s.crossfeed_hint);
+        widgets::section_note(ui, s.spatial_hint);
         if self.settings.crossfeed != crossfeed_before {
             player.send(Command::SetCrossfeed(self.settings.crossfeed));
+        }
+        if spatial != self.settings.spatial {
+            self.set_spatial(spatial);
         }
 
         ui.add_space(14.0);
@@ -2104,11 +2123,13 @@ mod tests {
         };
         let names: Vec<String> = data_head.iter().map(|c| plain(c)).collect();
         assert_eq!(names, ["Data", "License", "Source"]);
-        assert_eq!(data_rows.len(), 1);
-        for row in data_rows {
+        // The headphone corrections, and the head responses of the virtual speakers.
+        let expected = [("AutoEq", "Jaakko Pasanen"), ("SADIE II", "Apache-2.0")];
+        assert_eq!(data_rows.len(), expected.len());
+        for (row, (what, license)) in data_rows.iter().zip(expected) {
             assert_eq!(row.len(), 3, "{row:?}");
-            assert!(plain(&row[0]).contains("AutoEq"), "{row:?}");
-            assert!(plain(&row[1]).contains("Jaakko Pasanen"), "{row:?}");
+            assert!(plain(&row[0]).contains(what), "{row:?}");
+            assert!(plain(&row[1]).contains(license), "{row:?}");
             assert!(web_address(&row[2]).is_some(), "{row:?}");
         }
         let names: Vec<String> = head.iter().map(|c| plain(c)).collect();

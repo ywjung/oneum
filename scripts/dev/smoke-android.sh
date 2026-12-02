@@ -248,6 +248,7 @@ room_file "$WORK/room.wav"
 $ADB shell mkdir -p "$REMOTE-room"
 $ADB push "$WORK/room.wav" "$REMOTE-room/room.wav" >/dev/null
 room_checks "$REMOTE-room/room.wav"
+speakers_checks
 # The checks above take about as long as a song of the test library: the song that
 # is on is begun again (the button before the play button), so that it does not end
 # by itself under the steps that follow, and those count from the place it has.

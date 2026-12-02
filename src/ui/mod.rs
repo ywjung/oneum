@@ -1859,6 +1859,14 @@ impl OneumApp {
             .send(Command::SetRoom(impulse.map(Arc::new)));
     }
 
+    /// Virtual speakers for headphones on or off.
+    pub(super) fn set_spatial(&mut self, on: bool) {
+        if self.settings.spatial != on {
+            self.settings.spatial = on;
+            self.core.player.send(Command::SetSpatial(on));
+        }
+    }
+
     /// Takes the room correction away, with the file it is kept in.
     pub(super) fn remove_room(&mut self) {
         if self.settings.room.take().is_some() {
@@ -3124,6 +3132,11 @@ impl OneumApp {
                         self.remove_room();
                         continue;
                     }
+                    // Virtual speakers, as their switch in the playback settings.
+                    if id == "spatial_toggle" {
+                        self.set_spatial(!self.settings.spatial);
+                        continue;
+                    }
                     // Playback speed, in percent (as the playback settings set it).
                     if let Some(percent) = id.strip_prefix("speed ") {
                         if let Ok(percent) = percent.parse::<u16>() {
@@ -3683,6 +3696,10 @@ impl OneumApp {
             "enabled": self.settings.room.as_ref().is_some_and(|room| room.enabled),
             "applied": p.room.as_ref().map(|(name, _)| name.clone()),
             "kept_in_file": self.core.paths.room_file().exists(),
+        });
+        state["spatial"] = serde_json::json!({
+            "on": self.settings.spatial,
+            "applied": p.spatial,
         });
         state["output_options"] = serde_json::json!({
             "match_sample_rate": self.settings.output.match_sample_rate,

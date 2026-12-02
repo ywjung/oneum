@@ -2355,6 +2355,44 @@ fn crossfeed_counts_as_processing() {
     assert_eq!(rig.feeds(), 1);
 }
 
+/// Virtual speakers are processing as well, and they stand where the channels of a
+/// file become two, before everything else: what plays starts over where it is.
+#[test]
+fn virtual_speakers_start_the_song_over_where_it_is_and_count_as_processing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let host = long_host(&dir).with_rate(LONG, 44_100).with_bits(LONG, 16);
+    let rig = Rig::start_configured(host, Duration::from_secs(15), |engine| {
+        engine.set_offline_hardware_bits(Some((16, false)));
+    });
+    rig.pace_ms.store(12, Ordering::Relaxed); // real time
+    rig.send(play(&[LONG], 0));
+    let playing = rig.wait("untouched", |s| {
+        s.state == PlayState::Playing && s.position_ms > 300
+    });
+    assert!(!playing.spatial && playing.dither_bits.is_none());
+    assert_eq!(rig.feeds(), 1);
+    rig.send(Command::SetSpatial(true));
+    // (A feed is counted when the first of its audio has been played.)
+    let on = rig.wait("through the speakers: dithered", |s| {
+        s.spatial && s.dither_bits == Some(16) && s.state == PlayState::Playing && rig.feeds() >= 2
+    });
+    assert_eq!(Rig::track(&on), Some(LONG));
+    assert!(
+        on.position_ms + 50 >= playing.position_ms,
+        "from where it was: {} after {}",
+        on.position_ms,
+        playing.position_ms
+    );
+    assert_eq!(rig.feeds(), 2, "the song starts over where it is");
+    // Told what they are already, nothing starts over.
+    rig.send(Command::SetSpatial(true));
+    rig.send(Command::SetSpatial(false));
+    rig.wait("off again", |s| {
+        !s.spatial && s.dither_bits.is_none() && rig.feeds() >= 3
+    });
+    assert_eq!(rig.feeds(), 3);
+}
+
 /// A queue edit can leave the song that is playing as the last one: the radio is asked
 /// then too, not only when a song starts.
 #[test]

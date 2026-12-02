@@ -81,7 +81,11 @@ out += ["",
         "parametric equalizer settings from AutoEq, computed from oratory1990's measurements "
         "(one, Sennheiser Momentum 5 Wireless: computed with AutoEq from a measurement "
         "published by Super* Review, https://squig.link/headphones/) "
-        "| MIT, Copyright (c) 2018-2022 Jaakko Pasanen | https://github.com/jaakkopasanen/AutoEq |"]
+        "| MIT, Copyright (c) 2018-2022 Jaakko Pasanen | https://github.com/jaakkopasanen/AutoEq |",
+        "| Head responses for the virtual speakers (`assets/spatial/sadie2-d1.hrir`): made from "
+        "subject D1 (a dummy head) of the SADIE II Database, University of York, and changed as "
+        "`assets/spatial/NOTICE.txt` tells (directions chosen, one ear mirrored, trimmed, "
+        "equalized) | Apache-2.0 | https://doi.org/10.5281/zenodo.12092466 |"]
 out.append("")
 path = sys.argv[2] if windows else os.path.join(root, "THIRD_PARTY_NOTICES.md")
 with open(path, "w") as f:

@@ -1,8 +1,9 @@
-# Sourced by the smoke tests: the checks of room correction, which are the same on
-# every system. They use the caller's `ui` and `check`.
+# Sourced by the smoke tests: the checks of room correction and of the virtual
+# speakers, which are the same on every system. They use the caller's `ui` and `check`.
 #
 #   room_file <where to write it>      makes an impulse response file there
 #   room_checks <the file as the app reaches it>
+#   speakers_checks                    the virtual speakers switched on and off
 #
 # To be called while a song plays. The response is one that changes little (half as
 # loud, nothing else): what is checked is that it is taken in, kept, applied to what
@@ -28,4 +29,13 @@ room_checks() {
   ui "menu room_import $1.not-there" 'wait 800' 'dump rm4.json' 'menu room_remove' 'wait 1500' 'dump rm5.json'
   check rm4.json 'd["room"]["applied"] == "room" and d["toast"]' "a file that is no sound is refused, and what was there stays"
   check rm5.json 'd["room"]["kept"] is None and d["room"]["applied"] is None and not d["room"]["kept_in_file"] and d["state"] == "Playing"' "taken away, with the file it was kept in"
+}
+# The virtual speakers: switched on, the song that plays starts over where it is and
+# goes through them (the signal path names them where the channel mapping stood, and
+# no crossfeed beside them); switched off, it plays on as it was.
+speakers_checks() {
+  ui 'menu spatial_toggle' 'wait 2000' 'dump vs1.json' 'menu spatial_toggle' 'wait 2000' 'dump vs2.json'
+  check vs1.json 'd["spatial"] == {"on": True, "applied": True} and d["state"] == "Playing" and d["underruns"] == 0' "virtual speakers: switched on, the song plays on through them"
+  check vs1.json 'any(stage.startswith(("가상 스피커", "Virtual speakers")) for stage in (d["signal_path"] or [])) and not any(stage.startswith(("크로스피드", "Crossfeed", "채널 변환", "Channel mapping")) for stage in (d["signal_path"] or []))' "…and the signal path names them, in place of the channel mapping and the crossfeed"
+  check vs2.json 'd["spatial"] == {"on": False, "applied": False} and d["state"] == "Playing" and not any(stage.startswith(("가상 스피커", "Virtual speakers")) for stage in (d["signal_path"] or []))' "switched off, the song plays on as it was"
 }

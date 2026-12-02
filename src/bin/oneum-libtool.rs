@@ -6,6 +6,7 @@
 //! oneum-libtool gen-db <N> <data_dir>       write N synthetic tracks into <data_dir>/library.db
 //! oneum-libtool open-bench <data_dir>       time Library::open on an existing database
 //! oneum-libtool scan <folder> [--verbose]   scan a folder into a throw-away library
+//! oneum-libtool bench-speakers             time the virtual speakers on noise, by rate and channels
 //! oneum-libtool audio-devices               list output devices: rates, hardware formats, exclusive owner
 //! oneum-libtool audio-probe <id> <rate> [--exclusive]
 //!                                           switch a device to a rate for a second, then put it back
@@ -30,6 +31,7 @@ const USAGE: &str = "usage:
   oneum-libtool loudness-vs-tags <folder>
   oneum-libtool sound-prints [--verbose] <file-or-folder>…
   oneum-libtool leveled <folder> [--count N] [--ab <out.wav>]
+  oneum-libtool bench-speakers
   oneum-libtool audio-devices
   oneum-libtool audio-probe <device-id> <rate> [--exclusive]
   oneum-libtool audio-selftest <device-id>";
@@ -525,6 +527,7 @@ fn main() -> ExitCode {
         ["sound-prints", "--verbose", paths @ ..] if !paths.is_empty() => sound_prints(paths, true),
         ["sound-prints", paths @ ..] if !paths.is_empty() => sound_prints(paths, false),
         ["leveled", folder, options @ ..] => leveled(Path::new(folder), options),
+        ["bench-speakers"] => bench_speakers(),
         ["audio-devices"] => audio_devices(),
         ["audio-probe", id, rate] => audio_probe(id, rate, false),
         ["audio-probe", id, rate, "--exclusive"] => audio_probe(id, rate, true),
@@ -538,6 +541,59 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Times the virtual speakers (`audio::spatial`) on twenty seconds of noise, in the
+/// pieces a decoder gives: how many times as fast as the music plays they are on one
+/// core, by the file's rate and channels.
+fn bench_speakers() -> Result<(), String> {
+    use oneum::audio::spatial::Renderer;
+    const SECONDS: usize = 20;
+    println!(
+        "virtual speakers, {SECONDS} s of noise each ({})",
+        if cfg!(debug_assertions) {
+            "debug build: the numbers are not representative"
+        } else {
+            "release build"
+        }
+    );
+    for (rate, channels) in [
+        (44_100u32, 2usize),
+        (96_000, 2),
+        (192_000, 2),
+        (48_000, 6),
+        (96_000, 6),
+        (96_000, 8),
+        (192_000, 8),
+    ] {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let input: Vec<f32> = (0..rate as usize * SECONDS * channels)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * 0.1
+            })
+            .collect();
+        // (Making the responses ready for a rate is done once; it is timed apart.)
+        let begun = Instant::now();
+        let mut speakers =
+            Renderer::new(rate, channels, None).ok_or("no speakers for these channels")?;
+        let made_ready = begun.elapsed();
+        let mut out = Vec::with_capacity(rate as usize * SECONDS * 2);
+        let begun = Instant::now();
+        for piece in input.chunks(4096 * channels) {
+            speakers.process(piece, &mut out);
+        }
+        let took = begun.elapsed();
+        println!(
+            "  {channels} channels at {rate} Hz: {:.3} s ({:.0} times as fast as it plays), ready in {:.1} ms",
+            took.as_secs_f64(),
+            SECONDS as f64 / took.as_secs_f64(),
+            made_ready.as_secs_f64() * 1000.0
+        );
+    }
+    Ok(())
 }
 
 /// Prints what the system reports about every output device. Read-only.

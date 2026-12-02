@@ -93,7 +93,11 @@ for package in rows:
 
 # Data compiled into the program that is not a crate: (label, license file in the repository).
 DATA = [("AutoEq headphone correction data (assets/corrections/headphones.txt)",
-         "assets/corrections/LICENSE-AutoEq.txt")]
+         "assets/corrections/LICENSE-AutoEq.txt"),
+        ("SADIE II Database, University of York: head responses for the virtual speakers "
+         "(assets/spatial/sadie2-d1.hrir, made from subject D1 and changed as "
+         "assets/spatial/NOTICE.txt tells)",
+         "assets/spatial/LICENSE-SADIE-II.txt")]
 for label, relative in DATA:
     with open(os.path.join(root, relative), "rb") as f:
         text = f.read().decode("utf-8").replace("\r\n", "\n").strip()

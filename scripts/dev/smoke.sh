@@ -366,17 +366,24 @@ check la3.json 'd["rediscover"] == "Played" and d["rows"] > 0' "…and back"
 check la4.json 'd["nav"] == "Songs" and d["rows"] == 20' "back to all songs"
 
 echo "== equalizer, crossfeed, radio"
-# The Playback tab: scrolled to its end for the radio switch, and 373 points back up from
-# there for the equalizer row and the crossfeed strengths (the correction card lies between:
-# when it gains a row, 55 points, or the explanation under it gains or loses a line, 13
-# points, this number moves with it).
+# The Playback tab: scrolled to its end for the radio switch, and 490 points back up from
+# there for the equalizer row and the crossfeed strengths (the headphone card's second row
+# and the correction card lie between: when one of them gains a row, 55 points, or an
+# explanation under them gains or loses a line, 13 points, this number moves with it).
+# The switch of the virtual speakers is the row under the crossfeed's: while it is on, the
+# crossfeed cannot be set.
 # Then the equalizer sheet: preset list, on/off switch, reset.
-ui 'click 1081 20' 'wait 600' 'click 510 176' 'wait 500' 'scroll 590 400 -2000' 'wait 500' 'scroll 590 400 373' 'wait 500' \
-   'click 779 413' 'wait 400' 'dump sh1.json' 'click 671 413' 'wait 300' 'scroll 590 400 -2000' 'wait 500' 'click 846 526' 'wait 400' 'dump sh2.json' \
-   'click 846 526' 'wait 400' 'dump sh3.json' 'scroll 590 400 373' 'wait 500' 'click 843 301' 'wait 600' 'dump sh4.json' \
+ui 'click 1081 20' 'wait 600' 'click 510 176' 'wait 500' 'scroll 590 400 -4000' 'wait 500' 'scroll 590 400 490' 'wait 500' \
+   'click 779 413' 'wait 400' 'dump sh1.json' 'click 671 413' 'wait 300' \
+   'click 846 469' 'wait 600' 'dump sh1b.json' 'click 779 413' 'wait 400' 'dump sh1c.json' 'click 846 469' 'wait 600' 'dump sh1d.json' \
+   'scroll 590 400 -4000' 'wait 500' 'click 846 526' 'wait 400' 'dump sh2.json' \
+   'click 846 526' 'wait 400' 'dump sh3.json' 'scroll 590 400 490' 'wait 500' 'click 843 301' 'wait 600' 'dump sh4.json' \
    'click 435 183' 'wait 500' 'click 342 435' 'wait 500' 'dump sh5.json' 'click 855 133' 'wait 400' 'dump sh6.json' \
    'click 883 183' 'wait 400' 'dump sh7.json' 'key Escape' 'wait 400' 'dump sh8.json'
 check sh1.json 'd["crossfeed"] == "Medium"' "Playback tab: headphone crossfeed strength"
+check sh1b.json 'd["spatial"]["on"] and d["spatial"]["applied"] and d["crossfeed"] == "Off"' "…the switch of the virtual speakers"
+check sh1c.json 'd["spatial"]["on"] and d["crossfeed"] == "Off"' "…while they are on, the crossfeed cannot be set"
+check sh1d.json 'not d["spatial"]["on"] and not d["spatial"]["applied"]' "…and off again"
 check sh2.json 'd["crossfeed"] == "Off" and d["radio"]' "…off again; the radio switch"
 check sh3.json 'not d["radio"]' "…and off again"
 check sh4.json 'd["eq_open"] and not d["settings_open"]' "the equalizer row opens the equalizer"
@@ -516,6 +523,7 @@ ui "open $MUSIC/아이유/꽃갈피/03 사랑이 지나가면.flac" 'wait 1500' 
 lyrics_checks 127.0.0.1 127.0.0.1 "$PROFILE"
 room_file "$WORK/room.wav"
 room_checks "$WORK/room.wav"
+speakers_checks
 ui 'click 1118 20' 'wait 300' 'click 1118 20' 'wait 400' 'dump ly9.json'
 check ly9.json 'd["right_panel"] != "Info" and not d["lyrics"]["online"]' "the panel is put away, and lyrics from the internet are off again"
 if grep -rq "사랑이 지나가면" "$PROFILE/cache/lyrics" 2>/dev/null && ! ls "$PROFILE/cache/lyrics" | grep -q "사랑"; then

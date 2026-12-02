@@ -67,6 +67,9 @@ pub struct Settings {
     pub eq: EqSettings,
     /// Headphone crossfeed (off by default).
     pub crossfeed: Crossfeed,
+    /// Virtual speakers for headphones (off by default; see `audio::spatial`). While
+    /// they are on, they take the crossfeed's place.
+    pub spatial: bool,
     /// Crossfade between songs, in seconds (0, the default: none).
     #[serde(deserialize_with = "lenient_number")]
     pub crossfade_secs: u8,
@@ -494,6 +497,7 @@ impl Default for Settings {
             output: OutputSettings::default(),
             eq: EqSettings::default(),
             crossfeed: Crossfeed::Off,
+            spatial: false,
             crossfade_secs: 0,
             network_folders: Vec::new(),
             passwords_to_forget: Vec::new(),
@@ -556,6 +560,10 @@ mod tests {
         assert_eq!(s.crossfeed, Crossfeed::Off);
         let cf: Settings = serde_json::from_str(r#"{"crossfeed":"Medium"}"#).expect("parses");
         assert_eq!(cf.crossfeed, Crossfeed::Medium);
+        // Virtual speakers: off unless the file says otherwise.
+        assert!(!s.spatial && !cf.spatial);
+        let on: Settings = serde_json::from_str(r#"{"spatial":true}"#).expect("parses");
+        assert!(on.spatial);
         let eq: Settings = serde_json::from_str(
             r#"{"eq":{"enabled":true,"gains_db":[3,0,0,0,0,0,0,0,0,-2]},
                 "eq_presets":[{"name":"내 헤드폰","preamp_db":-3,"gains_db":[3,2,1,0,0,0,0,0,1,2]}]}"#,

@@ -1,0 +1,33 @@
+Head responses for the virtual speakers (sadie2-d1.hrir)
+
+Source: the SADIE II Database, University of York (AudioLab), version 2-2,
+https://doi.org/10.5281/zenodo.12092466, file D1.zip (subject D1, a dummy head
+measured in an anechoic room), read on 2026-12-02. Licensed under the Apache
+License, Version 2.0; the text is in LICENSE-SADIE-II.txt beside this file.
+The database is described in: C. Armstrong, L. Thresh, D. Murphy and G. Kearney,
+"A Perceptual Evaluation of Individual and Non-Individual HRTFs: A Case Study of
+the SADIE II Database", Applied Sciences 8(11), 2029, 2018,
+https://doi.org/10.3390/app8112029.
+
+This file is not the database's own: it was made from it by
+scripts/dev/make-hrir.py, which changes the measurements in these ways.
+
+* Seven directions on the level of the ears are taken (straight ahead, 15, 30, 90,
+  110 and 135 degrees to the left, straight behind), at 48 kHz and at 96 kHz.
+* Of each measurement the left ear is kept as the ear on the speaker's side and the
+  right ear as the ear on the far side; a speaker on the right uses the same two
+  with the ears changed over. Ahead and behind, both ears have the left ear's
+  response.
+* The same number of samples of silence is cut from the front of every response of
+  a rate, and what is left fades in over its first sixth of a millisecond and out
+  over its last two thirds of a millisecond.
+* One equalizer is applied to all of them, the same for both ears and every
+  direction (so that the differences between the ears and between the directions
+  stay what was measured): it makes the pair of speakers at 30 degrees left and
+  right leave the tone of the music as it is. It is the inverse of what an ear gets
+  from that pair, in thirds of an octave (both speakers added as they arrive up to
+  400 Hz, their powers added from 1 kHz on, a blend between), held above 18 kHz,
+  limited to 12 dB, and minimum phase. The responses are 8 milliseconds long after
+  it.
+* The samples are stored as 32 bit floating point numbers in a file format of the
+  app's own.
