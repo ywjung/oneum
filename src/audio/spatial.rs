@@ -292,7 +292,9 @@ fn places_of_bits(bits: u32) -> Option<Vec<Place>> {
 }
 
 /// By the number of channels alone, in the order the plain mix takes them to be in
-/// (`dsp::to_stereo`: FL FR FC LFE and the surrounds).
+/// (`dsp::to_stereo`: FL FR FC LFE and the surrounds). A file that names the same
+/// positions gets the same places from `places_of_bits`: one surround pair stands at
+/// 110 degrees here too (the pair of 6.1 as well, which has one speaker behind it).
 fn places_of_count(channels: usize) -> Option<Vec<Place>> {
     use Place::{Left, Middle, Out, Right};
     let (l, r, c) = (Left(FRONT), Right(FRONT), Middle(0));
@@ -303,7 +305,7 @@ fn places_of_count(channels: usize) -> Option<Vec<Place>> {
         4 => vec![l, r, Left(110), Right(110)],
         5 => vec![l, r, c, Left(110), Right(110)],
         6 => vec![l, r, c, Out, Left(110), Right(110)],
-        7 => vec![l, r, c, Out, Middle(180), Left(90), Right(90)],
+        7 => vec![l, r, c, Out, Middle(180), Left(110), Right(110)],
         8 => vec![l, r, c, Out, Left(135), Right(135), Left(90), Right(90)],
         _ => return None,
     })
@@ -847,6 +849,15 @@ mod tests {
                 Right(90)
             ])
         );
+        // 6.1 (FL FR FC LFE, one speaker straight behind, and one surround pair): that
+        // pair stands at 110 degrees like every pair that is the only one, whether
+        // the file names its positions or only has seven channels.
+        let with_one_behind = vec![l, r, c, Out, Middle(180), Left(110), Right(110)];
+        assert_eq!(
+            places(7, Some(0b111_0000_1111)),
+            Some(with_one_behind.clone())
+        );
+        assert_eq!(places(7, None), Some(with_one_behind));
         // 2.1: the third channel is no centre.
         assert_eq!(places(3, Some(0b1011)), Some(vec![l, r, Out]));
         assert_eq!(places(3, None), Some(vec![l, r, c]));
