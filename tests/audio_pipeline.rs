@@ -3751,6 +3751,32 @@ fn through_speakers(path: &std::path::Path) -> Vec<f32> {
     out
 }
 
+/// By how many decibels the virtual speakers of a stereo file at `rate` change a
+/// steady tone of `hz` that is the same in both channels, worked out apart from the
+/// engine: the tone through a renderer of its own, once it has settled.
+fn speakers_change_what_is_in_the_middle_by(hz: f32, rate: u32) -> f32 {
+    let frames = rate as usize;
+    let tone: Vec<f32> = (0..frames)
+        .map(|n| {
+            let turn = std::f64::consts::TAU * f64::from(hz) * n as f64 / f64::from(rate);
+            (0.5 * turn.sin()) as f32
+        })
+        .collect();
+    let both: Vec<f32> = tone.iter().flat_map(|sample| [*sample, *sample]).collect();
+    let mut speakers =
+        oneum::audio::spatial::Renderer::new(rate, 2, None).expect("speakers for stereo");
+    let mut out = Vec::new();
+    speakers.process(&both, &mut out);
+    let left: Vec<f32> = out
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|frame| frame[0])
+        .collect();
+    let settled = frames / 2..frames;
+    20.0 * (level_at(&left[settled.clone()], hz, rate) / level_at(&tone[settled], hz, rate)).log10()
+}
+
 /// Virtual speakers: what plays is the file through them, frame for frame; what is in
 /// the middle stays there; a tone cut in two files is still one tone where they meet;
 /// and with them there is no crossfeed.
@@ -3796,13 +3822,20 @@ fn virtual_speakers_play_what_they_make_of_the_file_and_keep_songs_joined() {
             n as i64 - boundary as i64
         );
     }
-    // A sound in the middle at 441 Hz: as loud as it was.
+    // A sound in the middle at 441 Hz: under what it was by what the speakers of a
+    // stereo file turn such a tone down by (they turn everything down so far that a
+    // sound in the middle gets no pitch louder than it was), and by nothing else on
+    // the way.
     let settled = 20_000..boundary - 2_000;
     let change = 20.0
         * (level_at(&left[settled.clone()], 441.0, 44_100)
             / level_at(&plain.left()[settled], 441.0, 44_100))
         .log10();
-    assert!(change.abs() < 0.5, "{change:.3} dB");
+    let by_the_speakers = speakers_change_what_is_in_the_middle_by(441.0, 44_100);
+    assert!(
+        by_the_speakers < 0.0 && (change - by_the_speakers).abs() < 0.01,
+        "{change:.3} dB, {by_the_speakers:.3} dB by the speakers"
+    );
 
     // With them there is no crossfeed, whatever it is set to.
     let with_crossfeed = play_set_up(&songs, 44_100, 0, |engine| {

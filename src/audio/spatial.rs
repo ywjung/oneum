@@ -21,16 +21,28 @@
 //! equalizer over all the responses (the same for every direction and both ears, so
 //! that every difference between the ears and between the speakers stays what was
 //! measured) makes the front pair leave the music's tone as it is: what is in the
-//! middle of a stereo recording comes out as loud as it went in up to 1 kHz, and what
-//! one speaker plays reaches the two ears together with the power it had from there
-//! up. What two speakers do to a sound in the middle above 1 kHz stays: the two
-//! arrive out of step at each ear, and around 1.6 kHz the sound is some decibels
-//! weaker, as it is in front of two speakers in a room without echoes.
+//! middle of a stereo recording keeps the level of its lowest notes up to 1 kHz, and
+//! what one speaker plays reaches the two ears together with the power it has at that
+//! level from there up. What two speakers do to a sound in the middle above 1 kHz
+//! stays: the two arrive out of step at each ear, and around 1.6 kHz the sound is
+//! some decibels weaker, as it is in front of two speakers in a room without echoes;
+//! where they arrive in step again it is stronger than its low notes, by up to 2.5 dB
+//! (at 6.8 kHz).
 //!
-//! The level: low notes reach both ears alike from every speaker, so the same low note
-//! in every channel adds up in each ear. With more speakers than the front pair
-//! everything is turned down by so much that this sum is what one channel was (the
-//! plain mix of a surround file is turned down on the same ground).
+//! The level: the same sound in every channel adds up in each ear. Low notes do from
+//! every speaker (they reach both ears alike), higher ones wherever the speakers
+//! reach an ear in step. Everything is turned down by so much that a sound which is
+//! the same in every channel of the file gets no frequency louder than it was: for
+//! each ear the responses of all the file's speakers are added, and the frequency
+//! that sum lets through most comes out as loud as it went in (`Ready::level`). For
+//! the front pair that is 2.5 dB (a stereo file, and a file of one channel, which
+//! both speakers play), for 5.1 it is 10.7 dB, and for 7.1, whose low notes are its
+//! loudest, 11 dB. A steady tone at full scale that is the same in every channel is
+//! at full scale or under it afterwards, whatever its pitch: the limiter at the end
+//! of the feed is not given such a sound louder than the file had it. What is not
+//! the same in every channel, and what is no steady tone, can still peak higher than
+//! it did. (The plain mix of a surround file is turned down on the same ground: what
+//! its channels have alike cannot come out above what it was.)
 //!
 //! It stands where the channels of a file become two (`audio::feed`), at the file's own
 //! rate, and takes the place of the plain mix there. It has no notion of the listener's
@@ -38,6 +50,7 @@
 use super::resample::StereoResampler;
 use super::room::{Channel, Taps};
 use rustfft::FftPlanner;
+use rustfft::num_complex::Complex;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// What the dummy head's ears heard of a speaker in each direction that is used.
@@ -49,6 +62,12 @@ const LEAD_FRAMES: usize = 256;
 const KEPT_RATES: usize = 4;
 /// Where the front pair stands: so many degrees left and right of straight ahead.
 const FRONT: u32 = 30;
+/// How many times as long as a response the transform is, at the least, that looks
+/// for the frequency the speakers of a file are loudest at (see `loudest`).
+const FINE: usize = 16;
+/// For how many arrangements of speakers the level is kept with a rate (a queue of
+/// files is of one or two).
+const KEPT_LEVELS: usize = 8;
 
 /// One direction as it was measured: what the ear on the speaker's side heard, and the
 /// ear on the far side.
@@ -120,15 +139,21 @@ fn measured() -> &'static [Set] {
     SETS.get_or_init(|| read_sets(MEASURED).unwrap_or_default())
 }
 
+/// What one ear heard of a speaker, made ready for audio at one rate.
+struct Heard {
+    /// As the convolver takes it.
+    filter: Arc<Taps>,
+    /// Tap by tap: what the level of a file is worked out from.
+    taps: Vec<f32>,
+}
+
 /// One direction made ready for audio at one rate.
 struct ReadyPair {
     azimuth: u32,
-    near: Arc<Taps>,
-    /// The same as `near` (not a second one like it) straight ahead and behind.
-    far: Arc<Taps>,
-    /// What each lets through of the lowest notes (the sum of its taps).
-    near_low: f32,
-    far_low: f32,
+    near: Heard,
+    /// Its filter is the same as `near`'s (not a second one like it) straight ahead
+    /// and behind.
+    far: Heard,
 }
 
 /// The directions made ready for audio at one rate.
@@ -136,10 +161,11 @@ struct Ready {
     rate: u32,
     pairs: Vec<ReadyPair>,
     /// What an ear hears of the front pair when both speakers play the same (the
-    /// two responses of a front speaker added), and what that lets through of the
-    /// lowest notes.
-    both: Arc<Taps>,
-    both_low: f32,
+    /// two responses of a front speaker added).
+    both: Heard,
+    /// The levels that were worked out at this rate, each with the places of the
+    /// speakers it is for (see `Ready::level`).
+    levels: Mutex<Vec<(Vec<Place>, f32)>>,
 }
 
 /// A measured pair as it is used at `to`: converted where it was measured at another
@@ -196,27 +222,33 @@ fn ready(rate: u32) -> Option<Arc<Ready>> {
         let (near, far) = at_rate(&pair.near, &pair.far, from.rate, rate)?;
         if pair.azimuth == FRONT {
             let sum: Vec<f32> = near.iter().zip(&far).map(|(n, f)| n + f).collect();
-            both = Some((Arc::new(Taps::new(&sum, &mut planner)), sum.iter().sum()));
+            both = Some(Heard {
+                filter: Arc::new(Taps::new(&sum, &mut planner)),
+                taps: sum,
+            });
         }
-        let near_taps = Arc::new(Taps::new(&near, &mut planner));
-        let far_taps = match near == far {
-            true => Arc::clone(&near_taps),
+        let near_filter = Arc::new(Taps::new(&near, &mut planner));
+        let far_filter = match near == far {
+            true => Arc::clone(&near_filter),
             false => Arc::new(Taps::new(&far, &mut planner)),
         };
         pairs.push(ReadyPair {
             azimuth: pair.azimuth,
-            near: near_taps,
-            far: far_taps,
-            near_low: near.iter().sum(),
-            far_low: far.iter().sum(),
+            near: Heard {
+                filter: near_filter,
+                taps: near,
+            },
+            far: Heard {
+                filter: far_filter,
+                taps: far,
+            },
         });
     }
-    let (both, both_low) = both?;
     let ready = Arc::new(Ready {
         rate,
         pairs,
-        both,
-        both_low,
+        both: both?,
+        levels: Mutex::new(Vec::new()),
     });
     if kept.len() >= KEPT_RATES {
         kept.remove(0);
@@ -327,6 +359,99 @@ pub fn speakers(channels: usize, layout: Option<u32>) -> Option<usize> {
     )
 }
 
+impl Ready {
+    /// What the left ear and the right get of the speaker at `place`: of one on the
+    /// left its own ear what the near ear heard and the other what the far ear
+    /// heard, of one on the right the other way round, of one in the middle both the
+    /// same. `None`: nothing was measured where it stands. (`Place::Out` is no
+    /// speaker, and is not asked for.)
+    fn ears(&self, place: Place) -> Option<(&Heard, &Heard)> {
+        let pair = |azimuth: u32| self.pairs.iter().find(|pair| pair.azimuth == azimuth);
+        match place {
+            Place::Out => None,
+            Place::Both => Some((&self.both, &self.both)),
+            Place::Middle(azimuth) => pair(azimuth).map(|pair| (&pair.near, &pair.near)),
+            Place::Left(azimuth) => pair(azimuth).map(|pair| (&pair.near, &pair.far)),
+            Place::Right(azimuth) => pair(azimuth).map(|pair| (&pair.far, &pair.near)),
+        }
+    }
+
+    /// By what everything is multiplied for a file whose speakers stand at `places`,
+    /// so that a sound which is the same in every channel gets no frequency louder
+    /// than it was (see the top of this file): one over what the responses of all
+    /// the speakers, added for each ear, let through of the frequency they let
+    /// through most. Worked out once for an arrangement at this rate and kept (every
+    /// feed asks, and each seek begins one). `None`: a speaker stands where nothing
+    /// was measured, or no speaker plays.
+    fn level(&self, places: &[Place]) -> Option<f32> {
+        let kept = |levels: &[(Vec<Place>, f32)]| {
+            levels
+                .iter()
+                .find(|(of, _)| of == places)
+                .map(|(_, level)| *level)
+        };
+        let found = kept(&self.levels.lock().unwrap_or_else(|p| p.into_inner()));
+        if found.is_some() {
+            return found;
+        }
+        // What each ear gets when every channel plays the same click.
+        let add = |sum: &mut Vec<f32>, taps: &[f32]| {
+            if sum.len() < taps.len() {
+                sum.resize(taps.len(), 0.0);
+            }
+            for (sum, tap) in sum.iter_mut().zip(taps) {
+                *sum += tap;
+            }
+        };
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for place in places.iter().filter(|place| **place != Place::Out) {
+            let (to_left, to_right) = self.ears(*place)?;
+            add(&mut left, &to_left.taps);
+            add(&mut right, &to_right.taps);
+        }
+        // (Speakers that stand alike on both sides give both ears one sum.)
+        let most = match left == right {
+            true => loudest(&left),
+            false => loudest(&left).max(loudest(&right)),
+        };
+        if !most.is_finite() || most <= 0.0 {
+            return None;
+        }
+        let level = 1.0 / most;
+        // (No lock is held while it is worked out: another may have kept it since.)
+        let mut levels = self.levels.lock().unwrap_or_else(|p| p.into_inner());
+        if kept(&levels).is_none() {
+            if levels.len() >= KEPT_LEVELS {
+                levels.remove(0);
+            }
+            levels.push((places.to_vec(), level));
+        }
+        Some(level)
+    }
+}
+
+/// How much a filter of these taps lets through of the frequency it lets through most
+/// (0 Hz and half the rate are among those looked at). The transform that looks is
+/// `FINE` times as long as the taps or longer: the frequencies it looks at then lie
+/// so close that what is between two of them is louder than both by less than a
+/// thousandth of a decibel (a tenth of that, for the arrangements that go by the
+/// number of channels; a test holds the level against a search made the plain way).
+fn loudest(taps: &[f32]) -> f32 {
+    if taps.is_empty() {
+        return 0.0;
+    }
+    let size = (taps.len() * FINE).next_power_of_two();
+    let mut bins: Vec<Complex<f32>> = taps.iter().map(|tap| Complex::new(*tap, 0.0)).collect();
+    bins.resize(size, Complex::new(0.0, 0.0));
+    FftPlanner::<f32>::new()
+        .plan_fft_forward(size)
+        .process(&mut bins);
+    bins[..=size / 2]
+        .iter()
+        .map(|bin| bin.norm())
+        .fold(0.0, f32::max)
+}
+
 /// One channel's speaker at work.
 enum Speaker {
     Out,
@@ -349,8 +474,8 @@ pub struct Renderer {
     places: Vec<Place>,
     /// One for each channel, in the order of the channels.
     speakers: Vec<Speaker>,
-    /// What brings the lowest notes back to what they were where every speaker plays
-    /// the same (see the top of this file).
+    /// What turns everything down so far that a sound which is the same in every
+    /// channel gets no frequency louder than it was (`Ready::level`).
     gain: f32,
     one: Vec<f32>,
     other: Vec<f32>,
@@ -365,53 +490,30 @@ impl Renderer {
     pub fn new(rate: u32, channels: usize, layout: Option<u32>) -> Option<Self> {
         let places = places(channels, layout)?;
         let ready = ready(rate)?;
-        let pair = |azimuth: u32| ready.pairs.iter().find(|pair| pair.azimuth == azimuth);
-        let (mut low_left, mut low_right) = (0.0f32, 0.0f32);
+        let gain = ready.level(&places)?;
         let mut speakers = Vec::with_capacity(places.len());
         for place in &places {
             speakers.push(match *place {
                 Place::Out => Speaker::Out,
-                Place::Both => {
-                    low_left += ready.both_low;
-                    low_right += ready.both_low;
-                    Speaker::Middle(Channel::new(&ready.both))
-                }
-                Place::Middle(azimuth) => {
-                    let pair = pair(azimuth)?;
-                    low_left += pair.near_low;
-                    low_right += pair.near_low;
-                    Speaker::Middle(Channel::new(&pair.near))
-                }
-                Place::Left(azimuth) => {
-                    let pair = pair(azimuth)?;
-                    low_left += pair.near_low;
-                    low_right += pair.far_low;
-                    Speaker::Side {
-                        to_left: Channel::new(&pair.near),
-                        to_right: Channel::new(&pair.far),
-                    }
-                }
-                Place::Right(azimuth) => {
-                    let pair = pair(azimuth)?;
-                    low_left += pair.far_low;
-                    low_right += pair.near_low;
-                    Speaker::Side {
-                        to_left: Channel::new(&pair.far),
-                        to_right: Channel::new(&pair.near),
+                place => {
+                    let (to_left, to_right) = ready.ears(place)?;
+                    // (One response for both ears: one filter does for both.)
+                    match Arc::ptr_eq(&to_left.filter, &to_right.filter) {
+                        true => Speaker::Middle(Channel::new(&to_left.filter)),
+                        false => Speaker::Side {
+                            to_left: Channel::new(&to_left.filter),
+                            to_right: Channel::new(&to_right.filter),
+                        },
                     }
                 }
             });
-        }
-        let most = low_left.max(low_right);
-        if !most.is_finite() || most <= 0.0 {
-            return None;
         }
         Some(Renderer {
             rate,
             channels,
             places,
             speakers,
-            gain: 1.0 / most,
+            gain,
             one: Vec::new(),
             other: Vec::new(),
             left: Vec::new(),
@@ -544,22 +646,46 @@ mod tests {
         signal.iter().map(|s| f64::from(*s) * f64::from(*s)).sum()
     }
 
-    /// What each ear hears of a click that only the channel `n` of a file of
-    /// `channels` plays, at the first rate that was measured, with the renderer's
-    /// level taken out again: the response of that channel's speaker at each ear.
-    fn click_heard(channels: usize, n: usize) -> (Vec<f32>, Vec<f32>) {
-        let set = &measured()[0];
-        let frames = set.pairs[0].near.len() + 50;
-        let mut renderer = Renderer::new(set.rate, channels, None).expect("known channels");
+    /// What each ear hears of a click in every channel that `plays` picks of a file of
+    /// `channels` at `rate`, with the renderer's level taken out again: the responses
+    /// of those channels' speakers at each ear, added.
+    fn clicks_heard(
+        rate: u32,
+        channels: usize,
+        plays: impl Fn(usize) -> bool,
+    ) -> (Vec<f32>, Vec<f32>) {
+        // (The responses are 8 ms long.)
+        let frames = rate as usize / 50;
+        let mut renderer = Renderer::new(rate, channels, None).expect("known channels");
         let input = interleaved(channels, frames, |channel| {
             let mut samples = vec![0.0; frames];
-            samples[0] = if channel == n { 1.0 } else { 0.0 };
+            samples[0] = if plays(channel) { 1.0 } else { 0.0 };
             samples
         });
         let (left, right) = rendered(&mut renderer, &input);
         let level = renderer.gain;
         let whole = |ear: Vec<f32>| ear.iter().map(|sample| sample / level).collect();
         (whole(left), whole(right))
+    }
+
+    /// The same of a click that only the channel `n` plays, at the first rate that
+    /// was measured: the response of that channel's speaker at each ear.
+    fn click_heard(channels: usize, n: usize) -> (Vec<f32>, Vec<f32>) {
+        clicks_heard(measured()[0].rate, channels, |channel| channel == n)
+    }
+
+    /// How much a filter of `taps` lets through of a tone of `hz` at `rate`, worked
+    /// out the plain way: every tap turned as far as the tone has gone on by it.
+    fn lets_through(taps: &[f32], rate: u32, hz: f64) -> f64 {
+        let (turn_im, turn_re) = (TAU * hz / f64::from(rate)).sin_cos();
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for tap in taps {
+            (re, im) = (
+                re * turn_re - im * turn_im + f64::from(*tap),
+                re * turn_im + im * turn_re,
+            );
+        }
+        re.hypot(im)
     }
 
     /// Whether `heard` is the response `taps` and nothing after it, to what the
@@ -637,39 +763,23 @@ mod tests {
     fn a_click_in_one_channel_comes_out_as_what_each_ear_heard() {
         let set = &measured()[0];
         let front = set.pairs.iter().find(|pair| pair.azimuth == 30).unwrap();
-        let gain = 1.0 / (front.near.iter().sum::<f32>() + front.far.iter().sum::<f32>());
-        let frames = front.near.len() + 50;
-        let click = |channel: usize| {
-            let mut renderer = Renderer::new(set.rate, 2, None).unwrap();
-            let input = interleaved(2, frames, |n| {
-                let mut samples = vec![0.0; frames];
-                samples[0] = if n == channel { 1.0 } else { 0.0 };
-                samples
-            });
-            rendered(&mut renderer, &input)
-        };
-        let close = |heard: &[f32], taps: &[f32]| {
-            heard
-                .iter()
-                .zip(taps.iter().chain(std::iter::repeat(&0.0)))
-                .all(|(h, tap)| (h - tap * gain).abs() < 2e-5)
-        };
-        let (left, right) = click(0);
+        // (At the renderer's level, which another test is about.)
+        let (left, right) = click_heard(2, 0);
         assert!(
-            close(&left, &front.near),
+            is_response(&left, &front.near),
             "the left speaker in the left ear"
         );
         assert!(
-            close(&right, &front.far),
+            is_response(&right, &front.far),
             "the left speaker in the right ear"
         );
-        let (left, right) = click(1);
+        let (left, right) = click_heard(2, 1);
         assert!(
-            close(&left, &front.far),
+            is_response(&left, &front.far),
             "the right speaker in the left ear"
         );
         assert!(
-            close(&right, &front.near),
+            is_response(&right, &front.near),
             "the right speaker in the right ear"
         );
     }
@@ -741,45 +851,135 @@ mod tests {
     }
 
     #[test]
-    fn a_low_note_in_every_channel_comes_out_as_loud_as_it_went_in() {
-        for (rate, channels) in [
-            (48_000, 1),
-            (48_000, 2),
-            (44_100, 2),
-            (48_000, 6),
-            (96_000, 8),
+    fn the_same_sound_in_every_channel_gets_no_pitch_louder_than_it_was() {
+        // Full scale and the same in every channel of the file (in a stereo recording:
+        // what is in the middle, a voice), at pitches from the lowest notes to the
+        // highest, among them the ones at which the speakers add up to most in an ear
+        // (the front pair around 3.3 and 6.8 kHz, with a surround pair around 7.1 kHz).
+        // No sample is above full scale once the tone has been there for as long as
+        // the responses are (they are 8 ms long, 20 ms are left out).
+        //
+        // What this does not promise: a sound that is no steady tone can still peak
+        // higher than it did (a filter moves the parts of a sound against each
+        // other), and so can channels that are not the same.
+        let pitches = [
+            40.0, 300.0, 1_000.0, 3_300.0, 5_000.0, 6_820.0, 7_110.0, 9_000.0, 12_000.0, 16_000.0,
+            20_000.0,
+        ];
+        let mut louder = Vec::new();
+        for (rate, channels) in [(48_000, 2), (44_100, 2), (96_000, 1), (48_000, 6)] {
+            let frames = rate as usize / 10;
+            for hz in pitches {
+                let mut renderer = Renderer::new(rate, channels, None).unwrap();
+                let input = interleaved(channels, frames, |_| tone(rate, hz, frames, 1.0));
+                let (left, right) = rendered(&mut renderer, &input);
+                let settled = rate as usize / 50;
+                let peak = left[settled..]
+                    .iter()
+                    .chain(&right[settled..])
+                    .fold(0.0f32, |most, sample| most.max(sample.abs()));
+                if peak > 1.001 {
+                    louder.push(format!(
+                        "{channels} channels at {rate} Hz, {hz} Hz: {peak:.4}"
+                    ));
+                }
+            }
+        }
+        assert!(louder.is_empty(), "above full scale: {louder:#?}");
+    }
+
+    #[test]
+    fn everything_is_turned_down_by_what_the_loudest_pitch_asks_for_and_no_more() {
+        use Place::{Left, Middle, Right};
+        // (rate, channels, and the level in decibels as the documents give it.)
+        for (rate, channels, written) in [
+            (48_000, 1, -2.5),
+            (48_000, 2, -2.5),
+            (44_100, 2, -2.5),
+            (48_000, 6, -10.7),
+            (48_000, 7, -10.4),
+            (96_000, 8, -11.0),
         ] {
-            let frames = rate as usize;
+            let what = format!("{channels} channels at {rate} Hz");
             let mut renderer = Renderer::new(rate, channels, None).unwrap();
+            let level = f64::from(renderer.gain);
+            // What each ear gets of all the speakers together: a click in every
+            // channel. The pitch that lets through most, looked for the plain way
+            // (every 5 Hz up to half the rate), comes out as loud as it went in:
+            // nothing is louder than it was, and nothing is turned down further
+            // than that asks for.
+            let (left, right) = clicks_heard(rate, channels, |_| true);
+            let most = (0..=rate / 10)
+                .map(|step| f64::from(step) * 5.0)
+                .map(|hz| lets_through(&left, rate, hz).max(lets_through(&right, rate, hz)))
+                .fold(0.0, f64::max);
+            assert!(
+                (level * most - 1.0).abs() < 1e-4,
+                "{what}: the loudest pitch comes out at {}",
+                level * most
+            );
+            assert!(
+                (decibels(level) - written).abs() < 0.1,
+                "{what}: {} dB",
+                decibels(level)
+            );
+            // A low note in every channel adds up in each ear: it comes out under
+            // what it was by as much as the loudest pitch is above it there.
+            let frames = rate as usize / 2;
             let input = interleaved(channels, frames, |_| tone(rate, 60.0, frames, 0.5));
-            let (left, right) = rendered(&mut renderer, &input);
-            for ear in [&left, &right] {
-                let change = decibels(tone_in(ear, rate, 60.0).0 / 0.5);
+            let (heard_left, heard_right) = rendered(&mut renderer, &input);
+            for (heard, all) in [(&heard_left, &left), (&heard_right, &right)] {
+                let change = decibels(tone_in(heard, rate, 60.0).0 / 0.5);
+                let expected = decibels(lets_through(all, rate, 60.0) / most);
                 assert!(
-                    change.abs() < 0.3,
-                    "{channels} channels at {rate} Hz: {change} dB"
+                    (change - expected).abs() < 0.01 && change < 0.001,
+                    "{what}: {change} dB, {expected} dB by the responses"
                 );
             }
         }
-        // What one speaker of two plays alone is quieter in both ears, and in the
-        // far ear more so.
+        // What one speaker of two plays alone is quieter in both ears than what both
+        // play together, and in the far ear more so.
         let rate = 48_000;
-        let mut renderer = Renderer::new(rate, 2, None).unwrap();
-        let input = interleaved(2, rate as usize, |n| match n {
-            0 => tone(rate, 60.0, rate as usize, 0.5),
-            _ => vec![0.0; rate as usize],
-        });
-        let (left, right) = rendered(&mut renderer, &input);
-        let near = decibels(tone_in(&left, rate, 60.0).0 / 0.5);
-        let far = decibels(tone_in(&right, rate, 60.0).0 / 0.5);
+        let heard = |in_both: bool| {
+            let mut renderer = Renderer::new(rate, 2, None).unwrap();
+            let input = interleaved(2, rate as usize, |n| match n == 0 || in_both {
+                true => tone(rate, 60.0, rate as usize, 0.5),
+                false => vec![0.0; rate as usize],
+            });
+            let (left, right) = rendered(&mut renderer, &input);
+            (
+                decibels(tone_in(&left, rate, 60.0).0),
+                decibels(tone_in(&right, rate, 60.0).0),
+            )
+        };
+        let (both, _) = heard(true);
+        let (near, far) = heard(false);
+        let (near, far) = (near - both, far - both);
         assert!((-7.0..-4.0).contains(&near), "{near} dB");
         assert!((-9.0..-5.0).contains(&far) && far < near, "{far} dB");
+        // Speakers on one side only (FL FC SL, and FR FC SR): the level goes by the
+        // ear that gets more of them, whichever it is.
+        let on_the_left = Renderer::new(rate, 3, Some(0b10_0000_0101)).unwrap();
+        let on_the_right = Renderer::new(rate, 3, Some(0b100_0000_0110)).unwrap();
+        assert_eq!(on_the_left.places, [Left(30), Middle(0), Left(110)]);
+        assert_eq!(on_the_right.places, [Right(30), Middle(0), Right(110)]);
+        assert_eq!(on_the_left.gain, on_the_right.gain);
     }
 
     #[test]
     fn the_front_pair_leaves_the_tone_of_the_music_as_it_is() {
         let rate = 48_000;
         let frames = rate as usize / 2;
+        // Everything is against the level the lowest notes of a sound in the middle
+        // come out at: the renderer's level, and what the two responses of a front
+        // speaker let through at 0 Hz together (the sum of their taps).
+        let front = measured()[0]
+            .pairs
+            .iter()
+            .find(|pair| pair.azimuth == 30)
+            .unwrap();
+        let low = f64::from(Renderer::new(rate, 2, None).unwrap().gain)
+            * f64::from(front.near.iter().chain(&front.far).sum::<f32>());
         let heard = |hz: f64, in_both: bool| {
             let mut renderer = Renderer::new(rate, 2, None).unwrap();
             let input = interleaved(2, frames, |n| match n == 0 || in_both {
@@ -788,18 +988,18 @@ mod tests {
             });
             let (left, right) = rendered(&mut renderer, &input);
             (
-                tone_in(&left, rate, hz).0 / 0.25,
-                tone_in(&right, rate, hz).0 / 0.25,
+                tone_in(&left, rate, hz).0 / 0.25 / low,
+                tone_in(&right, rate, hz).0 / 0.25 / low,
             )
         };
-        // What is in the middle: as loud as it went in, up to 1 kHz.
+        // What is in the middle: at that one level, up to 1 kHz.
         for hz in [40.0, 100.0, 200.0, 400.0, 700.0, 1000.0] {
             let (left, right) = heard(hz, true);
             assert_eq!(left, right);
             assert!(decibels(left).abs() < 1.2, "{hz} Hz: {} dB", decibels(left));
         }
-        // What one speaker plays: the two ears together get the power it had, from
-        // where the head begins to cast its shadow.
+        // What one speaker plays: the two ears together get the power it has at that
+        // level, from where the head begins to cast its shadow.
         for hz in [1000.0, 2000.0, 4000.0, 6500.0] {
             let (left, right) = heard(hz, false);
             let both = decibels((left * left + right * right).sqrt());
@@ -807,14 +1007,23 @@ mod tests {
             assert!(left > 2.0 * right, "{hz} Hz: the far ear is in the shadow");
         }
         // Two speakers are two: around 1.6 kHz they reach an ear half a cycle apart,
-        // and what is in the middle is weaker there (the app says so where it offers
-        // the speakers; this is the number it gives).
+        // and what is in the middle is weaker there than its low notes (the app says
+        // so where it offers the speakers; this is the number it gives).
         let (dip, _) = heard(1640.0, true);
         assert!(
             (-9.5..-6.0).contains(&decibels(dip)),
             "{} dB",
             decibels(dip)
         );
+        // And where they are in step again it is stronger than its low notes: that
+        // pitch is the one the level is set by (2.5 dB over them, around 6.8 kHz).
+        let (most, _) = heard(6820.0, true);
+        assert!(
+            (2.4..2.65).contains(&decibels(most)),
+            "{} dB",
+            decibels(most)
+        );
+        assert!(decibels(most * low).abs() < 0.01, "as loud as it went in");
     }
 
     #[test]
