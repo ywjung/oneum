@@ -4,7 +4,7 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
-| [0.3.0](#030--2026-12-01) | 2026-12-01 | Built for each platform. Not in the stores or on the GitHub release yet. |
+| [0.3.0](#030--2026-12-01) | 2026-12-01 | Built for each platform (the virtual speakers for headphones came after that, on 2026-12-02, and are not in those builds). Not in the stores or on the GitHub release yet. |
 | [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: in review for the Mac App Store. Android: closed test on Google Play, and the APK of the GitHub release. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
 
@@ -14,6 +14,7 @@ The fixes of three whole-code reviews since 0.2.0, and new features.
 
 ### New
 - **Relink Missing Songs.** The songs whose file is gone (⚠) are listed in **File → Relink Missing Songs…** (on a phone: a song's ⋯ → **Relink…**, and Settings → Library). For a song, the files in the library that may be its file are shown, those with the same sound first, each with its path, album, length and quality. Listen, and the file you choose takes over the song's stars, heart, plays and places in playlists; the latest link can be taken back until the app is quit.
+- **Virtual speakers for headphones.** With Settings → Playback → Headphones → **Virtual Speakers** on, both ears hear the music as from speakers standing in front (with responses measured at the two ears of a dummy head). Each channel of a 5.1 or 7.1 file is heard from where its speaker stands, in place of the mix to stereo. While on, they take the place of crossfeed. They do not follow the head as it turns, and they do not play Dolby Atmos files.
 - **Search conditions**: `length:3-5` (minutes), `format:hires`, `played:>6m` (not played for a long time), `added:>1y`. The smart playlist editor has buttons for format, length, hi-res and songs not played lately.
 - **A file whose tags were changed as it was moved is linked to its song** (a tagger such as Picard). The app keeps a print of each file's sound and links only where the sound is the same.
 - **iPhone: importing a folder tells which files did not come** ("Imported 11 of 12", the names, and **Import Again**).

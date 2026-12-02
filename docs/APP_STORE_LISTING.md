@@ -185,13 +185,14 @@ It is not a streaming service. You need music files of your own.
 • Open-source software (0BSD)
 ```
 
-## 업데이트 0.3.0의 "이 버전의 새로운 기능" (초안, 2026-12-01: 아직 넣지 않음)
+## 업데이트 0.3.0의 "이 버전의 새로운 기능" (초안, 2026-12-02: 아직 넣지 않음)
 
 App Store는 업데이트를 낼 때마다 이 칸을 요구합니다(첫 버전에는 없음). 아래는 0.2.0 (빌드 213) 뒤에 들어간 것 가운데 쓰는 사람에게 보이는 변경입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.3.0). **넣거나 제출한 적은 없습니다.** 업데이트를 낼 때 한국어 · 영어(미국) 칸에 넣고, 넣은 날짜와 빌드를 이 줄에 적습니다. 0.2.0 때 넣은 글은 이 파일의 2026-11-26 판(git 기록)에 있습니다.
 
 <!-- field ko.whatsnew chars=4000 -->
 ```text
 • 사라진 곡 다시 연결: 파일이 없어진 곡에 보관함의 후보 파일을 보여 줍니다. 들어 본 뒤 고르면 그 파일이 별점, 즐겨찾기, 재생 기록, 플레이리스트 자리를 이어받고, 되돌릴 수 있습니다
+• 헤드폰용 가상 스피커: 설정 > 재생 > 헤드폰에서 켜면, 앞에 놓인 스피커로 듣는 것처럼 두 귀에 들려줍니다. 5.1, 7.1 파일은 채널마다 제자리의 스피커에서 들립니다
 • 태그를 고치면서 옮긴 파일도 같은 곡으로 이어집니다(소리가 같을 때만)
 • 폴더를 가져올 때 빠진 파일이 있으면 몇 개 중 몇 개를 가져왔는지와 파일 이름을 알려 줍니다
 • 검색 조건이 늘었습니다: 길이(length:3-5), 하이레조(format:hires), 오래 안 들은 곡(played:>6m). 스마트 플레이리스트 편집 창에도 포맷과 길이가 생겼습니다
@@ -203,6 +204,7 @@ App Store는 업데이트를 낼 때마다 이 칸을 요구합니다(첫 버전
 <!-- field en.whatsnew chars=4000 -->
 ```text
 • Relink Missing Songs: a song whose file is gone is shown the files in the library that may be its file. Listen, choose one, and it takes over the song's stars, heart, plays and places in playlists. It can be taken back
+• Virtual speakers for headphones: switch them on in Settings > Playback > Headphones, and both ears hear the music as from speakers in front. Each channel of a 5.1 or 7.1 file is heard from where its speaker stands
 • A file whose tags were changed as it was moved is linked to its song (only where the sound is the same)
 • Importing a folder tells how many files came and names the ones that did not
 • More search conditions: length (length:3-5), hi-res (format:hires), not played lately (played:>6m). The smart playlist editor has format and length too
