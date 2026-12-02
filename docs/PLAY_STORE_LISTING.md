@@ -124,7 +124,12 @@ OnEum(온음)은 가지고 있는 음악 파일을 듣는 오프라인 플레이
 
 <!-- field ko.whatsnew chars=500 -->
 ```text
-첫 공개 버전입니다.
+• 사라진 곡 다시 연결: 파일이 없어진 곡에 보관함의 후보 파일을 보여 주고, 고른 파일이 별점, 즐겨찾기, 재생 기록을 이어받습니다(되돌릴 수 있음)
+• 헤드폰용 가상 스피커: 설정 > 재생 > 헤드폰에서 켜면, 앞에 놓인 스피커로 듣는 것처럼 들려줍니다. 5.1, 7.1 파일은 채널마다 제자리의 스피커에서 들립니다
+• 태그를 고치면서 옮긴 파일도 같은 곡으로 이어집니다
+• 검색 조건: 길이(length:3-5), 하이레조(format:hires), 오래 안 들은 곡(played:>6m)
+• 검색 칸의 저장 단추를 글자로 바꾸고 넓혔습니다
+• 여러 문제를 고쳤습니다
 ```
 
 ## English (en-US)
@@ -198,5 +203,10 @@ It is not a streaming service. You need music files of your own.
 
 <!-- field en.whatsnew chars=500 -->
 ```text
-The first public version.
+• Relink Missing Songs: a song whose file is gone is shown files that may be its file; the one you choose takes over its stars, heart and plays (it can be taken back)
+• Virtual speakers for headphones: Settings > Playback > Headphones. Each channel of a 5.1 or 7.1 file is heard from where its speaker stands
+• A file whose tags were changed as it was moved is linked to its song
+• Search conditions: length:3-5, format:hires, played:>6m
+• The button that saves a search is a word now
+• Fixes
 ```
