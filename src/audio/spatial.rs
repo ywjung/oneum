@@ -343,7 +343,10 @@ enum Speaker {
 pub struct Renderer {
     rate: u32,
     channels: usize,
-    layout: Option<u32>,
+    /// Where the speakers stand, one for each channel: what a file is told by. (The
+    /// positions a file names are not: several ways of naming them, and naming none,
+    /// come to the same speakers.)
+    places: Vec<Place>,
     /// One for each channel, in the order of the channels.
     speakers: Vec<Speaker>,
     /// What brings the lowest notes back to what they were where every speaker plays
@@ -365,8 +368,8 @@ impl Renderer {
         let pair = |azimuth: u32| ready.pairs.iter().find(|pair| pair.azimuth == azimuth);
         let (mut low_left, mut low_right) = (0.0f32, 0.0f32);
         let mut speakers = Vec::with_capacity(places.len());
-        for place in places {
-            speakers.push(match place {
+        for place in &places {
+            speakers.push(match *place {
                 Place::Out => Speaker::Out,
                 Place::Both => {
                     low_left += ready.both_low;
@@ -406,7 +409,7 @@ impl Renderer {
         Some(Renderer {
             rate,
             channels,
-            layout,
+            places,
             speakers,
             gain: 1.0 / most,
             one: Vec::new(),
@@ -418,9 +421,12 @@ impl Renderer {
 
     /// Whether this one is for such a file: the next song then goes on in it, and
     /// what the speakers were still giving of the song before is heard under its
-    /// beginning, as it is where one song runs into the next.
+    /// beginning, as it is where one song runs into the next. It is for a file at
+    /// its rate whose speakers stand where its own do, whatever the file calls them
+    /// (a stereo file that names its two positions and one that names none are one
+    /// kind, and so are the ways 5.1 is written).
     pub fn is_for(&self, rate: u32, channels: usize, layout: Option<u32>) -> bool {
-        (self.rate, self.channels, self.layout) == (rate, channels, layout)
+        self.rate == rate && places(channels, layout).as_ref() == Some(&self.places)
     }
 
     /// Takes interleaved audio of the file's channels and appends what the two ears
@@ -923,7 +929,40 @@ mod tests {
         let mut out = Vec::new();
         renderer.process(&[f32::NAN, 0.5, f32::INFINITY, -0.5, 0.25, 0.25], &mut out);
         assert!(out.iter().all(|sample| sample.is_finite()));
-        assert!(renderer.is_for(rate, 2, None));
-        assert!(!renderer.is_for(rate, 2, Some(0b11)) && !renderer.is_for(48_000, 2, None));
+    }
+
+    #[test]
+    fn a_renderer_is_for_every_file_whose_speakers_stand_where_its_own_do() {
+        let rate = 44_100;
+        // Stereo is stereo whether a file names its two positions (FLAC does) or
+        // none (WavPack): the song after goes on in the speakers of the one before.
+        let stereo = Renderer::new(rate, 2, None).unwrap();
+        assert!(stereo.is_for(rate, 2, None));
+        assert!(stereo.is_for(rate, 2, Some(0b11)));
+        assert!(
+            Renderer::new(rate, 2, Some(0b11))
+                .unwrap()
+                .is_for(rate, 2, None)
+        );
+        // 5.1 with its surround pair called "rear", called "side", and without
+        // positions: one arrangement, whichever of them the renderer was made for.
+        let ways = [Some(0b11_1111), Some(0b110_0000_1111), None];
+        for made_for in ways {
+            let surround = Renderer::new(rate, 6, made_for).unwrap();
+            for layout in ways {
+                assert!(surround.is_for(rate, 6, layout), "{made_for:?}, {layout:?}");
+            }
+        }
+        // Six channels whose speakers stand elsewhere (one behind in place of the low
+        // frequency channel), another number of channels, another rate, and channels
+        // nothing is known for: not the same.
+        let surround = Renderer::new(rate, 6, None).unwrap();
+        assert!(!surround.is_for(rate, 6, Some(0b111_0000_0111)));
+        assert!(!surround.is_for(rate, 8, None));
+        assert!(!surround.is_for(rate, 2, None));
+        assert!(!surround.is_for(48_000, 6, None));
+        assert!(!stereo.is_for(48_000, 2, None));
+        assert!(!stereo.is_for(rate, 1, None));
+        assert!(!stereo.is_for(rate, 9, None));
     }
 }
