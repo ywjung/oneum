@@ -1890,6 +1890,225 @@ fn multichannel_files_are_mixed_down_as_documented_and_measured_as_played() {
     }
 }
 
+/// Tone of each channel in a file written by [`write_wav_of_tones`]. None of them is
+/// low: a low tone is heard as loud in both ears wherever its speaker stands.
+const PLAIN_TONES: [f64; 8] = [300.0, 500.0, 700.0, 900.0, 1100.0, 1300.0, 1700.0, 1900.0];
+
+/// Writes a 16-bit WAV file of two seconds at 48 kHz whose channels each carry their
+/// own tone of [`PLAIN_TONES`] at −14 dBFS. `positions`: `None` for a plain header
+/// (format tag 1), which says how many channels there are and not where their
+/// speakers stand; a mask of positions for the extensible header that names them.
+fn write_wav_of_tones(path: &std::path::Path, channels: usize, positions: Option<u32>) {
+    let (rate, frames) = (48_000u32, 2 * 48_000usize);
+    let block = channels * 2;
+    let data_len = (frames * block) as u32;
+    let fmt_len: u32 = if positions.is_some() { 40 } else { 16 };
+    let mut bytes = Vec::with_capacity(28 + fmt_len as usize + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(20 + fmt_len + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&fmt_len.to_le_bytes());
+    // PCM, or "extensible": what the samples are is then told further down.
+    let tag: u16 = if positions.is_some() { 0xFFFE } else { 1 };
+    bytes.extend_from_slice(&tag.to_le_bytes());
+    bytes.extend_from_slice(&(channels as u16).to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * block as u32).to_le_bytes());
+    bytes.extend_from_slice(&(block as u16).to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    if let Some(mask) = positions {
+        bytes.extend_from_slice(&22u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(&mask.to_le_bytes());
+        // The identifier of PCM samples.
+        bytes.extend_from_slice(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ]);
+    }
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for n in 0..frames {
+        for tone in &PLAIN_TONES[..channels] {
+            let phase = 2.0 * std::f64::consts::PI * tone * n as f64 / f64::from(rate);
+            let sample = (0.2 * phase.sin() * 32_768.0).round() as i16;
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    std::fs::write(path, bytes).expect("wav written");
+}
+
+/// How loud the tone of each channel of a file written by [`write_wav_of_tones`] is
+/// in the left and in the right of what was played.
+fn tones_in(played: &Played, channels: usize) -> Vec<(f64, f64)> {
+    PLAIN_TONES[..channels]
+        .iter()
+        .map(|tone| {
+            (
+                tone_amplitude(&played.pcm, 2, 0, 48_000, *tone),
+                tone_amplitude(&played.pcm, 2, 1, 48_000, *tone),
+            )
+        })
+        .collect()
+}
+
+/// A WAV file with a plain header says how many channels it has and not where their
+/// speakers stand; the reader of such a file counts positions off from the first
+/// (front left, front right, centre, LFE and so on). Those are not taken for the
+/// file's own: the channels are placed by their number. Four are a pair in front and
+/// a pair behind, as such files are in practice, and every channel is heard, each on
+/// its own side (by the positions counted off, the third came from the middle and
+/// the fourth, as the LFE, was left out). So it is with every number of channels, in
+/// the plain mix and through the virtual speakers, and with a header that could
+/// name positions and names none.
+#[test]
+fn channels_a_file_names_no_positions_for_are_placed_by_their_number() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let files = (3..=8)
+        .map(|channels| (format!("plain{channels}.wav"), channels, None))
+        .chain([("no_positions4.wav".to_string(), 4, Some(0))]);
+    for (name, channels, positions) in files {
+        let path = dir.path().join(&name);
+        write_wav_of_tones(&path, channels, positions);
+        // How much of each channel the mix by the number of channels puts to the
+        // left and to the right.
+        let by_number: Vec<(f64, f64)> = (0..channels)
+            .map(|channel| {
+                let mut frame = vec![0.0f32; channels];
+                frame[channel] = 1.0;
+                let mut sides = Vec::new();
+                oneum::audio::dsp::to_stereo(&frame, channels, &mut sides);
+                (f64::from(sides[0]), f64::from(sides[1]))
+            })
+            .collect();
+        if channels == 4 {
+            // A pair in front and a pair behind: half of each channel, on its side.
+            assert_eq!(by_number, [(0.5, 0.0), (0.0, 0.5), (0.5, 0.0), (0.0, 0.5)]);
+        }
+        let played = play_file(&path, 48_000);
+        assert_eq!(played.underruns, 0, "{name}");
+        assert_eq!(played.limited, 0, "{name}");
+        assert_eq!(played.frames(), 2 * 48_000, "{name}");
+        let in_mix = tones_in(&played, channels);
+        let expected: Vec<(f64, f64)> = by_number.iter().map(|(l, r)| (0.2 * l, 0.2 * r)).collect();
+        assert!(
+            in_mix
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| (a.0 - b.0).abs() < 0.002 && (a.1 - b.1).abs() < 0.002),
+            "{name}: the channels' tones are in the mix (left, right) at {in_mix:.4?}, expected at {expected:.4?}"
+        );
+
+        // Through the virtual speakers every channel is heard from the side the
+        // mix puts it to.
+        let heard = play_set_up(std::slice::from_ref(&path), 48_000, 0, |engine| {
+            engine.set_spatial(true)
+        });
+        assert_eq!(heard.frames(), 2 * 48_000, "{name}");
+        let in_ears = tones_in(&heard, channels);
+        for (index, ((left, right), (to_left, to_right))) in
+            in_ears.iter().zip(&by_number).enumerate()
+        {
+            let what = format!(
+                "{name}: channel {index} through the speakers: {left:.4} left, {right:.4} right; all of them: {in_ears:.4?}"
+            );
+            if (*to_left, *to_right) == (0.0, 0.0) {
+                assert!(*left < 0.002 && *right < 0.002, "{what}");
+            } else if to_left == to_right {
+                assert!((left - right).abs() < 1e-4 && *left > 0.01, "{what}");
+            } else if to_left > to_right {
+                assert!(*left > right * 1.08 && *right > 0.005, "{what}");
+            } else {
+                assert!(*right > left * 1.08 && *left > 0.005, "{what}");
+            }
+        }
+    }
+}
+
+/// Core Audio (CAF) and QuickTime files of PCM get positions counted off from the
+/// first as well, whatever layout such a file names: the reader of the first knows
+/// few layouts (not two pairs, and not 7.1 as ffmpeg writes it), the reader of the
+/// second reads none. Two pairs are played as two pairs there too, and the side
+/// speakers of 7.1 from the sides (counted off, the seventh and the eighth channel
+/// stood in front, between the centre and the front pair).
+#[test]
+fn channels_of_core_audio_and_quicktime_files_are_placed_by_their_number() {
+    if !have_ffmpeg() {
+        eprintln!("note: skipped, ffmpeg is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    for name in ["quad.caf", "quad.mov"] {
+        let path = dir.path().join(name);
+        write_multichannel(&path, "quad", 4, &["-c:a", "pcm_s16le"]);
+        let played = play_file(&path, 48_000);
+        assert_eq!(played.frames(), 4 * 48_000, "{name}");
+        let in_mix: Vec<(f64, f64)> = CHANNEL_TONES[..4]
+            .iter()
+            .map(|tone| {
+                (
+                    tone_amplitude(&played.pcm, 2, 0, 48_000, *tone),
+                    tone_amplitude(&played.pcm, 2, 1, 48_000, *tone),
+                )
+            })
+            .collect();
+        // Half of each channel, on its side.
+        let expected = [(0.1, 0.0), (0.0, 0.1), (0.1, 0.0), (0.0, 0.1)];
+        assert!(
+            in_mix
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| (a.0 - b.0).abs() < 0.002 && (a.1 - b.1).abs() < 0.002),
+            "{name}: the channels' tones are in the mix (left, right) at {in_mix:.4?}, expected at {expected:.4?}"
+        );
+    }
+    // 7.1: the same speakers as for a WAV file of the same samples, which names them.
+    let named = dir.path().join("71.wav");
+    write_multichannel(&named, "7.1", 8, &["-c:a", "pcm_s16le"]);
+    let expected = through_speakers(&named);
+    for name in ["71.caf", "71.mov"] {
+        let path = dir.path().join(name);
+        write_multichannel(&path, "7.1", 8, &["-c:a", "pcm_s16le"]);
+        let heard = through_speakers(&path);
+        assert_eq!(heard.len(), expected.len(), "{name}");
+        let apart = max_abs_diff(&heard, &expected);
+        assert!(
+            apart < 1e-6,
+            "{name}: through the speakers it is {apart} from the file that names them"
+        );
+    }
+}
+
+/// Positions a file does name are its own: four channels named front left, front
+/// right, centre and rear centre are mixed with the third and the fourth on both
+/// sides, where four without positions are two pairs.
+#[test]
+fn channels_a_file_names_positions_for_are_placed_where_it_says() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("front_and_centres.wav");
+    // The mask of a WAV file: FL, FR, FC and BC.
+    write_wav_of_tones(&path, 4, Some(0x107));
+    let played = play_file(&path, 48_000);
+    assert_eq!(played.frames(), 2 * 48_000);
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    // Brought down together so that a side cannot exceed full scale.
+    let norm = 1.0 / (1.0 + c + 0.5);
+    let expected = [
+        (0.2 * norm, 0.0),
+        (0.0, 0.2 * norm),
+        (0.2 * c * norm, 0.2 * c * norm),
+        (0.2 * 0.5 * norm, 0.2 * 0.5 * norm),
+    ];
+    let in_mix = tones_in(&played, 4);
+    assert!(
+        in_mix
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| (a.0 - b.0).abs() < 0.002 && (a.1 - b.1).abs() < 0.002),
+        "the channels' tones are in the mix (left, right) at {in_mix:.4?}, expected at {expected:.4?}"
+    );
+}
+
 /// DSD files from one continuous stream, cut in two (`a` ends on a whole PCM frame),
 /// and the stream whole: written to a temporary folder.
 fn dsd_pair(dir: &std::path::Path, hz: f64) -> (PathBuf, PathBuf, PathBuf, u64) {

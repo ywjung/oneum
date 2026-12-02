@@ -56,6 +56,10 @@ pub struct SourceInfo {
     pub dsd_rate: Option<u32>,
     /// Where the channels' speakers are, where the file says (Symphonia's position
     /// bits, one for each channel in their order): see [`super::dsp::to_stereo_laid_out`].
+    /// `None` where the file names no positions, and where the positions of three or
+    /// more channels are those a reader counts off for a file that names none (the
+    /// lowest bits, as many as there are channels): such channels are placed by
+    /// their number. See `positions_named` for why, and for what is lost by it.
     pub layout: Option<u32>,
 }
 
@@ -268,6 +272,42 @@ pub(crate) fn sanitize(samples: &mut [f32]) {
             *s = MAX_SAMPLE.copysign(*s);
         }
     }
+}
+
+/// What is passed on as [`SourceInfo::layout`] of the position bits a file's reader
+/// gives for its `channels`: nothing where they are the lowest bits, as many as there
+/// are channels, and there are more than two channels.
+///
+/// Those are the bits a reader makes up where it has no positions to give: for a WAV
+/// file with a plain header (one that says how many channels there are and no more)
+/// or with an empty mask of positions, for a CAF file without a layout or with one
+/// of the many its reader does not know (four channels as two pairs, 5.0 and 7.1 as
+/// ffmpeg writes them), for PCM in an MP4 or QuickTime file. It counts them off from
+/// the first: front left, front right, centre, LFE, rear left and so on. That is not
+/// what such files hold. Four channels are a pair in front and a pair behind in
+/// practice; taken by the bits, the third would be played from the middle and the
+/// fourth, as the LFE, left out. Without positions the channels are placed by their
+/// number, which is taken for what is usual for that number (`dsp::to_stereo`, and
+/// the virtual speakers likewise). For three and for six channels that is the same
+/// as the bits say, so nothing changes for them.
+///
+/// The reader does not tell bits it made up from bits it read, so a file that names
+/// just these positions is placed by the number of its channels too. That is a loss
+/// for the few such layouts that are not the usual one for their number: a WAV file
+/// whose mask is 0xF (front left, front right, centre, LFE: 3.1) is played as two
+/// pairs, and one whose mask is 0xFF (7.1 with a pair between the front speakers and
+/// the centre) as 7.1 with a pair at the sides.
+///
+/// Not caught: a WAV mask that names fewer positions than there are channels. The
+/// reader fills it up above its highest bit, which gives the lowest bits only where
+/// the mask began with them.
+fn positions_named(bits: u32, channels: usize) -> Option<u32> {
+    let counted_off = channels > 2
+        && u32::try_from(channels)
+            .ok()
+            .and_then(|count| 1u64.checked_shl(count))
+            .is_some_and(|above| u64::from(bits) + 1 == above);
+    (!counted_off).then_some(bits)
 }
 
 /// The most channels Opus has in an order that is known (its surround mapping).
@@ -931,18 +971,20 @@ impl MediaDecoder {
             .sample_rate
             .filter(|r| SAMPLE_RATE_RANGE.contains(r))
             .ok_or_else(|| err(PlaybackErrorKind::Unsupported, "unusable sample rate"))?;
-        let layout = match &params.channels {
-            Some(symphonia::core::audio::Channels::Positioned(positions)) => {
-                u32::try_from(positions.bits()).ok()
-            }
-            _ => None,
-        };
         let channels = params
             .channels
             .as_ref()
             .map(|c| c.count())
             .filter(|c| (1..=MAX_CHANNELS).contains(c))
             .ok_or_else(|| err(PlaybackErrorKind::Unsupported, "unusable channel layout"))?;
+        let layout = match &params.channels {
+            Some(symphonia::core::audio::Channels::Positioned(positions)) => {
+                u32::try_from(positions.bits())
+                    .ok()
+                    .and_then(|bits| positions_named(bits, channels))
+            }
+            _ => None,
+        };
         // A container that knows only its own length (Matroska): the frames from that.
         let total_frames = total_frames.or_else(|| {
             let media = format.media_info();
@@ -1215,7 +1257,42 @@ impl MediaDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{opus_channel_order, reorder_channels, sanitize};
+    use super::{opus_channel_order, positions_named, reorder_channels, sanitize};
+
+    /// Positions counted off from the first, as a reader makes them up for a file
+    /// that names none, are not passed on as the file's own; positions that can
+    /// only have been read from a file are.
+    #[test]
+    fn positions_a_reader_made_up_from_the_number_of_channels_are_not_passed_on() {
+        // The lowest bits, as many as there are channels.
+        for channels in 3..=8usize {
+            let bits = (1u32 << channels) - 1;
+            assert_eq!(positions_named(bits, channels), None, "{channels}");
+        }
+        assert_eq!(positions_named(0x03FF_FFFF, 26), None);
+        assert_eq!(positions_named(u32::MAX, 32), None);
+        // Layouts files do name, as WAV masks: four channels with a rear pair and
+        // with a side pair, 5.1 with a side pair, 7.1, 6.1; 2.1 and 5.0.
+        for (bits, channels) in [
+            (0x33, 4),
+            (0x603, 4),
+            (0x60F, 6),
+            (0x63F, 8),
+            (0x70F, 7),
+            (0xB, 3),
+            (0x37, 5),
+        ] {
+            assert_eq!(positions_named(bits, channels), Some(bits), "{bits:#x}");
+        }
+        // One and two channels are left as they are: there is nothing to place.
+        assert_eq!(positions_named(0x1, 1), Some(0x1));
+        assert_eq!(positions_named(0x4, 1), Some(0x4));
+        assert_eq!(positions_named(0x3, 2), Some(0x3));
+        // Bits that are not one for each channel are not this rule's business
+        // (whoever reads the layout checks that).
+        assert_eq!(positions_named(0x7, 4), Some(0x7));
+        assert_eq!(positions_named(0xF, 3), Some(0xF));
+    }
 
     /// Opus frames come out in the order of the channels' position bits, whatever
     /// the number of channels: checked against the order Opus stores them in, written
