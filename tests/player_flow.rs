@@ -3069,6 +3069,35 @@ fn songs_go_faster_at_another_speed_and_are_counted_as_before() {
     rig.wait("the speed is the songs' own", |s| s.speed_percent == 100);
 }
 
+/// At another speed songs of different albums are mixed as they are at their own,
+/// the last song of the queue with the one before it too. (How much of a song's end
+/// is held back for the mix was read, once the next song had been taken, from what
+/// the player had said to follow that one: nothing follows the last song, so nothing
+/// was held, and the two were played one after the other.)
+#[test]
+fn songs_are_crossfaded_at_another_speed_too() {
+    let mut host = TestHost::new();
+    host.tracks.get_mut(&B).expect("track").album_key = 7;
+    let rig = Rig::start(host);
+    rig.send(Command::SetSpeed(50));
+    rig.send(Command::SetCrossfade(4));
+    rig.wait("speed and crossfade are set", |s| {
+        s.speed_percent == 50 && s.crossfade_secs == 4
+    });
+    rig.send(play(&[A, B], 0));
+    rig.wait("end of queue", |s| s.state == PlayState::Ended);
+    let audio = rig.audio.lock().expect("lock").clone();
+    assert_eq!(audio.len(), 1, "one feed: the songs are mixed inside it");
+    // At half the speed each song lasts two seconds, and they are mixed for half of
+    // that (no longer than half of either song): three seconds, not four.
+    let frames = rig.total_frames();
+    assert!(
+        frames.abs_diff(132_300) < 4_000,
+        "two songs of two seconds, mixed for one: {frames} frames"
+    );
+    assert_eq!(rig.host.plays(), vec![A, B]);
+}
+
 /// A change of speed while a song plays: the song goes on from where it is.
 #[test]
 fn a_change_of_speed_leaves_the_song_where_it_is() {
