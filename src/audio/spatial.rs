@@ -506,6 +506,8 @@ pub struct Renderer {
     /// What turns everything down so far that a sound which is the same in every
     /// channel gets no frequency louder than it was (`Ready::level`).
     gain: f32,
+    /// How many taps the longest response of the speakers has.
+    longest: usize,
     one: Vec<f32>,
     other: Vec<f32>,
     left: Vec<f32>,
@@ -520,12 +522,14 @@ impl Renderer {
         let places = places(channels, layout)?;
         let ready = ready(rate)?;
         let gain = ready.level(&places)?;
+        let mut longest = 0;
         let mut speakers = Vec::with_capacity(places.len());
         for place in &places {
             speakers.push(match *place {
                 Place::Out => Speaker::Out,
                 place => {
                     let (to_left, to_right) = ready.ears(place)?;
+                    longest = longest.max(to_left.taps.len()).max(to_right.taps.len());
                     // (One response for both ears: one filter does for both.)
                     match Arc::ptr_eq(&to_left.filter, &to_right.filter) {
                         true => Speaker::Middle(Channel::new(&to_left.filter)),
@@ -543,6 +547,7 @@ impl Renderer {
             places,
             speakers,
             gain,
+            longest,
             one: Vec::new(),
             other: Vec::new(),
             left: Vec::new(),
@@ -558,6 +563,15 @@ impl Renderer {
     /// kind, and so are the ways 5.1 is written).
     pub fn is_for(&self, rate: u32, channels: usize, layout: Option<u32>) -> bool {
         self.rate == rate && places(channels, layout).as_ref() == Some(&self.places)
+    }
+
+    /// For how many frames after the last one that went in something of it still
+    /// comes out: one fewer than the longest response of the speakers has taps at
+    /// this rate. So many frames of silence after the end of the music let the end
+    /// of its sound out. (What comes after them is the rounding of the convolver's
+    /// transforms for another block or two, billionths of full scale, then nothing.)
+    pub fn tail_frames(&self) -> usize {
+        self.longest.saturating_sub(1)
     }
 
     /// Takes interleaved audio of the file's channels and appends what the two ears
@@ -1312,6 +1326,54 @@ mod tests {
         // A new one takes the place of the oldest.
         assert!(kept_or_made(&kept, 32_000, made_ready).is_some());
         assert_eq!(rates_kept(&kept), [96_000, 44_100, 88_200, 32_000]);
+    }
+
+    #[test]
+    fn silence_as_long_as_the_tail_lets_the_end_of_the_sound_out() {
+        for rate in [48_000, 44_100, 96_000] {
+            // The left front speaker's responses at this rate, as they are used.
+            let ready = ready(rate).unwrap();
+            let (near, far) = ready.ears(Place::Left(FRONT)).unwrap();
+            let mut renderer = Renderer::new(rate, 2, None).unwrap();
+            let tail = renderer.tail_frames();
+            assert_eq!(tail + 1, near.taps.len(), "{rate} Hz");
+            // The music ends with a click in the left channel. That frame and as many
+            // frames of silence as the tail is long give the whole of what each ear
+            // hears of it, to the last tap.
+            let (mut left, mut right) = rendered(&mut renderer, &[0.0, 0.0, 1.0, 0.0]);
+            let (more_left, more_right) = rendered(&mut renderer, &vec![0.0; tail * 2]);
+            left.extend(more_left);
+            right.extend(more_right);
+            let whole = |ear: &[f32]| -> Vec<f32> {
+                ear[1..]
+                    .iter()
+                    .map(|sample| sample / renderer.gain)
+                    .collect()
+            };
+            assert_eq!(whole(&left).len(), near.taps.len());
+            assert!(is_response(&whole(&left), &near.taps), "{rate} Hz, left");
+            assert!(is_response(&whole(&right), &far.taps), "{rate} Hz, right");
+            // After it there is nothing more to come. (Not exactly nothing for a
+            // block or two: what the rounding of the convolver's transforms leaves,
+            // which is far under the smallest step of a 24 bit sample.)
+            let frames = rate as usize / 5;
+            let (after_left, after_right) = rendered(&mut renderer, &vec![0.0; frames * 2]);
+            let most = after_left
+                .iter()
+                .chain(&after_right)
+                .fold(0.0f32, |most, sample| most.max(sample.abs()));
+            assert!(most < 1e-8, "{rate} Hz: {most} after the tail");
+            assert!(
+                after_left[frames / 2..]
+                    .iter()
+                    .chain(&after_right[frames / 2..])
+                    .all(|sample| *sample == 0.0),
+                "{rate} Hz: exactly nothing in the end"
+            );
+        }
+        // Every speaker of a file counts: the tail is as long with seven of them.
+        assert_eq!(Renderer::new(96_000, 8, None).unwrap().tail_frames(), 767);
+        assert_eq!(Renderer::new(48_000, 1, None).unwrap().tail_frames(), 383);
     }
 
     #[test]
