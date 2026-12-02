@@ -77,6 +77,13 @@ struct Announced {
     /// (`Pending`: it has not): what `next` is from the moment the decode thread
     /// takes the track that is `next` now.
     then: NextTrack,
+    /// Whether `next` is what was said ahead (it was `then` until the decode thread
+    /// took the track it is at) and the controller has not said yet what follows that
+    /// track itself.
+    ahead: bool,
+    /// The longest a track can be asked to be mixed with the one before it as things
+    /// stand (see [`NextSlot::set_longest_fade`]).
+    longest_ms: u32,
 }
 
 impl NextSlot {
@@ -85,7 +92,19 @@ impl NextSlot {
             at: None,
             next: NextTrack::Pending,
             then: NextTrack::Pending,
+            ahead: false,
+            longest_ms: LONGEST_CROSSFADE_MS,
         })))
+    }
+    /// Says how long a crossfade can be asked for at most as things stand (the
+    /// setting: none at all while crossfade is off). While it is not known what
+    /// follows a track, no more than this is held back of it (see `hold_ms`): with
+    /// crossfade off, a track of which nothing is known yet goes on as it is decoded.
+    /// A controller that does not say holds the longest crossfade there is.
+    pub fn set_longest_fade(&self, ms: u32) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.longest_ms = ms.min(LONGEST_CROSSFADE_MS);
+        }
     }
     /// Says what follows the track the decode thread is at, whichever that is: for a
     /// controller that knows it (before the feed is started, or with nothing to follow
@@ -94,6 +113,7 @@ impl NextSlot {
         if let Ok(mut slot) = self.0.lock() {
             slot.next = next;
             slot.then = NextTrack::Pending;
+            slot.ahead = false;
         }
     }
     /// Says what follows the item `item_id`. Taken only while the decode thread is at
@@ -114,12 +134,29 @@ impl NextSlot {
     /// end is held to be mixed) was all there was to play. Told ahead, the track goes
     /// on as it is decoded. The controller still says what follows each track when it
     /// hears of its start, and that stands in place of this.
+    ///
+    /// Where the decode thread has gone on to the very track that is said to follow
+    /// `item_id`, and what follows that one is still only what was said ahead, `then`
+    /// stands in its place (and `false` is returned: of what follows `item_id`
+    /// nothing was taken). That is how a controller that has not heard of the start
+    /// yet takes back what it said ahead when the queue changes: said again for the
+    /// track before, it is what follows the track the decode thread is at. Without
+    /// it, an `End` said ahead stood until the controller heard of the start, and a
+    /// short track's feed ended there although a song had been added behind it.
     pub fn set_after_and_then(&self, item_id: u64, next: NextTrack, then: NextTrack) -> bool {
         match self.0.lock() {
             Ok(mut slot) if slot.at.is_none_or(|at| at == item_id) => {
                 slot.next = next;
                 slot.then = then;
+                slot.ahead = false;
                 true
+            }
+            Ok(mut slot)
+                if slot.ahead
+                    && matches!(&next, NextTrack::Track(said) if Some(said.item_id) == slot.at) =>
+            {
+                slot.next = then;
+                false
             }
             _ => false,
         }
@@ -134,8 +171,9 @@ impl NextSlot {
     /// follows, in milliseconds: for as long as that one is mixed with it (0: not at
     /// all, or nothing follows). While the controller has not said what follows (it
     /// says so when it hears that a track has started, and the decode thread has gone
-    /// on by then), as much as the longest crossfade takes: whatever the answer is,
-    /// the audio it is about has not gone by. (So a track shorter than that, or of a
+    /// on by then), as much as the longest crossfade that can be asked for takes
+    /// ([`Self::set_longest_fade`]): whatever the answer is, the audio it is about has
+    /// not gone by. (So with crossfade on, a track shorter than that, or of a
     /// length that is not known, gives the ring nothing until the answer comes, and
     /// the ring holds a second at most: the player says what follows a track together
     /// with the track where it can, [`Self::set_after_and_then`], and where it cannot
@@ -150,8 +188,9 @@ impl NextSlot {
             }) => next.crossfade_ms,
             Ok(Announced {
                 next: NextTrack::Pending,
+                longest_ms,
                 ..
-            }) => LONGEST_CROSSFADE_MS,
+            }) => *longest_ms,
             _ => 0,
         }
     }
@@ -162,6 +201,12 @@ impl NextSlot {
     pub(crate) fn told(&self) -> (Option<u64>, NextTrack, NextTrack) {
         let slot = self.0.lock().expect("lock");
         (slot.at, slot.next.clone(), slot.then.clone())
+    }
+
+    /// Unit tests only: the longest crossfade the controller said can be asked for.
+    #[cfg(test)]
+    pub(crate) fn longest_fade(&self) -> u32 {
+        self.0.lock().expect("lock").longest_ms
     }
 
     /// What is announced right now, without taking it.
@@ -179,6 +224,7 @@ impl NextSlot {
             Ok(mut slot) => match &slot.next {
                 NextTrack::Track(next) => {
                     slot.at = Some(next.item_id);
+                    slot.ahead = true;
                     let then = std::mem::replace(&mut slot.then, NextTrack::Pending);
                     std::mem::replace(&mut slot.next, then)
                 }
@@ -848,9 +894,12 @@ impl Worker {
 
         // What a track gives at the output's rate, on its way to the stages above: the
         // end of the track before fades out under its beginning, and its own end is
-        // held back while the next one is to be mixed with it.
+        // held back while the next one is to be mixed with it: for `$hold` milliseconds,
+        // which is what the slot says while the track is being decoded, and the fade
+        // of the track that was taken once the slot has been asked for it (from then
+        // on the slot speaks of what follows that one).
         macro_rules! deliver {
-            ($ready:expr, $info:expr, $left_ms:expr) => {{
+            ($ready:expr, $info:expr, $left_ms:expr, $hold:expr) => {{
                 let ready: &mut Vec<f32> = $ready;
                 // What is still to come of the track, where that is known.
                 let left_ms: Option<u64> = $left_ms;
@@ -864,8 +913,8 @@ impl Worker {
                 // The end of this track is held back while the next one is to be
                 // mixed with it (not that of a DSD track, whose last frames are
                 // made with the next track's first ones).
-                let hold_ms = match $info.dsd_rate {
-                    None => self.params.next.hold_ms(),
+                let hold_ms: u32 = match $info.dsd_rate {
+                    None => $hold,
                     Some(_) => 0,
                 };
                 // Only the end is held. Far from it (where the track's length is
@@ -1133,7 +1182,12 @@ impl Worker {
                         }
                         None => converted,
                     };
-                    deliver!(ready, info, left_ms(&info, begun_at, taken, speed));
+                    deliver!(
+                        ready,
+                        info,
+                        left_ms(&info, begun_at, taken, speed),
+                        self.params.next.hold_ms()
+                    );
                 }
                 if last {
                     break;
@@ -1179,7 +1233,9 @@ impl Worker {
                     }
                     None => &mut paced,
                 };
-                deliver!(ready, info, Some(0));
+                // (Held back by the fade of the song that was taken above, not by
+                // what the slot says now: that is about the song after it.)
+                deliver!(ready, info, Some(0), mix_ms);
             }
             // A track that ended before the end of the one before it had faded out
             // under it (a track shorter than the fade, or one that broke off): what
@@ -1754,6 +1810,111 @@ mod tests {
         );
     }
 
+    /// Two songs a second long each, played at another speed, the second mixed over
+    /// the end of the first for 200 ms; what follows the second is said with it
+    /// (`then`) and nothing is said after that. Returns the samples and where each
+    /// song began.
+    fn two_crossfaded_songs_at_another_speed(then: NextTrack) -> (Vec<f32>, Vec<(u64, u64)>) {
+        let (tx, rx) = channel();
+        let mut p = params(1, tx);
+        p.speed = 1.25;
+        p.next = NextSlot::new();
+        assert!(p.next.set_after_and_then(
+            1,
+            NextTrack::Track(TrackRequest {
+                item_id: 2,
+                track_id: 2,
+                path: fixture("gap_b.wav"),
+                replaygain: ReplayGainTags::default(),
+                crossfade_ms: 200,
+            }),
+            then,
+        ));
+        let mut feed = FeedHandle::spawn(p).expect("spawn");
+        let mut consumer = feed.take_consumer().expect("consumer").consumer;
+        let mut pcm = Vec::new();
+        let mut started = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let available = consumer.slots();
+            if available > 0 {
+                let chunk = consumer.read_chunk(available).expect("chunk");
+                let (a, b) = chunk.as_slices();
+                pcm.extend_from_slice(a);
+                pcm.extend_from_slice(b);
+                chunk.commit_all();
+            } else if feed.is_finished() && consumer.slots() == 0 {
+                break;
+            }
+            while let Ok(event) = rx.try_recv() {
+                if let FeedEvent::TrackStarted {
+                    item_id, at_frame, ..
+                } = event
+                {
+                    started.push((item_id, at_frame));
+                }
+            }
+            assert!(Instant::now() < deadline, "feed never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (pcm, started)
+    }
+
+    /// At another speed the end of a song is mixed with the next one for as long as
+    /// was said of that next one, whatever was said to follow it in its turn. (What
+    /// the pacer still holds of the first song is let out after the decode thread has
+    /// taken the second, and how much of it is held back for the mix was read from the
+    /// slot there: once the slot could say what follows the second song, that was the
+    /// length of the wrong crossfade, none at all where nothing follows, and the first
+    /// song played to its end before the second began.)
+    #[test]
+    fn at_another_speed_a_song_is_mixed_with_the_next_whatever_follows_that() {
+        // Nothing known of what follows the second song: the feed waits for an answer
+        // at its end, and ends without one.
+        let (unknown, begins) = two_crossfaded_songs_at_another_speed(NextTrack::Pending);
+        assert_eq!(begins.len(), 2);
+        let overlap = frames_of(200, 44_100) as u64;
+        let frames = (unknown.len() / 2) as u64;
+        // (Each second of a song is four fifths of a second at this speed, less the
+        // 200 ms the two share; the pacer is exact to some tens of milliseconds.)
+        let expected = 2 * 35_280 - overlap;
+        assert!(
+            frames.abs_diff(expected) < 2_205,
+            "{frames} frames, about {expected} with the songs mixed"
+        );
+        // Nothing follows it, said ahead: the same mix, to the sample.
+        let (ended, begins_ended) = two_crossfaded_songs_at_another_speed(NextTrack::End);
+        assert_eq!(
+            begins_ended, begins,
+            "the second song begins where the mix begins"
+        );
+        assert_eq!(ended.len(), unknown.len());
+        assert!(
+            ended == unknown,
+            "the same samples whatever follows the second song"
+        );
+        // A song follows it that is not mixed with it (it could not be opened here:
+        // the feed ends where it would begin).
+        let (followed, begins_followed) =
+            two_crossfaded_songs_at_another_speed(NextTrack::Track(TrackRequest {
+                item_id: 3,
+                track_id: 3,
+                path: fixture("no_such_file.wav"),
+                replaygain: ReplayGainTags::default(),
+                crossfade_ms: 0,
+            }));
+        assert_eq!(
+            begins_followed[..2],
+            begins[..],
+            "mixed as long as was said"
+        );
+        assert!(followed.len() >= unknown.len());
+        assert!(
+            followed[..unknown.len()] == unknown[..],
+            "the same samples up to the end of the second song"
+        );
+    }
+
     /// What was said to follow the next track is what follows it from the moment the
     /// decode thread takes it, until the controller says it for that track itself.
     #[test]
@@ -1774,8 +1935,9 @@ mod tests {
         assert_eq!(slot.take(), song(2, 0));
         assert_eq!(slot.peek(), song(3, 700), "known without being said again");
         assert_eq!(slot.hold_ms(), 700);
-        // Said for the track before, late: none of it is taken.
-        assert!(!slot.set_after_and_then(1, song(2, 0), NextTrack::End));
+        // Said for the track before with another track to follow it than the one the
+        // decode thread is at: none of it is taken.
+        assert!(!slot.set_after_and_then(1, song(9, 0), NextTrack::End));
         assert_eq!(slot.peek(), song(3, 700));
         // Said for the track the decode thread is at: that stands in its place.
         assert!(slot.set_after_and_then(2, song(4, 0), NextTrack::End));
@@ -1799,6 +1961,88 @@ mod tests {
         }));
         assert_eq!(slot.take(), song(5, 0));
         assert_eq!(slot.peek(), NextTrack::Pending);
+    }
+
+    /// What was said ahead can be taken back before the controller has heard that the
+    /// track started: said again for the track before (the queue changed), what
+    /// follows the track the decode thread is at is what is said now. Once the
+    /// controller has said it for that track itself, nothing said for the track
+    /// before changes it.
+    #[test]
+    fn what_was_said_ahead_is_taken_back_by_saying_it_again_for_the_track_before() {
+        let song = |item_id: u64, crossfade_ms: u32| {
+            NextTrack::Track(TrackRequest {
+                item_id,
+                track_id: item_id as TrackId,
+                path: fixture("gap_a.wav"),
+                replaygain: ReplayGainTags::default(),
+                crossfade_ms,
+            })
+        };
+        let slot = NextSlot::new();
+        slot.begin(1);
+        // Nothing follows the second track, as the queue stands.
+        assert!(slot.set_after_and_then(1, song(2, 0), NextTrack::End));
+        assert_eq!(slot.take(), song(2, 0));
+        assert_eq!(slot.peek(), NextTrack::End);
+        // A third is added before the controller has heard that the second started:
+        // it says what follows the first again, and that is refused, but the third is
+        // known now.
+        assert!(!slot.set_after_and_then(1, song(2, 0), song(3, 500)));
+        assert_eq!(slot.told(), (Some(2), song(3, 500), NextTrack::Pending));
+        assert_eq!(slot.hold_ms(), 500);
+        // And taken away again: nothing follows.
+        assert!(!slot.set_after_and_then(1, song(2, 0), NextTrack::End));
+        assert_eq!(slot.peek(), NextTrack::End);
+        // Where what follows is left open (the radio decides it), the decode thread
+        // waits for the answer as it did before anything was said ahead.
+        assert!(!slot.set_after_and_then(1, song(2, 0), NextTrack::Pending));
+        assert_eq!(slot.peek(), NextTrack::Pending);
+        // The controller has heard of the start and says what follows the second
+        // track itself: a late word for the first changes that no more.
+        assert!(slot.set_after_and_then(2, song(4, 0), NextTrack::End));
+        assert!(!slot.set_after_and_then(1, song(2, 0), song(3, 500)));
+        assert_eq!(slot.told(), (Some(2), song(4, 0), NextTrack::End));
+        // Nor does it when nothing was said ahead but the track itself was spoken of.
+        assert_eq!(slot.take(), song(4, 0));
+        assert!(slot.set_after(4, NextTrack::End));
+        assert!(!slot.set_after_and_then(2, song(4, 0), song(5, 0)));
+        assert_eq!(slot.peek(), NextTrack::End);
+    }
+
+    /// While nothing is known of what follows a track, as much of it is held back as
+    /// a crossfade can be asked for: the longest there is unless the controller says
+    /// how long that is as things stand, and nothing with crossfade off.
+    #[test]
+    fn while_nothing_is_known_no_more_is_held_than_can_be_asked_for() {
+        let slot = NextSlot::new();
+        slot.begin(1);
+        assert_eq!(slot.hold_ms(), LONGEST_CROSSFADE_MS);
+        slot.set_longest_fade(4_000);
+        assert_eq!(slot.hold_ms(), 4_000);
+        slot.set_longest_fade(0);
+        assert_eq!(slot.hold_ms(), 0, "crossfade off: nothing is held");
+        slot.set_longest_fade(60_000);
+        assert_eq!(
+            slot.hold_ms(),
+            LONGEST_CROSSFADE_MS,
+            "no longer than the longest"
+        );
+        // What is known goes by what was said, whatever the limit.
+        slot.set_longest_fade(0);
+        assert!(slot.set_after(
+            1,
+            NextTrack::Track(TrackRequest {
+                item_id: 2,
+                track_id: 2,
+                path: fixture("gap_a.wav"),
+                replaygain: ReplayGainTags::default(),
+                crossfade_ms: 700,
+            })
+        ));
+        assert_eq!(slot.hold_ms(), 700);
+        assert!(slot.set_after(1, NextTrack::End));
+        assert_eq!(slot.hold_ms(), 0);
     }
 
     /// What is said to follow an item is taken only while the decode thread is at

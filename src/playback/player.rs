@@ -1164,6 +1164,13 @@ impl<H: PlayerHost> Player<H> {
         }
     }
 
+    /// The longest crossfade that can be asked for as the setting stands: what the
+    /// decode thread holds back of a song while it has not been told what follows it
+    /// (nothing while crossfade is off: see `NextSlot::set_longest_fade`).
+    fn longest_fade_ms(&self) -> u32 {
+        u32::from(self.crossfade_secs) * 1000
+    }
+
     /// For how long the end of `ending` is mixed with the beginning of `beginning`
     /// when the one follows the other by itself, in milliseconds (0: they are joined
     /// as they are). The songs of one album follow each other as the album has them,
@@ -1431,6 +1438,7 @@ impl<H: PlayerHost> Player<H> {
         let target_rate = self.engine.preferred_rate(source_rate);
         self.device_lost = false;
         let slot = NextSlot::new();
+        slot.set_longest_fade(self.longest_fade_ms());
         let epoch = self
             .engine
             .start_feed(request, start_ms, slot.clone())
@@ -1464,6 +1472,13 @@ impl<H: PlayerHost> Player<H> {
                 self.become_idle();
                 return;
             };
+            // "Stop after this song" belongs to one song (see the loop): where another
+            // one is started, it is over before the feed is told what follows what.
+            // Left for the loop to end, the song it had belonged to was said to be
+            // followed by nothing (it comes after this one when the user went back).
+            if self.stop_after.is_some_and(|id| id != item.id) {
+                self.stop_after = None;
+            }
             self.resume_ms = start_ms;
             if self.want_playing && !self.host.may_sound() {
                 // Something else has the sound: the song stands ready and starts when
@@ -1633,6 +1648,10 @@ impl<H: PlayerHost> Player<H> {
             Command::ClearSection => {
                 if self.section.take().is_some() {
                     self.dirty = true;
+                    // Whether the next song is mixed in goes by whether a section is
+                    // repeated (see `mark_section`): what follows is told anew, or the
+                    // song would run into the next one without the crossfade.
+                    self.sync_next();
                 }
             }
             Command::SetStopAfterCurrent(on) => {
@@ -1730,7 +1749,11 @@ impl<H: PlayerHost> Player<H> {
                 if secs != self.crossfade_secs {
                     self.crossfade_secs = secs;
                     self.dirty = true;
-                    // What the feed is told of the song that follows changes with it.
+                    // What the feed is told of the song that follows changes with it,
+                    // and how much it holds back while it has not been told.
+                    if let Some(chain) = &self.chain {
+                        chain.slot.set_longest_fade(self.longest_fade_ms());
+                    }
                     self.sync_next();
                     self.review_processed();
                 }
@@ -1897,6 +1920,13 @@ impl<H: PlayerHost> Player<H> {
                 if self.queue.len() != before {
                     self.mark_queue_changed();
                     self.after_removal(current_removed);
+                } else {
+                    // Nothing left the queue, but a song in it may be another track
+                    // now, at another place: what the feed was told of the songs that
+                    // follow (the track and its file, as they were then) is told anew.
+                    // Left as it was, the feed went to open the old file and the song
+                    // was skipped as one that cannot be played.
+                    self.sync_next();
                 }
             }
             Command::Shutdown => self.running = false,
@@ -2677,19 +2707,27 @@ impl<H: PlayerHost> Player<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
-    /// The first song of every queue here: three seconds, so that the decode thread
-    /// stays at it (nothing takes the audio, and the ring holds one second).
+    /// The first song of every queue here: twenty seconds, so that the decode thread
+    /// stays at it. Nothing takes the audio and the ring holds one second; and the
+    /// song is longer than what is held back of a song while nothing has been said
+    /// of what follows it (the longest crossfade and the look-ahead: fourteen seconds),
+    /// so that it goes to the ring, and stops there, whenever the first word comes.
+    /// (At three seconds all of it was held back until then, and a test thread that
+    /// lost its turn between starting the feed and saying what follows found the
+    /// decode thread at the end of the song, waiting to take the next.)
     const LONG: TrackId = 1;
 
     /// A library whose songs are each an album of their own (two of them are mixed
     /// where crossfade is on): `LONG` in the folder given, the others a second long.
-    struct Host(PathBuf);
+    /// And the tracks that are gone, each with the track it was taken into.
+    struct Host(PathBuf, Mutex<HashMap<TrackId, TrackId>>);
 
     impl PlayerHost for Host {
         fn track(&self, id: TrackId) -> Option<PlayableTrack> {
             let (path, duration_ms) = match id {
-                LONG => (self.0.join("long.wav"), 3000),
+                LONG => (self.0.join("long.wav"), 20_000),
                 _ => (
                     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gap_a.wav"),
                     1000,
@@ -2704,6 +2742,12 @@ mod tests {
                 bit_depth: None,
                 album_key: id as u64,
             })
+        }
+        fn has_track(&self, id: TrackId) -> bool {
+            !self.1.lock().expect("lock").contains_key(&id)
+        }
+        fn merged_into(&self, id: TrackId) -> Option<TrackId> {
+            self.1.lock().expect("lock").get(&id).copied()
         }
         fn record_play(&self, _id: TrackId) {}
         fn load_session(&self) -> Option<Session> {
@@ -2723,7 +2767,7 @@ mod tests {
         tempfile::TempDir,
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let frames: u32 = 44_100 * 3;
+        let frames: u32 = 44_100 * 20;
         let mut wav = Vec::new();
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
@@ -2743,7 +2787,7 @@ mod tests {
         let (engine, renderer) = Engine::new_offline(44_100, 1.0, rg);
         let (_tx, rx) = channel();
         let shared = Arc::new(Mutex::new(PlayerSnapshot::initial(1.0, rg)));
-        let host = Arc::new(Host(dir.path().to_path_buf()));
+        let host = Arc::new(Host(dir.path().to_path_buf(), Mutex::new(HashMap::new())));
         let player = Player::new(host, engine, rx, shared, PlayerConfig::default(), None, 1.0);
         (player, renderer, dir)
     }
@@ -2821,5 +2865,144 @@ mod tests {
         p.handle(Command::SetRepeat(RepeatMode::All));
         let first = p.queue.items()[0].id;
         assert_eq!(told(&p), [Ok((second, 0)), Ok((first, 0))]);
+    }
+
+    /// "Stop after this song" belongs to one song: where the user goes back to the
+    /// song before it, what follows the song it had belonged to is told as the queue
+    /// has it, not "nothing". (It was ended by the loop only, after the feed had been
+    /// told.)
+    #[test]
+    fn going_to_another_song_ends_stop_after_this_song_before_the_feed_is_told() {
+        let (mut p, _renderer, _dir) = player();
+        p.handle(Command::PlayTracks {
+            tracks: vec![LONG, 2, 3],
+            start_index: 1,
+        });
+        p.handle(Command::SetStopAfterCurrent(true));
+        let (second, third) = (p.queue.items()[1].id, p.queue.items()[2].id);
+        assert_eq!(p.stop_after, Some(second));
+        p.handle(Command::Previous);
+        assert_eq!(p.queue.current().map(|i| i.id), Some(p.queue.items()[0].id));
+        assert_eq!(p.stop_after, None);
+        assert_eq!(told(&p), [Ok((second, 0)), Ok((third, 0))]);
+    }
+
+    /// While a section of a song is repeated, the song that follows is not mixed
+    /// with it; when the section is given up, it is again, and the feed is told so.
+    #[test]
+    fn giving_a_section_up_tells_the_feed_what_follows_anew() {
+        let (mut p, _renderer, _dir) = player();
+        p.handle(Command::PlayTracks {
+            tracks: vec![LONG, 2, 3],
+            start_index: 0,
+        });
+        p.handle(Command::SetCrossfade(4));
+        let (second, third) = (p.queue.items()[1].id, p.queue.items()[2].id);
+        assert_eq!(told(&p), [Ok((second, 500)), Ok((third, 500))]);
+        p.handle(Command::MarkSection);
+        p.handle(Command::MarkSection);
+        assert!(
+            p.section
+                .as_ref()
+                .is_some_and(|(_, section)| section.to_ms.is_some())
+        );
+        assert_eq!(told(&p), [Ok((second, 0)), Ok((third, 500))]);
+        p.handle(Command::ClearSection);
+        assert_eq!(told(&p), [Ok((second, 500)), Ok((third, 500))]);
+    }
+
+    /// A song of the queue that is taken into another track (its file was found at
+    /// another place, or is another track's) is told to the feed as that track, with
+    /// that track's file: the feed does not go on to open the file that was.
+    #[test]
+    fn a_song_taken_into_another_is_told_to_the_feed_as_that_one() {
+        let (mut p, _renderer, _dir) = player();
+        p.handle(Command::PlayTracks {
+            tracks: vec![LONG, 2, 3],
+            start_index: 0,
+        });
+        let said = |p: &Player<Host>| {
+            let (_, next, then) = p.chain.as_ref().expect("a feed").slot.told();
+            [next, then].map(|said| match said {
+                NextTrack::Track(request) => Some(request.track_id),
+                _ => None,
+            })
+        };
+        assert_eq!(said(&p), [Some(2), Some(3)]);
+        p.host.1.lock().expect("lock").insert(2, 7);
+        p.handle(Command::LibraryChanged);
+        assert_eq!(
+            p.queue.items()[1].track,
+            7,
+            "the queue has it as that track"
+        );
+        assert_eq!(said(&p), [Some(7), Some(3)]);
+        p.host.1.lock().expect("lock").insert(3, 8);
+        p.handle(Command::LibraryChanged);
+        assert_eq!(said(&p), [Some(7), Some(8)]);
+    }
+
+    /// The decode thread is told how long a crossfade can be asked for: that much
+    /// it holds back of a song while it has not been told what follows, and nothing
+    /// while crossfade is off.
+    #[test]
+    fn the_feed_is_told_how_long_a_crossfade_can_be() {
+        let (mut p, _renderer, _dir) = player();
+        p.handle(Command::PlayTracks {
+            tracks: vec![LONG, 2],
+            start_index: 0,
+        });
+        let longest = |p: &Player<Host>| p.chain.as_ref().expect("a feed").slot.longest_fade();
+        assert_eq!(longest(&p), 0, "crossfade is off");
+        p.handle(Command::SetCrossfade(4));
+        assert_eq!(longest(&p), 4_000);
+        // A feed that is started with the setting as it is.
+        p.handle(Command::SeekTo(1_000));
+        assert_eq!(longest(&p), 4_000);
+        p.handle(Command::SetCrossfade(0));
+        assert_eq!(longest(&p), 0);
+    }
+
+    /// The decode thread is at a song before the player hears of it, and what follows
+    /// that song is then what the player said ahead. When the queue changes before the
+    /// player has heard of the start, what it says anew (for the song it knows to be
+    /// playing) reaches the decode thread all the same: a song added behind the song
+    /// the feed is at follows it in the same feed. (It was refused, and "nothing
+    /// follows" stood until the start was heard of: the feed of a short song ended.)
+    #[test]
+    fn a_song_added_behind_the_song_the_feed_is_at_is_told_to_it() {
+        let (mut p, _renderer, _dir) = player();
+        // (With crossfade on, half of the first song is held back for the mix, so
+        // that the decode thread gets to its end, and to the second song, with room
+        // in the ring; there it stops, as nothing takes the audio.)
+        p.handle(Command::SetCrossfade(4));
+        p.handle(Command::PlayTracks {
+            tracks: vec![2, 3],
+            start_index: 0,
+        });
+        let second = p.queue.items()[1].id;
+        let slot = p.chain.as_ref().expect("a feed").slot.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while slot.told().0 != Some(second) {
+            assert!(
+                Instant::now() < deadline,
+                "the feed never got to the second song"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // (The player's loop does not run here: it has heard of no start.)
+        assert_eq!(
+            slot.told(),
+            (Some(second), NextTrack::End, NextTrack::Pending)
+        );
+        p.handle(Command::Enqueue(vec![4]));
+        let third = p.queue.items()[2].id;
+        let (at, next, then) = slot.told();
+        assert_eq!(at, Some(second));
+        assert!(
+            matches!(&next, NextTrack::Track(request) if request.item_id == third && request.crossfade_ms == 500),
+            "the third song follows the second, mixed with it: {next:?}"
+        );
+        assert_eq!(then, NextTrack::Pending);
     }
 }
