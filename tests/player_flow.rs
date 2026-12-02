@@ -2420,8 +2420,20 @@ fn virtual_speakers_start_the_song_over_where_it_is_and_count_as_processing() {
         playing.position_ms
     );
     assert_eq!(rig.feeds(), 2, "the song starts over where it is");
-    // Told what they are already, nothing starts over.
+    // Told what they are already, nothing starts over. (The song is let go on for
+    // half a second first: had it started over, it could only go on in a feed that
+    // plays, and that feed is counted. Sent right before the next command, a feed
+    // the redundant one had started would have been replaced before it played, and
+    // gone uncounted.)
     rig.send(Command::SetSpatial(true));
+    rig.wait("the song goes on", |s| {
+        s.state == PlayState::Playing && s.position_ms >= on.position_ms + 500
+    });
+    assert_eq!(
+        rig.feeds(),
+        2,
+        "told what they are already, nothing starts over"
+    );
     rig.send(Command::SetSpatial(false));
     rig.wait("off again", |s| {
         !s.spatial && s.dither_bits.is_none() && rig.feeds() >= 3

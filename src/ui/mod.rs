@@ -3137,6 +3137,23 @@ impl OneumApp {
                         self.set_spatial(!self.settings.spatial);
                         continue;
                     }
+                    // Crossfeed for headphones, as the playback settings set it:
+                    // "crossfeed Off", "Light", "Medium" or "Strong".
+                    if let Some(strength) = id.strip_prefix("crossfeed ") {
+                        use crate::audio::crossfeed::Crossfeed;
+                        let strength = match strength {
+                            "Off" => Some(Crossfeed::Off),
+                            "Light" => Some(Crossfeed::Light),
+                            "Medium" => Some(Crossfeed::Medium),
+                            "Strong" => Some(Crossfeed::Strong),
+                            _ => None,
+                        };
+                        if let Some(strength) = strength {
+                            self.settings.crossfeed = strength;
+                            self.core.player.send(Command::SetCrossfeed(strength));
+                        }
+                        continue;
+                    }
                     // Playback speed, in percent (as the playback settings set it).
                     if let Some(percent) = id.strip_prefix("speed ") {
                         if let Ok(percent) = percent.parse::<u16>() {

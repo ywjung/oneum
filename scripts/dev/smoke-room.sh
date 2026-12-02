@@ -30,12 +30,18 @@ room_checks() {
   check rm4.json 'd["room"]["applied"] == "room" and d["toast"]' "a file that is no sound is refused, and what was there stays"
   check rm5.json 'd["room"]["kept"] is None and d["room"]["applied"] is None and not d["room"]["kept_in_file"] and d["state"] == "Playing"' "taken away, with the file it was kept in"
 }
-# The virtual speakers: switched on, the song that plays starts over where it is and
-# goes through them (the signal path names them where the channel mapping stood, and
-# no crossfeed beside them); switched off, it plays on as it was.
+# The virtual speakers, with crossfeed set (so that its place in the signal path can
+# be seen to be taken): switched on, the song that plays starts over where it is and
+# the signal path names the speakers and no crossfeed beside them; switched off, it
+# plays on as it was, with the crossfeed again. (That the sound goes through them is
+# for the tests of the audio to say, and that they stand where the channel mapping
+# stood for the unit test of the signal path: the songs here have two channels.)
 speakers_checks() {
-  ui 'menu spatial_toggle' 'wait 2000' 'dump vs1.json' 'menu spatial_toggle' 'wait 2000' 'dump vs2.json'
-  check vs1.json 'd["spatial"] == {"on": True, "applied": True} and d["state"] == "Playing" and d["underruns"] == 0' "virtual speakers: switched on, the song plays on through them"
-  check vs1.json 'any(stage.startswith(("가상 스피커", "Virtual speakers")) for stage in (d["signal_path"] or [])) and not any(stage.startswith(("크로스피드", "Crossfeed", "채널 변환", "Channel mapping")) for stage in (d["signal_path"] or []))' "…and the signal path names them, in place of the channel mapping and the crossfeed"
-  check vs2.json 'd["spatial"] == {"on": False, "applied": False} and d["state"] == "Playing" and not any(stage.startswith(("가상 스피커", "Virtual speakers")) for stage in (d["signal_path"] or []))' "switched off, the song plays on as it was"
+  ui 'menu crossfeed Medium' 'wait 800' 'dump vs0.json' 'menu spatial_toggle' 'wait 2000' 'dump vs1.json' \
+     'menu spatial_toggle' 'wait 2000' 'dump vs2.json' 'menu crossfeed Off' 'wait 800' 'dump vs3.json'
+  check vs0.json 'd["crossfeed"] == "Medium" and any(stage.startswith(("크로스피드", "Crossfeed")) for stage in (d["signal_path"] or []))' "crossfeed is set, and the signal path names it"
+  check vs1.json 'd["spatial"] == {"on": True, "applied": True} and d["state"] == "Playing" and d["underruns"] == 0' "virtual speakers: switched on, the song plays on"
+  check vs1.json 'd["crossfeed"] == "Medium" and any(stage.startswith(("가상 스피커", "Virtual speakers")) for stage in (d["signal_path"] or [])) and not any(stage.startswith(("크로스피드", "Crossfeed")) for stage in (d["signal_path"] or []))' "…and the signal path names them in place of the crossfeed, which stays set"
+  check vs2.json 'd["spatial"] == {"on": False, "applied": False} and d["state"] == "Playing" and not any(stage.startswith(("가상 스피커", "Virtual speakers")) for stage in (d["signal_path"] or [])) and any(stage.startswith(("크로스피드", "Crossfeed")) for stage in (d["signal_path"] or []))' "switched off, the song plays on as it was, with the crossfeed again"
+  check vs3.json 'd["crossfeed"] == "Off" and not any(stage.startswith(("크로스피드", "Crossfeed")) for stage in (d["signal_path"] or []))' "crossfeed off again"
 }

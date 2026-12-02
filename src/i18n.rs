@@ -1432,7 +1432,6 @@ impl Lang {
         }
     }
 
-    /// The crossfade as the signal path tells of it.
     /// What the virtual speakers do to a file of `channels` channels: how many
     /// speakers play it.
     pub fn virtual_speakers(self, channels: usize, speakers: usize) -> String {
@@ -1445,6 +1444,7 @@ impl Lang {
         }
     }
 
+    /// The crossfade as the signal path tells of it.
     pub fn crossfade_detail(self, secs: u8) -> String {
         match self {
             Lang::Ko => format!("곡이 바뀔 때 {secs}초"),
