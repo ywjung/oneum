@@ -124,12 +124,12 @@ OnEum(온음)은 가지고 있는 음악 파일을 듣는 오프라인 플레이
 
 <!-- field ko.whatsnew chars=500 -->
 ```text
-• 사라진 곡 다시 연결: 파일이 없어진 곡에 보관함의 후보 파일을 보여 주고, 고른 파일이 별점, 즐겨찾기, 재생 기록을 이어받습니다(되돌릴 수 있음)
-• 헤드폰용 가상 스피커: 설정 > 재생 > 헤드폰에서 켜면, 앞에 놓인 스피커로 듣는 것처럼 들려줍니다. 5.1, 7.1 파일은 채널마다 제자리의 스피커에서 들립니다
-• 태그를 고치면서 옮긴 파일도 같은 곡으로 이어집니다
-• 검색 조건: 길이(length:3-5), 하이레조(format:hires), 오래 안 들은 곡(played:>6m)
-• 검색 칸의 저장 단추를 글자로 바꾸고 넓혔습니다
-• 여러 문제를 고쳤습니다
+0.3.1: 0.3.0을 다시 검토해 고쳤습니다
+• 가상 스피커: 스테레오 음악이 일부 음높이에서 원래보다 커지던 것(켜면 2.5dB쯤 작게 들립니다), 곡의 맨 끝이 나오지 않던 것
+• 5.1, 7.1 Opus 파일과 채널 위치를 적지 않은 다채널 파일의 채널이 엉뚱한 자리에 놓이던 것
+• 구간 반복을 풀면 다음 곡이 크로스페이드 없이 이어지던 것
+• 재생 중에 파일을 옮긴 다음 곡을 건너뛰던 것
+0.3.0의 새 기능: 사라진 곡 다시 연결, 헤드폰용 가상 스피커, 검색 조건(length:3-5, format:hires, played:>6m)
 ```
 
 ## English (en-US)
@@ -203,10 +203,10 @@ It is not a streaming service. You need music files of your own.
 
 <!-- field en.whatsnew chars=500 -->
 ```text
-• Relink Missing Songs: a song whose file is gone is shown files that may be its file; the one you choose takes over its stars, heart and plays (it can be taken back)
-• Virtual speakers for headphones: Settings > Playback > Headphones. Each channel of a 5.1 or 7.1 file is heard from where its speaker stands
-• A file whose tags were changed as it was moved is linked to its song
-• Search conditions: length:3-5, format:hires, played:>6m
-• The button that saves a search is a word now
-• Fixes
+0.3.1: fixes after another review of 0.3.0
+• Virtual speakers: stereo music got louder at some pitches (with them on it is now about 2.5 dB quieter); the very end of a song was not played
+• 5.1 and 7.1 Opus files, and files that name no channel positions: channels in the wrong place
+• After an A-B section was given up, the next song came without the crossfade
+• A song whose file was moved during playback was skipped
+New in 0.3.0: Relink Missing Songs, virtual speakers, new search fields
 ```
