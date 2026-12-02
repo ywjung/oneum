@@ -2,7 +2,7 @@
 
 기본 배포 형태는 직접 내려받는 `.dmg`(안에 `OnEum.app`)입니다. Mac App Store에 내는 준비는 [MAC_APP_STORE.md](MAC_APP_STORE.md)에 있고, 자동 업데이트는 범위 밖입니다. iPhone 앱을 App Store에 내는 절차는 [APP_STORE.md](APP_STORE.md)에, Android 앱을 Google Play에 내는 절차는 [PLAY_STORE.md](PLAY_STORE.md)에 있습니다.
 
-## 현재 상태 (2026-12-02, 버전 0.3.1: 빌드를 만들어 둠. 0.3.0은 스토어 심사와 테스트 트랙에 냄. 나와 있는 것은 0.2.0)
+## 현재 상태 (2026-12-03, 버전 0.3.1: App Store 심사(iPhone · Mac)와 Google Play 테스트 트랙에 냄. App Store에 나와 있는 것은 iPhone 0.3.0)
 | 단계 | 상태 |
 |---|---|
 | 재현 가능한 빌드·번들·DMG | 완료 (`scripts/package.sh --dmg`) |
@@ -10,7 +10,7 @@
 | 별도 위치에 설치해 실행 | 완료 (docs/TESTING.md "패키지 검증") |
 | Developer ID 서명 + Hardened Runtime | 완료(2026-11-23) — Xcode에 로그인된 계정으로(`ONEUM_MAC_TEAM`, 4절 "가"). 키체인의 인증서로 하는 길(4절 "나")은 **검증 대기** |
 | 공증, 티켓 붙이기, `spctl` 평가 | 완료(2026-11-23) — `scripts/package.sh --dmg --notarize`(5절 "가"): 앱이 `Notarized Developer ID`로 받아들여짐. 디스크 이미지 자체는 서명 없음. notarytool로 하는 길(5절 "나")과 **다른 Mac에서 내려받아 여는 것은 검증 대기** |
-| 라이선스 전문 묶음 | 완료 — `THIRD_PARTY_LICENSES.txt`(`scripts/gen-licenses.py`, 패키징 때 자동 생성). iPhone 앱에는 2026-12-01의 빌드부터 들어감(App Store의 0.2.0에는 없음) |
+| 라이선스 전문 묶음 | 완료 — `THIRD_PARTY_LICENSES.txt`(`scripts/gen-licenses.py`, 패키징 때 자동 생성). iPhone 앱에는 2026-12-01의 빌드부터 들어감(App Store에는 0.3.0부터: 0.2.0까지는 없음) |
 | 검증 채널 제외 | 완료 — 배포 빌드에는 `automation` 기능이 없음 |
 | Windows 실제 실행 확인 | **검증 대기** — 실제 Windows 필요 |
 | Windows 코드 서명 | 서명하는 길과 검사는 준비됨(2026-11-23, `scripts/windows-sign.sh`, 시험용 인증서로 확인). **인증서가 없어 배포물은 서명되지 않음**. 무료 서명(SignPath Foundation) 신청 준비: 정책 페이지(게시됨)와 GitHub 러너 빌드 워크플로(2026-11-23 세 번째 실행에서 통과). **2026-11-24에 신청함, 심사 대기** — 아래 "Windows 코드 서명" |
@@ -24,7 +24,8 @@
 | Mac App Store용 패키지 | 준비됨(2026-11-24) — `scripts/package.sh --app-store`: App Sandbox 안에서 도는 앱, 스토어용 서명, 설치 패키지, 검사(처음 11항목). 샌드박스 동작은 시험용 앱으로 확인. 2026-11-24에 0.1.0 (174)를 App Store Connect에 올림(처리 끝, TestFlight에 있음). 스토어 정보와 스크린샷을 넣고 같은 날 심사에 냄(수동 출시). **2026-11-26에 자동 검사에서 돌아옴**: 공개되지 않은 함수의 이름(`CGSSetWindowBackgroundBlurRadius`, winit의 것 — `vendor/winit`으로 뺌)과 "네트워크 듣기" 권한의 쓰임(필요한 권한이라 설명으로 답함). 검사는 12항목이 됨. 같은 날 0.1.0 (196)을 올려 회신과 함께 **다시 냄**(심사 대기 중, 수동 출시). **심사 결과와 TestFlight로 써 보기는 남음**([MAC_APP_STORE.md](MAC_APP_STORE.md) 3절) |
 | iPhone: App Store용 아카이브 | 서명된 아카이브 · `.ipa` · 검사 · 업로드까지 완료(2026-11-23, 유료 팀, 0.1.0 빌드 147이 App Store Connect에 올라감). Apple의 처리가 끝나 사용자가 TestFlight로 본인 iPhone에 설치했고 위젯에 곡이 나옴. 스토어 정보를 넣고 **2026-11-24에 심사에 제출**(무료, 147개 국가, 수동 출시). 같은 날 Apple이 지침 2.1 "Information Needed"로 돌려보냄: 실제 iPhone의 화면 녹화와 다섯 가지 설명을 넣어 같은 날 **다시 제출**. **2026-11-25에 승인되어 사용자가 출시함**(상태 "배포 준비됨"). 약 한 시간 뒤 **App Store에 나옴**(한국 포함, 앱 페이지로 확인. [APP_STORE.md](APP_STORE.md) 12 · 14절) |
 | 0.2.0의 스토어 제출 | 2026-11-26 — iPhone 0.2.0 (213) 업데이트 제출, Mac은 0.1.0 (196)의 제출을 취소하고 0.2.0 (213)으로 다시 제출. 둘 다 심사 대기 중, 같은 날 자동 출시로 바꿈. **iPhone 0.2.0은 2026-11-27(한국 시간)에 App Store에 나옴. Mac은 2026-12-01에 확인했을 때 아직 Mac App Store에 없음**(docs/APP_STORE.md 15절, docs/MAC_APP_STORE.md 3절) |
-| 0.3.0의 스토어 제출 | 2026-12-02 — iPhone 0.3.0 (277) 업데이트 제출(자동 출시). Mac은 엿새째 심사 대기 중이던 0.2.0 (213)의 제출을 취소하고 0.3.0 (277)으로 다시 제출(자동 출시: Mac의 첫 출시가 0.3.0이 됨). Google Play는 0.3.0 (277)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. 결과는 아직 보지 못함(docs/APP_STORE.md 16절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 15절) |
+| 0.3.0의 스토어 제출 | 2026-12-02 — iPhone 0.3.0 (277) 업데이트 제출(자동 출시). Mac은 엿새째 심사 대기 중이던 0.2.0 (213)의 제출을 취소하고 0.3.0 (277)으로 다시 제출(자동 출시: Mac의 첫 출시가 0.3.0이 됨). Google Play는 0.3.0 (277)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. **iPhone 0.3.0은 2026-12-03(한국 시간 새벽)에 App Store에 나옴**, Play의 비공개 테스트도 승인됨. Mac 0.3.0은 다음 날 0.3.1로 바꿔 냄(docs/APP_STORE.md 16절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 15절) |
+| 0.3.1의 스토어 제출 | 2026-12-02 밤 — Google Play: 0.3.1 (296)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. 2026-12-03 아침 — 서명 빌드 0.3.1 (298, 코드는 296과 같음)로 iPhone 업데이트 제출, Mac은 심사 대기 중이던 0.3.0 (277)의 제출을 취소하고 0.3.1 (298)로 다시 제출. 둘 다 자동 출시, 결과는 아직 보지 못함(docs/APP_STORE.md 17절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 16절) |
 
 서명·공증되지 않은 빌드를 정식 배포물로 취급하지 마세요. 다른 Mac에서는 Gatekeeper가 실행을 막습니다.
 

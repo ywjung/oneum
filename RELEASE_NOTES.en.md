@@ -4,8 +4,8 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
-| [0.3.1](#031--2026-12-02) | 2026-12-02 | Android: out on Google Play's internal test, the closed test was sent for review (2026-12-02). iPhone and Mac: not submitted yet (0.3.0 is what App Review has). Mac and Windows: the builds to download are made, not published. |
-| [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: submitted to App Review (2026-12-02). Android: out on Google Play's internal test, the closed test is in review. Mac: submitted to review for the Mac App Store (2026-12-02, in place of the waiting 0.2.0); the dmg to download is built only. Windows: built only. Not on the GitHub release yet. |
+| [0.3.1](#031--2026-12-02) | 2026-12-02 | Android: out on Google Play's internal test, the closed test was sent for review (2026-12-02). iPhone and Mac: submitted to App Review (2026-12-03, build 298, released when approved; for the Mac in place of the waiting 0.3.0). Mac and Windows: the builds to download are made, not published. |
+| [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: out on the App Store (2026-12-03). Android: out on Google Play's internal and closed tests. Mac: submitted to review for the Mac App Store (2026-12-02, in place of the waiting 0.2.0), replaced by 0.3.1 the next day; the dmg to download is built only. Windows: built only. Not on the GitHub release yet. |
 | [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: submitted to the Mac App Store, and replaced by 0.3.0 before a result came (never in the store). Android: closed test on Google Play, and the APK of the GitHub release. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
 

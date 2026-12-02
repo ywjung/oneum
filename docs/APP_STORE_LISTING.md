@@ -213,6 +213,34 @@ App Store는 업데이트를 낼 때마다 이 칸을 요구합니다(첫 버전
 • Fixed: another song of the same length and format took over the record of a song that went; saving a search longer than 300 characters cut it; a network folder's password could stay after the folder was removed; playback began from the last song after the queue had ended
 ```
 
+## 업데이트 0.3.1의 "이 버전의 새로운 기능" (2026-12-03에 넣어 0.3.1 (298)과 함께 심사에 냄)
+
+0.3.0 (빌드 277) 뒤에 고친 것 가운데 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.3.1). **2026-12-03에 iPhone 버전 0.3.1의 한국어(406자) · 영어(미국, 797자) 칸에 이 글 그대로 넣었습니다**(빌드 298, [APP_STORE.md](APP_STORE.md) 17절). Mac은 첫 버전이라 이 칸이 없습니다. 0.3.0 때 넣은 글은 바로 위에 있습니다.
+
+<!-- field ko.whatsnew chars=4000 -->
+```text
+0.3.0을 다시 검토해 고쳤습니다.
+• 헤드폰용 가상 스피커: 스테레오 음악이 일부 음높이에서 원래보다 커지던 것을 고쳤습니다. 켜면 음악이 2.5dB쯤 작게 들립니다(5.1은 10.7dB, 7.1은 11.0dB 낮춤)
+• 가상 스피커: 대기열의 마지막 곡과, 채널 수나 샘플레이트가 다른 곡으로 넘어가는 자리에서 곡의 맨 끝이 나오지 않던 것
+• 5.1, 7.1 Opus 파일의 채널이 뒤바뀌어 있던 것
+• 채널 위치를 적지 않은 4, 5, 7, 8채널 파일의 채널이 엉뚱한 자리에 놓이거나 빠지던 것
+• 구간 반복(A–B)을 풀면 다음 곡이 크로스페이드 없이 이어지던 것
+• 다음에 나올 곡의 파일을 재생 중에 옮기면 그 곡을 건너뛰던 것
+• 아주 짧은 곡이 이어질 때 곡 사이가 끊기거나 크로스페이드가 빠질 수 있던 것
+```
+
+<!-- field en.whatsnew chars=4000 -->
+```text
+Fixes after another review of 0.3.0.
+• Virtual speakers for headphones: stereo music no longer comes out louder than it was at some pitches. With them on, music is about 2.5 dB quieter (5.1 is turned down by 10.7 dB, 7.1 by 11.0 dB)
+• Virtual speakers: the very end of a song was not played at the end of the queue, and where a song with another number of channels or another sample rate follows
+• The channels of 5.1 and 7.1 Opus files were out of order
+• Files with 4, 5, 7 or 8 channels that name no positions had channels in the wrong place or left out
+• After a repeated section (A–B) was given up, the next song followed without the crossfade
+• A song that was next in the queue was skipped when its file was moved while music played
+• A gap, or a missing crossfade, between very short songs
+```
+
 ## Mac (Mac App Store)
 
 작성 2026-11-24 · 절차는 [MAC_APP_STORE.md](MAC_APP_STORE.md). 이름과 부제는 iPhone 앱과 같은 것을 씁니다(앱 하나의 정보). 프로모션 텍스트 · 키워드 · 주소 · 저작권은 위의 것과 같고, **설명과 심사 메모만 Mac의 것**입니다.
