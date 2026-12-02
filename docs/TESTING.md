@@ -1303,19 +1303,19 @@ wgpu는 프레임을 보낼 때마다 `vkGetSemaphoreCounterValue`로 장치가 
 
 확인하지 못한 것: 실제로 들었을 때의 소리(음색, 소리가 머리 밖에서 들리는지, 5.1의 뒤 스피커가 뒤에서 들리는지 — 더미 헤드의 귀는 듣는 사람의 귀가 아니다), 실제 iPhone · Android 폰에서의 부하(Mac에서만 잼), 실제 5.1 · 7.1 음악 파일(테스트는 ffmpeg으로 만든 톤 파일), 높이 채널이 있는 파일(귀 높이의 같은 방위로 보낸다는 것은 코드의 규칙일 뿐 그런 파일로 돌려 보지 않았다).
 
-## 0.3.0 빌드 (2026-12-01)
-`main`의 `aa75f14`(커밋 273개: 빌드 번호 273)에서 플랫폼별로 만들었다. 올리거나 제출한 것은 없다.
+## 0.3.0 빌드 (2026-12-02에 다시 만듦)
+`main`의 `603ff1f`(커밋 276개: 빌드 번호 276)에서 플랫폼별로 만들었다. 올리거나 제출한 것은 없다. 2026-12-01에 `aa75f14`(빌드 273)에서 만든 것을 사용자의 말("플랫폼별 빌드해줘")에 따라 헤드폰용 가상 스피커가 들어간 코드로 다시 만들어 같은 이름의 파일을 바꿨다.
 
 | 플랫폼 | 만든 것 | 서명 | 만든 뒤 본 것 |
 |---|---|---|---|
-| macOS | `dist/OnEum.app`, `dist/OnEum-0.3.0-arm64.dmg`(14.9MB) | ad-hoc(하드닝 런타임). Developer ID 서명과 공증은 하지 않음: 다른 Mac에서는 Gatekeeper가 막는다 | `Info.plist`의 버전 0.3.0 · 빌드 273, `codesign --verify --deep --strict` 통과, 실행 파일에 이 컴퓨터의 경로 없음 |
-| Windows | `dist/OnEum-0.3.0-windows-x86_64.zip`(15.5MB), `…-setup.exe`(11.0MB) | 없음 | zip 안에 `OnEum.exe` · 라이선스 · 고지 · 라이선스 전문 · 읽어 보기, 이 컴퓨터의 경로 없음. Windows에서 실행해 보지는 않음(Mac에서 교차 빌드) |
-| Android | `dist/OnEum-0.3.0-android-arm64.apk`(12.9MB, 직접 설치용) | 업로드 키(`CN=OnEum`): 릴리스 페이지의 0.2.0 APK와 같은 키라 그 위에 덮어 설치됨 | 스크립트의 검사 통과: 대상 API 36, 16KB 메모리 페이지, 검증 채널 없는 릴리스 빌드, 경로 없음 |
-| iPhone | `target/xcode/OnEum-unsigned.xcarchive`(서명 없는 아카이브) | 없음: 설치하거나 올릴 수 없다 | 스크립트의 검사 통과: 식별자, 앱과 위젯의 버전 0.3.0 · 빌드 273, 검증 채널 없음, 경로 없음, 앱 안의 `LICENSE.txt` · `THIRD_PARTY_LICENSES.txt` |
+| macOS | `dist/OnEum.app`, `dist/OnEum-0.3.0-arm64.dmg`(14.8MB) | ad-hoc(하드닝 런타임). Developer ID 서명과 공증은 하지 않음: 다른 Mac에서는 Gatekeeper가 막는다 | `Info.plist`의 버전 0.3.0 · 빌드 276, `codesign --verify --deep --strict` 통과, 실행 파일에 이 컴퓨터의 경로 없음, 실행 파일에 가상 스피커의 응답이 들어 있고 라이선스 전문 묶음에 SADIE II가 있음 |
+| Windows | `dist/OnEum-0.3.0-windows-x86_64.zip`(15.6MB), `…-setup.exe`(11.1MB) | 없음 | zip 안에 `OnEum.exe` · 라이선스 · 고지 · 라이선스 전문(SADIE II 포함) · 읽어 보기, 이 컴퓨터의 경로 없음, 실행 파일에 가상 스피커의 응답이 들어 있음. Windows에서 실행해 보지는 않음(Mac에서 교차 빌드) |
+| Android | `dist/OnEum-0.3.0-android-arm64.apk`(12.9MB, 직접 설치용) | 업로드 키(`CN=OnEum`): 릴리스 페이지의 0.2.0 APK와 같은 키라 그 위에 덮어 설치됨 | 스크립트의 검사 통과: 버전 0.3.0 · 버전 코드 276, 대상 API 36, 16KB 메모리 페이지, 검증 채널 없는 릴리스 빌드, 경로 없음. `dist/play`(Play에 올린 0.2.0)는 건드리지 않음 |
+| iPhone | `target/xcode/OnEum-unsigned.xcarchive`(서명 없는 아카이브) | 없음: 설치하거나 올릴 수 없다 | 스크립트의 검사 통과: 식별자, 앱과 위젯의 버전 0.3.0 · 빌드 276, 검증 채널 없음, 경로 없음, 앱 안의 `LICENSE.txt` · `THIRD_PARTY_LICENSES.txt`(SADIE II 포함), 실행 파일에 가상 스피커의 응답이 들어 있음 |
 
 체크섬은 `dist/SHA256SUMS.txt` · `SHA256SUMS-windows.txt` · `SHA256SUMS-android.txt`.
 
-만들지 않은 것: Developer ID로 서명 · 공증한 dmg, App Store용 서명 아카이브와 `.ipa`, Mac App Store용 `.pkg`, Google Play용 번들(`.aab`), Microsoft Store 패키지. Apple 계정으로 서명하는 빌드는 화면이 잠기지 않은 채로 있어야 해서(잠긴 화면에서 서명하다 Xcode가 계정을 잃은 적이 있음) 사용자가 자리에 있을 때 말을 듣고 만든다. 만든 앱을 실행해 본 것은 아니다: 같은 코드의 검증용 빌드로 스모크를 돌렸다(위 "사라진 곡 다시 연결"의 "돌린 것").
+만들지 않은 것: Developer ID로 서명 · 공증한 dmg, App Store용 서명 아카이브와 `.ipa`, Mac App Store용 `.pkg`, Google Play용 번들(`.aab`), Microsoft Store 패키지. Apple 계정으로 서명하는 빌드는 화면이 잠기지 않은 채로 있어야 해서(잠긴 화면에서 서명하다 Xcode가 계정을 잃은 적이 있음) 사용자가 자리에 있을 때 말을 듣고 만든다. 만든 앱을 실행해 본 것은 아니다: 같은 코드의 검증용 빌드로 스모크를 돌렸다(위 "헤드폰용 가상 스피커"의 스모크 줄).
 
 ## 사라진 곡 다시 연결 (2026-12-01)
 세 번째 검토가 새 기능의 1순위로 꼽은 것을 만들었다(CHANGELOG "사라진 곡 다시 연결"). 만든 뒤 올리지 않은 변경 전체를 다시 리뷰해 8건을 고쳤다(아래 "리뷰").

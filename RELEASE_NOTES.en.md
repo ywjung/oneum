@@ -4,7 +4,7 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
-| [0.3.0](#030--2026-12-01) | 2026-12-01 | Built for each platform (the virtual speakers for headphones came after that, on 2026-12-02, and are not in those builds). Not in the stores or on the GitHub release yet. |
+| [0.3.0](#030--2026-12-01) | 2026-12-01 | Built for each platform (built again on 2026-12-02 with the virtual speakers for headphones). Not in the stores or on the GitHub release yet. |
 | [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: in review for the Mac App Store. Android: closed test on Google Play, and the APK of the GitHub release. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
 
