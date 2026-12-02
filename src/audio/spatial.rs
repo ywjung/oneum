@@ -544,6 +544,34 @@ mod tests {
         signal.iter().map(|s| f64::from(*s) * f64::from(*s)).sum()
     }
 
+    /// What each ear hears of a click that only the channel `n` of a file of
+    /// `channels` plays, at the first rate that was measured, with the renderer's
+    /// level taken out again: the response of that channel's speaker at each ear.
+    fn click_heard(channels: usize, n: usize) -> (Vec<f32>, Vec<f32>) {
+        let set = &measured()[0];
+        let frames = set.pairs[0].near.len() + 50;
+        let mut renderer = Renderer::new(set.rate, channels, None).expect("known channels");
+        let input = interleaved(channels, frames, |channel| {
+            let mut samples = vec![0.0; frames];
+            samples[0] = if channel == n { 1.0 } else { 0.0 };
+            samples
+        });
+        let (left, right) = rendered(&mut renderer, &input);
+        let level = renderer.gain;
+        let whole = |ear: Vec<f32>| ear.iter().map(|sample| sample / level).collect();
+        (whole(left), whole(right))
+    }
+
+    /// Whether `heard` is the response `taps` and nothing after it, to what the
+    /// arithmetic of the convolver leaves.
+    fn is_response(heard: &[f32], taps: &[f32]) -> bool {
+        heard.len() >= taps.len()
+            && heard
+                .iter()
+                .zip(taps.iter().chain(std::iter::repeat(&0.0)))
+                .all(|(h, tap)| (h - tap).abs() < 2e-5)
+    }
+
     /// How much later the right ear hears a 500 Hz tone that only the channel `n` of
     /// `channels` plays, in microseconds (negative: earlier), and how much quieter
     /// it hears a tone of 4 kHz, in decibels.
@@ -791,44 +819,83 @@ mod tests {
 
     #[test]
     fn every_channel_of_a_surround_file_is_heard_where_its_speaker_stands() {
-        let rate = 48_000;
-        let frames = 2_000;
-        let sound = noise(frames, 11);
-        let heard = |channels: usize, channel: usize| {
-            let mut renderer = Renderer::new(rate, channels, None).unwrap();
-            let input = interleaved(channels, frames, |n| match n == channel {
-                true => sound.clone(),
-                false => vec![0.0; frames],
-            });
-            rendered(&mut renderer, &input)
+        use Place::{Left, Middle, Right};
+        let set = &measured()[0];
+        let measured_at = |azimuth: u32| {
+            set.pairs
+                .iter()
+                .find(|pair| pair.azimuth == azimuth)
+                .expect("a direction that was measured")
         };
-        // 5.1: FL FR FC LFE and the surround pair.
-        for (channel, on_the_left) in [(0, true), (1, false), (4, true), (5, false)] {
-            let (left, right) = heard(6, channel);
-            let (near, far) = match on_the_left {
-                true => (energy(&left), energy(&right)),
-                false => (energy(&right), energy(&left)),
-            };
-            assert!(near > 2.0 * far, "channel {channel} of 5.1");
+        // No two directions were measured alike, at either ear: a channel that is
+        // heard as one of them below is heard as no other. (They are thousands of
+        // times further apart than what a response is told by.)
+        for (n, one) in set.pairs.iter().enumerate() {
+            for other in &set.pairs[n + 1..] {
+                let apart = |a: &[f32], b: &[f32]| {
+                    a.iter()
+                        .zip(b)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0, f32::max)
+                };
+                assert!(
+                    apart(&one.near, &other.near) > 0.05 && apart(&one.far, &other.far) > 0.05,
+                    "{} and {} degrees",
+                    one.azimuth,
+                    other.azimuth
+                );
+            }
         }
-        let (left, right) = heard(6, 3);
-        assert_eq!(
-            energy(&left) + energy(&right),
-            0.0,
-            "the low frequency channel"
-        );
-        // 7.1: the pair behind and the pair at the sides are not one and the same,
-        // and neither is the surround pair of 5.1.
-        let (behind, _) = heard(8, 4);
-        let (beside, _) = heard(8, 6);
-        let (surround, _) = heard(6, 4);
-        let differs = |a: &[f32], b: &[f32]| a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-3);
-        assert!(differs(&behind, &beside));
-        assert!(differs(&behind, &surround) && differs(&beside, &surround));
-        // 6.1: its fifth channel stands straight behind, the same in both ears.
-        let (left, right) = heard(7, 4);
-        assert_eq!(left, right);
-        assert!(energy(&left) > 0.0);
+        // A click in one channel comes out as what the two ears heard of a speaker
+        // where that channel's speaker stands: (channels, channel, where).
+        let stand = [
+            // 5.1: FL FR FC (LFE) and the one surround pair.
+            (6, 0, Left(30)),
+            (6, 1, Right(30)),
+            (6, 2, Middle(0)),
+            (6, 4, Left(110)),
+            (6, 5, Right(110)),
+            // 6.1: its fifth channel stands straight behind, its pair where 5.1's does.
+            (7, 2, Middle(0)),
+            (7, 4, Middle(180)),
+            (7, 5, Left(110)),
+            (7, 6, Right(110)),
+            // 7.1: a pair behind and a pair at the sides.
+            (8, 0, Left(30)),
+            (8, 1, Right(30)),
+            (8, 2, Middle(0)),
+            (8, 4, Left(135)),
+            (8, 5, Right(135)),
+            (8, 6, Left(90)),
+            (8, 7, Right(90)),
+        ];
+        for (channels, channel, place) in stand {
+            let (in_left, in_right) = match place {
+                Left(azimuth) => (&measured_at(azimuth).near, &measured_at(azimuth).far),
+                Right(azimuth) => (&measured_at(azimuth).far, &measured_at(azimuth).near),
+                // (In the middle one response was measured for both ears.)
+                Middle(azimuth) => (&measured_at(azimuth).near, &measured_at(azimuth).near),
+                Place::Out | Place::Both => unreachable!("no place of a surround speaker"),
+            };
+            let (left, right) = click_heard(channels, channel);
+            assert!(
+                is_response(&left, in_left),
+                "channel {channel} of {channels} in the left ear: not {place:?}"
+            );
+            assert!(
+                is_response(&right, in_right),
+                "channel {channel} of {channels} in the right ear: not {place:?}"
+            );
+        }
+        // The low frequency channel is not heard at all.
+        for channels in [6, 7, 8] {
+            let (left, right) = click_heard(channels, 3);
+            assert_eq!(
+                energy(&left) + energy(&right),
+                0.0,
+                "the low frequency channel of {channels}"
+            );
+        }
     }
 
     #[test]
@@ -841,20 +908,14 @@ mod tests {
         assert_eq!(places(6, Some(0b110_0000_1111)), Some(surround.clone()));
         assert_eq!(places(6, Some(0b11_1111)), Some(surround.clone()));
         assert_eq!(places(6, None), Some(surround));
-        // 7.1: behind at 135, beside at 90, in the order of the bits.
+        // 7.1: behind at 135, beside at 90, in the order of the bits; and eight
+        // channels without positions are 7.1 in that order.
+        let with_two_pairs = vec![l, r, c, Out, Left(135), Right(135), Left(90), Right(90)];
         assert_eq!(
             places(8, Some(0b110_0011_1111)),
-            Some(vec![
-                l,
-                r,
-                c,
-                Out,
-                Left(135),
-                Right(135),
-                Left(90),
-                Right(90)
-            ])
+            Some(with_two_pairs.clone())
         );
+        assert_eq!(places(8, None), Some(with_two_pairs));
         // 6.1 (FL FR FC LFE, one speaker straight behind, and one surround pair): that
         // pair stands at 110 degrees like every pair that is the only one, whether
         // the file names its positions or only has seven channels.
