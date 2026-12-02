@@ -197,17 +197,51 @@ fn at_rate(near: &[f32], far: &[f32], from: u32, to: u32) -> Option<(Vec<f32>, V
     ))
 }
 
-/// The responses ready for audio at `rate`: as they were measured at that rate, or
-/// made from the nearest rate above it that was measured (nothing is lost on the way
-/// down), or from the highest one. Made once for a rate and kept.
+/// The responses ready for audio at `rate`. Made once for a rate and kept.
 fn ready(rate: u32) -> Option<Arc<Ready>> {
     static KEPT: Mutex<Vec<Arc<Ready>>> = Mutex::new(Vec::new());
+    kept_or_made(&KEPT, rate, made_ready)
+}
+
+/// The one for `rate` among those `kept`, or the one `make` makes, which is then kept
+/// (the oldest of `KEPT_RATES` makes room for it; one that is found keeps its place).
+/// `None`: `make` gives none, and nothing is kept.
+///
+/// The list is locked to look into it and to put into it, and not in between: making
+/// a rate ready is a rate conversion of every response and their transforms (a
+/// millisecond on a Mac for the usual rates, eighty for one like 96,001 Hz), and the
+/// decode thread of another feed (a song that is started while the feed before is
+/// still making its rate ready) would wait for all of it, even for a rate that is
+/// kept. Where two make the same rate ready at once, the one that is kept first is
+/// given to both and the other is dropped: a rate is in the list once.
+fn kept_or_made(
+    kept: &Mutex<Vec<Arc<Ready>>>,
+    rate: u32,
+    make: impl FnOnce(u32) -> Option<Ready>,
+) -> Option<Arc<Ready>> {
+    let find = |kept: &[Arc<Ready>]| kept.iter().find(|ready| ready.rate == rate).cloned();
+    let found = find(&kept.lock().unwrap_or_else(|p| p.into_inner()));
+    if found.is_some() {
+        return found;
+    }
+    let made = Arc::new(make(rate)?);
+    let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(sooner) = find(&kept) {
+        return Some(sooner);
+    }
+    if kept.len() >= KEPT_RATES {
+        kept.remove(0);
+    }
+    kept.push(Arc::clone(&made));
+    Some(made)
+}
+
+/// The responses made ready for audio at `rate`: as they were measured at that rate,
+/// or made from the nearest rate above it that was measured (nothing is lost on the
+/// way down), or from the highest one.
+fn made_ready(rate: u32) -> Option<Ready> {
     if rate == 0 {
         return None;
-    }
-    let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(found) = kept.iter().find(|ready| ready.rate == rate) {
-        return Some(Arc::clone(found));
     }
     let sets = measured();
     let from = sets
@@ -244,17 +278,12 @@ fn ready(rate: u32) -> Option<Arc<Ready>> {
             },
         });
     }
-    let ready = Arc::new(Ready {
+    Some(Ready {
         rate,
         pairs,
         both: both?,
         levels: Mutex::new(Vec::new()),
-    });
-    if kept.len() >= KEPT_RATES {
-        kept.remove(0);
-    }
-    kept.push(Arc::clone(&ready));
-    Some(ready)
+    })
 }
 
 /// Where the speaker of a channel stands.
@@ -1199,6 +1228,90 @@ mod tests {
         let mut out = Vec::new();
         renderer.process(&[f32::NAN, 0.5, f32::INFINITY, -0.5, 0.25, 0.25], &mut out);
         assert!(out.iter().all(|sample| sample.is_finite()));
+    }
+
+    /// The rates that are kept ready in `kept`, oldest first.
+    fn rates_kept(kept: &Mutex<Vec<Arc<Ready>>>) -> Vec<u32> {
+        let kept = kept.lock().unwrap();
+        kept.iter().map(|ready| ready.rate).collect()
+    }
+
+    #[test]
+    fn the_kept_rates_are_free_while_another_rate_is_made_ready() {
+        // Making a rate ready is rate conversions and transforms over every response.
+        // The thread of another feed that asks meanwhile does not wait for it: the
+        // list is not locked.
+        let kept = Mutex::new(Vec::new());
+        let first = kept_or_made(&kept, 96_000, |rate| {
+            assert!(
+                kept.try_lock().is_ok(),
+                "the kept rates are locked while a rate is made ready"
+            );
+            made_ready(rate)
+        })
+        .expect("a measured rate");
+        assert_eq!(rates_kept(&kept), [96_000]);
+        // So another can make the same rate ready meanwhile, and have it kept first:
+        // that one is given to both, and the one made too late is dropped.
+        let mut sooner = None;
+        let later = kept_or_made(&kept, 48_000, |rate| {
+            sooner = kept_or_made(&kept, rate, made_ready);
+            made_ready(rate)
+        })
+        .expect("a measured rate");
+        assert!(Arc::ptr_eq(&later, &sooner.expect("a measured rate")));
+        assert_eq!(rates_kept(&kept), [96_000, 48_000]);
+        // A rate that is kept is given as it is, and nothing is made.
+        let again = kept_or_made(&kept, 96_000, |_| unreachable!("it is kept")).unwrap();
+        assert!(Arc::ptr_eq(&again, &first));
+    }
+
+    #[test]
+    fn a_rate_two_ask_for_at_once_is_kept_once_and_both_get_the_same() {
+        let kept = Mutex::new(Vec::new());
+        let at_once = std::sync::Barrier::new(2);
+        let ask = || {
+            at_once.wait();
+            kept_or_made(&kept, 44_100, made_ready).expect("a rate that can be made")
+        };
+        let (one, other) = std::thread::scope(|scope| {
+            let (one, other) = (scope.spawn(ask), scope.spawn(ask));
+            (one.join().unwrap(), other.join().unwrap())
+        });
+        assert_eq!(rates_kept(&kept), [44_100]);
+        // Whichever was kept, both have it: the same responses, tap for tap.
+        assert!(Arc::ptr_eq(&one, &other));
+        let taps = |ready: &Ready| -> Vec<Vec<f32>> {
+            ready
+                .pairs
+                .iter()
+                .flat_map(|pair| [pair.near.taps.clone(), pair.far.taps.clone()])
+                .collect()
+        };
+        assert_eq!(taps(&one), taps(&made_ready(44_100).unwrap()));
+    }
+
+    #[test]
+    fn so_many_rates_are_kept_ready_and_the_oldest_makes_room_for_a_new_one() {
+        let kept = Mutex::new(Vec::new());
+        let rates = [48_000, 96_000, 44_100, 88_200];
+        assert_eq!(rates.len(), KEPT_RATES);
+        for rate in rates {
+            assert!(kept_or_made(&kept, rate, made_ready).is_some(), "{rate}");
+        }
+        assert_eq!(rates_kept(&kept), rates);
+        // One that is asked for again keeps its place: no other is put out for it.
+        assert!(kept_or_made(&kept, 48_000, |_| unreachable!("it is kept")).is_some());
+        assert_eq!(rates_kept(&kept), rates);
+        // What cannot be made ready (no rate at all is one such) is not kept, and
+        // puts no other out.
+        assert!(kept_or_made(&kept, 32_000, |_| None).is_none());
+        assert!(kept_or_made(&kept, 0, made_ready).is_none());
+        assert!(ready(0).is_none());
+        assert_eq!(rates_kept(&kept), rates);
+        // A new one takes the place of the oldest.
+        assert!(kept_or_made(&kept, 32_000, made_ready).is_some());
+        assert_eq!(rates_kept(&kept), [96_000, 44_100, 88_200, 32_000]);
     }
 
     #[test]
