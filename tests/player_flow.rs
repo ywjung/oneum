@@ -4,7 +4,7 @@ mod net_support;
 
 use oneum::audio::decoder::TrackDecoder;
 use oneum::audio::output::{OutputError, OutputSignals};
-use oneum::audio::render::Renderer;
+use oneum::audio::render::{RenderShared, Renderer};
 use oneum::audio::{Engine, OutputSettings, PlaybackErrorKind, ReplayGainSettings};
 use oneum::model::{ReplayGainTags, TrackId};
 use oneum::playback::player::{self, MAX_CONSECUTIVE_FAILURES};
@@ -69,7 +69,12 @@ struct TestHost {
     silenced: AtomicBool,
     /// The player's answers to the ends of interruptions: played on, or not.
     settled: Mutex<Vec<bool>>,
+    /// Called before a track is looked up: where a test stands in for a library that
+    /// takes its time (or for a player thread that is not given any).
+    on_lookup: Mutex<Option<LookupHook>>,
 }
+
+type LookupHook = Box<dyn Fn(TrackId) + Send + Sync>;
 
 impl TestHost {
     fn new() -> Self {
@@ -140,6 +145,9 @@ impl PlayerHost for TestHost {
     fn track(&self, id: TrackId) -> Option<PlayableTrack> {
         while self.hang.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(hook) = self.on_lookup.lock().unwrap().as_ref() {
+            hook(id);
         }
         if self.gone.lock().unwrap().contains_key(&id) {
             return None;
@@ -216,6 +224,9 @@ struct Rig {
     pace_ms: Arc<AtomicU64>,
     /// While set, the "device" does not ask for audio at all.
     frozen: Arc<AtomicBool>,
+    /// What the renderer shares with the engine: how often the "device" found nothing
+    /// to play (see `Rig::ran_dry`).
+    output: Arc<RenderShared>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -257,6 +268,7 @@ impl Rig {
         let (mut renderer, signals) = renderer_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("engine created");
+        let output = renderer.shared().clone();
         let pace_ms = Arc::new(AtomicU64::new(2));
         let frozen = Arc::new(AtomicBool::new(false));
         let (pace2, frozen2) = (pace_ms.clone(), frozen.clone());
@@ -318,6 +330,7 @@ impl Rig {
             signals,
             pace_ms,
             frozen,
+            output,
             threads: vec![player_thread, pump],
         }
     }
@@ -389,6 +402,14 @@ impl Rig {
         self.audio.lock().expect("lock").len()
     }
 
+    /// How often the "device" asked for audio in the middle of a feed and there was
+    /// none. What comes after such a moment is faded in (a few milliseconds), so it is
+    /// not the feed's own samples: a comparison of samples that fails says with this
+    /// whether that is why.
+    fn ran_dry(&self) -> u64 {
+        self.output.underruns()
+    }
+
     fn track(snap: &PlayerSnapshot) -> Option<TrackId> {
         snap.current.map(|c| c.track_id)
     }
@@ -433,6 +454,21 @@ fn play(tracks: &[TrackId], start_index: usize) -> Command {
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "length mismatch");
     a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()))
+}
+
+/// The song `a` (stereo) going over into the song `b`: the last `overlap` frames of
+/// the one mixed with the first of the other, at equal power all the way.
+fn crossfaded(a: &[f32], b: &[f32], overlap: usize) -> Vec<f32> {
+    let head = a.len() - overlap * 2;
+    let mut mixed = a[..head].to_vec();
+    for i in 0..overlap {
+        let turn = (i as f32 + 0.5) / overlap as f32 * std::f32::consts::FRAC_PI_2;
+        for channel in 0..2 {
+            mixed.push(b[i * 2 + channel] * turn.sin() + a[head + i * 2 + channel] * turn.cos());
+        }
+    }
+    mixed.extend_from_slice(&b[overlap * 2..]);
+    mixed
 }
 
 #[test]
@@ -2921,19 +2957,12 @@ fn songs_of_different_albums_are_crossfaded_and_songs_of_one_album_are_not() {
     // Four seconds are asked for; each song lasts one: half a second is shared.
     let overlap = 22_050;
     assert_eq!(audio[0].1.len(), (88_200 - overlap) * 2);
-    let head = a.len() - overlap * 2;
-    let mut expected = a[..head].to_vec();
-    for i in 0..overlap {
-        let turn = (i as f32 + 0.5) / overlap as f32 * std::f32::consts::FRAC_PI_2;
-        for channel in 0..2 {
-            expected.push(b[i * 2 + channel] * turn.sin() + a[head + i * 2 + channel] * turn.cos());
-        }
-    }
-    expected.extend_from_slice(&b[overlap * 2..]);
+    let expected = crossfaded(&a, &b, overlap);
     let diff = max_abs_diff(&audio[0].1[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]);
     assert!(
         diff < 1e-6,
-        "differs from the mix of the two songs by {diff}"
+        "differs from the mix of the two songs by {diff} (the device ran dry {} times)",
+        rig.ran_dry()
     );
     assert!(rig.host.plays().contains(&B));
 
@@ -2952,6 +2981,50 @@ fn songs_of_different_albums_are_crossfaded_and_songs_of_one_album_are_not() {
         0.0
     );
     assert_eq!(rig.host.plays(), vec![A, B]);
+}
+
+/// A short song goes on to the device as it is decoded, whenever the player gets to
+/// hear that it has started. (The player says what follows a song when it hears that
+/// the song has started, and until then all of a short song was held back in case its
+/// end was to be mixed with a next one: the device had only what was in the ring to
+/// play meanwhile, here the half second of the first song that is not mixed. A player
+/// thread that came to it later than that was heard as a gap, and seen by this file's
+/// comparison of samples as a fade back in after it: once on a CI machine, 2026-12-02.)
+#[test]
+fn a_short_song_does_not_wait_for_the_player_to_hear_that_it_started() {
+    let a = decode_all("gap_a.wav");
+    let b = decode_all("gap_b.wav");
+    let mut host = TestHost::new();
+    host.tracks.get_mut(&B).expect("track").album_key = 7;
+    let rig = Rig::start(host);
+    rig.send(Command::SetCrossfade(4));
+    rig.wait("crossfade is set", |s| s.crossfade_secs == 4);
+    // The player thread is kept for a quarter of a second, once, the first time it
+    // asks the library about a song after the first one has become the current song:
+    // that is when it goes through what the feed has told it (the starts of the two
+    // songs), right after the feed went to the device. The rig's device plays the
+    // half second in the ring in less than a tenth of a second.
+    let (player, kept) = (rig.player.clone(), AtomicBool::new(false));
+    *rig.host.on_lookup.lock().expect("lock") = Some(Box::new(move |_| {
+        let snap = player.snapshot();
+        let started = matches!(snap.state, PlayState::Loading | PlayState::Playing);
+        if started && snap.current.is_some() && !kept.swap(true, Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }));
+    rig.send(play(&[A, B], 0));
+    rig.wait("end of queue", |s| s.state == PlayState::Ended);
+    let audio = rig.audio.lock().expect("lock").clone();
+    assert_eq!(audio.len(), 1, "one feed: the songs are mixed inside it");
+    let overlap = 22_050;
+    assert_eq!(audio[0].1.len(), (88_200 - overlap) * 2);
+    let expected = crossfaded(&a, &b, overlap);
+    let diff = max_abs_diff(&audio[0].1[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]);
+    assert!(
+        diff < 1e-6,
+        "differs from the mix of the two songs by {diff} (the device ran dry {} times)",
+        rig.ran_dry()
+    );
 }
 
 /// At twice the speed two seconds of songs take one second, the position runs in the

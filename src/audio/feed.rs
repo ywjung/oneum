@@ -73,6 +73,10 @@ struct Announced {
     /// The item the decode thread is at (`None` until a feed has taken the slot).
     at: Option<u64>,
     next: NextTrack,
+    /// What follows `next` in its turn, where the controller has said that too
+    /// (`Pending`: it has not): what `next` is from the moment the decode thread
+    /// takes the track that is `next` now.
+    then: NextTrack,
 }
 
 impl NextSlot {
@@ -80,6 +84,7 @@ impl NextSlot {
         Arc::new(Self(Mutex::new(Announced {
             at: None,
             next: NextTrack::Pending,
+            then: NextTrack::Pending,
         })))
     }
     /// Says what follows the track the decode thread is at, whichever that is: for a
@@ -88,6 +93,7 @@ impl NextSlot {
     pub fn set(&self, next: NextTrack) {
         if let Ok(mut slot) = self.0.lock() {
             slot.next = next;
+            slot.then = NextTrack::Pending;
         }
     }
     /// Says what follows the item `item_id`. Taken only while the decode thread is at
@@ -97,9 +103,22 @@ impl NextSlot {
     /// it is at (it would play that one twice); the controller says what does when it
     /// hears that it has started.
     pub fn set_after(&self, item_id: u64, next: NextTrack) -> bool {
+        self.set_after_and_then(item_id, next, NextTrack::Pending)
+    }
+    /// Says what follows the item `item_id`, and what follows that track in its turn
+    /// (`then`). The decode thread is at a track before the controller hears of it,
+    /// and all of a short track is held back until it is known what follows it (see
+    /// `hold_ms`): told only when the controller has heard of the start, the
+    /// ring got nothing of such a track for as long as the controller took, and what
+    /// it held before (which may be little: the track before it was short too, or its
+    /// end is held to be mixed) was all there was to play. Told ahead, the track goes
+    /// on as it is decoded. The controller still says what follows each track when it
+    /// hears of its start, and that stands in place of this.
+    pub fn set_after_and_then(&self, item_id: u64, next: NextTrack, then: NextTrack) -> bool {
         match self.0.lock() {
             Ok(mut slot) if slot.at.is_none_or(|at| at == item_id) => {
                 slot.next = next;
+                slot.then = then;
                 true
             }
             _ => false,
@@ -118,9 +137,11 @@ impl NextSlot {
     /// on by then), as much as the longest crossfade takes: whatever the answer is,
     /// the audio it is about has not gone by. (So a track shorter than that, or of a
     /// length that is not known, gives the ring nothing until the answer comes, and
-    /// the ring holds about a second: the player answers from its loop within
-    /// milliseconds, and nothing that may block belongs between its hearing that a
-    /// track started and its answer, `Player::announce_next_after`.)
+    /// the ring holds a second at most: the player says what follows a track together
+    /// with the track where it can, [`Self::set_after_and_then`], and where it cannot
+    /// it answers from its loop within milliseconds; nothing that may block belongs
+    /// between its hearing that a track started and its answer,
+    /// `Player::announce_next_after`.)
     fn hold_ms(&self) -> u32 {
         match self.0.lock().as_deref() {
             Ok(Announced {
@@ -135,6 +156,14 @@ impl NextSlot {
         }
     }
 
+    /// Unit tests only: the item the decode thread is at, what was said to follow it,
+    /// and what was said to follow that.
+    #[cfg(test)]
+    pub(crate) fn told(&self) -> (Option<u64>, NextTrack, NextTrack) {
+        let slot = self.0.lock().expect("lock");
+        (slot.at, slot.next.clone(), slot.then.clone())
+    }
+
     /// What is announced right now, without taking it.
     fn peek(&self) -> NextTrack {
         match self.0.lock() {
@@ -142,14 +171,16 @@ impl NextSlot {
             Err(_) => NextTrack::End,
         }
     }
-    /// Takes the announced track, leaving `Pending`: the decode thread is at that
-    /// track from here on. `End` stays in place.
+    /// Takes the announced track: the decode thread is at that track from here on,
+    /// and what follows it is what was said to (`Pending` where nothing was). `End`
+    /// stays in place.
     fn take(&self) -> NextTrack {
         match self.0.lock() {
             Ok(mut slot) => match &slot.next {
                 NextTrack::Track(next) => {
                     slot.at = Some(next.item_id);
-                    std::mem::replace(&mut slot.next, NextTrack::Pending)
+                    let then = std::mem::replace(&mut slot.then, NextTrack::Pending);
+                    std::mem::replace(&mut slot.next, then)
                 }
                 other => other.clone(),
             },
@@ -1601,8 +1632,10 @@ mod tests {
     /// a second, read as fast as they are decoded; what follows a song is announced
     /// `late` after the song has started, as the player announces it when it hears of
     /// the start (of the first song too, after it was announced as the feed started).
+    /// With no `late`, the second and the third song are announced as the feed is
+    /// started and nothing is said after that.
     /// Returns the samples and where each song began.
-    fn three_crossfaded_songs_announced(late: Duration) -> (Vec<f32>, Vec<(u64, u64)>) {
+    fn three_crossfaded_songs_announced(late: Option<Duration>) -> (Vec<f32>, Vec<(u64, u64)>) {
         let song = |item_id: u64, name: &str| TrackRequest {
             item_id,
             track_id: item_id as TrackId,
@@ -1614,7 +1647,14 @@ mod tests {
         let mut p = params(1, tx);
         // (What follows the first song is announced as the feed is started.)
         p.next = NextSlot::new();
-        p.next.set(NextTrack::Track(song(2, "gap_b.wav")));
+        match late {
+            Some(_) => p.next.set(NextTrack::Track(song(2, "gap_b.wav"))),
+            None => assert!(p.next.set_after_and_then(
+                1,
+                NextTrack::Track(song(2, "gap_b.wav")),
+                NextTrack::Track(song(3, "gap_a.wav")),
+            )),
+        }
         let next = p.next.clone();
         let mut feed = FeedHandle::spawn(p).expect("spawn");
         let mut consumer = feed.take_consumer().expect("consumer").consumer;
@@ -1644,7 +1684,9 @@ mod tests {
                         2 => NextTrack::Track(song(3, "gap_a.wav")),
                         _ => NextTrack::End,
                     };
-                    due.push((Instant::now() + late, item_id, follows));
+                    if let Some(late) = late {
+                        due.push((Instant::now() + late, item_id, follows));
+                    }
                 }
             }
             while due.first().is_some_and(|(at, ..)| Instant::now() >= *at) {
@@ -1676,11 +1718,11 @@ mod tests {
     fn a_late_announcement_does_not_cut_the_crossfade_short_or_repeat_a_song() {
         let fade = frames_of(100, 44_100) as u64;
         let begins = vec![(1, 0), (2, 44_100 - fade), (3, 2 * (44_100 - fade))];
-        let (at_once, started) = three_crossfaded_songs_announced(Duration::ZERO);
+        let (at_once, started) = three_crossfaded_songs_announced(Some(Duration::ZERO));
         assert_eq!(started, begins);
         assert_eq!(at_once.len() as u64 / 2, 3 * 44_100 - 2 * fade);
         // Fifty milliseconds: several times what a second of audio takes to decode.
-        let (late, started) = three_crossfaded_songs_announced(Duration::from_millis(50));
+        let (late, started) = three_crossfaded_songs_announced(Some(Duration::from_millis(50)));
         assert_eq!(started, begins, "each song begins where the mix begins");
         assert_eq!(
             late.len() as u64 / 2,
@@ -1688,6 +1730,75 @@ mod tests {
             "shorter than the three by what they share"
         );
         assert!(late == at_once, "the same samples as announced at once");
+    }
+
+    /// A song that was said to follow the next one follows it without the controller
+    /// saying anything when that one starts: the decode thread knows what follows a
+    /// song as it begins it, and does not hold the song back for an answer. (Told
+    /// only when the controller had heard of each start, a short song gave the ring
+    /// nothing until then; here, with nothing said at all, the feed ended after the
+    /// second song.) The samples are those of songs announced one by one.
+    #[test]
+    fn a_song_said_ahead_follows_without_the_controller_saying_it_again() {
+        let fade = frames_of(100, 44_100) as u64;
+        let (one_by_one, _) = three_crossfaded_songs_announced(Some(Duration::ZERO));
+        let (ahead, started) = three_crossfaded_songs_announced(None);
+        assert_eq!(
+            started,
+            vec![(1, 0), (2, 44_100 - fade), (3, 2 * (44_100 - fade))],
+            "the third song follows in the same feed"
+        );
+        assert!(
+            ahead == one_by_one,
+            "the same samples as announced one by one"
+        );
+    }
+
+    /// What was said to follow the next track is what follows it from the moment the
+    /// decode thread takes it, until the controller says it for that track itself.
+    #[test]
+    fn what_follows_the_next_track_stands_when_the_decode_thread_takes_it() {
+        let song = |item_id: u64, crossfade_ms: u32| {
+            NextTrack::Track(TrackRequest {
+                item_id,
+                track_id: item_id as TrackId,
+                path: fixture("gap_a.wav"),
+                replaygain: ReplayGainTags::default(),
+                crossfade_ms,
+            })
+        };
+        let slot = NextSlot::new();
+        slot.begin(1);
+        assert!(slot.set_after_and_then(1, song(2, 0), song(3, 700)));
+        assert_eq!(slot.hold_ms(), 0, "by the track that is next");
+        assert_eq!(slot.take(), song(2, 0));
+        assert_eq!(slot.peek(), song(3, 700), "known without being said again");
+        assert_eq!(slot.hold_ms(), 700);
+        // Said for the track before, late: none of it is taken.
+        assert!(!slot.set_after_and_then(1, song(2, 0), NextTrack::End));
+        assert_eq!(slot.peek(), song(3, 700));
+        // Said for the track the decode thread is at: that stands in its place.
+        assert!(slot.set_after_and_then(2, song(4, 0), NextTrack::End));
+        assert_eq!(slot.take(), song(4, 0));
+        assert_eq!(slot.peek(), NextTrack::End);
+        assert_eq!(slot.hold_ms(), 0);
+        assert_eq!(slot.take(), NextTrack::End);
+        // Said without what follows it, nothing is known of that any more.
+        assert!(slot.set_after_and_then(4, song(5, 0), song(6, 0)));
+        assert!(slot.set_after(4, song(7, 0)));
+        assert_eq!(slot.take(), song(7, 0));
+        assert_eq!(slot.peek(), NextTrack::Pending);
+        assert_eq!(slot.hold_ms(), LONGEST_CROSSFADE_MS);
+        assert!(slot.set_after_and_then(7, song(8, 0), song(9, 0)));
+        slot.set(NextTrack::Track(TrackRequest {
+            item_id: 5,
+            track_id: 5,
+            path: fixture("gap_a.wav"),
+            replaygain: ReplayGainTags::default(),
+            crossfade_ms: 0,
+        }));
+        assert_eq!(slot.take(), song(5, 0));
+        assert_eq!(slot.peek(), NextTrack::Pending);
     }
 
     /// What is said to follow an item is taken only while the decode thread is at

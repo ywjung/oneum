@@ -1074,12 +1074,7 @@ impl<H: PlayerHost> Player<H> {
     /// so what is added follows without a gap like anything else in the queue.
     /// Returns true if the queue grew.
     fn extend_with_radio(&mut self, item_id: ItemId) -> bool {
-        // Repeat is a way of not ending already (and with shuffle its next round is
-        // only decided at the wrap, so "nothing follows" does not mean the end).
-        if !self.radio
-            || self.queue.repeat() != RepeatMode::Off
-            || self.queue.peek_after(item_id).is_some()
-        {
+        if !self.radio_may_follow(item_id) {
             return false;
         }
         let Some(seed) = self.queue.items().iter().find(|i| i.id == item_id) else {
@@ -1095,15 +1090,51 @@ impl<H: PlayerHost> Player<H> {
         true
     }
 
-    /// Tells the decode thread what follows `item_id`.
+    /// Whether the radio is still to say what follows `item_id`: it adds songs when
+    /// the last thing the queue has to play starts being decoded (see
+    /// [`Self::extend_with_radio`]), so that nothing follows that item now does not
+    /// mean that nothing will.
+    fn radio_may_follow(&self, item_id: ItemId) -> bool {
+        // Repeat is a way of not ending already (and with shuffle its next round is
+        // only decided at the wrap, so "nothing follows" does not mean the end).
+        self.radio
+            && self.queue.repeat() == RepeatMode::Off
+            && self.queue.peek_after(item_id).is_none()
+    }
+
+    /// Tells the decode thread what follows `item_id`, and what follows that song in
+    /// its turn.
+    ///
+    /// The second is told again when the player hears that the song has started, and
+    /// that is all it took once. But the decode thread is at a song before the player
+    /// hears of it, and holds all of a short song back until it knows what follows
+    /// it (the song's end may be for mixing with the next one): the device then had
+    /// what was in the ring to play until the player had gone round its loop and
+    /// answered, which is little where the song before was short as well or gave its
+    /// end to a crossfade. A player thread that came to it late was a gap in the
+    /// music. Said ahead, such a song goes on to the device as it is decoded.
     fn announce_next_after(&self, item_id: ItemId) {
         let Some(chain) = &self.chain else { return };
+        let next = self.next_after(chain, item_id);
+        let then = match &next {
+            // (Not where the radio decides it when that song starts: see above.)
+            NextTrack::Track(request) if !self.radio_may_follow(request.item_id) => {
+                self.next_after(chain, request.item_id)
+            }
+            _ => NextTrack::Pending,
+        };
+        // (Not taken when the decode thread has gone on to the item after this one:
+        // what follows that one is told when its start is heard of.)
+        chain.slot.set_after_and_then(item_id, next, then);
+    }
+
+    /// What follows `item_id` in the feed of `chain` when it ends by itself.
+    fn next_after(&self, chain: &Chain, item_id: ItemId) -> NextTrack {
         if self.stop_after == Some(item_id) {
             // Nothing follows in this feed: playback stops when it has been played.
-            chain.slot.set_after(item_id, NextTrack::End);
-            return;
+            return NextTrack::End;
         }
-        let next = match self.queue.peek_after(item_id) {
+        match self.queue.peek_after(item_id) {
             // An unplayable next track ends the feed; it is skipped when we get there.
             // So does one the device should run at another rate for: the feed ends at
             // the boundary and the next track starts a new one on the reconfigured device.
@@ -1130,10 +1161,7 @@ impl<H: PlayerHost> Player<H> {
                     .map_or(NextTrack::End, NextTrack::Track)
             }
             _ => NextTrack::End,
-        };
-        // (Not taken when the decode thread has gone on to the item after this one:
-        // what follows that one is told when its start is heard of.)
-        chain.slot.set_after(item_id, next);
+        }
     }
 
     /// For how long the end of `ending` is mixed with the beginning of `beginning`
@@ -1767,17 +1795,9 @@ impl<H: PlayerHost> Player<H> {
                 self.radio = on;
                 self.dirty = true;
                 // Switched on while the last song of the queue is on: it applies to
-                // this very queue.
-                let last = self
-                    .chain
-                    .as_ref()
-                    .and_then(|c| c.segments.back().map(|s| s.item_id));
-                if on
-                    && let Some(last) = last
-                    && self.extend_with_radio(last)
-                {
-                    self.sync_next();
-                }
+                // this very queue. And what the feed was told ahead goes by it: whether
+                // the song after the one that is decoded is the last thing to play.
+                self.sync_next();
             }
             Command::SetEq(settings) => {
                 self.eq = settings.sanitized();
@@ -2651,5 +2671,155 @@ impl<H: PlayerHost> Player<H> {
         if queue_due || position_due {
             self.save_session(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first song of every queue here: three seconds, so that the decode thread
+    /// stays at it (nothing takes the audio, and the ring holds one second).
+    const LONG: TrackId = 1;
+
+    /// A library whose songs are each an album of their own (two of them are mixed
+    /// where crossfade is on): `LONG` in the folder given, the others a second long.
+    struct Host(PathBuf);
+
+    impl PlayerHost for Host {
+        fn track(&self, id: TrackId) -> Option<PlayableTrack> {
+            let (path, duration_ms) = match id {
+                LONG => (self.0.join("long.wav"), 3000),
+                _ => (
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gap_a.wav"),
+                    1000,
+                ),
+            };
+            Some(PlayableTrack {
+                path,
+                replaygain: ReplayGainTags::default(),
+                duration_ms,
+                available: true,
+                sample_rate: 0,
+                bit_depth: None,
+                album_key: id as u64,
+            })
+        }
+        fn record_play(&self, _id: TrackId) {}
+        fn load_session(&self) -> Option<Session> {
+            None
+        }
+        fn save_session(&self, _session: &Session, _queue_changed: bool) -> bool {
+            true
+        }
+        fn changed(&self) {}
+    }
+
+    /// A player on an offline engine, driven by hand (its loop does not run: it hears
+    /// nothing of what the feed tells), and the folder its long song is in.
+    fn player() -> (
+        Player<Host>,
+        crate::audio::render::Renderer,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let frames: u32 = 44_100 * 3;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 4).to_le_bytes());
+        wav.resize(wav.len() + frames as usize * 4, 0);
+        std::fs::write(dir.path().join("long.wav"), wav).expect("write");
+        let rg = ReplayGainSettings::default();
+        let (engine, renderer) = Engine::new_offline(44_100, 1.0, rg);
+        let (_tx, rx) = channel();
+        let shared = Arc::new(Mutex::new(PlayerSnapshot::initial(1.0, rg)));
+        let host = Arc::new(Host(dir.path().to_path_buf()));
+        let player = Player::new(host, engine, rx, shared, PlayerConfig::default(), None, 1.0);
+        (player, renderer, dir)
+    }
+
+    /// What the decode thread has been told: what follows the first song, and what
+    /// follows that one. `(item, crossfade)` for a song.
+    fn told(player: &Player<Host>) -> [Result<(ItemId, u32), NextTrack>; 2] {
+        let first = player.queue.items()[0].id;
+        let (at, next, then) = player.chain.as_ref().expect("a feed").slot.told();
+        assert_eq!(at, Some(first), "the decode thread is at the long song");
+        [next, then].map(|said| match said {
+            NextTrack::Track(request) => Ok((request.item_id, request.crossfade_ms)),
+            other => Err(other),
+        })
+    }
+
+    /// The decode thread is told what follows the song after the one it is at, with
+    /// that song: a short song is not held back until the player has heard that it
+    /// started (see `announce_next_after`). Told again wherever it changes.
+    #[test]
+    fn what_follows_the_next_song_is_said_with_it() {
+        let play = |tracks: &[TrackId]| Command::PlayTracks {
+            tracks: tracks.to_vec(),
+            start_index: 0,
+        };
+        let (mut p, _renderer, _dir) = player();
+        p.handle(play(&[LONG, 2]));
+        let second = p.queue.items()[1].id;
+        assert_eq!(told(&p), [Ok((second, 0)), Err(NextTrack::End)]);
+
+        // A song is added: it follows the second one, and nothing is known of what
+        // follows it (that is said with it, when the second song is the one before).
+        p.handle(Command::Enqueue(vec![3]));
+        let third = p.queue.items()[2].id;
+        assert_eq!(told(&p), [Ok((second, 0)), Ok((third, 0))]);
+
+        // Mixed for as long as was asked, and no longer than half of either song.
+        p.handle(Command::SetCrossfade(4));
+        assert_eq!(told(&p), [Ok((second, 500)), Ok((third, 500))]);
+        p.handle(Command::SetCrossfade(0));
+
+        // The same song again and again.
+        p.handle(Command::SetRepeat(RepeatMode::One));
+        let first = p.queue.items()[0].id;
+        assert_eq!(told(&p), [Ok((first, 0)), Ok((first, 0))]);
+        p.handle(Command::SetRepeat(RepeatMode::Off));
+
+        // Nothing follows the song playback is to stop after, and so nothing is to
+        // be said of what follows that.
+        p.handle(Command::SetStopAfterCurrent(true));
+        assert_eq!(told(&p), [Err(NextTrack::End), Err(NextTrack::Pending)]);
+        p.handle(Command::SetStopAfterCurrent(false));
+        assert_eq!(told(&p), [Ok((second, 0)), Ok((third, 0))]);
+    }
+
+    /// With the radio on, that nothing follows the last song of the queue is not said
+    /// ahead: the radio decides what does when that song starts. Switching it says
+    /// what stands now.
+    #[test]
+    fn what_follows_the_last_song_is_left_open_for_the_radio() {
+        let (mut p, _renderer, _dir) = player();
+        p.handle(Command::SetRadio(true));
+        p.handle(Command::PlayTracks {
+            tracks: vec![LONG, 2],
+            start_index: 0,
+        });
+        let second = p.queue.items()[1].id;
+        assert_eq!(told(&p), [Ok((second, 0)), Err(NextTrack::Pending)]);
+        p.handle(Command::SetRadio(false));
+        assert_eq!(told(&p), [Ok((second, 0)), Err(NextTrack::End)]);
+        p.handle(Command::SetRadio(true));
+        assert_eq!(told(&p), [Ok((second, 0)), Err(NextTrack::Pending)]);
+        // Repeat is a way of not ending already: the radio stays out of it, and the
+        // first song follows the last.
+        p.handle(Command::SetRepeat(RepeatMode::All));
+        let first = p.queue.items()[0].id;
+        assert_eq!(told(&p), [Ok((second, 0)), Ok((first, 0))]);
     }
 }
