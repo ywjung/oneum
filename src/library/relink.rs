@@ -4,9 +4,11 @@
 //! taken back.
 //!
 //! A scan links a moved file by itself only where nothing can be mistaken (the same
-//! size and tags, or the same sound: see `scan::relink_moved`). What it leaves is
-//! here: a file that was encoded anew, a song bought again in another format, a
-//! file whose print was never made. Nothing is linked without the listener.
+//! size, length and tags, and no print that says the sound is other: see
+//! `scan::relink_moved`). What it leaves is here: a file given new tags as it was
+//! moved (the same sound at the start is not enough to be sure), one that was encoded
+//! anew, a song bought again in another format. Nothing is linked without the
+//! listener.
 use super::{Library, LibraryError, lock, note_merged, scan};
 use crate::model::{Track, TrackId};
 use crate::storage::db::AbsorbUndo;
@@ -19,9 +21,10 @@ pub const MAX_CANDIDATES: usize = 12;
 /// Why a file may be the one a missing song's file went to, the surest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Likeness {
-    /// The same audio: the print that was made of the missing file while it was
-    /// there is this file's (`audio::decoder::sound_print`), and the two are of one
-    /// length. The same recording under other tags or another name.
+    /// The same sound at the start: the print that was made of the missing file while
+    /// it was there is this file's (`audio::decoder::sound_print`), and the two are of
+    /// one length. Most likely the same recording under other tags or another name,
+    /// but a print is of the start of the audio only: the listener hears it first.
     SameSound,
     /// The same size, length and codec, where the sound of the missing file is not
     /// known (no print of it was made): most likely a copy.
@@ -227,10 +230,10 @@ impl Library {
         // back where it was is no missing song (the scan that is asked for here
         // finds it), and is not handed over to another; and a file that went since
         // the window listed it is none to hand the song over to (the scan finds it
-        // gone).
-        if super::cue::backing_file(&missing.path).exists()
-            || !super::cue::backing_file(&target.path).is_file()
-        {
+        // gone). Each only where it is plainly so: a sheet's track is not back while
+        // its sheet is there without its audio file or without that track, and a file
+        // that cannot be looked at (a folder that cannot be opened) is not back.
+        if scan::file_is_there(&missing.path) || !scan::file_is_there(&target.path) {
             self.rescan();
             return Err(LibraryError::NotFound);
         }
@@ -260,13 +263,23 @@ impl Library {
     /// the file it was linked to is as it was (what was done with that file since
     /// stays). Where the song's own file has come back since and is in the library as
     /// a song of its own, that song gets what was done with it. `NotFound` when there
-    /// is nothing to take back: it was taken back already, the file left the
-    /// library, or the app was started anew since. Another error leaves the link as
-    /// it was, to be taken back again.
+    /// is nothing to take back or it cannot be: it was taken back already, the file
+    /// left the library, the file it was linked to is where the song's file was, the
+    /// song's music folder left the library, the app was started anew since, or the
+    /// database turned it down in a way that would come again. Another error (the
+    /// database was busy, say) leaves the link as it was, to be taken back again.
     pub fn unlink(&self, relinked: &Relinked) -> Result<(), LibraryError> {
         {
             let mut db = lock(&self.inner.db);
-            let Some((back, kept)) = db.undo_absorb(&relinked.undo)? else {
+            let undone = match db.undo_absorb(&relinked.undo) {
+                Ok(undone) => undone,
+                Err(err) if crate::storage::db::is_transient(&err) => return Err(err.into()),
+                Err(err) => {
+                    tracing::warn!(%err, "a link could not be taken back");
+                    return Err(LibraryError::NotFound);
+                }
+            };
+            let Some((back, kept)) = undone else {
                 return Err(LibraryError::NotFound);
             };
             if back.track.id == relinked.gone {

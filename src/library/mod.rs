@@ -1275,6 +1275,9 @@ impl Inner {
                     Err(err) => tracing::warn!(%err, "could not mark tracks unavailable"),
                 }
             }
+            if was_online {
+                self.folders_changed();
+            }
             was_online || !ids.is_empty()
         };
         if changed {
@@ -1288,8 +1291,16 @@ impl Inner {
             .root_mut(root_id)
             .is_some_and(|root| !std::mem::replace(&mut root.online, true));
         if changed {
+            self.folders_changed();
             self.notify();
         }
+    }
+
+    /// A music folder came or went (`Root::online`) with no track changing: what
+    /// depends on it is to be asked again all the same (which songs are missing,
+    /// and not away with their folder), so the library counts as changed.
+    fn folders_changed(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// Starts a library thread. False if it could not be started (`body` then never
@@ -1485,6 +1496,13 @@ impl Library {
         }
         let opened = Db::open(&paths.data_dir.join(DB_FILE_NAME))?;
         let mut db = opened.db;
+        // Prints made another way than prints are made now tell nothing of a file
+        // (a scan would take every moved file for another song): they are made anew.
+        match db.keep_prints_of(crate::audio::decoder::PRINT_VERSION) {
+            Ok(true) => tracing::info!("the sound prints were of another kind; they are made anew"),
+            Ok(false) => {}
+            Err(err) => tracing::warn!(%err, "could not check the kind of the sound prints"),
+        }
         let mut paths_moved = false;
         if let Some(home) = home {
             let moved = db.follow_home(home, SHEETS_READ_KEY)?;
@@ -1678,7 +1696,8 @@ impl Library {
         self.inner.snapshot()
     }
 
-    /// Increases every time the snapshot is replaced.
+    /// Increases every time the snapshot is replaced, and when a music folder comes
+    /// or goes (which songs are missing then changes, though no track does).
     pub fn generation(&self) -> u64 {
         self.inner.generation.load(Ordering::Acquire)
     }
@@ -1770,7 +1789,19 @@ impl Library {
         self.inner.scan.cancel_root(root_id);
         self.hand_to_twins(root_id);
 
-        if let Err(error) = self.delete_folder_rows(root_id) {
+        // The app quits while the songs were being handed over (their files may be
+        // read for that): the folder is not removed, so that no song goes without
+        // what was done with it. It is there again at the next start.
+        let interrupted = self.inner.shutdown.load(Ordering::Relaxed);
+        let removed = if interrupted {
+            Err(LibraryError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "the app quit while the folder was being removed",
+            )))
+        } else {
+            self.delete_folder_rows(root_id)
+        };
+        if let Err(error) = removed {
             // The folder is still in the database with all of its tracks (the database
             // is locked, the disk full; nothing is deleted unless all of it is): it
             // stays a music folder, as before it was to be removed. The scan that was
@@ -1805,7 +1836,8 @@ impl Library {
     /// Before a music folder goes: what the listener did with its songs (favourites,
     /// ratings, plays, places in playlists and in the queue) is handed to the same
     /// files in the other music folders, where a file there is plainly the same one
-    /// (as a moved file is told, see `scan::match_relinks`). A collection that was
+    /// (as a moved file is told, see `scan::match_relinks`, and not where its sound
+    /// is known to be other, see `scan::SoundCheck`). A collection that was
     /// copied to a new place, the new folder added and the old one taken away,
     /// would otherwise be the copies with nothing attached. The copy keeps its row
     /// (it may be the song that is playing) and takes the marks over; songs nothing
@@ -1837,7 +1869,17 @@ impl Library {
             (leaving, staying)
         };
         let mut handed = 0;
-        for (gone, keep) in scan::match_relinks(&leaving, &staying) {
+        // (Reading the files for their sound stops when the app quits: then nothing is
+        // handed over, and the folder is not removed either, see `remove_folder`.)
+        let sounds = scan::SoundCheck::new(&self.inner, &self.inner.shutdown);
+        let pairs = scan::match_relinks_unless(&leaving, &staying, |gone, there| {
+            sounds.differ(gone, there)
+        });
+        sounds.keep_made(&[]);
+        for (gone, keep) in pairs {
+            if self.inner.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
             let mut db = lock(&self.inner.db);
             match db.absorb_track(keep, gone) {
                 Ok(Some(row)) => {

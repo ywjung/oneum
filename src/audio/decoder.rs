@@ -111,6 +111,15 @@ fn sort_of<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Result<Sort, Pla
 /// begin alike, little enough to be read from every file of a library.
 const PRINT_BYTES: usize = 64 * 1024;
 
+/// The way [`sound_print`] makes a print. Prints are kept in the library: one made
+/// another way would differ from the print of the very same file made now, and a scan
+/// would take a moved file for another song. So this goes up with any change to what
+/// a print is made of, and the library makes its prints anew (`Db::keep_prints_of`).
+/// Not those of songs whose files are gone, which cannot be made again: such songs
+/// are told by size, length and tags alone from then on, and none of them is kept
+/// any more for its sound (`library::scan` `sounds_held`).
+pub const PRINT_VERSION: u32 = 1;
+
 /// The most silence left out in front of what a print is made of (see
 /// [`sound_print`]): a file that is silent longer has no print.
 const PRINT_SILENCE_BYTES: usize = 16 * 1024 * 1024;
@@ -123,10 +132,13 @@ const PRINT_SILENCE_BYTES: usize = 16 * 1024 * 1024;
 /// silence ends, and how long it was is part of the print: many songs begin with a
 /// third of a second of nothing.
 ///
-/// Two files with one print hold the same audio at their start. Together with a
-/// length that is the same to the millisecond, that is the same recording. `None`
-/// for a file that cannot be read, one of a kind that is not played, and a track of
-/// a CUE sheet (a stretch of a file many tracks share).
+/// Two files with one print hold the same audio at their start: with a length that is
+/// the same to the millisecond most likely the same recording, though not surely,
+/// since another song can begin as one did (so a print alone links no song: see
+/// `library::scan::match_relinks_unless`). How much of the audio that is depends on
+/// the kind of file: about 0.37 s of a CD-quality WAV, 0.2 s of a 24/96 FLAC, 5.5 s
+/// of a 96 kbps AAC. `None` for a file that cannot be read, one of a kind that is
+/// not played, and a track of a CUE sheet (a stretch of a file many tracks share).
 pub fn sound_print(path: &Path) -> Option<[u8; 16]> {
     use md5::{Digest as _, Md5};
     if crate::library::cue::resolve(path).is_some() {

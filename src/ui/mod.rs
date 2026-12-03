@@ -509,6 +509,8 @@ pub struct OneumApp {
     missing_count: (Option<u64>, usize),
     /// The link the listener made last in this run, which can be taken back.
     last_relink: Option<Arc<crate::library::relink::Relinked>>,
+    /// A link that is being taken back (its undo is out on the edit thread).
+    undoing_relink: Option<Arc<crate::library::relink::Relinked>>,
     renaming: Option<(i64, String, bool)>,
     settings_open: bool,
     settings_tab: settings_window::Tab,
@@ -705,6 +707,7 @@ impl OneumApp {
             missing: (None, Vec::new()),
             missing_count: (None, 0),
             last_relink: None,
+            undoing_relink: None,
             renaming: None,
             settings_open: false,
             guide_open: false,
@@ -3075,6 +3078,9 @@ impl OneumApp {
                         continue;
                     }
                     if let Some(base) = id.strip_prefix("lyrics_service ") {
+                        // (A lookup that is out keeps the one it began with: that one
+                        // asks nothing more, whatever the setting becomes.)
+                        self.lyrics_source.set_allowed(false);
                         self.lyrics_source = Arc::new(crate::library::online_lyrics::Source::new(
                             &self.core.paths.cache_dir,
                             base,

@@ -812,6 +812,41 @@ fn offline_folder_keeps_its_tracks() {
     assert_eq!(library.debug_tag_reads(), 0);
 }
 
+/// A music folder that goes away, or comes back, while none of its songs changes
+/// (the one it has was unavailable already): the library counts as changed all the
+/// same, since which songs are missing changes (a song away with its folder is not).
+/// (Lists kept of the missing songs went on naming it, or not, until something else
+/// changed.)
+#[test]
+fn a_folder_that_comes_and_goes_changes_the_library() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 300, "A", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    let a = by_title(&library, "A");
+    library.set_favorite(&[a.id], true).unwrap();
+    fs::remove_file(music.join("a.wav")).unwrap();
+    rescan(&library);
+    let missing =
+        |library: &Library| -> Vec<i64> { library.missing_tracks().iter().map(|t| t.id).collect() };
+    assert_eq!(missing(&library), [a.id]);
+
+    let away = env.dir.path().join("music-unplugged");
+    let before = library.generation();
+    fs::rename(&music, &away).unwrap();
+    rescan(&library);
+    assert!(!library.roots()[0].online);
+    assert!(missing(&library).is_empty());
+    assert_ne!(library.generation(), before, "the folder went");
+
+    let before = library.generation();
+    fs::rename(&away, &music).unwrap();
+    rescan(&library);
+    assert!(library.roots()[0].online);
+    assert_eq!(missing(&library), [a.id]);
+    assert_ne!(library.generation(), before, "the folder came back");
+}
+
 #[test]
 fn emptied_mount_point_does_not_wipe_the_library() {
     // A volume that unmounts but leaves its (now empty) mount point behind must not be
@@ -1192,6 +1227,227 @@ fn a_file_of_the_same_tags_and_size_with_other_audio_is_not_taken() {
     );
 }
 
+/// A file whose audio was changed where it lies, with its size and its time kept (a
+/// tool that sets the loudness inside the frames and keeps the file's time, say),
+/// then moved: its size, length, tags and time say it is the file that went, and the
+/// print made of it before the change does not make it another song. (Nor is it read
+/// for its sound: a renamed folder is not read file by file.)
+#[test]
+fn a_file_changed_in_place_and_moved_keeps_its_plays() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let tags = [("INAM", "Song"), ("IART", "Artist"), ("IPRD", "Album")];
+    let path = music.join("x/song.wav");
+    write_wav_of(&path, 12_000, 40, &tags);
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let old = by_title(&library, "Song");
+    library.record_play(old.id);
+
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let other = env.dir.path().join("other.wav");
+    write_wav_of(&other, 12_000, 20, &tags);
+    let bytes = fs::read(&other).unwrap();
+    assert_eq!(bytes.len() as u64, fs::metadata(&path).unwrap().len());
+    fs::write(&path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    fs::create_dir_all(music.join("y")).unwrap();
+    fs::rename(&path, music.join("y/song.wav")).unwrap();
+    rescan(&library);
+
+    let moved = library.track(old.id).expect("the song is kept");
+    assert!(moved.available, "linked to its file where it went");
+    assert_eq!(moved.path, music.join("y/song.wav"));
+    assert_eq!(moved.play_count, 1);
+    assert_eq!(library.snapshot().len(), 1);
+}
+
+/// Every file of a music folder given new tags and names in one go (a tagger that
+/// moves files), each now another size: the scan links none of them by its sound,
+/// but by their sound it knows that their files are not lost with a drive. So a song
+/// nothing was done with goes (its file is the new one), and the one that was played
+/// stays, missing, to be linked by hand. (Every old song was kept for good beside the
+/// new ones, as the folder was taken for another drive.)
+#[test]
+fn a_folder_retagged_and_moved_whole_lets_its_old_songs_go() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("x/c.wav"), 12_000, "Song C", "Artist", "Album");
+    write_tagged_wav(&music.join("x/d.wav"), 13_000, "Song D", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let c = by_title(&library, "Song C");
+    let d = by_title(&library, "Song D");
+    library.record_play(c.id);
+
+    for (old, new, millis) in [
+        ("c", "Song C (Remastered)", 12_000),
+        ("d", "Song D (Remastered)", 13_000),
+    ] {
+        fs::remove_file(music.join(format!("x/{old}.wav"))).unwrap();
+        write_tagged_wav(
+            &music.join(format!("y/{new}.wav")),
+            millis,
+            new,
+            "The Artist",
+            "Album (Deluxe)",
+        );
+    }
+    rescan(&library);
+
+    assert!(
+        library.track(d.id).is_none(),
+        "the song nothing was done with went"
+    );
+    let kept = library.track(c.id).expect("the played song stays");
+    assert!(!kept.available);
+    let missing: Vec<i64> = library.missing_tracks().iter().map(|t| t.id).collect();
+    assert_eq!(missing, [c.id]);
+    assert_eq!(library.snapshot().len(), 3);
+}
+
+/// A song that was only played (no heart, stars or playlist), its file given new tags
+/// and a new name, in a folder whose other files stayed as they were: it is kept,
+/// missing, for as long as the file that holds its sound is there, scan after scan,
+/// also once that file is changed again (its kept print is then of an earlier state),
+/// and is linked by hand with its plays. (It went with the scan, plays and all, and
+/// was never offered; then it went once the file that held it was changed.)
+#[test]
+fn a_played_song_retagged_and_moved_waits_to_be_linked() {
+    use oneum::library::relink::Likeness;
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("x/c.wav"), 12_000, "Song C", "Artist", "Album");
+    write_tagged_wav(
+        &music.join("x/stays.wav"),
+        11_000,
+        "Stays",
+        "Artist",
+        "Album",
+    );
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let c = by_title(&library, "Song C");
+    library.record_play(c.id);
+    library.record_play(c.id);
+
+    let holder = music.join("y/Song C (Remastered).wav");
+    fs::remove_file(music.join("x/c.wav")).unwrap();
+    write_tagged_wav(
+        &holder,
+        12_000,
+        "Song C (Remastered)",
+        "The Artist",
+        "Album (Deluxe)",
+    );
+    rescan(&library);
+    rescan(&library);
+    library.fill_sound_prints();
+    rescan(&library);
+    // The file that holds its sound is given other tags again.
+    write_tagged_wav(
+        &holder,
+        12_000,
+        "Song C (2026 Remaster)",
+        "The Artist",
+        "Album (Deluxe)",
+    );
+    rescan(&library);
+
+    let kept = library.track(c.id).expect("kept to be linked");
+    assert!(!kept.available);
+    assert_eq!(kept.play_count, 2);
+    let retagged = by_title(&library, "Song C (2026 Remaster)");
+    assert_eq!(retagged.path, holder);
+    let offered: Vec<_> = library
+        .relink_candidates(c.id)
+        .iter()
+        .map(|candidate| (candidate.track.id, candidate.likeness))
+        .collect();
+    assert_eq!(offered, [(retagged.id, Likeness::SameSound)]);
+    library.link_missing(c.id, retagged.id).unwrap();
+    assert_eq!(library.track(retagged.id).unwrap().play_count, 2);
+
+    // A song that was played and whose sound no other file holds (its own file, still
+    // in the library as the scan begins, does not count) goes as it did.
+    let stays = by_title(&library, "Stays");
+    library.fill_sound_prints();
+    library.record_play(stays.id);
+    fs::remove_file(music.join("x/stays.wav")).unwrap();
+    rescan(&library);
+    assert!(library.track(stays.id).is_none());
+}
+
+/// Two copies of a song (the same sound under other tags) that go in one scan, one of
+/// them played: neither holds the other's sound, as neither is there any more. (The
+/// played one was kept as a missing song with nothing to link it to.)
+#[test]
+fn two_copies_that_go_together_do_not_keep_each_other() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a/song.wav"), 12_000, "Song", "Artist", "Album");
+    write_tagged_wav(
+        &music.join("b/song.wav"),
+        12_000,
+        "Song (Copy)",
+        "Someone",
+        "Other",
+    );
+    write_tagged_wav(&music.join("c/stays.wav"), 300, "Stays", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let played = by_title(&library, "Song");
+    let copy = by_title(&library, "Song (Copy)");
+    library.record_play(played.id);
+
+    fs::remove_file(music.join("a/song.wav")).unwrap();
+    fs::remove_file(music.join("b/song.wav")).unwrap();
+    rescan(&library);
+    assert!(
+        library.track(played.id).is_none(),
+        "nothing holds its sound"
+    );
+    assert!(library.track(copy.id).is_none());
+    assert!(library.missing_tracks().is_empty());
+}
+
+/// Of a folder whose known files are all gone, one song found again under other tags
+/// (by its sound) lets that song go, not the others: the folder may be another drive
+/// mounted where it was (a copy made before a tagger renamed everything, say), and a
+/// song that is not found again is kept in doubt. (One such file ended the doubt for
+/// the whole folder, and every song not on that drive went.)
+#[test]
+fn one_song_found_again_does_not_let_the_others_go() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("x/a.wav"), 12_000, "Song A", "Artist", "Album");
+    write_tagged_wav(&music.join("x/b.wav"), 13_000, "Song B", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let a = by_title(&library, "Song A");
+    let b = by_title(&library, "Song B");
+
+    fs::remove_file(music.join("x/a.wav")).unwrap();
+    fs::remove_file(music.join("x/b.wav")).unwrap();
+    write_tagged_wav(
+        &music.join("y/Song A (Remastered).wav"),
+        12_000,
+        "Song A (Remastered)",
+        "The Artist",
+        "Album (Deluxe)",
+    );
+    rescan(&library);
+
+    assert!(library.track(a.id).is_none(), "found again: it goes");
+    let kept = library.track(b.id).expect("not found again: kept in doubt");
+    assert!(!kept.available);
+}
+
 /// Two files of one length and format that begin alike (as far as a print reads,
 /// about four seconds of these files) and are other music after, under other tags:
 /// the scan does not take the one that came for the one that went. It is offered
@@ -1387,6 +1643,124 @@ fn files_copied_to_another_folder_take_over_when_the_old_ones_go() {
         .map(|item| item.track_id)
         .collect();
     assert_eq!(items, [copy.id]);
+}
+
+/// Another take under the same tags and of the same length (and so of the same size,
+/// as WAV files are) in another music folder: when the folder of the first goes, its
+/// stars and plays do not go over to the other take, whose sound is known to be other.
+#[test]
+fn removing_a_folder_does_not_hand_marks_to_another_take() {
+    let env = TestEnv::new();
+    let old = env.music();
+    let new = env.dir.path().join("new music");
+    let tags = [("INAM", "Take"), ("IART", "Artist"), ("IPRD", "Album")];
+    write_wav_of(&old.join("take.wav"), 12_000, 40, &tags);
+    write_wav_of(&new.join("take.wav"), 12_000, 20, &tags);
+    let library = env.open();
+    let old_root = library.add_folder(&old).unwrap();
+    wait_scan(&library);
+    library.add_folder(&new).unwrap();
+    wait_scan(&library);
+    library.fill_sound_prints();
+    let at = |path: &Path| {
+        library
+            .snapshot()
+            .tracks
+            .iter()
+            .find(|t| t.path == path)
+            .cloned()
+            .unwrap()
+    };
+    let (first, other) = (at(&old.join("take.wav")), at(&new.join("take.wav")));
+    assert_eq!(first.file_size, other.file_size);
+    library.set_rating(&[first.id], 5).unwrap();
+    library.record_play(first.id);
+
+    library.remove_folder(old_root).unwrap();
+    let after = library.track(other.id).expect("the other take stays");
+    assert_eq!((after.rating, after.play_count), (0, 0));
+}
+
+/// The same with the two takes of one modification time (unpacked from one archive,
+/// say): the prints kept of the two are compared before their times are looked at.
+/// (Files of one size and time were taken for one file.)
+#[test]
+fn two_takes_of_one_time_are_told_apart_by_their_prints() {
+    let env = TestEnv::new();
+    let old = env.music();
+    let new = env.dir.path().join("new music");
+    let tags = [("INAM", "Take"), ("IART", "Artist"), ("IPRD", "Album")];
+    write_wav_of(&old.join("take.wav"), 12_000, 40, &tags);
+    write_wav_of(&new.join("take.wav"), 12_000, 20, &tags);
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for path in [old.join("take.wav"), new.join("take.wav")] {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    let library = env.open();
+    let old_root = library.add_folder(&old).unwrap();
+    wait_scan(&library);
+    library.add_folder(&new).unwrap();
+    wait_scan(&library);
+    library.fill_sound_prints();
+    let at = |path: &Path| {
+        library
+            .snapshot()
+            .tracks
+            .iter()
+            .find(|t| t.path == path)
+            .cloned()
+            .unwrap()
+    };
+    let (first, other) = (at(&old.join("take.wav")), at(&new.join("take.wav")));
+    assert_eq!(
+        (first.file_size, first.mtime_ns),
+        (other.file_size, other.mtime_ns)
+    );
+    library.set_rating(&[first.id], 5).unwrap();
+
+    library.remove_folder(old_root).unwrap();
+    let after = library.track(other.id).expect("the other take stays");
+    assert_eq!(after.rating, 0);
+}
+
+/// The same where no print of the take that leaves was made yet (it is read then,
+/// as its file is still there): its stars do not go over to the other take either.
+#[test]
+fn a_take_that_leaves_without_a_print_is_read_for_its_sound() {
+    let env = TestEnv::new();
+    let old = env.music();
+    let new = env.dir.path().join("new music");
+    let tags = [("INAM", "Take"), ("IART", "Artist"), ("IPRD", "Album")];
+    write_wav_of(&old.join("take.wav"), 12_000, 40, &tags);
+    write_wav_of(&new.join("take.wav"), 12_000, 20, &tags);
+    let library = env.open();
+    let old_root = library.add_folder(&old).unwrap();
+    wait_scan(&library);
+    library.add_folder(&new).unwrap();
+    wait_scan(&library);
+    let first = library
+        .snapshot()
+        .tracks
+        .iter()
+        .find(|t| t.path == old.join("take.wav"))
+        .cloned()
+        .unwrap();
+    let other = library
+        .snapshot()
+        .tracks
+        .iter()
+        .find(|t| t.path == new.join("take.wav"))
+        .cloned()
+        .unwrap();
+    library.set_rating(&[first.id], 5).unwrap();
+
+    library.remove_folder(old_root).unwrap();
+    assert_eq!(library.track(other.id).unwrap().rating, 0);
 }
 
 /// The same, with the old folder taken out of the library instead of its files being

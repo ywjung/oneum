@@ -61,11 +61,12 @@ fn collect_audio(path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Makes the print of every file's sound (`audio::decoder::sound_print`, what the
-/// library tells a retagged and moved file by) and says how long that took, how many
-/// files have none, and how many share a print with another file: files of one print
-/// and one length are one recording to the library. With `--verbose` the files that
-/// share a print are named. Read-only.
+/// Makes the print of every file's sound (`audio::decoder::sound_print`, by which the
+/// library offers a retagged and moved file for a missing song, and tells a file of
+/// the same size and tags with other audio apart) and says how long that took, how
+/// many files have none, and how many share a print with another file: files of one
+/// print and one length begin the same, and are offered as one recording. With
+/// `--verbose` the files that share a print are named. Read-only.
 fn sound_prints(paths: &[&str], verbose: bool) -> Result<(), String> {
     use oneum::audio::decoder::sound_print;
     let mut files = Vec::new();

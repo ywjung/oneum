@@ -591,9 +591,30 @@ fn sheet_left_traces(path: &Path, known: &Known, walk: &WalkResult) -> bool {
             .is_some_and(|dir| walk.new_sizes.contains(&folder_and_size(dir, known.size)))
 }
 
+/// True if the file is positively there to be played: the file itself, or for a
+/// sheet's track a sheet that has that track and the audio file it names. An error
+/// that keeps it from being looked at ("permission denied", I/O errors) is not taken
+/// for its being there, as [`file_is_gone`] does not take it for its being gone.
+pub(super) fn file_is_there(path: &Path) -> bool {
+    if let Some(sheet_path) = super::cue::sheet_of(path) {
+        let Ok(Some(sheet)) = super::cue::read_checked(sheet_path) else {
+            return false;
+        };
+        let number = super::cue::track_number(path);
+        if !sheet.tracks.iter().any(|t| Some(t.number) == number) {
+            return false;
+        }
+        return matches!(
+            super::cue::audio_of_checked(sheet_path, &sheet),
+            Ok(Some(audio)) if audio.is_file()
+        );
+    }
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 /// True if the file is positively known to be absent. "Permission denied", I/O errors
 /// and the like are not evidence of absence.
-fn file_is_gone(path: &Path) -> bool {
+pub(super) fn file_is_gone(path: &Path) -> bool {
     // A sheet's track is gone with its sheet, or when the sheet no longer has it (or
     // its audio file is gone).
     if let Some(sheet_path) = super::cue::sheet_of(path) {
@@ -1762,9 +1783,11 @@ pub(super) fn match_relinks(missing: &[Arc<Track>], new: &[Arc<Track>]) -> Vec<(
     pairs
 }
 
-/// Like [`match_relinks`], without the pairs whose sounds are known to differ
-/// (`sounds_differ`): a file of the same size, length and tags that holds other audio
-/// is another song, and must not get the stars and plays of the one that went.
+/// Like [`match_relinks`], without the pairs that `refuse` turns down: above all those
+/// whose sounds are known to differ ([`SoundCheck::differ`]), since a file of the same
+/// size, length and tags that holds other audio is another song, and must not get the
+/// stars and plays of the one that went. (`refuse` is asked once the pairing is done,
+/// pair by pair, so a pair it turns down leaves the others as they were.)
 ///
 /// Nothing is paired by its sound alone (a file a tagger gave new tags and moved in
 /// one go, another size with other tags): a print is of the start of a file's audio
@@ -1774,7 +1797,7 @@ pub(super) fn match_relinks(missing: &[Arc<Track>], new: &[Arc<Track>]) -> Vec<(
 pub(super) fn match_relinks_unless(
     missing: &[Arc<Track>],
     new: &[Arc<Track>],
-    sounds_differ: impl Fn(&Track, &Track) -> bool,
+    refuse: impl Fn(&Track, &Track) -> bool,
 ) -> Vec<(TrackId, TrackId)> {
     let pairs = match_relinks(missing, new);
     if pairs.is_empty() {
@@ -1785,13 +1808,230 @@ pub(super) fn match_relinks_unless(
     pairs
         .into_iter()
         .filter(|(old, new)| match (gone.get(old), found.get(new)) {
-            (Some(old), Some(new)) => !sounds_differ(old, new),
+            (Some(old), Some(new)) => !refuse(old, new),
             _ => false,
         })
         .collect()
 }
 
-/// Shorter than this, a song is not known by its sound alone.
+/// Tells two files apart by their sound where their size, length and tags do not:
+/// whether the file that is there holds other audio than the one that went did.
+///
+/// The print of the one that went is the one kept of it, or one made now where its
+/// file is still there as the library knows it (a folder that leaves the library);
+/// without one nothing is known. A print kept of the file that is there is compared
+/// first, which reads no file. Without one, a file of the same name, size and
+/// modification time is taken for the very one (a folder that was renamed has its
+/// files read for nothing else); any other is read for its print. Where that cannot
+/// be done for `cancel`, the two are taken to differ: nothing is handed over on a
+/// guess.
+///
+/// The prints it makes are kept for the files ([`SoundCheck::keep_made`]), so that
+/// they are not made again.
+pub(super) struct SoundCheck<'a> {
+    inner: &'a Inner,
+    cancel: &'a AtomicBool,
+    /// The prints made here, of which file.
+    made: std::cell::RefCell<HashMap<TrackId, MadePrint>>,
+}
+
+/// A print made of a file as it was then: its modification time, its size, and the
+/// print.
+type MadePrint = (i64, u64, [u8; 16]);
+
+impl<'a> SoundCheck<'a> {
+    pub(super) fn new(inner: &'a Inner, cancel: &'a AtomicBool) -> Self {
+        Self {
+            inner,
+            cancel,
+            made: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `there` is known to hold other audio than `gone` held, or cannot be
+    /// told from it for `cancel`.
+    pub(super) fn differ(&self, gone: &Track, there: &Track) -> bool {
+        let Some(print) = self.print_of_gone(gone) else {
+            return false;
+        };
+        if let Some(its) = self.kept(there) {
+            return its != print;
+        }
+        if there.mtime_ns == gone.mtime_ns
+            && there.file_size == gone.file_size
+            && there.path.file_name() == gone.path.file_name()
+        {
+            return false;
+        }
+        match self.make(there) {
+            Some(its) => its != print,
+            None => self.cancel.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The print of the file that is there: the one kept or made of it, or one made
+    /// now (none once `cancel` is set, or of a file no print can be made of).
+    pub(super) fn print(&self, there: &Track) -> Option<[u8; 16]> {
+        self.kept(there).or_else(|| self.make(there))
+    }
+
+    /// The print kept of `track`'s file as it is in the library, or made here.
+    fn kept(&self, track: &Track) -> Option<[u8; 16]> {
+        if let Some((_, _, print)) = self.made.borrow().get(&track.id) {
+            return Some(*print);
+        }
+        lock(&self.inner.db).print_of(track.id).ok().flatten()
+    }
+
+    /// A print made now of `track`'s file (none once `cancel` is set).
+    fn make(&self, track: &Track) -> Option<[u8; 16]> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let made = crate::audio::decoder::sound_print(&track.path)?;
+        self.made
+            .borrow_mut()
+            .insert(track.id, (track.mtime_ns, track.file_size, made));
+        Some(made)
+    }
+
+    /// The print of the file that went: the one kept of it, or, where the file is
+    /// still there as the library knows it (the same size and modification time), one
+    /// made now.
+    fn print_of_gone(&self, gone: &Track) -> Option<[u8; 16]> {
+        if let Some(kept) = self.kept(gone) {
+            return Some(kept);
+        }
+        let meta = fs::metadata(&gone.path).ok()?;
+        let as_known =
+            meta.is_file() && meta.len() == gone.file_size && mtime_ns(&meta) == gone.mtime_ns;
+        if as_known { self.make(gone) } else { None }
+    }
+
+    /// Keeps the prints made here: for the files they were made of, and for a row
+    /// that took one of those files over (`moved`: the row that stays, and the one
+    /// whose file it took).
+    pub(super) fn keep_made(&self, moved: &[(TrackId, TrackId)]) {
+        let made = self.made.borrow();
+        if made.is_empty() {
+            return;
+        }
+        let mut rows: Vec<(TrackId, i64, u64, Option<[u8; 16]>)> = made
+            .iter()
+            .map(|(id, (mtime_ns, size, print))| (*id, *mtime_ns, *size, Some(*print)))
+            .collect();
+        rows.extend(moved.iter().filter_map(|(keep, took)| {
+            made.get(took)
+                .map(|(mtime_ns, size, print)| (*keep, *mtime_ns, *size, Some(*print)))
+        }));
+        if let Err(err) = lock(&self.inner.db).set_prints(&rows) {
+            tracing::warn!(%err, "could not keep the prints made while relinking");
+        }
+    }
+}
+
+/// Of the songs that went (`gone`, all that this scan found gone), those whose sound
+/// a file in the library holds: one of their shape (see [`SoundKey`]) whose print is
+/// the print made of the file that went, not one of `gone` itself, and there (or away
+/// with its folder). That is not enough to hand a song over (a print is of the start
+/// of the audio only), but it is enough
+///
+/// - to let such a song go as one whose file is gone, where that file came in this
+///   scan (`new_ids`) and the folder is not known otherwise (`in_scan`): its files were
+///   given new tags and names, by a tagger say; the songs that are not found so stay
+///   in doubt, as the folder may be another drive;
+/// - to keep a song that was played, with nothing else done with it (no heart, no
+///   stars), for the listener to link by hand to that file (`to_keep`): its plays
+///   would go with it otherwise. It is kept for as long as such a file is there, as
+///   every scan of its folder asks again (reading a file whose print is not kept for
+///   the state it is in).
+#[derive(Default)]
+struct SoundsHeld {
+    in_scan: HashSet<TrackId>,
+    to_keep: HashSet<TrackId>,
+}
+
+fn sounds_held(
+    inner: &Inner,
+    gone: &[TrackId],
+    new_ids: &[TrackId],
+    cancel: &AtomicBool,
+) -> SoundsHeld {
+    let mut held = SoundsHeld::default();
+    let leaving: HashSet<TrackId> = gone.iter().copied().collect();
+    let came: HashSet<TrackId> = new_ids.iter().copied().collect();
+    // The songs that went, with a shape; and the files of the library of those shapes.
+    let (went, by_shape) = {
+        let state = lock(&inner.state);
+        let went: Vec<Arc<Track>> = gone
+            .iter()
+            .filter_map(|id| state.tracks.get(id).map(|entry| Arc::clone(&entry.track)))
+            .filter(|t| sound_key(t).is_some())
+            .collect();
+        if went.is_empty() {
+            return held;
+        }
+        let shapes: HashSet<SoundKey> = went.iter().filter_map(|t| sound_key(t)).collect();
+        let away: HashSet<i64> = state
+            .roots
+            .iter()
+            .filter(|root| !root.online)
+            .map(|root| root.id)
+            .collect();
+        let mut by_shape: HashMap<SoundKey, Vec<Arc<Track>>> = HashMap::new();
+        for track in state.tracks.values().map(|entry| &entry.track) {
+            let there = track.available || track.root_id.is_some_and(|root| away.contains(&root));
+            if !there || leaving.contains(&track.id) || super::Library::is_remote(track.id) {
+                continue;
+            }
+            if let Some(key) = sound_key(track).filter(|key| shapes.contains(key)) {
+                by_shape.entry(key).or_default().push(Arc::clone(track));
+            }
+        }
+        (went, by_shape)
+    };
+    let sounds = SoundCheck::new(inner, cancel);
+    for chunk in went.chunks(SMALL_CHUNK) {
+        let prints: Vec<(&Arc<Track>, [u8; 16])> = {
+            let db = lock(&inner.db);
+            chunk
+                .iter()
+                .filter_map(|t| db.print_of(t.id).ok().flatten().map(|print| (t, print)))
+                .collect()
+        };
+        for (track, print) in prints {
+            let Some(alike) = sound_key(track).and_then(|key| by_shape.get(&key)) else {
+                continue;
+            };
+            // (A song with a heart or stars is kept anyway: only the files of this
+            // scan are looked at for it.)
+            let worth_keeping = track.play_count > 0 && !track.favorite && track.rating == 0;
+            let holds = |there: &Arc<Track>| {
+                let its = if there.available {
+                    sounds.print(there)
+                } else {
+                    sounds.kept(there)
+                };
+                its == Some(print)
+                    && (!there.available || came.contains(&there.id) || !file_is_gone(&there.path))
+            };
+            if alike.iter().filter(|t| came.contains(&t.id)).any(holds) {
+                held.in_scan.insert(track.id);
+                if worth_keeping {
+                    held.to_keep.insert(track.id);
+                }
+            } else if worth_keeping && alike.iter().filter(|t| !came.contains(&t.id)).any(holds) {
+                held.to_keep.insert(track.id);
+            }
+        }
+    }
+    sounds.keep_made(&[]);
+    held
+}
+
+/// Shorter than this, a song's sound says too little of it: no file is offered for a
+/// missing song by its shape alone (see [`same_shape`]), nor taken as a sign of the
+/// song that went (see [`sounds_held`]).
 const SOUND_ALONE_FROM_MS: u64 = 10_000;
 
 /// The shape of a file's sound, whatever its tags say: what new tags leave as it
@@ -1977,28 +2217,14 @@ fn relink_moved(
     let paths: HashMap<TrackId, &Path> = gone.iter().map(|t| (t.id, t.path.as_path())).collect();
     // Tracks from elsewhere in the library are only taken if their file is really gone
     // (the "unavailable" flag may be stale); this scan's own were checked already.
-    // Other audio: the print made of the file that went while it was there is not
-    // the print of the file that is there (where both are known).
-    let sounds_differ = |gone: &Track, there: &Track| {
-        let (print, kept) = {
-            let db = lock(&inner.db);
-            (
-                db.print_of(gone.id).ok().flatten(),
-                db.print_of(there.id).ok().flatten(),
-            )
-        };
-        let Some(print) = print else {
-            return false;
-        };
-        kept.or_else(|| crate::audio::decoder::sound_print(&there.path))
-            .is_some_and(|its| its != print)
-    };
-    let pairs: Vec<(TrackId, TrackId)> = match_relinks_unless(&gone, &found, sounds_differ)
-        .into_iter()
-        .filter(|(keep, _)| {
-            confirmed.contains(keep) || paths.get(keep).is_some_and(|path| file_is_gone(path))
-        })
-        .collect();
+    // Then not where the file that is there holds other audio (asked only of the
+    // pairs that are left, as it may read the file).
+    let sounds = SoundCheck::new(inner, cancel);
+    let pairs: Vec<(TrackId, TrackId)> = match_relinks_unless(&gone, &found, |keep, there| {
+        let really_gone = confirmed.contains(&keep.id)
+            || paths.get(&keep.id).is_some_and(|path| file_is_gone(path));
+        !really_gone || sounds.differ(keep, there)
+    });
     // What found no file among the new ones is looked for among the older ones (as
     // carefully: one file that is plainly the same, or none).
     let paired: HashSet<TrackId> = pairs.iter().map(|(keep, _)| *keep).collect();
@@ -2009,7 +2235,9 @@ fn relink_moved(
         .collect();
     // (There the file that is there keeps its row, which may be the song that is
     // playing, and takes over what was done with the one that went.)
-    let absorbed = match_relinks_unless(&unpaired, &older, sounds_differ);
+    let absorbed =
+        match_relinks_unless(&unpaired, &older, |gone, there| sounds.differ(gone, there));
+    let mut moved: Vec<(TrackId, TrackId)> = Vec::new();
     for chunk in pairs.chunks(SMALL_CHUNK) {
         let mut db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {
@@ -2023,6 +2251,7 @@ fn relink_moved(
                     state.remove(take);
                     state.insert(row.track, row.art_from_folder);
                     relinked.insert(keep);
+                    moved.push((keep, take));
                 }
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "could not relink a moved track"),
@@ -2047,6 +2276,9 @@ fn relink_moved(
                 Err(err) => tracing::warn!(%err, "could not hand a gone track's marks over"),
             }
         }
+    }
+    if !cancel.load(Ordering::Relaxed) {
+        sounds.keep_made(&moved);
     }
     relinked
 }
@@ -2201,18 +2433,23 @@ fn finish_scan(
 
     let root_present = root_path.is_dir();
     let mut relinked = 0;
+    let mut held = SoundsHeld::default();
     if root_present {
         let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
         let done = relink_moved(inner, &ids, new_ids, cancel);
         relinked = done.len();
         missing.retain(|(_, id)| !done.contains(id));
+        let left: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
+        held = sounds_held(inner, &left, new_ids, cancel);
     }
 
     // Is this the folder we know? Evidence is a file that was already known and is still
     // there, or one found again under a new name. Without any, the path is treated like
     // an offline folder — and stays in doubt (`unconfirmed_after`) until a track from
     // before that moment is seen again: files that have appeared at the path since are
-    // known too by then, but they prove nothing about the old ones.
+    // known too by then, but they prove nothing about the old ones. (One found again
+    // under new tags and a new name, by its sound, lets its own song go, not the others:
+    // see `sounds_held`.)
     let unconfirmed = lock(&inner.state)
         .root(root_id)
         .and_then(|root| root.unconfirmed_after);
@@ -2247,8 +2484,13 @@ fn finish_scan(
     // that has gone is gone (not kept as unavailable for ever).
     let alive_since =
         root_present && unconfirmed.is_some_and(|limit| seen_by_walk(&|id: TrackId| id > limit));
-    let in_doubt =
-        |id: TrackId| !alive && !(alive_since && unconfirmed.is_some_and(|limit| id > limit));
+    // (A song whose sound came in this scan under other tags is not in doubt: its file
+    // is plainly not lost with a drive, though the folder is not known by it.)
+    let in_doubt = |id: TrackId| {
+        !alive
+            && !(alive_since && unconfirmed.is_some_and(|limit| id > limit))
+            && !held.in_scan.contains(&id)
+    };
     // A scoped scan that simply found nothing missing says nothing about the folder.
     let verdict = match (alive, unconfirmed) {
         (false, None) => Some(Some(newest_before)),
@@ -2277,7 +2519,12 @@ fn finish_scan(
     }
     let candidates: Vec<(TrackId, bool)> = missing
         .iter()
-        .map(|(path, id)| (*id, in_doubt(*id) || behind_broken_symlink(path, root_path)))
+        .map(|(path, id)| {
+            let keep = in_doubt(*id)
+                || behind_broken_symlink(path, root_path)
+                || held.to_keep.contains(id);
+            (*id, keep)
+        })
         .collect();
     let (unavailable, removed) = inner.retire_missing(&candidates, cancel);
     if relinked + unavailable + removed + handed_over > 0 {
@@ -2400,7 +2647,7 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
         .counters
         .tracks_updated
         .fetch_add(committed.len() as u64, Ordering::Relaxed);
-    let gone = hand_loose_to_copies(inner, gone);
+    let gone = hand_loose_to_copies(inner, gone, cancel);
     inner.retire_missing(&gone, cancel);
     inner.reload_playlists();
     inner.publish();
@@ -2410,9 +2657,13 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
 /// A file opened by itself that is gone from its folder may have been moved into a
 /// music folder, where a scan took it in as a new song: what was done with it
 /// (plays, marks, playlists) goes over to that one, plainly the same file (as a moved
-/// file is told), and the old one is not retired with all of it. Gives back what is
-/// still to be retired.
-fn hand_loose_to_copies(inner: &Inner, gone: Vec<(TrackId, bool)>) -> Vec<(TrackId, bool)> {
+/// file is told, and not where its sound is known to be other), and the old one is
+/// not retired with all of it. Gives back what is still to be retired.
+fn hand_loose_to_copies(
+    inner: &Inner,
+    gone: Vec<(TrackId, bool)>,
+    cancel: &AtomicBool,
+) -> Vec<(TrackId, bool)> {
     let deleted: HashSet<TrackId> = gone
         .iter()
         .filter(|(_, kept)| !kept)
@@ -2437,7 +2688,13 @@ fn hand_loose_to_copies(inner: &Inner, gone: Vec<(TrackId, bool)>) -> Vec<(Track
         (leaving, staying)
     };
     let mut handed = HashSet::new();
-    for (left, keep) in match_relinks(&leaving, &staying) {
+    let sounds = SoundCheck::new(inner, cancel);
+    let pairs = match_relinks_unless(&leaving, &staying, |left, there| sounds.differ(left, there));
+    sounds.keep_made(&[]);
+    for (left, keep) in pairs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let mut db = lock(&inner.db);
         match db.absorb_track(keep, left) {
             Ok(Some(row)) => {

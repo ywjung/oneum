@@ -155,6 +155,7 @@ impl OneumApp {
     /// Takes a link back: the button of [`Self::relinked`]'s notice, and of the
     /// window.
     pub(super) fn undo_relink(&mut self, linked: Arc<Relinked>) {
+        self.undoing_relink = Some(Arc::clone(&linked));
         self.edit(move |library| {
             let done = library.unlink(&linked);
             Some(AppEvent::RelinkUndone(linked, done))
@@ -162,21 +163,38 @@ impl OneumApp {
     }
 
     /// A link was taken back, or there was none to take back any more (it was
-    /// taken back already, the file left the library). Where it could not be for
-    /// another reason (the database), it is still there to be taken back: the
-    /// notice says so and offers it again, and so does the window.
+    /// taken back already, the file left the library, it cannot be: see
+    /// `Library::unlink`). Where it could not be for a reason that may pass (the
+    /// database was busy), it is still there to be taken back: the notice says so and
+    /// offers it again, and so does the window. Only the link it was for is let go:
+    /// one made since stays the one the window can take back.
     pub(super) fn relink_undone(
         &mut self,
         linked: Arc<Relinked>,
         done: Result<(), crate::library::LibraryError>,
     ) {
+        let last = self
+            .last_relink
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, &linked));
+        if self
+            .undoing_relink
+            .as_ref()
+            .is_some_and(|undoing| Arc::ptr_eq(undoing, &linked))
+        {
+            self.undoing_relink = None;
+        }
         match done {
             Ok(()) => {
-                self.last_relink = None;
+                if last {
+                    self.last_relink = None;
+                }
                 self.info_toast(self.s().relink_undone);
             }
             Err(crate::library::LibraryError::NotFound) => {
-                self.last_relink = None;
+                if last {
+                    self.last_relink = None;
+                }
                 self.warn_toast(self.s().relink_undo_failed);
             }
             Err(error) => {
@@ -186,11 +204,10 @@ impl OneumApp {
                     warning: true,
                     action: Some((
                         self.s().notice_retry.into(),
-                        ToastAction::UndoRelink(Arc::clone(&linked)),
+                        ToastAction::UndoRelink(linked),
                     )),
                     expires: None,
                 });
-                self.last_relink = Some(linked);
             }
         }
     }
@@ -322,6 +339,9 @@ impl OneumApp {
                 .and_then(|id| missing.iter().find(|t| t.id == id).cloned());
             // The link made last, and the way to take it back: here for as long as
             // the app runs, whatever became of the notice that said it.
+            // (Not while a link is being made: the link that comes of it is the last
+            // one then; nor while one is being taken back.)
+            let linking = window.linking || self.undoing_relink.is_some();
             let last_link =
                 |ui: &mut egui::Ui, shown: &mut Vec<(String, egui::Rect)>, undo: &mut bool| {
                     let Some(linked) = &last else {
@@ -330,7 +350,7 @@ impl OneumApp {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(self.lang.relink_last(&linked.title)).small());
-                        let take_back = ui.button(s.undo);
+                        let take_back = ui.add_enabled(!linking, egui::Button::new(s.undo));
                         shown.push(("undo".into(), take_back.rect));
                         *undo = take_back.clicked();
                     });

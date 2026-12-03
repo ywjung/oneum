@@ -178,9 +178,11 @@ ALTER TABLE history ADD COLUMN listened_ms INTEGER;
 ";
 
 /// A print of each file's sound (see `audio::decoder::sound_print`), made of one
-/// state of the file like a check: by it a file that went and one that came are told
-/// to be the same recording, whatever their tags and names say. No print (NULL) for a
-/// file none could be made of.
+/// state of the file like a check: by it a file of the same size and tags as one
+/// that went is told to hold other audio, and one under other tags and names is
+/// offered for a missing song, to be heard (a print is of the start of the audio
+/// only, so it links nothing by itself). No print (NULL) for a file none could be
+/// made of.
 const SCHEMA_V9: &str = "
 CREATE TABLE prints (
     track_id     INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
@@ -459,6 +461,11 @@ pub struct Opened {
 /// Connection to the library database.
 pub struct Db {
     conn: Connection,
+    /// The prints kept are of a newer way of making them than this build's (a newer
+    /// build had the library before: see [`Db::keep_prints_of`]). They are left as they
+    /// are for that build, and not used here: compared with a print made here they
+    /// would tell the same file for another.
+    prints_foreign: bool,
 }
 
 type SqlResult<T> = rusqlite::Result<T>;
@@ -573,7 +580,10 @@ impl Db {
             prune_backups(path);
         }
         Ok(Opened {
-            db: Db { conn },
+            db: Db {
+                conn,
+                prints_foreign: false,
+            },
             recovered_corrupt_db,
             migrated_from,
         })
@@ -654,10 +664,7 @@ impl Db {
     }
 
     pub fn get_track(&self, id: TrackId) -> SqlResult<Option<StoredTrack>> {
-        let sql = format!("{} WHERE id = ?1", *SELECT_TRACKS_SQL);
-        self.conn
-            .query_row(&sql, params![id], row_to_track)
-            .optional()
+        track_on(&self.conn, id)
     }
 
     /// Inserts the given tracks, or refreshes the file-derived columns of existing rows
@@ -1057,6 +1064,10 @@ impl Db {
     /// Where the file that went has come back since and a scan took it in as a row
     /// of its own (its path is that row's now), what was done with the song goes to
     /// that row, which is then the one returned first: the song is its file again.
+    /// Nothing is changed back (`None`) where the row that stays is the one at that
+    /// path now (the file it was linked to was moved to where the song's file was:
+    /// the song is that file, with what was done with it), or where the song's music
+    /// folder has left the library since (its songs went with it).
     pub fn undo_absorb(
         &mut self,
         undo: &AbsorbUndo,
@@ -1087,6 +1098,19 @@ impl Db {
                 |row| row.get(0),
             )
             .optional()?;
+        if returned == Some(keep) {
+            return Ok(None);
+        }
+        let folder_gone: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM temp.gone_tracks g WHERE g.id = ?1 \
+               AND g.root_id IS NOT NULL \
+               AND NOT EXISTS (SELECT 1 FROM roots r WHERE r.id = g.root_id))",
+            params![gone],
+            |row| row.get(0),
+        )?;
+        if returned.is_none() && folder_gone {
+            return Ok(None);
+        }
         let tx = self.conn.transaction()?;
         let back = match returned {
             Some(returned) => {
@@ -1182,13 +1206,19 @@ impl Db {
             )?;
         }
         tx.execute("DELETE FROM temp.gone_tracks WHERE id = ?1", params![gone])?;
+        // (Read before the commit: once it is made, an error must not say that
+        // nothing was changed.)
+        let rows = track_on(&tx, back)?.zip(track_on(&tx, keep)?);
         tx.commit()?;
-        Ok(self.get_track(back)?.zip(self.get_track(keep)?))
+        Ok(rows)
     }
 
     /// The tracks whose files are there and have this print (see
     /// [`Db::set_prints`]): the files that hold the same audio at their start.
     pub fn tracks_with_print(&self, print: &[u8; 16]) -> SqlResult<Vec<TrackId>> {
+        if self.prints_foreign {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT p.track_id FROM prints p JOIN tracks t ON t.id = p.track_id \
              WHERE p.print = ?1 AND t.available = 1 \
@@ -1228,6 +1258,32 @@ impl Db {
         tx.commit()
     }
 
+    /// Keeps the prints if they were made the way `version` names (see
+    /// `audio::decoder::PRINT_VERSION`). Prints of an older way are forgotten, to be
+    /// made anew (those of songs whose files are gone cannot be: such songs are told by
+    /// size, length and tags alone from then on). Prints of a newer way (a newer build
+    /// had the library) are left for that build and not used here. Prints kept before
+    /// the way was written down are of the first way. True when they were forgotten.
+    pub fn keep_prints_of(&mut self, version: u32) -> SqlResult<bool> {
+        let written = self.kv_get(PRINT_VERSION_KEY)?;
+        let kept: u32 = written
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        if kept > version {
+            self.prints_foreign = true;
+            return Ok(false);
+        }
+        let forgotten = kept < version;
+        if forgotten {
+            self.conn.execute("DELETE FROM prints", [])?;
+        }
+        if forgotten || written.is_none() {
+            self.kv_set(PRINT_VERSION_KEY, &version.to_string())?;
+        }
+        Ok(forgotten)
+    }
+
     /// The files that are there and have no print of the state they are in, in the
     /// order of their tracks from the one after `after`, at most `limit` of them:
     /// `(track, path, modification time, size)`.
@@ -1236,6 +1292,9 @@ impl Db {
         after: TrackId,
         limit: usize,
     ) -> SqlResult<Vec<(TrackId, PathBuf, i64, u64)>> {
+        if self.prints_foreign {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT t.id, t.path, t.mtime_ns, t.file_size FROM tracks t \
              LEFT JOIN prints p ON p.track_id = t.id \
@@ -1257,7 +1316,7 @@ impl Db {
     /// Stores prints, each of the state of the file it was made of (`None`: none could
     /// be made of that state). Rows of tracks that no longer exist are skipped.
     pub fn set_prints(&mut self, rows: &[(TrackId, i64, u64, Option<[u8; 16]>)]) -> SqlResult<()> {
-        if rows.is_empty() {
+        if rows.is_empty() || self.prints_foreign {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
@@ -1281,15 +1340,17 @@ impl Db {
     /// The print of the track's file as the track describes it (the print of an
     /// earlier state of the file is none).
     pub fn print_of(&self, id: TrackId) -> SqlResult<Option<[u8; 16]>> {
+        if self.prints_foreign {
+            return Ok(None);
+        }
         let found: Option<Option<Vec<u8>>> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT p.print FROM prints p JOIN tracks t ON t.id = p.track_id \
                  WHERE p.track_id = ?1 AND p.of_mtime_ns = t.mtime_ns \
                    AND p.of_file_size = t.file_size",
-                params![id],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![id], |row| row.get(0))
             .optional()?;
         Ok(found.flatten().and_then(|bytes| bytes.try_into().ok()))
     }
@@ -2417,6 +2478,31 @@ fn clamp_u8(value: i64) -> u8 {
     u8::try_from(value.max(0)).unwrap_or(u8::MAX)
 }
 
+/// Where the way the prints were made is kept (see [`Db::keep_prints_of`]).
+const PRINT_VERSION_KEY: &str = "print_version";
+
+/// The track `id` as `conn` sees it (in a transaction that is not committed yet, say).
+fn track_on(conn: &Connection, id: TrackId) -> SqlResult<Option<StoredTrack>> {
+    let sql = format!("{} WHERE id = ?1", *SELECT_TRACKS_SQL);
+    conn.query_row(&sql, params![id], row_to_track).optional()
+}
+
+/// Whether a database error may not come again if what failed is done once more: the
+/// database was busy or locked, or short of room or memory, or a read or a write
+/// failed. Not so a constraint that was not met, which comes again every time.
+pub fn is_transient(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::DiskFull
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::OutOfMemory
+        )
+    )
+}
+
 fn row_to_track(row: &Row<'_>) -> SqlResult<StoredTrack> {
     let gain = |index: usize| -> SqlResult<Option<f32>> {
         Ok(row.get::<_, Option<f64>>(index)?.map(|v| v as f32))
@@ -3314,6 +3400,73 @@ mod tests {
         // With the track its print goes.
         db.delete_tracks(&[a]).unwrap();
         assert_eq!(db.print_of(a).unwrap(), None);
+    }
+
+    /// Prints made another way than now are forgotten, to be made anew; prints kept
+    /// before the way was written down are of the first way.
+    #[test]
+    fn prints_of_another_way_are_made_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let mut track = sample_track("/m/a.flac", None);
+        track.track.mtime_ns = 5;
+        track.track.file_size = 100;
+        let a = db.upsert_tracks(&[track]).unwrap()[0];
+        db.set_prints(&[(a, 5, 100, Some([7; 16]))]).unwrap();
+
+        assert!(!db.keep_prints_of(1).unwrap());
+        assert_eq!(db.print_of(a).unwrap(), Some([7; 16]));
+        assert_eq!(db.kv_get(PRINT_VERSION_KEY).unwrap().as_deref(), Some("1"));
+        assert!(db.keep_prints_of(2).unwrap());
+        assert_eq!(db.print_of(a).unwrap(), None);
+        assert_eq!(db.tracks_without_print(0, 10).unwrap().len(), 1);
+        assert!(!db.keep_prints_of(2).unwrap());
+        assert_eq!(db.kv_get(PRINT_VERSION_KEY).unwrap().as_deref(), Some("2"));
+    }
+
+    /// Prints of a newer way than this build's (a newer build had the library) are
+    /// left as they are, for that build, and not used here.
+    #[test]
+    fn prints_of_a_newer_way_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let mut db = Db::open(&path).unwrap().db;
+        let mut track = sample_track("/m/a.flac", None);
+        track.track.mtime_ns = 5;
+        track.track.file_size = 100;
+        let a = db.upsert_tracks(&[track]).unwrap()[0];
+        db.set_prints(&[(a, 5, 100, Some([7; 16]))]).unwrap();
+        db.kv_set(PRINT_VERSION_KEY, "3").unwrap();
+        drop(db);
+
+        let mut db = Db::open(&path).unwrap().db;
+        assert!(!db.keep_prints_of(2).unwrap());
+        assert_eq!(db.print_of(a).unwrap(), None, "not used");
+        assert!(db.tracks_with_print(&[7; 16]).unwrap().is_empty());
+        assert!(db.tracks_without_print(0, 10).unwrap().is_empty());
+        db.set_prints(&[(a, 5, 100, Some([9; 16]))]).unwrap();
+        drop(db);
+
+        let mut db = Db::open(&path).unwrap().db;
+        assert!(!db.keep_prints_of(3).unwrap());
+        assert_eq!(db.print_of(a).unwrap(), Some([7; 16]), "left as it was");
+        assert_eq!(db.kv_get(PRINT_VERSION_KEY).unwrap().as_deref(), Some("3"));
+    }
+
+    /// A busy database may let go; a constraint that was not met is not met again.
+    #[test]
+    fn only_errors_that_may_pass_are_transient() {
+        let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        assert!(is_transient(&failure(rusqlite::ffi::SQLITE_BUSY)));
+        assert!(is_transient(&failure(rusqlite::ffi::SQLITE_LOCKED)));
+        assert!(is_transient(&failure(rusqlite::ffi::SQLITE_FULL)));
+        assert!(!is_transient(&failure(
+            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+        )));
+        assert!(!is_transient(&failure(
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+        )));
+        assert!(!is_transient(&rusqlite::Error::QueryReturnedNoRows));
     }
 
     #[test]
