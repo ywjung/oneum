@@ -141,6 +141,9 @@ fn a_session_is_saved_whole_or_not_at_all() {
     };
     let first = session(&[ids[0], ids[1], ids[2]], 2, 100);
     assert!(host.save_session(&first, true));
+    // (Written on the host's own thread: stored before the failure is set up, or the
+    // failure would fall on this save too.)
+    assert_eq!(host.load_session(), Some(first.clone()));
 
     // Writing the queue fails (here: a trigger stands in for a full disk).
     let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
