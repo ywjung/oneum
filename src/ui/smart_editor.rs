@@ -39,8 +39,9 @@ pub(super) struct SmartEditor {
     genres: Vec<String>,
     /// The codecs of the library with the most songs: as shown, and as searched for.
     codecs: Vec<(String, String)>,
-    /// How many songs a search finds: the search and the count.
-    counted: Option<(String, usize)>,
+    /// How many songs a search finds: the search, the library generation it was
+    /// counted in, and the count.
+    counted: Option<(String, u64, usize)>,
     /// Where what can be pressed was drawn last, by a name (for verification).
     shown: Vec<(String, egui::Rect)>,
 }
@@ -69,7 +70,7 @@ impl SmartEditor {
             "name": self.name,
             "original": self.original,
             "query": self.query(),
-            "songs": self.counted.as_ref().map(|(_, songs)| *songs),
+            "songs": self.counted.as_ref().map(|(_, _, songs)| *songs),
             "too_long": too_long(&self.query()),
             "shown": shown,
         })
@@ -666,14 +667,21 @@ impl OneumApp {
 
             // The search these make, as it is kept (and as it can be typed into the
             // search field), and how many songs it finds now.
+            // (Counted again when the library changes too: a rescan may bring songs
+            // that the search finds.)
             let query = editor.query();
-            if editor.counted.as_ref().map(|(counted, _)| counted) != Some(&query) {
+            let generation = self.lib_generation;
+            if editor
+                .counted
+                .as_ref()
+                .is_none_or(|(counted, of, _)| *counted != query || *of != generation)
+            {
                 let songs = if query.is_empty() {
                     0
                 } else {
                     self.snapshot.search(&query).len()
                 };
-                editor.counted = Some((query.clone(), songs));
+                editor.counted = Some((query.clone(), generation, songs));
             }
             ui.add_space(10.0);
             ui.separator();
@@ -682,7 +690,7 @@ impl OneumApp {
                 ui.label(RichText::new(s.smart_empty).small().color(dim(ui)));
             } else {
                 ui.label(RichText::new(&query).monospace().small().weak());
-                let songs = editor.counted.as_ref().map_or(0, |(_, songs)| *songs);
+                let songs = editor.counted.as_ref().map_or(0, |(_, _, songs)| *songs);
                 ui.label(RichText::new(lang.song_count(songs)).small().color(dim(ui)));
             }
             let too_long = too_long(&query);

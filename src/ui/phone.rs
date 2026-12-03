@@ -2755,7 +2755,7 @@ impl OneumApp {
         let mut import_apple = false;
         let (mut export_data, mut import_data) = (false, false);
         let mut open_relink = false;
-        let missing = self.missing_songs().len();
+        let missing = self.missing_count();
         let missing_text = self.lang.missing_songs(missing);
         let mut link_folder = false;
         let mut open_files = false;

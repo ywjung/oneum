@@ -677,6 +677,20 @@ press unplayed:4
 ui 'dump se6.json'
 press cancel
 check se6.json 'd["smart_editor"]["query"] == "played:>365d" and d["smart_editor"]["songs"] == 0' "a song last played over a year ago is asked for with a tap (none here: the test songs were played today or never)"
+# A song a rescan brings while the editor is open is counted with the rest (the count
+# was kept for the search alone and stayed as it was).
+ui 'menu new_smart_playlist' 'wait 600' 'text Newcomer' 'wait 200'
+press words
+ui 'text Newcomer' 'wait 300' 'dump se7.json'
+ffmpeg -v error -y -f lavfi -i "sine=frequency=550:duration=3:sample_rate=44100" \
+  -metadata title="Newcomer" -metadata artist="Smoke" "$MUSIC/newcomer.flac"
+ui 'menu rescan' 'wait 2500' 'dump se8.json'
+press cancel
+rm "$MUSIC/newcomer.flac"
+ui 'menu rescan' 'wait 2500' 'dump se9.json'
+check se7.json '"Newcomer" in d["smart_editor"]["query"] and d["smart_editor"]["songs"] == 0' "a search for a song that is not there finds none"
+check se8.json 'd["library_tracks"] == 21 and d["smart_editor"]["songs"] == 1' "…a rescan brings it while the editor is open, and the editor counts it"
+check se9.json 'd["smart_editor"] is None and d["library_tracks"] == 20' "…(taken away again)"
 
 echo "== quit and restore"
 ui 'key Space' 'wait 300' 'dump q0.json' 'quit'

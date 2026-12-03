@@ -88,13 +88,28 @@ pub fn write_wav(path: &Path, millis: u32, info: &[(&str, &str)]) {
 /// that of `write_wav`). Files of one length and format with different periods are
 /// different music in the same shape.
 pub fn write_wav_of(path: &Path, millis: u32, period: u32, info: &[(&str, &str)]) {
+    write_wav_turning(path, millis, (millis, period), period, info);
+}
+
+/// [`write_wav_of`] whose sound changes on the way: the period is `first.1` for the
+/// first `first.0` milliseconds and `then` after them. Two files with one start and
+/// another `then` begin alike and are different music after.
+pub fn write_wav_turning(
+    path: &Path,
+    millis: u32,
+    first: (u32, u32),
+    then: u32,
+    info: &[(&str, &str)],
+) {
     const SAMPLE_RATE: u32 = 8000;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
     let samples = SAMPLE_RATE * millis / 1000;
+    let turn = SAMPLE_RATE * first.0 / 1000;
     let mut data = Vec::with_capacity(samples as usize * 2);
     for i in 0..samples {
+        let period = if i < turn { first.1 } else { then };
         // A quiet triangle wave; the content only has to be valid PCM.
         let (phase, half) = ((i % period) as i32, (period / 2) as i32);
         let value = ((phase - half).abs() - half / 2) * (16_000 / half);

@@ -7,6 +7,7 @@ use super::lyrics::Lyrics;
 use crate::net::lyrics::{self as service, Answer, Song};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A song the service did not know is asked for again after this long.
@@ -100,7 +101,6 @@ static KEPT_SINCE_TRIM: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// lookups of one song at once, or a quit in the middle, leave the one or the other
 /// whole, never half of each. Now and then the cache is kept within its size.
 fn keep(file: &Path, answer: &Answer) {
-    use std::sync::atomic::Ordering;
     let value = serde_json::json!({
         "synced": answer.synced,
         "plain": answer.plain,
@@ -171,6 +171,10 @@ pub struct Source {
     base: String,
     /// Until when the service is left alone, after it could not be reached.
     out_of_reach: Mutex<Option<Instant>>,
+    /// Whether the listener has online lyrics switched on: nothing is asked while
+    /// they have not, not even the second request of a lookup that is out when they
+    /// switch it off (see [`Source::set_allowed`]).
+    allowed: AtomicBool,
 }
 
 impl Source {
@@ -180,7 +184,19 @@ impl Source {
             cache_dir: cache_dir.to_path_buf(),
             base: base.to_string(),
             out_of_reach: Mutex::new(None),
+            allowed: AtomicBool::new(true),
         }
+    }
+
+    /// Says whether the listener has online lyrics on, as the setting changes: a
+    /// lookup that is out when it goes off asks nothing more, and keeps nothing of an
+    /// answer that comes after. (A source is made allowed.)
+    pub fn set_allowed(&self, on: bool) {
+        self.allowed.store(on, Ordering::Release);
+    }
+
+    fn allowed(&self) -> bool {
+        self.allowed.load(Ordering::Acquire)
     }
 
     /// The lyrics of `song`: what is kept of an earlier answer, or what the service
@@ -195,10 +211,14 @@ impl Source {
             return lyrics_of(&answer);
         }
         let left_alone = |until: &Option<Instant>| until.is_some_and(|t| Instant::now() < t);
-        if left_alone(&self.out_of_reach.lock().unwrap_or_else(|p| p.into_inner())) {
+        if !self.allowed()
+            || left_alone(&self.out_of_reach.lock().unwrap_or_else(|p| p.into_inner()))
+        {
             return None;
         }
-        match service::ask(&self.base, song) {
+        match service::ask(&self.base, song, &|| self.allowed()) {
+            // Switched off while the answer was on its way: not kept, not shown.
+            Ok(_) if !self.allowed() => None,
             Ok(answer) => {
                 let answer = answer.unwrap_or_default();
                 keep(&file, &answer);

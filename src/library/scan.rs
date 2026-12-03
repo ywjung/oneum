@@ -1762,45 +1762,33 @@ pub(super) fn match_relinks(missing: &[Arc<Track>], new: &[Arc<Track>]) -> Vec<(
     pairs
 }
 
-/// Like [`match_relinks`], and then by sound alone for what that leaves: a file a
-/// tagger gave new tags and moved in one go is another size with other tags, but
-/// still the one that went. It is looked for where it is the only one of its shape
-/// on both sides (the same length to the millisecond, codec, rate, channels and
-/// bits; long enough not to be one of a few stings of one length), and taken only if
-/// `same_sound` says that the two hold the same audio: another song of the same
-/// shape is another song, and must not get the stars and plays of the one that went.
-/// Only for what one scan found gone (`gone_now`) and new: among a whole library's
-/// songs one of a shape is no sign.
-pub(super) fn match_relinks_and_retagged(
+/// Like [`match_relinks`], without the pairs whose sounds are known to differ
+/// (`sounds_differ`): a file of the same size, length and tags that holds other audio
+/// is another song, and must not get the stars and plays of the one that went.
+///
+/// Nothing is paired by its sound alone (a file a tagger gave new tags and moved in
+/// one go, another size with other tags): a print is of the start of a file's audio
+/// only, and another song can begin as the one that went did. Such a file is offered
+/// in the window for missing songs (`Library::relink_candidates`), where the listener
+/// can hear it.
+pub(super) fn match_relinks_unless(
     missing: &[Arc<Track>],
     new: &[Arc<Track>],
-    gone_now: impl Fn(TrackId) -> bool,
-    same_sound: impl Fn(&Track, &Track) -> bool,
+    sounds_differ: impl Fn(&Track, &Track) -> bool,
 ) -> Vec<(TrackId, TrackId)> {
-    type Group<'a> = (Vec<&'a Arc<Track>>, Vec<&'a Arc<Track>>);
-    let mut pairs = match_relinks(missing, new);
-    let paired_gone: HashSet<TrackId> = pairs.iter().map(|(gone, _)| *gone).collect();
-    let paired_new: HashSet<TrackId> = pairs.iter().map(|(_, new)| *new).collect();
-    let mut by_sound: HashMap<SoundKey, Group<'_>> = HashMap::new();
-    for track in missing
-        .iter()
-        .filter(|t| !paired_gone.contains(&t.id) && gone_now(t.id))
-    {
-        if let Some(key) = sound_key(track) {
-            by_sound.entry(key).or_default().0.push(track);
-        }
+    let pairs = match_relinks(missing, new);
+    if pairs.is_empty() {
+        return pairs;
     }
-    for track in new.iter().filter(|t| !paired_new.contains(&t.id)) {
-        if let Some(group) = sound_key(track).and_then(|key| by_sound.get_mut(&key)) {
-            group.1.push(track);
-        }
-    }
-    for (gone, found) in by_sound.into_values() {
-        if gone.len() == 1 && found.len() == 1 && same_sound(gone[0], found[0]) {
-            pairs.push((gone[0].id, found[0].id));
-        }
-    }
+    let gone: HashMap<TrackId, &Track> = missing.iter().map(|t| (t.id, t.as_ref())).collect();
+    let found: HashMap<TrackId, &Track> = new.iter().map(|t| (t.id, t.as_ref())).collect();
     pairs
+        .into_iter()
+        .filter(|(old, new)| match (gone.get(old), found.get(new)) {
+            (Some(old), Some(new)) => !sounds_differ(old, new),
+            _ => false,
+        })
+        .collect()
 }
 
 /// Shorter than this, a song is not known by its sound alone.
@@ -1989,22 +1977,28 @@ fn relink_moved(
     let paths: HashMap<TrackId, &Path> = gone.iter().map(|t| (t.id, t.path.as_path())).collect();
     // Tracks from elsewhere in the library are only taken if their file is really gone
     // (the "unavailable" flag may be stale); this scan's own were checked already.
-    // The same sound: the print made of the file that went while it was there, and
-    // the print of the file that came. A song whose file went before a print of it
-    // was made is not taken for another by its shape alone.
-    let same_sound = |gone: &Track, new: &Track| {
-        let Ok(Some(print)) = lock(&inner.db).print_of(gone.id) else {
+    // Other audio: the print made of the file that went while it was there is not
+    // the print of the file that is there (where both are known).
+    let sounds_differ = |gone: &Track, there: &Track| {
+        let (print, kept) = {
+            let db = lock(&inner.db);
+            (
+                db.print_of(gone.id).ok().flatten(),
+                db.print_of(there.id).ok().flatten(),
+            )
+        };
+        let Some(print) = print else {
             return false;
         };
-        crate::audio::decoder::sound_print(&new.path) == Some(print)
+        kept.or_else(|| crate::audio::decoder::sound_print(&there.path))
+            .is_some_and(|its| its != print)
     };
-    let pairs: Vec<(TrackId, TrackId)> =
-        match_relinks_and_retagged(&gone, &found, |id| confirmed.contains(&id), same_sound)
-            .into_iter()
-            .filter(|(keep, _)| {
-                confirmed.contains(keep) || paths.get(keep).is_some_and(|path| file_is_gone(path))
-            })
-            .collect();
+    let pairs: Vec<(TrackId, TrackId)> = match_relinks_unless(&gone, &found, sounds_differ)
+        .into_iter()
+        .filter(|(keep, _)| {
+            confirmed.contains(keep) || paths.get(keep).is_some_and(|path| file_is_gone(path))
+        })
+        .collect();
     // What found no file among the new ones is looked for among the older ones (as
     // carefully: one file that is plainly the same, or none).
     let paired: HashSet<TrackId> = pairs.iter().map(|(keep, _)| *keep).collect();
@@ -2015,7 +2009,7 @@ fn relink_moved(
         .collect();
     // (There the file that is there keeps its row, which may be the song that is
     // playing, and takes over what was done with the one that went.)
-    let absorbed = match_relinks(&unpaired, &older);
+    let absorbed = match_relinks_unless(&unpaired, &older, sounds_differ);
     for chunk in pairs.chunks(SMALL_CHUNK) {
         let mut db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {
@@ -2682,26 +2676,27 @@ mod tests {
         assert!(match_relinks(&missing, &other_duration).is_empty());
     }
 
-    /// A file of another size with other tags, of the same shape as the one that
-    /// went: it is that one only if the two sound the same.
+    /// A file of the same size, length and tags is the song that went unless the two
+    /// are known to sound different; a file of another size with other tags is not
+    /// taken by its sound alone, however alike.
     #[test]
-    fn a_file_of_the_same_shape_is_taken_only_if_it_sounds_the_same() {
+    fn a_file_alike_in_all_but_its_sound_is_not_taken() {
         let missing = [track(1, "/m/a/old.mp3", "Song", 100, 20_000)];
-        let other = [track(9, "/m/b/new.mp3", "Other", 150, 20_000)];
-        let now = |_: TrackId| true;
-        assert_eq!(
-            match_relinks_and_retagged(&missing, &other, now, |_, _| true),
-            [(1, 9)]
-        );
-        assert!(match_relinks_and_retagged(&missing, &other, now, |_, _| false).is_empty());
-        // What the size and the tags tell already is not asked about.
         let moved = [track(9, "/m/b/new.mp3", "Song", 100, 20_000)];
         assert_eq!(
-            match_relinks_and_retagged(&missing, &moved, now, |_, _| unreachable!()),
+            match_relinks_unless(&missing, &moved, |_, _| false),
             [(1, 9)]
         );
-        // A song that went in an earlier scan is not looked for by its shape.
-        assert!(match_relinks_and_retagged(&missing, &other, |_| false, |_, _| true).is_empty());
+        assert!(match_relinks_unless(&missing, &moved, |_, _| true).is_empty());
+        // Asked about the two of the pair, the one that went first.
+        let asked = std::cell::RefCell::new(Vec::new());
+        match_relinks_unless(&missing, &moved, |gone, there| {
+            asked.borrow_mut().push((gone.id, there.id));
+            false
+        });
+        assert_eq!(asked.into_inner(), [(1, 9)]);
+        let retagged = [track(9, "/m/b/new.mp3", "Other", 150, 20_000)];
+        assert!(match_relinks_unless(&missing, &retagged, |_, _| false).is_empty());
     }
 
     #[test]

@@ -111,10 +111,20 @@ fn read_answer(bytes: &[u8]) -> Option<Answer> {
 /// it, and albums are spelled in many ways (a translated title, "(Deluxe Edition)").
 /// So a song it does not find under its album is asked for once more without one:
 /// then title, artist and length decide.
-pub fn ask(base: &str, song: &Song<'_>) -> Result<Option<Answer>, NetError> {
+///
+/// `allowed` is asked before each request: a listener who switches online lyrics off
+/// while the first is out has nothing more sent (`Ok(None)` then).
+pub fn ask(
+    base: &str,
+    song: &Song<'_>,
+    allowed: &dyn Fn() -> bool,
+) -> Result<Option<Answer>, NetError> {
+    if !allowed() {
+        return Ok(None);
+    }
     let named = !song.album.trim().is_empty();
     match ask_at(&address(base, song, true))? {
-        None if named => ask_at(&address(base, song, false)),
+        None if named && allowed() => ask_at(&address(base, song, false)),
         answer => Ok(answer),
     }
 }

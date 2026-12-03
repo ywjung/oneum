@@ -239,7 +239,10 @@ enum AppEvent {
     /// A missing song was linked to a file (or could not be).
     Relinked(Result<Box<crate::library::relink::Relinked>, LibraryError>),
     /// A link was taken back (or could not be).
-    RelinkUndone(bool),
+    RelinkUndone(
+        Arc<crate::library::relink::Relinked>,
+        Result<(), LibraryError>,
+    ),
     /// A library edit (see `background.rs`) failed.
     EditFailed(LibraryError),
     AddedToPlaylist {
@@ -502,6 +505,8 @@ pub struct OneumApp {
     relink: Option<relink::RelinkWindow>,
     /// The songs whose file is gone, and the library generation they are of.
     missing: (Option<u64>, Vec<Arc<Track>>),
+    /// How many songs are missing, as of a library generation (see `missing_count`).
+    missing_count: (Option<u64>, usize),
     /// The link the listener made last in this run, which can be taken back.
     last_relink: Option<Arc<crate::library::relink::Relinked>>,
     renaming: Option<(i64, String, bool)>,
@@ -624,6 +629,7 @@ impl OneumApp {
             &core.paths.cache_dir,
             lyrics_service,
         ));
+        lyrics_source.set_allowed(settings.online_lyrics);
         let mut this = Self {
             perf: Perf::default(),
             art: ArtCache::new(core.library.clone(), ctx.clone()),
@@ -697,6 +703,7 @@ impl OneumApp {
             toast_button_at: None,
             relink: None,
             missing: (None, Vec::new()),
+            missing_count: (None, 0),
             last_relink: None,
             renaming: None,
             settings_open: false,
@@ -924,8 +931,8 @@ impl OneumApp {
         if generation != self.lib_generation {
             self.lib_generation = generation;
             self.snapshot = self.core.library.snapshot();
-            // (The songs whose file is gone, for the menus that offer to link them.)
-            self.missing = (Some(generation), self.core.library.missing_tracks());
+            // (The songs whose file is gone are listed when the window that links
+            // them asks: see `missing_songs`.)
             self.art.library_changed();
         }
         let remote_generation = self.core.library.remote_generation();
@@ -1100,7 +1107,7 @@ impl OneumApp {
                 AppEvent::RelinkCandidates(song, found) => self.relink_found(song, found),
                 AppEvent::Relinked(Ok(linked)) => self.relinked(*linked),
                 AppEvent::Relinked(Err(error)) => self.relink_failed(&error),
-                AppEvent::RelinkUndone(done) => self.relink_undone(done),
+                AppEvent::RelinkUndone(linked, done) => self.relink_undone(linked, done),
                 AppEvent::PlaylistImported(Err(error)) => {
                     tracing::warn!("playlist import failed: {error}");
                     self.warn_toast(self.s().notice_import_failed);
@@ -3072,6 +3079,7 @@ impl OneumApp {
                             &self.core.paths.cache_dir,
                             base,
                         ));
+                        self.lyrics_source.set_allowed(self.settings.online_lyrics);
                         self.extras = None;
                         continue;
                     }

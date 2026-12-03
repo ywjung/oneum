@@ -90,23 +90,35 @@ impl Library {
             .filter(|track| is_missing(track, &away))
             .cloned()
             .collect();
-        missing.sort_by(|a, b| {
+        drop(state);
+        // (The words of each song folded once, not at every comparison.)
+        missing.sort_by_cached_key(|t| {
             (
-                folded(&a.artist),
-                folded(&a.album),
-                a.track_no,
-                folded(&a.title),
-                a.id,
+                folded(&t.artist),
+                folded(&t.album),
+                t.track_no,
+                folded(&t.title),
+                t.id,
             )
-                .cmp(&(
-                    folded(&b.artist),
-                    folded(&b.album),
-                    b.track_no,
-                    folded(&b.title),
-                    b.id,
-                ))
         });
         missing
+    }
+
+    /// How many missing songs there are (see [`Library::missing_tracks`]), without
+    /// listing them: for what only says whether there are any, and how many.
+    pub fn missing_count(&self) -> usize {
+        let state = lock(&self.inner.state);
+        let away = folders_away(&state);
+        state
+            .tracks
+            .values()
+            .filter(|entry| is_missing(&entry.track, &away))
+            .count()
+    }
+
+    /// Whether the track `id` is a missing song (see [`Library::missing_tracks`]).
+    pub fn is_missing_song(&self, id: TrackId) -> bool {
+        self.missing_track(id).is_some()
     }
 
     /// The track `id`, if it is a missing song (see [`Library::missing_tracks`]).
@@ -213,8 +225,12 @@ impl Library {
         }
         // What the library says of a file is as of its last scan: a file that is
         // back where it was is no missing song (the scan that is asked for here
-        // finds it), and is not handed over to another.
-        if super::cue::backing_file(&missing.path).exists() {
+        // finds it), and is not handed over to another; and a file that went since
+        // the window listed it is none to hand the song over to (the scan finds it
+        // gone).
+        if super::cue::backing_file(&missing.path).exists()
+            || !super::cue::backing_file(&target.path).is_file()
+        {
             self.rescan();
             return Err(LibraryError::NotFound);
         }
@@ -242,15 +258,23 @@ impl Library {
 
     /// Takes a link back: the song is missing again, with what was done with it, and
     /// the file it was linked to is as it was (what was done with that file since
-    /// stays). `NotFound` when there is nothing to take back: it was taken back
-    /// already, the file left the library, or the app was started anew since.
+    /// stays). Where the song's own file has come back since and is in the library as
+    /// a song of its own, that song gets what was done with it. `NotFound` when there
+    /// is nothing to take back: it was taken back already, the file left the
+    /// library, or the app was started anew since. Another error leaves the link as
+    /// it was, to be taken back again.
     pub fn unlink(&self, relinked: &Relinked) -> Result<(), LibraryError> {
         {
             let mut db = lock(&self.inner.db);
             let Some((back, kept)) = db.undo_absorb(&relinked.undo)? else {
                 return Err(LibraryError::NotFound);
             };
-            lock(&self.inner.merged).remove(&relinked.gone);
+            if back.track.id == relinked.gone {
+                lock(&self.inner.merged).remove(&relinked.gone);
+            } else {
+                // (What still names the song, a queue say, finds it in its file.)
+                note_merged(&self.inner, relinked.gone, back.track.id);
+            }
             let mut state = lock(&self.inner.state);
             state.insert(back.track, back.art_from_folder);
             state.insert(kept.track, kept.art_from_folder);

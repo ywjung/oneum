@@ -1533,6 +1533,8 @@ impl OneumApp {
     /// without any is looked for once it is on.
     pub(super) fn set_online_lyrics(&mut self, on: bool) {
         self.settings.online_lyrics = on;
+        // (At once also for a lookup that is out: it asks nothing more.)
+        self.lyrics_source.set_allowed(on);
         self.extras = None;
     }
 

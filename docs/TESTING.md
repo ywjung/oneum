@@ -1192,6 +1192,23 @@ CI 실행 45276984381(커밋 8de222f, 문서만 바꾼 커밋)의 macOS 작업�
 
 확인: 잠을 뺀 뒤 `scripts/check.sh`가 통과했다(형식, 네 대상의 린트, 테스트 978개; 따로 실행하는 5개 제외). 고친 테스트가 든 코드의 CI는 올려야 돈다.
 
+## 받은 검토에서 나온 고침 (2026-12-03)
+사용자가 전해 준 검토(다른 도구로 한 것)의 문제를 하나씩 테스트로 재현한 뒤 고쳤다. 아래의 새 테스트는 모두 고치기 전의 코드로 돌려 실패하는 것을 보았다(UI의 다시 시도는 빼고).
+
+| 문제 | 재현 | 고침 | 테스트 |
+|---|---|---|---|
+| 크기 · 길이 · 태그가 같고 소리가 다른 파일이 떠난 곡을 이음 | 같은 태그 · 같은 길이 · 다른 파형의 WAV로 바꾸고 다시 스캔 → 별점 · 즐겨찾기 · 재생이 새 파일로 감 | 크기 · 태그로 잇는 두 단계(`match_relinks_unless`)가 양쪽 서명을 알고 둘이 다르면 잇지 않음 | `tests/library_scan.rs` `a_file_of_the_same_tags_and_size_with_other_audio_is_not_taken` |
+| 태그가 다르고 시작(서명이 읽는 만큼)만 같은 12초 파일이 이어짐 | 8kHz 모노 WAV(64KiB = 4.1초)의 처음 5초가 같고 뒤가 다른 두 파일 → 이어짐 | 소리만으로 잇는 단계를 뺌(사용자의 선택). 창의 후보 이름을 "시작 부분의 소리가 같음"으로 | `a_file_that_only_begins_as_the_one_that_went_is_not_taken`, 태그를 고쳐 옮긴 파일은 `a_file_retagged_and_moved_is_offered_by_its_sound`(창에 나오고 손으로 이음)로 바꿈 |
+| 가사를 묻는 중에 끄면 두 번째 요청이 나감 | 시험 서버가 첫 요청을 붙잡은 사이 끄고 404를 줌 → 요청 2건 | 가사 소스에 켜짐 표시(`Source::set_allowed`), 요청마다 확인. 늦게 온 답은 보관하지 않음 | `tests/online_lyrics.rs` `switched_off_while_a_request_is_out_nothing_more_is_asked`(두 번째 요청의 확인만 빼도 실패: 2건) |
+| 후보를 본 뒤 치운 파일에 이어짐 | 후보를 받고 그 파일을 지운 뒤 잇기 → 성공 | 잇기 직전 고른 파일이 디스크에 있는지 봄, 없으면 다시 스캔하고 `NotFound` | `tests/library_relink.rs` `a_file_that_went_after_it_was_offered_is_not_linked` |
+| 원래 파일이 돌아온 뒤 되돌리기가 실패 | 잇고 → 원래 파일을 되돌려 놓고 다시 스캔 → 되돌리기: 경로 UNIQUE 오류, 기록은 이은 파일에 | 그 경로의 줄이 있으면 옛 줄을 되넣지 않고 그 줄에 기록(재생 · 별점 · 즐겨찾기 · 이른 추가 날짜 · 플레이리스트 · 기록)을 돌려줌, 옛 번호는 그 줄로 이어 줌 | `a_link_is_taken_back_to_the_songs_own_file_when_it_came_back`(새로 연 뒤에도 같음) |
+| 되돌리기가 실패하면 UI가 기회를 지움 | (데이터베이스 오류에서만 일어남: 재현하지 않음) | `NotFound`가 아닌 실패는 연결을 그대로 두고 알림에 "다시 시도" | 자동 테스트 없음 |
+| 보관함이 바뀔 때마다 사라진 곡 목록을 화면 스레드에서 정렬 | 코드로 확인(검토의 측정: 1만 곡이 사라졌을 때 38ms) | 목록은 창이 물을 때만, 곡 메뉴는 그 곡만(`Library::is_missing_song`), 휴대폰 설정은 개수만(`missing_count`). 정렬 키는 곡마다 한 번 | `a_missing_song_is_offered_the_files_it_may_have_gone_to`에 개수와 곡 확인 |
+| 스마트 플레이리스트 편집 창의 곡 수가 다시 스캔한 뒤 그대로 | (macOS 스모크로) | 곡 수를 검색어와 보관함 세대로 기억 | macOS 스모크 새 항목: 편집 창을 연 채 맞는 파일을 넣고 다시 스캔 → 0곡에서 1곡 |
+| NAS: 바깥 폴더의 계정을 고를 수 있음 | 바깥 폴더를 `%XX`로, 안쪽 폴더를 글자로 적으면 바깥의 주소가 더 김 → 바깥 계정 | 정규화한 경로(`Url::place`)의 길이로 고름 | `net::folders` `the_folder_inside_goes_first_however_it_is_written` |
+
+하지 않은 것: 미리 듣기가 대기열을 바꾸는 것(설명서에 적힌 동작, 원래 대기열로 돌아오게 하는 것은 제안으로 남김), Android TalkBack의 터치 탐색(실제 폰이 있어야 함), 제안된 세 기능(중복 음원 비교, 출력 장치별 음향 설정, NAS 앨범을 기기에 저장). NAS 계정 선택은 실제 NAS에서 보지 않았다.
+
 ## Android: Google Play 준비 (📱 에뮬레이터, 2026-11-24)
 대상 API를 36으로 올리고 Play용 빌드를 따로 만든 뒤의 확인입니다. Android 16 에뮬레이터(arm64, API 36, 스크래치 폴더의 AVD, 창 없이, `QEMU_AUDIO_DRV=none`), 미디어 음량 0. **실제 휴대폰에는 설치하지 않았고, Play Console에는 아무것도 올리지 않았습니다.** 절차와 답의 초안은 [PLAY_STORE.md](PLAY_STORE.md).
 

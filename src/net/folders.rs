@@ -129,13 +129,19 @@ pub fn set_known(folders: &[Folder]) {
 /// be inside another.
 pub fn folder_of(url: &str) -> Option<Folder> {
     let url = Url::parse_web(url).ok()?;
-    KNOWN
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
+    deepest(&KNOWN.read().unwrap_or_else(|p| p.into_inner()), &url).cloned()
+}
+
+/// Of `folders`, the one `url` lies in that is deepest: its path as a place (see
+/// `Url::place`), not as it is written. A folder written with `%XX` is longer as text
+/// than one inside it written with the letters themselves.
+fn deepest<'a>(folders: &'a [Folder], url: &Url) -> Option<&'a Folder> {
+    folders
         .iter()
-        .filter(|folder| folder.holds(&url))
-        .max_by_key(|folder| folder.url.len())
-        .cloned()
+        .filter(|folder| folder.holds(url))
+        .max_by_key(|folder| {
+            Url::parse_web(&folder.url).map_or(0, |own| own.place().trim_end_matches('/').len())
+        })
 }
 
 /// Keeps a folder's password: in the system's store, and at hand for this run.
@@ -274,6 +280,34 @@ mod tests {
             user: user.into(),
             pinned: None,
         }
+    }
+
+    /// A folder inside another goes first however the two are written: the outer
+    /// one with every letter as `%XX` is longer as text, not as a place.
+    #[test]
+    fn the_folder_inside_goes_first_however_it_is_written() {
+        let outer = folder(
+            "folder-a",
+            "https://nas.local/%EC%9D%8C%EC%95%85/",
+            "parent",
+        );
+        let inner = folder("folder-b", "https://nas.local/음악/아이/", "child");
+        assert!(outer.url.len() > inner.url.len());
+        let folders = [outer, inner];
+        let at = |url: &str| deepest(&folders, &Url::parse_web(url).unwrap()).map(|f| f.id.clone());
+        assert_eq!(
+            at("https://nas.local/%EC%9D%8C%EC%95%85/%EC%95%84%EC%9D%B4/a.flac").as_deref(),
+            Some("folder-b")
+        );
+        assert_eq!(
+            at("https://nas.local/음악/아이/a.flac").as_deref(),
+            Some("folder-b")
+        );
+        assert_eq!(
+            at("https://nas.local/음악/b.flac").as_deref(),
+            Some("folder-a")
+        );
+        assert_eq!(at("https://nas.local/video/b.flac"), None);
     }
 
     /// (One test: the folders that are known are one list for the whole process.)

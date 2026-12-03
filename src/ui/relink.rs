@@ -55,10 +55,19 @@ impl OneumApp {
         &self.missing.1
     }
 
-    /// Whether a song is one of the missing songs (as of the library that shows):
-    /// not a song of a folder that is away, which comes back with its folder.
+    /// How many songs are missing (as of the library that shows), without listing
+    /// them.
+    pub(super) fn missing_count(&mut self) -> usize {
+        if self.missing_count.0 != Some(self.lib_generation) {
+            self.missing_count = (Some(self.lib_generation), self.core.library.missing_count());
+        }
+        self.missing_count.1
+    }
+
+    /// Whether a song is one of the missing songs: not a song of a folder that is
+    /// away, which comes back with its folder.
     pub(super) fn is_missing_song(&self, id: TrackId) -> bool {
-        self.missing.1.iter().any(|track| track.id == id)
+        self.core.library.is_missing_song(id)
     }
 
     /// Opens the window: on the list of the missing songs, or on one of them.
@@ -146,17 +155,43 @@ impl OneumApp {
     /// Takes a link back: the button of [`Self::relinked`]'s notice, and of the
     /// window.
     pub(super) fn undo_relink(&mut self, linked: Arc<Relinked>) {
-        self.edit(move |library| Some(AppEvent::RelinkUndone(library.unlink(&linked).is_ok())));
+        self.edit(move |library| {
+            let done = library.unlink(&linked);
+            Some(AppEvent::RelinkUndone(linked, done))
+        });
     }
 
-    /// A link was taken back (or could not be: either way there is none to take
-    /// back any more).
-    pub(super) fn relink_undone(&mut self, done: bool) {
-        self.last_relink = None;
-        if done {
-            self.info_toast(self.s().relink_undone);
-        } else {
-            self.warn_toast(self.s().relink_undo_failed);
+    /// A link was taken back, or there was none to take back any more (it was
+    /// taken back already, the file left the library). Where it could not be for
+    /// another reason (the database), it is still there to be taken back: the
+    /// notice says so and offers it again, and so does the window.
+    pub(super) fn relink_undone(
+        &mut self,
+        linked: Arc<Relinked>,
+        done: Result<(), crate::library::LibraryError>,
+    ) {
+        match done {
+            Ok(()) => {
+                self.last_relink = None;
+                self.info_toast(self.s().relink_undone);
+            }
+            Err(crate::library::LibraryError::NotFound) => {
+                self.last_relink = None;
+                self.warn_toast(self.s().relink_undo_failed);
+            }
+            Err(error) => {
+                tracing::warn!("a link could not be taken back: {error}");
+                self.toast = Some(Toast {
+                    text: self.s().relink_undo_again.into(),
+                    warning: true,
+                    action: Some((
+                        self.s().notice_retry.into(),
+                        ToastAction::UndoRelink(Arc::clone(&linked)),
+                    )),
+                    expires: None,
+                });
+                self.last_relink = Some(linked);
+            }
         }
     }
 

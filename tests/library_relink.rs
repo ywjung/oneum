@@ -100,6 +100,9 @@ fn a_missing_song_is_offered_the_files_it_may_have_gone_to() {
 
     let missing: Vec<TrackId> = library.missing_tracks().iter().map(|t| t.id).collect();
     assert_eq!(missing, [song.id], "the scan linked it to neither copy");
+    assert_eq!(library.missing_count(), 1);
+    assert!(library.is_missing_song(song.id));
+    assert!(!library.is_missing_song(by_title(&library, "Unrelated").id));
     let offered: Vec<(String, Likeness)> = library
         .relink_candidates(song.id)
         .iter()
@@ -351,4 +354,141 @@ fn a_link_made_by_hand_moves_the_marks_and_can_be_taken_back() {
         matches!(library.unlink(&linked), Err(LibraryError::NotFound)),
         "a link is taken back in the run it was made in"
     );
+}
+
+/// A file chosen in the window that is gone by the time the link is asked for (taken
+/// away after the window listed it) is not linked: the song stays missing with what
+/// was done with it, and the scan that is asked for finds the file gone.
+#[test]
+fn a_file_that_went_after_it_was_offered_is_not_linked() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(
+        &music.join("old/song.wav"),
+        12_000,
+        "The Song",
+        "Artist",
+        "Album",
+    );
+    write_wav_of(
+        &music.join("new/song.wav"),
+        14_000,
+        30,
+        &[("INAM", "The Song"), ("IART", "Artist"), ("IPRD", "Live")],
+    );
+    let (library, _) = env.open_scanned();
+    let old = library
+        .snapshot()
+        .tracks
+        .iter()
+        .find(|t| t.title == "The Song" && t.album == "Album")
+        .cloned()
+        .unwrap();
+    library.set_rating(&[old.id], 5).unwrap();
+    library.record_play(old.id);
+    fs::remove_file(music.join("old/song.wav")).unwrap();
+    rescan(&library);
+    let offered = library.relink_candidates(old.id);
+    assert_eq!(offered.len(), 1);
+    let chosen = offered[0].track.id;
+
+    fs::remove_file(music.join("new/song.wav")).unwrap();
+    assert!(matches!(
+        library.link_missing(old.id, chosen),
+        Err(LibraryError::NotFound)
+    ));
+    let kept = library
+        .track(old.id)
+        .expect("still missing, with its record");
+    assert_eq!((kept.rating, kept.play_count), (5, 1));
+    wait_scan(&library);
+    assert!(library.track(chosen).is_none_or(|t| !t.available));
+}
+
+/// A link taken back after the song's own file has come back and a scan took it in
+/// as a song of its own: what was done with the song goes to that one (its plays,
+/// stars, heart and places in playlists), and the file it was linked to is as it was.
+#[test]
+fn a_link_is_taken_back_to_the_songs_own_file_when_it_came_back() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(
+        &music.join("old/song.wav"),
+        12_000,
+        "The Song",
+        "Artist",
+        "Album",
+    );
+    write_tagged_wav(
+        &music.join("old/first.wav"),
+        8_000,
+        "First",
+        "Artist",
+        "Album",
+    );
+    write_wav_of(
+        &music.join("new/song.wav"),
+        14_000,
+        30,
+        &[("INAM", "The Song"), ("IART", "Artist"), ("IPRD", "Live")],
+    );
+    let (library, _) = env.open_scanned();
+    let first = by_title(&library, "First");
+    let (old, new) = {
+        let snapshot = library.snapshot();
+        let of = |album: &str| {
+            snapshot
+                .tracks
+                .iter()
+                .find(|t| t.title == "The Song" && t.album == album)
+                .cloned()
+                .unwrap()
+        };
+        (of("Album"), of("Live"))
+    };
+    library.set_favorite(&[old.id], true).unwrap();
+    library.set_rating(&[old.id], 4).unwrap();
+    library.record_play(old.id);
+    library.record_play(old.id);
+    let playlist = library.create_playlist("Mix").unwrap();
+    library
+        .add_to_playlist(playlist, &[first.id, old.id])
+        .unwrap();
+    let saved = fs::read(music.join("old/song.wav")).unwrap();
+    fs::remove_file(music.join("old/song.wav")).unwrap();
+    rescan(&library);
+    let linked = library.link_missing(old.id, new.id).unwrap();
+    assert_eq!(library.track(new.id).unwrap().play_count, 2);
+
+    // The file comes back where it was, and is scanned in as a song of its own.
+    fs::write(music.join("old/song.wav"), saved).unwrap();
+    rescan(&library);
+    let returned = library
+        .snapshot()
+        .tracks
+        .iter()
+        .find(|t| t.path == music.join("old/song.wav"))
+        .cloned()
+        .expect("the file is in the library again");
+    assert_eq!(returned.play_count, 0);
+
+    library.unlink(&linked).expect("taken back");
+    let back = library.track(returned.id).unwrap();
+    assert!(back.available);
+    assert_eq!((back.favorite, back.rating, back.play_count), (true, 4, 2));
+    let kept = library.track(new.id).unwrap();
+    assert_eq!((kept.favorite, kept.rating, kept.play_count), (false, 0, 0));
+    assert_eq!(listed(&library, playlist), [first.id, returned.id]);
+    assert!(library.missing_tracks().is_empty());
+    // Taken back once.
+    assert!(matches!(
+        library.unlink(&linked),
+        Err(LibraryError::NotFound)
+    ));
+    // And so it stays.
+    drop(library);
+    let library = env.open();
+    let back = library.track(returned.id).unwrap();
+    assert_eq!((back.favorite, back.rating, back.play_count), (true, 4, 2));
+    assert_eq!(listed(&library, playlist), [first.id, returned.id]);
 }

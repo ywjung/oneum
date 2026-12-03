@@ -1053,6 +1053,10 @@ impl Db {
     /// since (played it, gave it stars) stays. Returns the two rows (the one that is
     /// back first); `None` when there is nothing to change back (the row that went
     /// is there, the other one is not, or this connection was not the one).
+    ///
+    /// Where the file that went has come back since and a scan took it in as a row
+    /// of its own (its path is that row's now), what was done with the song goes to
+    /// that row, which is then the one returned first: the song is its file again.
     pub fn undo_absorb(
         &mut self,
         undo: &AbsorbUndo,
@@ -1073,14 +1077,60 @@ impl Db {
         let Some(now) = self.get_track(keep)? else {
             return Ok(None);
         };
+        // The row that holds the file of the one that went now, if one does.
+        let returned: Option<TrackId> = self
+            .conn
+            .query_row(
+                "SELECT t.id FROM tracks t JOIN temp.gone_tracks g ON g.path = t.path \
+                 WHERE g.id = ?1",
+                params![gone],
+                |row| row.get(0),
+            )
+            .optional()?;
         let tx = self.conn.transaction()?;
-        let back = tx.execute(
-            "INSERT INTO tracks SELECT * FROM temp.gone_tracks WHERE id = ?1",
-            params![gone],
-        )?;
-        if back == 0 {
-            return Ok(None);
-        }
+        let back = match returned {
+            Some(returned) => {
+                // What the song had, added to what the row that came has (that row
+                // may have been played or starred since it came).
+                let had: (bool, u32, Option<i64>, u8, i64) = tx.query_row(
+                    "SELECT favorite, play_count, last_played_at, rating, added_at \
+                     FROM temp.gone_tracks WHERE id = ?1",
+                    params![gone],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )?;
+                let (favorite, plays, last_played_at, rating, added_at) = had;
+                tx.execute(
+                    "UPDATE tracks SET favorite = (favorite OR ?2), \
+                       play_count = play_count + ?3, \
+                       last_played_at = CASE WHEN last_played_at IS NULL THEN ?4 \
+                         WHEN ?4 IS NULL THEN last_played_at \
+                         ELSE MAX(last_played_at, ?4) END, \
+                       rating = CASE WHEN rating = 0 THEN ?5 ELSE rating END, \
+                       added_at = MIN(added_at, ?6) \
+                     WHERE id = ?1",
+                    params![returned, favorite, plays, last_played_at, rating, added_at],
+                )?;
+                returned
+            }
+            None => {
+                let inserted = tx.execute(
+                    "INSERT INTO tracks SELECT * FROM temp.gone_tracks WHERE id = ?1",
+                    params![gone],
+                )?;
+                if inserted == 0 {
+                    return Ok(None);
+                }
+                gone
+            }
+        };
         for (table, rows) in [
             ("playlist_items", &undo.playlist_items),
             ("history", &undo.history),
@@ -1089,7 +1139,7 @@ impl Db {
                 "UPDATE {table} SET track_id = ?1 WHERE id = ?2 AND track_id = ?3"
             ))?;
             for row in rows {
-                stmt.execute(params![gone, row, keep])?;
+                stmt.execute(params![back, row, keep])?;
             }
         }
         // Of the row that stays, what the merge made of it goes back to what it was;
@@ -1123,7 +1173,8 @@ impl Db {
                 },
             ],
         )?;
-        if let Some((mtime_ns, file_size, print)) = &undo.print {
+        // (The row that came has a print of its own file, made when it is due.)
+        if let (Some((mtime_ns, file_size, print)), None) = (&undo.print, returned) {
             tx.execute(
                 "INSERT OR REPLACE INTO prints (track_id, of_mtime_ns, of_file_size, print) \
                  VALUES (?1, ?2, ?3, ?4)",
@@ -1132,7 +1183,7 @@ impl Db {
         }
         tx.execute("DELETE FROM temp.gone_tracks WHERE id = ?1", params![gone])?;
         tx.commit()?;
-        Ok(self.get_track(gone)?.zip(self.get_track(keep)?))
+        Ok(self.get_track(back)?.zip(self.get_track(keep)?))
     }
 
     /// The tracks whose files are there and have this print (see

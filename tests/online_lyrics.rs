@@ -375,3 +375,60 @@ fn a_service_that_is_asked_too_much_is_left_alone() {
     assert!(!cache.path().join("lyrics").exists());
     server.stop();
 }
+
+/// Switched off while the first request of a lookup is out (a song the service does
+/// not find under its album, which would be asked for again without one): nothing
+/// more is sent, nothing of the answer is kept or shown, and nothing is asked once it
+/// is off. Left on, the same lookup asks twice.
+#[test]
+fn switched_off_while_a_request_is_out_nothing_more_is_asked() {
+    use std::sync::mpsc;
+    let seen = Arc::new(Mutex::new(Vec::<Request>::new()));
+    let (first_came, first_seen) = mpsc::channel::<()>();
+    let (let_go, held) = mpsc::channel::<()>();
+    let (first_came, held) = (Mutex::new(Some(first_came)), Mutex::new(held));
+    let hold_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let server = {
+        let (seen, hold_first) = (seen.clone(), hold_first.clone());
+        HttpServer::start(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if hold_first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                if let Some(came) = first_came.lock().unwrap().take() {
+                    let _ = came.send(());
+                }
+                let _ = held.lock().unwrap().recv();
+            }
+            let body = br#"{"statusCode":404,"name":"TrackNotFound","message":"none"}"#;
+            Reply::Bytes(response(404, "Not Found", &[], body))
+        })
+    };
+    let base = server.url("");
+    let cache = tempfile::tempdir().unwrap();
+    let source = Arc::new(Source::new(cache.path(), &base));
+    let elsewhere = Song {
+        album: "Another Album",
+        ..night_letter()
+    };
+
+    let lookup = {
+        let source = source.clone();
+        std::thread::spawn(move || source.find(&elsewhere))
+    };
+    first_seen
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the first request came");
+    source.set_allowed(false);
+    let_go.send(()).unwrap();
+    assert_eq!(lookup.join().unwrap(), None);
+    assert_eq!(seen.lock().unwrap().len(), 1, "one request, not two");
+    let kept = cache.path().join("lyrics");
+    assert!(!kept.exists() || std::fs::read_dir(&kept).unwrap().next().is_none());
+    // Off: not asked at all.
+    assert_eq!(source.find(&song("Words Only")), None);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // On again, the same lookup asks under the album and then without it.
+    source.set_allowed(true);
+    assert_eq!(source.find(&elsewhere), None);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}

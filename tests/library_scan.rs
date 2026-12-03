@@ -1107,24 +1107,22 @@ fn a_sound_print_survives_new_tags_in_every_format() {
 }
 
 /// A file a tagger has given new tags and moved in one go (Picard, say) is another
-/// size with another title: by its sound (the same length to the millisecond, codec,
-/// rate, channels and bits) it is still found to be the song that went, where it is
-/// the only one of that sound on both sides, and keeps its plays. Two of one sound
-/// are not guessed at.
+/// size with another title. Its sound (the same length to the millisecond, codec, rate,
+/// channels, bits, and the same print) is not enough for the scan to take it for the
+/// song that went: a print is of the start of the audio alone. The song stays missing
+/// with its plays, and the file is offered for it as one of the same sound, linked
+/// when the listener chooses it.
 #[test]
-fn a_file_retagged_and_moved_keeps_its_plays() {
+fn a_file_retagged_and_moved_is_offered_by_its_sound() {
+    use oneum::library::relink::Likeness;
     let env = TestEnv::new();
     let music = env.music();
     write_tagged_wav(&music.join("x/c.wav"), 12_000, "Song C", "Artist", "Album");
-    write_tagged_wav(&music.join("x/d.wav"), 13_000, "Song D", "Artist", "Album");
-    write_tagged_wav(&music.join("x/e.wav"), 13_000, "Song E", "Artist", "Album");
     let (library, _) = env.open_scanned();
     library.fill_sound_prints();
     let c = by_title(&library, "Song C");
-    let d = by_title(&library, "Song D");
     library.record_play(c.id);
     library.record_play(c.id);
-    library.record_play(d.id);
 
     fs::remove_file(music.join("x/c.wav")).unwrap();
     write_tagged_wav(
@@ -1134,29 +1132,108 @@ fn a_file_retagged_and_moved_keeps_its_plays() {
         "The Artist",
         "Album (Deluxe)",
     );
-    for (old, new) in [("d", "Song D (Live)"), ("e", "Song E (Live)")] {
-        fs::remove_file(music.join(format!("x/{old}.wav"))).unwrap();
-        write_tagged_wav(
-            &music.join(format!("y/{new}.wav")),
-            13_000,
-            new,
-            "Artist",
-            "Album",
-        );
-    }
     rescan(&library);
 
-    let retagged = library.track(c.id).expect("the row is the retagged file");
-    assert_eq!(retagged.title, "Song C (Remastered)");
-    assert_eq!(retagged.play_count, 2);
-    assert!(retagged.available);
-    // Two of one sound: not paired, the new files are new songs.
+    let kept = library
+        .track(c.id)
+        .expect("the song is kept: it was played");
+    assert!(!kept.available, "not linked by the scan");
+    assert_eq!(kept.play_count, 2);
+    let retagged = by_title(&library, "Song C (Remastered)");
+    assert_ne!(retagged.id, c.id);
+    assert_eq!(retagged.play_count, 0);
+    let offered: Vec<_> = library
+        .relink_candidates(c.id)
+        .iter()
+        .map(|candidate| (candidate.track.id, candidate.likeness))
+        .collect();
+    assert_eq!(offered, [(retagged.id, Likeness::SameSound)]);
+    library
+        .link_missing(c.id, retagged.id)
+        .expect("linked by hand");
+    assert_eq!(library.track(retagged.id).unwrap().play_count, 2);
+}
+
+/// Another recording under the same tags, of the same size and length (another take
+/// written over the old file's name, say), is not the song that went where their
+/// prints tell them apart: the old song keeps its plays, stars and heart, and the
+/// file that came is a song of its own.
+#[test]
+fn a_file_of_the_same_tags_and_size_with_other_audio_is_not_taken() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let tags = [("INAM", "Song"), ("IART", "Artist"), ("IPRD", "Album")];
+    write_wav_of(&music.join("x/song.wav"), 12_000, 40, &tags);
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let old = by_title(&library, "Song");
+    library.record_play(old.id);
+    library.set_favorite(&[old.id], true).unwrap();
+    library.set_rating(&[old.id], 4).unwrap();
+
+    fs::remove_file(music.join("x/song.wav")).unwrap();
+    write_wav_of(&music.join("y/song.wav"), 12_000, 20, &tags);
+    rescan(&library);
+
+    let kept = library.track(old.id).expect("the old song is kept");
+    assert!(!kept.available);
+    assert_eq!((kept.play_count, kept.favorite, kept.rating), (1, true, 4));
+    let snapshot = library.snapshot();
+    let new: Vec<_> = snapshot
+        .tracks
+        .iter()
+        .filter(|t| t.available && t.title == "Song")
+        .collect();
+    assert_eq!(new.len(), 1);
+    assert_ne!(new[0].id, old.id);
+    assert_eq!(
+        (new[0].play_count, new[0].favorite, new[0].rating),
+        (0, false, 0)
+    );
+}
+
+/// Two files of one length and format that begin alike (as far as a print reads,
+/// about four seconds of these files) and are other music after, under other tags:
+/// the scan does not take the one that came for the one that went. It is offered
+/// for it, to be heard.
+#[test]
+fn a_file_that_only_begins_as_the_one_that_went_is_not_taken() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_wav_turning(
+        &music.join("x/old.wav"),
+        12_000,
+        (5_000, 40),
+        40,
+        &[("INAM", "Old"), ("IART", "Artist"), ("IPRD", "Album")],
+    );
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let old = by_title(&library, "Old");
+    library.record_play(old.id);
+
+    fs::remove_file(music.join("x/old.wav")).unwrap();
+    write_wav_turning(
+        &music.join("y/new.wav"),
+        12_000,
+        (5_000, 40),
+        20,
+        &[("INAM", "New"), ("IART", "Someone"), ("IPRD", "Other")],
+    );
+    rescan(&library);
+
+    let kept = library.track(old.id).expect("the old song is kept");
+    assert!(!kept.available);
+    assert_eq!(kept.play_count, 1);
+    let new = by_title(&library, "New");
+    assert_ne!(new.id, old.id);
+    assert_eq!(new.play_count, 0);
     assert!(
         library
-            .track(d.id)
-            .is_none_or(|t| !t.available || t.title == "Song D")
+            .relink_candidates(old.id)
+            .iter()
+            .any(|candidate| candidate.track.id == new.id)
     );
-    assert_eq!(by_title(&library, "Song D (Live)").play_count, 0);
 }
 
 /// A file opened by itself (not in a music folder), played, and then moved into a

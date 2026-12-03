@@ -767,7 +767,7 @@ strings! {
     relink_candidates: "후보 파일", "Candidate files";
     relink_searching: "찾는 중…", "Looking…";
     relink_no_candidates: "이 곡의 파일로 보이는 것이 보관함에 없습니다. 파일을 음악 폴더에 넣고 다시 스캔한 뒤 열어 보세요.", "Nothing in the library looks like this song's file. Put the file into a music folder, rescan, and look again.";
-    relink_same_sound: "같은 소리", "Same sound";
+    relink_same_sound: "시작 부분의 소리가 같음", "Same sound at the start";
     relink_same_file: "크기와 길이가 같음", "Same size and length";
     relink_same_shape: "길이와 형식이 같음", "Same length and format";
     relink_same_title: "제목과 아티스트가 같음", "Same title and artist";
@@ -775,6 +775,7 @@ strings! {
     relink_link: "이 파일에 기록 연결", "Link the Record to This File";
     relink_undone: "연결을 되돌렸습니다.", "The link was taken back.";
     relink_undo_failed: "되돌릴 수 없습니다.", "It cannot be taken back.";
+    relink_undo_again: "되돌리지 못했습니다. 연결은 그대로이니 다시 시도할 수 있습니다.", "It could not be taken back. The link is as it was, so you can try again.";
     menu_close_window: "윈도우 닫기", "Close Window";
     menu_undo: "실행 취소", "Undo";
     menu_redo: "실행 복귀", "Redo";
