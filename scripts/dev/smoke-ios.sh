@@ -278,6 +278,21 @@ ui "tap 26 $HEAD" 'wait 600' 'dump w0.json' "tap 150 $MINI" 'wait 700' "tap $MOR
 check w0.json 'p["page"] is None' "back on the first page of the library"
 check w1.json 'p["player_open"] and p["sheet"] is not None and p["sheet"].startswith("Track")' "the more button of the player puts up the song's sheet"
 check w2.json 'not p["player_open"] and p["sheet"] is None and p["page"] == "List(Songs)" and d["state"] == "Playing"' "its line for the song list puts the player away and opens the songs"
+# Song Info on the song that plays: when the next one comes, the sheet shows that one
+# (asked for again, Song Info then puts the sheet away: it is of the song that plays).
+ui 'menu song_info' 'wait 700' 'dump if1.json' 'menu next' 'wait 1200' 'dump if2.json' 'menu song_info' 'wait 700' 'dump if3.json'
+check if1.json 'p["sheet"] is not None and p["sheet"].startswith("Info(")' "Song Info shows what is known about the song that plays"
+python3 - "$PROFILE/if1.json" "$PROFILE/if2.json" <<'PY'
+import json, sys
+before, after = (json.load(open(f)) for f in sys.argv[1:3])
+sheet = after["phone"]["sheet"] or ""
+ok = after["current"] != before["current"] and sheet.startswith("Info(") and sheet != before["phone"]["sheet"]
+print(("  ok   " if ok else "  FAIL ") + "…the next song comes: the sheet shows it")
+if not ok:
+    print("      ", before["current"], before["phone"]["sheet"], after["current"], after["phone"]["sheet"])
+sys.exit(0 if ok else 1)
+PY
+check if3.json 'p["sheet"] is None' "…it is of the song that plays now: Song Info again puts it away"
 
 echo "== search"
 ui "click $TAB_SEARCH $TABS" 'wait 500' 'dump s0.json' "tap 150 $((TOP + 72))" 'wait 500' 'text 꽃' 'wait 600' 'dump s1.json' "click 150 $((TOP + 50 + 4 + 44 + 8 + 32 + 8 + 31))" 'wait 1200' 'dump s2.json'

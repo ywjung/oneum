@@ -268,6 +268,26 @@ ui 'click 400 93' 'wait 300' 'rclick 400 132' 'wait 400' 'dump mn0.json' 'key Ar
 check mn0.json 'd["selected_titles"] == [d["first_rows"][1]]' "a right-click selects the song its menu is of"
 same mn0.json mn1.json selected_titles "…and the arrows move in the menu, not the selection under it"
 
+echo "== the song info follows the song that plays"
+# The song that plays, selected alone: when the next one comes (Controls ▸ Next, by its
+# key), the selection and the info go on with it. Another song selected, or several:
+# they stay. The song asked for with Song Info goes on too. In Favorites (one song, the
+# third, given its heart above) the selection is let go when the next song is not in
+# the list, and the info shows what plays. (`info_title`: what the panel shows.)
+ui 'dclick 400 93' 'wait 1200' 'dump if1.json' 'menukey 124 cmd' 'wait 900' 'dump if2.json' \
+   'key ArrowDown' 'key ArrowDown' 'wait 300' 'menukey 124 cmd' 'wait 900' 'dump if3.json' \
+   'menukey 124 cmd' 'wait 900' 'key ArrowDown shift' 'wait 300' 'menukey 124 cmd' 'wait 900' 'dump if4.json' \
+   'menu song_info' 'wait 500' 'menukey 124 cmd' 'wait 900' 'dump if5.json' 'menu toggle_info' 'wait 300' \
+   'dclick 400 125' 'wait 1200' 'menukey 124 cmd' 'wait 900' 'click 60 219' 'wait 500' 'key ArrowDown' 'wait 300' 'dump if6.json' \
+   'menukey 124 cmd' 'wait 900' 'dump if7.json' 'click 60 99' 'wait 400'
+check if1.json 'd["current"] == d["first_rows"][0] and d["selected_titles"] == [d["current"]] and d["info_title"] == d["current"]' "a double-click plays the song it selects, and the info shows it"
+check if2.json 'd["current"] == d["first_rows"][1] and d["selected_titles"] == [d["current"]] and d["info_title"] == d["current"]' "…the next song: the selection and the info go on to it"
+check if3.json 'd["current"] == d["first_rows"][2] and d["selected_titles"] == [d["first_rows"][3]] and d["info_title"] == d["first_rows"][3]' "another song selected: it and the info stay"
+check if4.json 'd["current"] == d["first_rows"][4] and d["selected"] == 2 and d["info_title"] == d["first_rows"][3]' "several songs selected, the one that played among them: they stay"
+check if5.json 'd["right_panel"] == "Info" and d["current"] == d["first_rows"][5] and d["info_title"] == d["current"] and d["selected"] == 2' "Song Info on the song that plays: it goes on to the next one"
+check if6.json 'd["nav"] == "Favorites" and d["rows"] == 1 and d["selected_titles"] == [d["current"]]' "in Favorites, its one song is selected while it plays"
+check if7.json 'd["nav"] == "Favorites" and d["selected"] == 0 and d["info_title"] == d["current"] and d["current"] != d["first_rows"][0]' "…the next song is not in the list: nothing is selected, and the info shows what plays"
+
 echo "== find behind a dialog"
 # Edit ▸ Find while the new playlist's name is being typed: the keyboard stays in
 # the dialog (it once went to the search field behind it, with what was typed).

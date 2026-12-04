@@ -235,6 +235,21 @@ check p4.json 'd["state"] == "Paused"' "the play button pauses"
 check p5.json 'd["state"] == "Playing"' "and resumes"
 ui "tap $NEXT_X $PLAY_Y" 'wait 1200' 'dump p6.json'
 check p6.json 'd["queue_index"] == 1 and d["state"] == "Playing"' "next"
+# Song Info on the song that plays: when the next one comes, the sheet shows that one
+# (asked for again, Song Info then puts the sheet away: it is of the song that plays).
+ui 'menu song_info' 'wait 800' 'dump if1.json' 'menu next' 'wait 1500' 'dump if2.json' 'menu song_info' 'wait 800' 'dump if3.json'
+check if1.json 'p["sheet"] is not None and p["sheet"].startswith("Info(")' "Song Info shows what is known about the song that plays"
+python3 - "$OUT/if1.json" "$OUT/if2.json" <<'PY'
+import json, sys
+before, after = (json.load(open(f)) for f in sys.argv[1:3])
+sheet = after["phone"]["sheet"] or ""
+ok = after["current"] != before["current"] and sheet.startswith("Info(") and sheet != before["phone"]["sheet"]
+print(("  ok   " if ok else "  FAIL ") + "…the next song comes: the sheet shows it")
+if not ok:
+    print("      ", before["current"], before["phone"]["sheet"], after["current"], after["phone"]["sheet"])
+sys.exit(0 if ok else 1)
+PY
+check if3.json 'p["sheet"] is None' "…it is of the song that plays now: Song Info again puts it away"
 ui "tap $VIEW_METERS $HEAD" 'wait 1500' 'dump v1.json'
 check v1.json 'p["player_view"] == "Meters" and d["meter"]["position"][0] > 0' "the VU meters follow what is playing"
 ui "tap $VIEW_LYRICS $HEAD" 'wait 800' 'dump v2.json'

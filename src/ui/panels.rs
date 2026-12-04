@@ -2547,9 +2547,10 @@ impl OneumApp {
         rows
     }
 
-    fn info_panel(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let s = self.s();
-        // Explicitly requested track, else the single selected row, else what is playing.
+    /// The song the info panel shows: the one asked for (Song Info), else the selected
+    /// song of the list, else what is playing. (When the song that plays changes, the
+    /// first two move on with it if they were it: see `follow_playback`.)
+    pub(super) fn info_song(&self) -> Option<TrackId> {
         let selected = self.views.get(&self.nav).and_then(|state| {
             let key = state.anchor.filter(|a| state.selection.contains(a))?;
             let row = state.rows.iter().find(|r| r.key == key)?;
@@ -2558,10 +2559,14 @@ impl OneumApp {
                 _ => self.snapshot.tracks.get(row.idx as usize).map(|t| t.id),
             }
         });
-        let id = self
-            .info_track
+        self.info_track
             .or(selected)
-            .or(self.player.current.map(|c| c.track_id));
+            .or(self.player.current.map(|c| c.track_id))
+    }
+
+    fn info_panel(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let s = self.s();
+        let id = self.info_song();
         ui.add_space(4.0);
         ui.label(
             RichText::new(s.show_info)

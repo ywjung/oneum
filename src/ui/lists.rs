@@ -317,17 +317,7 @@ fn build_rows(
             .unwrap_or_default(),
     };
 
-    let is_track_list = matches!(
-        nav,
-        Nav::Songs
-            | Nav::Favorites
-            | Nav::Recent
-            | Nav::Album(_)
-            | Nav::Playlist(_)
-            | Nav::Genre(_)
-            | Nav::Smart(_)
-            | Nav::Folder(_)
-    );
+    let is_track_list = nav.lists_songs();
     let effective_sort = match (sort, nav) {
         // The order the user put the list in comes before any other.
         (Some(s), _) => Some(s),
@@ -507,6 +497,49 @@ fn cursor_after<R: RowKey>(before: &[R], now: &[R], cursor: Option<u64>) -> Opti
     now.get(was_at).or(now.last()).map(RowKey::key)
 }
 
+/// What becomes of the selection of a song list when the song that plays changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    /// It was not on the song that played (or it is on several songs): as it is.
+    Stay,
+    /// It was the song that played, alone: now it is this row, of the song that plays.
+    To(u64),
+    /// It was the song that played, and the list does not have the one that plays now:
+    /// nothing in it is selected any more, and the info shows what plays.
+    LetGo,
+}
+
+/// Where the selection of `rows` goes when the song that plays changes from `from` to
+/// `to` (`track_of`: the song of a row). Only a selection of one row, of `from`, moves:
+/// several songs selected were chosen to be something together, and another song was
+/// chosen for itself.
+fn follow_selection(
+    rows: &[Row],
+    selection: &HashSet<u64>,
+    track_of: impl Fn(&Row) -> Option<TrackId>,
+    from: TrackId,
+    to: TrackId,
+) -> Follow {
+    let mut selected = selection.iter();
+    let (Some(&key), None) = (selected.next(), selected.next()) else {
+        return Follow::Stay;
+    };
+    let Some(at) = rows.iter().position(|row| row.key == key) else {
+        return Follow::Stay;
+    };
+    if from == to || track_of(&rows[at]) != Some(from) {
+        return Follow::Stay;
+    }
+    // The first row of that song below the one that played (a list is played going
+    // down), else the first above it: of a song that is in a playlist twice, the one
+    // that playing the list has come to.
+    rows[at + 1..]
+        .iter()
+        .chain(&rows[..at])
+        .find(|row| track_of(row) == Some(to))
+        .map_or(Follow::LetGo, |row| Follow::To(row.key))
+}
+
 /// What a row of a list is told apart by.
 trait RowKey {
     fn key(&self) -> u64;
@@ -545,6 +578,40 @@ impl OneumApp {
                 genre_list: &self.genre_list,
             },
         )
+    }
+
+    /// The song that plays went from `from` to `to`: in every song list whose one
+    /// selected song was `from`, the selection moves to the row of `to`, or is let go
+    /// when the list does not have it (see [`follow_selection`]). The info panel shows
+    /// the selected song, and then what plays: either way it follows the music. The
+    /// list is not scrolled: the listener may be looking at another part of it.
+    pub(super) fn follow_in_lists(&mut self, from: TrackId, to: TrackId) {
+        let lists: Vec<Nav> = self
+            .views
+            .iter()
+            .filter(|(nav, state)| nav.lists_songs() && state.selection.len() == 1)
+            .map(|(nav, _)| nav.clone())
+            .collect();
+        for nav in lists {
+            // (Its rows as they are now: one not on screen may be older than the
+            // library, and a row's song is found by its place in the library.)
+            self.ensure_rows(&nav);
+            let snapshot = &self.snapshot;
+            let Some(state) = self.views.get_mut(&nav) else {
+                continue;
+            };
+            let track_of = |row: &Row| snapshot.tracks.get(row.idx as usize).map(|t| t.id);
+            match follow_selection(&state.rows, &state.selection, track_of, from, to) {
+                Follow::Stay => {}
+                Follow::To(key) => {
+                    state.selection = HashSet::from([key]);
+                    state.anchor = Some(key);
+                    state.cursor = Some(key);
+                }
+                // (The keyboard's place stays: the next arrow goes on from there.)
+                Follow::LetGo => state.selection.clear(),
+            }
+        }
     }
 
     /// Rebuilds the row list of `nav` when the library, the query or the sort changed.
@@ -2202,8 +2269,13 @@ impl OneumApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rediscover, RowKey, cursor_after, folder_entries, genre_entries, rediscover};
-    use crate::model::{Track, test_track};
+    use super::{
+        Follow, Rediscover, RowKey, cursor_after, folder_entries, follow_selection, genre_entries,
+        rediscover,
+    };
+    use crate::model::{Track, TrackId, test_track};
+    use crate::ui::Row;
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     const DAY: i64 = 86_400;
@@ -2371,5 +2443,44 @@ mod tests {
         assert_eq!(cursor_after(&before, &rows(&[10, 30]), None), None);
         // A cursor that was in no row of the list before (another list's).
         assert_eq!(cursor_after(&before, &rows(&[10, 30]), Some(99)), None);
+    }
+
+    /// The selection follows the music when it was the song that played, alone: to
+    /// the row of the song that plays now, or nowhere when the list does not have it.
+    #[test]
+    fn the_selection_of_the_song_that_played_follows_the_music() {
+        // A playlist: row keys are its items, and song 2 is in it twice.
+        let songs: [TrackId; 5] = [1, 2, 3, 2, 4];
+        let rows: Vec<Row> = (0..songs.len())
+            .map(|i| Row {
+                key: 100 + i as u64,
+                idx: i as u32,
+            })
+            .collect();
+        let track_of = |row: &Row| songs.get(row.idx as usize).copied();
+        let follow = |selected: &[u64], from: TrackId, to: TrackId| {
+            let selection: HashSet<u64> = selected.iter().copied().collect();
+            follow_selection(&rows, &selection, track_of, from, to)
+        };
+        // The song that played was selected: the selection goes to the one after it.
+        assert_eq!(follow(&[100], 1, 2), Follow::To(101));
+        assert_eq!(follow(&[102], 3, 4), Follow::To(104));
+        // Back to the one before (Previous).
+        assert_eq!(follow(&[102], 3, 1), Follow::To(100));
+        // A song that is in the list twice: the row below the one that played first,
+        // then the first one above it.
+        assert_eq!(follow(&[102], 3, 2), Follow::To(103));
+        assert_eq!(follow(&[104], 4, 2), Follow::To(101));
+        // The song that plays now is not in the list: nothing is selected any more.
+        assert_eq!(follow(&[100], 1, 9), Follow::LetGo);
+        // Another song than the one that played is selected: it stays.
+        assert_eq!(follow(&[102], 1, 2), Follow::Stay);
+        // Several songs, among them the one that played: they stay.
+        assert_eq!(follow(&[100, 102], 1, 2), Follow::Stay);
+        // Nothing selected (the info shows what plays anyway), a selection that is in
+        // no row, the same song again: nothing to do.
+        assert_eq!(follow(&[], 1, 2), Follow::Stay);
+        assert_eq!(follow(&[999], 1, 2), Follow::Stay);
+        assert_eq!(follow(&[100], 1, 1), Follow::Stay);
     }
 }

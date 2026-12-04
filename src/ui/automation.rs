@@ -16,7 +16,8 @@
 //!   oskey KEYCODE [cmd] [shift] [alt] (real OS key event; the app has to be the active one)
 //!   menukey KEYCODE [cmd] [shift] [alt] (the same key handed to the menu bar; works in the background)
 //!   · inputsource ID · activate · hide
-//!   front / back (keep the window above others without taking focus, and undo) · resize W H · menu ID (a menu-bar command: song_play_next, toggle_mute, …)
+//!   front / back (keep the window above others without taking focus, and undo) · resize W H · menu ID (a menu-bar command: song_play_next, toggle_mute, …;
+//!   play_pause, next and previous also on a phone)
 //!   (`menu` also takes loudness_start / loudness_stop / loudness_forget: the buttons of the
 //!   analysis card in Settings)
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, pos2};

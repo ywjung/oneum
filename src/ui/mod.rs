@@ -98,6 +98,23 @@ pub enum Nav {
     Network,
 }
 
+impl Nav {
+    /// The view is a list of songs, one row a song (not albums, artists or genres).
+    fn lists_songs(&self) -> bool {
+        matches!(
+            self,
+            Nav::Songs
+                | Nav::Favorites
+                | Nav::Recent
+                | Nav::Album(_)
+                | Nav::Playlist(_)
+                | Nav::Genre(_)
+                | Nav::Smart(_)
+                | Nav::Folder(_)
+        )
+    }
+}
+
 /// An optional column of the song lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColumnKind {
@@ -423,6 +440,10 @@ pub struct OneumApp {
     widget_focused: bool,
     key_pane: KeyPane,
     info_track: Option<TrackId>,
+    /// The song that plays went from the first to the second, and what showed the first
+    /// has not been moved on to the second yet (see `follow_playback`): it waits while
+    /// a menu is open, which acts on the selection it was opened with.
+    playback_moved: Option<(TrackId, TrackId)>,
     /// Queue panel selection (queue item ids) and drag state.
     queue_selection: HashSet<u64>,
     queue_anchor: Option<u64>,
@@ -670,6 +691,7 @@ impl OneumApp {
             widget_focused: false,
             key_pane: KeyPane::List,
             info_track: None,
+            playback_moved: None,
             queue_selection: HashSet::new(),
             queue_anchor: None,
             queue_cursor: None,
@@ -961,10 +983,26 @@ impl OneumApp {
                 self.history.clear();
             }
         }
-        let previous_track = self.player.current.map(|c| c.item_id);
+        let previous = self.player.current;
         self.player = self.core.player.snapshot();
-        if self.player.current.map(|c| c.item_id) != previous_track {
+        if self.player.current.map(|c| c.item_id) != previous.map(|c| c.item_id) {
             self.queue_scroll_to_current = true;
+            // What showed the song that played moves on to the one that plays now;
+            // when nothing plays any more there is nothing to move on to.
+            self.playback_moved = match (previous, self.player.current) {
+                (Some(before), Some(now)) => {
+                    let from = self
+                        .playback_moved
+                        .map_or(before.track_id, |(from, _)| from);
+                    Some((from, now.track_id))
+                }
+                _ => None,
+            };
+        }
+        if !egui::Popup::is_any_open(ctx)
+            && let Some((from, to)) = self.playback_moved.take()
+        {
+            self.follow_playback(from, to);
         }
         if self.player.notice_seq != self.last_notice_seq {
             self.last_notice_seq = self.player.notice_seq;
@@ -1455,6 +1493,29 @@ impl OneumApp {
     fn show_search(&mut self, nav: Nav, query: &str) {
         self.go(nav.clone());
         self.views.entry(nav).or_default().query = query.to_string();
+    }
+
+    /// The song that plays went from `from` to `to`: the next song, Next or Previous,
+    /// a crossfade, a change of the queue. What showed `from` because the listener chose
+    /// it while it played moves on to `to`, so that the info (and the lyrics in it)
+    /// follows the music instead of staying on a song that is over: the info asked for
+    /// that song, the info sheet of a phone, and the one song selected in a list (see
+    /// `follow_in_lists`). Several songs selected stay as they are, and so does a
+    /// selection of another song.
+    fn follow_playback(&mut self, from: TrackId, to: TrackId) {
+        if from == to {
+            return;
+        }
+        if self.info_track == Some(from) {
+            self.info_track = Some(to);
+        }
+        if self.phone_mode {
+            // (Songs chosen in a list on a phone are chosen for something to be done
+            // with them, not to be shown: they stay.)
+            self.phone_follow_playback(from, to);
+        } else {
+            self.follow_in_lists(from, to);
+        }
     }
 
     fn go(&mut self, nav: Nav) {
@@ -3260,9 +3321,18 @@ impl OneumApp {
                         files::ask_storage_access();
                         continue;
                     }
-                    // Play or pause, as the player's button does.
+                    // Play or pause, as the player's button does; the next song and
+                    // the one before, as its buttons (also where no menu bar is).
                     if id == "play_pause" {
                         self.core.player.send(Command::TogglePlayPause);
+                        continue;
+                    }
+                    if id == "next" || id == "previous" {
+                        let command = match id.as_str() {
+                            "next" => Command::Next,
+                            _ => Command::Previous,
+                        };
+                        self.core.player.send(command);
                         continue;
                     }
                     // The button of the phone's empty library that adds the sample music.
@@ -3527,6 +3597,8 @@ impl OneumApp {
                 })
                 .unwrap_or_default()
         );
+        // The song the info panel shows (or would, were it open).
+        state["info_title"] = serde_json::json!(self.info_song().and_then(title));
         state["theme"] = serde_json::json!(format!("{:?}", self.settings.theme));
         state["show_format_column"] = serde_json::json!(self.settings.show_format_column);
         state["replaygain"] = serde_json::json!(format!(

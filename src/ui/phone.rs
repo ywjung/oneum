@@ -1053,6 +1053,15 @@ impl OneumApp {
         }
     }
 
+    /// The song that plays went from `from` to `to`: the info sheet of the song that
+    /// played shows the one that plays now (see `follow_playback`). Not one that is on
+    /// its way down: asked for another song, it would come back up.
+    pub(super) fn phone_follow_playback(&mut self, from: TrackId, to: TrackId) {
+        if self.phone.sheet == Some(Sheet::Info(from)) && self.phone.sheet_leaving.is_none() {
+            self.phone.sheet = Some(Sheet::Info(to));
+        }
+    }
+
     // ----- pages ------------------------------------------------------------------------
 
     /// The pages of the open tab in `area`: the open one, and while it slides in or out
