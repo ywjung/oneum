@@ -1267,25 +1267,19 @@ fn player_title(ui: &mut Ui, s: &crate::i18n::Strings, rect: Rect, track: Option
         }
         None => (String::new(), String::new()),
     };
-    let leads_on = track.is_some_and(in_library);
-    let sense = if leads_on {
-        Sense::click()
-    } else {
-        Sense::hover()
+    // Only a title that leads on is something to press. (A screen reader is told what
+    // it is: the song, and that a tap goes to its album. Of another song the two
+    // lines of text say what plays, to a screen reader as well.)
+    let to_album = track.is_some_and(in_library) && {
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with("phone-player-text"),
+            Sense::click(),
+        );
+        let said = format!("{title}, {below}. {}", s.go_to_album);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &said));
+        response.clicked()
     };
-    let response = ui.interact(rect, ui.scope_id().with("phone-player-text"), sense);
-    // (A screen reader is told what it is: the song, and where a tap on it goes.)
-    if track.is_some() {
-        let (role, said) = if leads_on {
-            (
-                egui::Role::Button,
-                format!("{title}, {below}. {}", s.go_to_album),
-            )
-        } else {
-            (egui::Role::Label, format!("{title}, {below}"))
-        };
-        response.widget_info(|| egui::WidgetInfo::labeled(role, true, &said));
-    }
     two_lines(
         ui,
         rect,
@@ -1294,7 +1288,7 @@ fn player_title(ui: &mut Ui, s: &crate::i18n::Strings, rect: Rect, track: Option
             .color(ui.visuals().strong_text_color()),
         Some(RichText::new(below).font(font(15.0)).color(theme::dim(ui))),
     );
-    leads_on && response.clicked()
+    to_album
 }
 
 impl OneumApp {
@@ -6202,10 +6196,10 @@ mod tests {
         );
     }
 
-    /// The title of the song that plays, in the player, as a screen reader is told
-    /// of it (what it is, and what it says), and whether a tap on it asks for the
-    /// album.
-    fn title_in_the_player(track: &Track) -> (egui::accesskit::Role, String, bool) {
+    /// The title of the song that plays, in the player: what a screen reader is told
+    /// can be pressed there, the texts it is told of, and whether a tap on the title
+    /// asks for the album.
+    fn title_in_the_player(track: &Track) -> (Vec<String>, Vec<String>, bool) {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let at = Rect::from_min_size(pos2(20.0, 100.0), vec2(300.0, 52.0));
@@ -6220,7 +6214,7 @@ mod tests {
                 },
             ]
         };
-        let mut told = None;
+        let (mut buttons, mut texts) = (Vec::new(), Vec::new());
         let mut to_album = false;
         for (pass, events) in [Vec::new(), finger(true), finger(false)]
             .into_iter()
@@ -6242,44 +6236,42 @@ mod tests {
                 .accesskit_update
                 .take()
                 .expect("an accessibility tree");
-            // (The one node that is as large as the whole title: the two lines of
-            // text in it are told as texts of their own.)
-            told = update.nodes.iter().find_map(|(_, node)| {
-                let bounds = node.bounds()?;
-                ((bounds.y1 - bounds.y0 - 52.0).abs() < 0.5).then(|| {
-                    let words = node.label().or(node.value()).unwrap_or_default();
-                    (node.role(), words.to_string())
-                })
-            });
+            let said = |role: egui::accesskit::Role| -> Vec<String> {
+                let mut words: Vec<(f64, String)> = update
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| node.role() == role)
+                    .filter_map(|(_, node)| {
+                        let words = node.label().or(node.value())?.to_string();
+                        Some((node.bounds()?.y0, words))
+                    })
+                    .collect();
+                // (The tree names its nodes in no order: from the top of the screen.)
+                words.sort_by(|a, b| a.0.total_cmp(&b.0));
+                words.into_iter().map(|(_, words)| words).collect()
+            };
+            buttons = said(egui::accesskit::Role::Button);
+            texts = said(egui::accesskit::Role::Label);
         }
-        let (role, words) = told.expect("the title is told to a screen reader");
-        (role, words, to_album)
+        (buttons, texts, to_album)
     }
 
     /// The title of the song that plays leads to its album. Not that of a song of a
-    /// media server, which is in no album of the library: it is told as what plays,
-    /// not as a button that goes to an album, and a tap on it opens no page.
+    /// media server, which is in no album of the library: nothing there is told as
+    /// something to press, only what plays is, and a tap on it opens no page.
     #[test]
     fn the_title_of_a_song_of_a_media_server_leads_to_no_album() {
         let own = crate::model::test_track(3);
-        assert_eq!(
-            title_in_the_player(&own),
-            (
-                egui::accesskit::Role::Button,
-                "Song 3, Artist — Album. Go to Album".to_string(),
-                true
-            )
-        );
+        let (buttons, texts, to_album) = title_in_the_player(&own);
+        assert_eq!(buttons, ["Song 3, Artist — Album. Go to Album"]);
+        assert_eq!(texts, ["Song 3", "Artist — Album"]);
+        assert!(to_album);
         let server = crate::model::test_track(-3);
         assert!(!in_library(&server));
-        assert_eq!(
-            title_in_the_player(&server),
-            (
-                egui::accesskit::Role::Label,
-                "Song -3, Artist — Album".to_string(),
-                false
-            )
-        );
+        let (buttons, texts, to_album) = title_in_the_player(&server);
+        assert_eq!(buttons, [""; 0]);
+        assert_eq!(texts, ["Song -3", "Artist — Album"]);
+        assert!(!to_album);
     }
 
     /// What a screen reader is told of the thing called `words` after a pass: what it
