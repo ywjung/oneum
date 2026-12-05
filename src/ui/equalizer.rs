@@ -351,6 +351,14 @@ pub(super) fn paint_response(ui: &egui::Ui, rect: Rect, lit: bool, response: imp
 impl OneumApp {
     /// Opens the equalizer (closing the other sheets, which are in the same place).
     pub(super) fn open_equalizer(&mut self) {
+        // (A phone has no equalizer window: asked for there, by the button on the
+        // playback settings, it is the settings' own page. With `eq_open` set and no
+        // window drawn, everything that stands back for an open sheet would stand
+        // back for good.)
+        if self.phone_mode {
+            self.phone_open_equalizer();
+            return;
+        }
         if !self.settings_may_close() {
             return;
         }

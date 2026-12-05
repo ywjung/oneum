@@ -1636,6 +1636,21 @@ impl OneumApp {
         }
     }
 
+    /// The equalizer's page, on top of the page that asked for it (the button on the
+    /// playback settings): on a phone the equalizer is a page of the settings, not a
+    /// window over them. Not while a correction is being edited on the page below,
+    /// as with the other ways off that page.
+    pub(super) fn phone_open_equalizer(&mut self) {
+        if self.peq_edit.is_some() {
+            self.info_toast(self.s().notice_correction_editing);
+            return;
+        }
+        let page = Page::Settings(SettingsPage::Equalizer);
+        if self.phone.page() != Some(&page) {
+            self.phone.push(page);
+        }
+    }
+
     /// Goes back a page, unless a correction is being edited on it: the listener is
     /// told then, as on a desk, and the page stays (see [`Phone::go_back`]).
     fn phone_go_back(&mut self, from: f32) {
