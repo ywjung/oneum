@@ -297,13 +297,30 @@ impl Rules {
         // (conditions on fields) after the conditions of the controls, so that of two
         // conditions on one field the one a control shows stays the first, and is the
         // one the control shows when the search is read again.
-        let (named, plain): (Vec<String>, Vec<String>) =
-            raw_tokens(&self.words).into_iter().partition(|token| {
-                split_field(token).is_some_and(|(name, _)| {
-                    let name = normalize(name);
-                    FIELD_NAMES.iter().any(|(known, _)| *known == name)
-                })
-            });
+        let mut words = raw_tokens(&self.words);
+        // A quote that is opened and not closed holds together everything after it,
+        // to the end of a search. In the words that is where the typing stopped; here
+        // other parts follow, and they would become quoted text (`7" rating:>=4` asks
+        // for no stars at all). Only the last part can end so: it is written as it
+        // was meant, with its quote closed, or without a quote that opens nothing.
+        if let Some(last) = words.last_mut()
+            && last.matches('"').count() % 2 == 1
+        {
+            if last.ends_with('"') {
+                last.pop();
+            } else {
+                last.push('"');
+            }
+            if last.is_empty() {
+                words.pop();
+            }
+        }
+        let (named, plain): (Vec<String>, Vec<String>) = words.into_iter().partition(|token| {
+            split_field(token).is_some_and(|(name, _)| {
+                let name = normalize(name);
+                FIELD_NAMES.iter().any(|(known, _)| *known == name)
+            })
+        });
         let mut parts = plain;
         for (name, value) in [
             ("artist", &self.artist),
@@ -578,6 +595,66 @@ mod tests {
             assert_eq!(asked(&written), asked(query), "{query} → {written}");
             assert_eq!(Rules::of(&written), rules, "{query} → {written}");
             assert_eq!(Rules::of(&written).query(), written, "{query}");
+        }
+    }
+
+    /// A quote that is opened in the words and not closed (`7"`, `"let it`) holds
+    /// together what follows it, to the end of a search. The conditions of the
+    /// controls are written after the words: they stay conditions.
+    #[test]
+    fn an_open_quote_in_the_words_does_not_swallow_the_conditions() {
+        let rules = Rules {
+            words: "7\"".into(),
+            stars: Stars::AtLeast(4),
+            ..Rules::default()
+        };
+        assert_eq!(asked(&rules.query()), asked("7 rating:>=4"));
+        let rules = Rules {
+            words: "가을 \"let it".into(),
+            genre: "rock".into(),
+            order: Some((SortKey::PlayCount, false)),
+            limit: Some(10),
+            ..Rules::default()
+        };
+        assert_eq!(
+            asked(&rules.query()),
+            asked("가을 \"let it\" genre:rock sort:plays limit:10")
+        );
+        // Typing goes on in the words as it was: only what is written is closed.
+        assert_eq!(rules.words, "가을 \"let it");
+        // Closed quotes, and none, are written as they are.
+        for words in ["\"let it be\"", "love \"a b\" c", "plain words"] {
+            let rules = Rules {
+                words: words.into(),
+                favorite: Some(true),
+                ..Rules::default()
+            };
+            assert_eq!(rules.query(), format!("{words} fav:yes"));
+        }
+    }
+
+    /// A search that ends in an open quote, read into its conditions and written
+    /// again, asks for what it asked for: the conditions that stood before the quote
+    /// are written after it, and are not taken into it.
+    #[test]
+    fn a_search_that_ends_in_an_open_quote_is_written_as_it_was_meant() {
+        for query in [
+            "year:1990 \"abc",
+            "year:1990 \"let it",
+            "genre:rock 7\"",
+            "fav:yes title:\"let it",
+            "\"a b\" rating:>=3 \"c d",
+            "rating:>=3 ab\"cd ef",
+            "limit:5 love \"",
+            "sort:plays “let it",
+        ] {
+            let rules = Rules::of(query);
+            let written = rules.query();
+            assert_eq!(asked(&written), asked(query), "{query} → {written}");
+            // What was written is read and written again as it is.
+            let again = Rules::of(&written);
+            assert_eq!(again.query(), written, "{query}");
+            assert_eq!(asked(&again.query()), asked(query), "{query}");
         }
     }
 
