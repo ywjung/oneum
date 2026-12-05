@@ -3027,6 +3027,61 @@ fn loose_files_are_rechecked_on_rescan() {
     assert_eq!(edited_track.duration_ms, 600);
 }
 
+/// A file opened by itself that lay at the top of a drive: when the drive goes and
+/// leaves its mount point behind, the file's folder is there and lists nothing. That
+/// shows as little as a folder that is gone: the song is kept as unavailable, and is
+/// back with the drive. Only a file missing from a folder that still lists something
+/// is taken as deleted. (The song was removed, with all that was done with it.)
+#[test]
+fn a_file_opened_by_itself_is_kept_while_its_folder_lists_nothing() {
+    let env = TestEnv::new();
+    let drive = env.dir.path().join("drive");
+    let downloads = env.dir.path().join("downloads");
+    write_tagged_wav(&drive.join("song.wav"), 300, "Song", "A", "B");
+    write_tagged_wav(&drive.join("Album.wav"), 4000, "Whole", "A", "B");
+    fs::write(
+        drive.join("Album.cue"),
+        "FILE \"Album.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"First\"\n    INDEX 01 00:00:00\n  \
+         TRACK 02 AUDIO\n    TITLE \"Second\"\n    INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    write_tagged_wav(&downloads.join("deleted.wav"), 310, "Deleted", "A", "B");
+    write_tagged_wav(&downloads.join("other.wav"), 320, "Other", "A", "B");
+    let library = env.open();
+    let ids = library.import_files(&[
+        drive.join("song.wav"),
+        drive.join("Album.cue/02"),
+        downloads.join("deleted.wav"),
+        downloads.join("other.wav"),
+    ]);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(titles(&library), ["Deleted", "Other", "Second", "Song"]);
+
+    // The drive goes: its mount point stays, empty.
+    let away = env.dir.path().join("away");
+    fs::rename(&drive, &away).unwrap();
+    fs::create_dir(&drive).unwrap();
+    fs::remove_file(downloads.join("deleted.wav")).unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["Other", "Second", "Song"]);
+    assert!(
+        library.track(ids[0]).is_some_and(|t| !t.available),
+        "an empty folder shows nothing: the song is kept"
+    );
+    assert!(
+        library.track(ids[1]).is_some_and(|t| !t.available),
+        "so is a sheet's track"
+    );
+    assert!(library.track(ids[2]).is_none(), "deleted where files are");
+
+    // The drive is back.
+    fs::remove_dir(&drive).unwrap();
+    fs::rename(&away, &drive).unwrap();
+    rescan(&library);
+    assert!(library.track(ids[0]).is_some_and(|t| t.available));
+    assert!(library.track(ids[1]).is_some_and(|t| t.available));
+}
+
 #[test]
 fn watcher_picks_up_changes_and_folder_availability() {
     let env = TestEnv::new();

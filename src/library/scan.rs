@@ -3269,6 +3269,14 @@ fn finish_scan(
     shown
 }
 
+/// Whether the folder `dir` is there with something in it. Of a file opened by itself
+/// that is not there any more, only such a folder shows that it was deleted: a folder
+/// that is gone may be a drive that is away, and so may one that is there and lists
+/// nothing (the mount point a drive leaves behind, for a file that lay at its top).
+fn lists_something(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|entry| entry.is_ok()))
+}
+
 /// Checks files that were registered individually: those outside every music folder,
 /// and those inside one that its scan does not visit (hidden directories).
 fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
@@ -3330,9 +3338,10 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
             }
             _ if file_is_gone(&track.path) => {
                 // A vanished folder may be an unplugged drive: keep the track. Only a
-                // file missing from a folder that still exists is taken as deleted.
-                let folder_exists = track.path.parent().is_some_and(Path::is_dir);
-                gone.push((track.id, !folder_exists));
+                // file missing from a folder that is still there, with something in
+                // it, is taken as deleted.
+                let deleted = track.path.parent().is_some_and(lists_something);
+                gone.push((track.id, !deleted));
             }
             // The file cannot be examined right now (permissions, I/O error): that says
             // nothing about whether it exists, so the track is left as it is.
@@ -3374,16 +3383,18 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
 /// (plays, marks, playlists) goes over to that one, plainly the same file (as a moved
 /// file is told, and not where its sound is known to be other), and the old one is
 /// not retired with all of it. Gives back what is still to be retired.
+///
+/// Whatever its folder shows: the file moved may have been the last one in it (the
+/// folder lists nothing now, and the song would be kept, see `lists_something`), or
+/// its folder may have been moved whole. As for a music folder's songs, of which a
+/// plain copy elsewhere takes over what was done with the one that went
+/// (`relink_moved`), whether its folder is known to be there or not.
 fn hand_loose_to_copies(
     inner: &Inner,
     gone: Vec<(TrackId, bool)>,
     cancel: &AtomicBool,
 ) -> Vec<(TrackId, bool)> {
-    let deleted: HashSet<TrackId> = gone
-        .iter()
-        .filter(|(_, kept)| !kept)
-        .map(|(id, _)| *id)
-        .collect();
+    let deleted: HashSet<TrackId> = gone.iter().map(|(id, _)| *id).collect();
     if deleted.is_empty() {
         return gone;
     }
@@ -3452,8 +3463,6 @@ fn check_loose_sheet(
     out: LooseOutcome<'_>,
 ) {
     let counters = &inner.counters;
-    // A vanished folder may be an unplugged drive: its tracks are kept.
-    let folder_exists = sheet_path.parent().is_some_and(Path::is_dir);
     let mut all_gone = |keep: bool| out.gone.extend(tracks.iter().map(|t| (t.id, keep)));
     let read =
         fs::metadata(sheet_path).and_then(|meta| Ok((meta, super::cue::read_checked(sheet_path)?)));
@@ -3461,7 +3470,12 @@ fn check_loose_sheet(
         Ok((meta, Some(sheet))) => (meta, sheet),
         // Not a sheet any more.
         Ok((_, None)) => return all_gone(false),
-        Err(err) if is_absent(&err) => return all_gone(!folder_exists),
+        Err(err) if is_absent(&err) => {
+            // A vanished folder may be an unplugged drive, and so may one that lists
+            // nothing: its tracks are kept.
+            let deleted = sheet_path.parent().is_some_and(lists_something);
+            return all_gone(!deleted);
+        }
         Err(_) => return,
     };
     let audio = match super::cue::audio_of_checked(sheet_path, &sheet) {
