@@ -6,10 +6,10 @@
 //! positive), and its address travels where a file's path does ([`Track::path`]),
 //! written as the `http://` address; `model::http_address` tells the two apart. Nothing
 //! of the library's lists, search, statistics, favourites or playlists sees them.
-use super::{Library, lock, unix_now};
+use super::{Inner, Library, lock, unix_now};
 use crate::model::{ReplayGainTags, Track, TrackId};
 use crate::storage::db::RemoteRow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -56,6 +56,13 @@ pub(crate) struct Catalog {
     /// The covers that are being fetched, by address, with the tracks that wait for
     /// each: an address is asked for once, however often its tracks are added.
     fetching: HashMap<String, Vec<TrackId>>,
+    /// The addresses of covers that are to be fetched again (their file left the
+    /// cache and they were asked for, see [`Inner::refetch_remote_art`]), in the
+    /// order they were asked for; each is in `fetching` too.
+    asked_again: VecDeque<String>,
+    /// A thread is fetching what is in `asked_again`: one at a time, however many
+    /// covers the window asks for at once.
+    asking_again: bool,
 }
 
 impl Catalog {
@@ -201,6 +208,8 @@ impl Library {
                 return ids;
             }
             let mut all = (*catalog.tracks).clone();
+            // Which covers have their file in the cache (asked once for each).
+            let mut there: HashMap<String, bool> = HashMap::new();
             for (place, mut row) in written {
                 let id = -row.id;
                 // A cover fetched before stays while the cover's address is the same.
@@ -208,9 +217,16 @@ impl Library {
                 if known.as_ref() == Some(&row.art_url) {
                     row.art_id = all.get(&id).and_then(|t| t.art_id.clone());
                 }
-                if row.art_id.is_none()
-                    && let Some(art) = &row.art_url
-                {
+                // Fetched is what has no cover yet, and what has one whose file is
+                // no longer in the cache (the cache is the system's to clear, and
+                // trimmed when it grows): that one is asked for again where it
+                // came from.
+                let in_cache = row.art_id.as_ref().is_some_and(|art| {
+                    *there
+                        .entry(art.clone())
+                        .or_insert_with(|| self.inner.art.file_for(art).is_file())
+                });
+                if !in_cache && let Some(art) = &row.art_url {
                     match catalog.fetching.get_mut(art) {
                         Some(waiting) => waiting.push(id),
                         None if wanted_art.len() < MAX_COVERS_AT_ONCE => {
@@ -232,7 +248,7 @@ impl Library {
         self.inner.remote_generation.fetch_add(1, Ordering::Release);
         self.inner.notify();
         if !wanted_art.is_empty() {
-            self.fetch_remote_art(wanted_art);
+            self.inner.fetch_remote_art(wanted_art);
         }
         ids
     }
@@ -259,52 +275,181 @@ impl Library {
     pub(crate) fn remote_track(&self, id: TrackId) -> Option<Arc<Track>> {
         lock(&self.inner.remote).tracks.get(&id).cloned()
     }
+}
 
+impl Inner {
     /// Fetches covers from their server, one per address, and gives them to the
     /// tracks that asked. On a thread of its own: a server may be slow or gone.
     fn fetch_remote_art(self: &Arc<Self>, wanted: Vec<String>) {
-        let library = Arc::clone(self);
-        let waiting = |library: &Library, url: &str| -> Vec<TrackId> {
-            lock(&library.inner.remote)
-                .fetching
-                .remove(url)
-                .unwrap_or_default()
-        };
+        let inner = Arc::clone(self);
         let unasked = wanted.clone();
         let spawned = std::thread::Builder::new()
             .name("oneum-remote-art".into())
             .spawn(move || {
                 for url in wanted {
-                    if library.inner.shutdown.load(Ordering::Relaxed) {
+                    if inner.shutdown.load(Ordering::Relaxed) {
                         return;
                     }
-                    let limits = crate::net::http::Limits::new(MAX_COVER_BYTES);
-                    let art_id = match crate::net::http::get(&url, &limits) {
-                        Ok(bytes) => library.inner.art.store_embedded(&bytes),
-                        Err(err) => {
-                            tracing::debug!(%err, "no cover from the server");
-                            None
-                        }
-                    };
-                    // (Whoever asked for this cover while it was on its way, too.)
-                    let ids = waiting(&library, &url);
-                    if let Some(art_id) = art_id {
-                        library.set_remote_art(&ids, &url, &art_id);
-                    }
+                    inner.fetch_remote_cover(&url);
                 }
             });
         if let Err(err) = spawned {
             tracing::warn!(%err, "could not start fetching covers");
+            let mut catalog = lock(&self.remote);
             for url in unasked {
-                waiting(self, &url);
+                catalog.fetching.remove(&url);
+            }
+        }
+    }
+
+    /// Fetches the cover at `url` and gives it to the tracks that wait for it (see
+    /// `Catalog::fetching`). Blocking: on a thread that fetches covers.
+    fn fetch_remote_cover(&self, url: &str) {
+        let waiting =
+            || -> Vec<TrackId> { lock(&self.remote).fetching.remove(url).unwrap_or_default() };
+        // The tracks that wait may have their cover by now: a server names one
+        // picture by an address per track, and the first of them brought it back.
+        if self.waiting_have_their_cover(url) {
+            waiting();
+            return;
+        }
+        let limits = crate::net::http::Limits::new(MAX_COVER_BYTES);
+        let art_id = match crate::net::http::get(url, &limits) {
+            Ok(bytes) => self.art.store_embedded(&bytes),
+            Err(err) => {
+                tracing::debug!(%err, "no cover from the server");
+                None
+            }
+        };
+        // (Whoever asked for this cover while it was on its way, too.)
+        let ids = waiting();
+        if let Some(art_id) = art_id {
+            // It is there (again): should its file go once more, it can be asked
+            // for once more (see `ArtJobs::failed`).
+            lock(&self.art_jobs).failed.remove(&art_id);
+            self.set_remote_art(&ids, url, &art_id);
+        }
+    }
+
+    /// Whether every track that waits for the cover at `url` has a cover whose file
+    /// is in the cache. (Not so for a track that never had one.)
+    fn waiting_have_their_cover(&self, url: &str) -> bool {
+        let covers: Vec<Option<String>> = {
+            let catalog = lock(&self.remote);
+            catalog
+                .fetching
+                .get(url)
+                .map(|ids| {
+                    ids.iter()
+                        .map(|id| catalog.tracks.get(id).and_then(|t| t.art_id.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        !covers.is_empty()
+            && covers.iter().all(|cover| {
+                cover
+                    .as_deref()
+                    .is_some_and(|cover| self.art.file_for(cover).is_file())
+            })
+    }
+
+    /// The cover `art_id` was asked for, its file is not in the cache, and no file
+    /// of the library has that picture. Where it is the cover of servers' tracks
+    /// that are kept, it is fetched again from where it came, and whoever asked is
+    /// told when it has come (`art_generation`), as for a cover that was made
+    /// again. Does not wait: one thread fetches what is asked for again, one cover
+    /// after the other, so that a window full of covers is not as many requests to
+    /// a server at once.
+    pub(super) fn refetch_remote_art(self: &Arc<Self>, art_id: &str) {
+        let start = {
+            let mut catalog = lock(&self.remote);
+            // (The catalog itself, so that its parts are borrowed one by one.)
+            let catalog = &mut *catalog;
+            // The addresses the cover came from, each with the tracks it is of.
+            let mut from: Vec<(String, Vec<TrackId>)> = Vec::new();
+            for (id, track) in catalog.tracks.iter() {
+                if track.art_id.as_deref() != Some(art_id) {
+                    continue;
+                }
+                let Some((_, Some(url))) = catalog.extra.get(id) else {
+                    continue;
+                };
+                match from.iter_mut().find(|(known, _)| known == url) {
+                    Some((_, ids)) => ids.push(*id),
+                    None => from.push((url.clone(), vec![*id])),
+                }
+            }
+            // (In an order that does not change from one time to the next.)
+            from.sort();
+            for (url, ids) in from {
+                match catalog.fetching.get_mut(&url) {
+                    // On its way already: these tracks wait for it too.
+                    Some(waiting) => {
+                        for id in ids {
+                            if !waiting.contains(&id) {
+                                waiting.push(id);
+                            }
+                        }
+                    }
+                    None if catalog.asked_again.len() < MAX_COVERS_AT_ONCE => {
+                        catalog.fetching.insert(url.clone(), ids);
+                        catalog.asked_again.push_back(url);
+                    }
+                    None => {}
+                }
+            }
+            !catalog.asked_again.is_empty() && !std::mem::replace(&mut catalog.asking_again, true)
+        };
+        if !start {
+            return;
+        }
+        /// Whatever ends the thread, the next cover that is asked for again starts
+        /// another.
+        struct Ended(Arc<Inner>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                lock(&self.0.remote).asking_again = false;
+            }
+        }
+        let ended = Ended(Arc::clone(self));
+        let spawned = std::thread::Builder::new()
+            .name("oneum-remote-art".into())
+            .spawn(move || {
+                let inner = &ended.0;
+                loop {
+                    let url = {
+                        let mut catalog = lock(&inner.remote);
+                        match catalog.asked_again.pop_front() {
+                            Some(url) => url,
+                            // (Said under the same lock: what is asked for from
+                            // here on starts a thread of its own.)
+                            None => {
+                                catalog.asking_again = false;
+                                return;
+                            }
+                        }
+                    };
+                    if inner.shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    inner.fetch_remote_cover(&url);
+                }
+            });
+        if let Err(err) = spawned {
+            // (The thread's closure was dropped, and `Ended` with it.)
+            tracing::warn!(%err, "could not start fetching covers again");
+            let mut catalog = lock(&self.remote);
+            while let Some(url) = catalog.asked_again.pop_front() {
+                catalog.fetching.remove(&url);
             }
         }
     }
 
     fn set_remote_art(&self, ids: &[TrackId], art_url: &str, art_id: &str) {
         {
-            let db = lock(&self.inner.db);
-            let mut catalog = lock(&self.inner.remote);
+            let db = lock(&self.db);
+            let mut catalog = lock(&self.remote);
             let mut all = (*catalog.tracks).clone();
             for id in ids {
                 // Only where the cover is still the one that was asked for.
@@ -324,8 +469,8 @@ impl Library {
             }
             catalog.tracks = Arc::new(all);
         }
-        self.inner.remote_generation.fetch_add(1, Ordering::Release);
-        self.inner.art_generation.fetch_add(1, Ordering::Release);
-        self.inner.notify();
+        self.remote_generation.fetch_add(1, Ordering::Release);
+        self.art_generation.fetch_add(1, Ordering::Release);
+        self.notify();
     }
 }

@@ -813,6 +813,125 @@ fn a_servers_cover_is_fetched_once_for_all_who_wait_for_it() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
+/// The cache of covers is the system's to clear and is trimmed when it grows. A
+/// server's cover whose file has gone is fetched again from where it came: when it is
+/// shown, and when its tracks are added again. Not otherwise, and once for all the
+/// addresses a server gives the same picture under (one per track is common).
+#[test]
+fn a_servers_cover_that_left_the_cache_is_fetched_again_when_it_is_asked_for() {
+    use net_support::{HttpServer, Reply, response};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let library = open(dir.path());
+    let picture = {
+        let image =
+            image::RgbImage::from_fn(32, 32, |x, y| image::Rgb([x as u8 * 8, 90, y as u8 * 8]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("a picture");
+        bytes.into_inner()
+    };
+    let asked = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let asked = asked.clone();
+        HttpServer::start(move |_| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Reply::Bytes(response(
+                200,
+                "OK",
+                &[("Content-Type", "image/png")],
+                &picture,
+            ))
+        })
+    };
+    // Three tracks of one album: the server names the cover by an address per track.
+    let track = |n: u32| oneum::library::remote::RemoteTrack {
+        art_url: Some(server.url(&format!("/cover/{n}.png"))),
+        ..server_track(&format!("http://127.0.0.1:9/media/{n}.flac"), "곡")
+    };
+    let tracks = [track(1), track(2), track(3)];
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "waited for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let ids: Vec<i64> = library.add_remote(&tracks).into_iter().flatten().collect();
+    assert_eq!(ids.len(), 3);
+    let cover_of = |id: i64| library.track(id).and_then(|track| track.art_id.clone());
+    wait("the covers", &|| {
+        ids.iter().all(|id| cover_of(*id).is_some())
+    });
+    assert_eq!(asked.load(Ordering::SeqCst), 3, "each address once");
+    let cover = cover_of(ids[0]).expect("a cover");
+    assert!(
+        ids.iter()
+            .all(|id| cover_of(*id).as_deref() == Some(&*cover))
+    );
+    let shown = || library.load_art_rgba(&cover, 64).is_some();
+    assert!(shown());
+
+    // The file goes. Nothing is fetched until the cover is asked for.
+    let lose = || std::fs::remove_file(library.art_path(&cover)).expect("the cover's file");
+    lose();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    // Shown: it is not there, and comes from the server again, asked for once
+    // (the first address gives the picture all three tracks have).
+    let generation = library.art_generation();
+    assert!(!shown());
+    wait("the cover to be fetched again", &|| {
+        library.art_generation() > generation
+    });
+    assert!(shown());
+    wait("the fetching to end", &|| asked.load(Ordering::SeqCst) >= 4);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
+    assert!(
+        ids.iter()
+            .all(|id| cover_of(*id).as_deref() == Some(&*cover))
+    );
+
+    // Gone again, later in the same run: shown again, it is fetched again.
+    lose();
+    let generation = library.art_generation();
+    assert!(!shown());
+    wait("the cover to be fetched once more", &|| {
+        library.art_generation() > generation
+    });
+    assert!(shown());
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(asked.load(Ordering::SeqCst), 5);
+
+    // Gone, and its tracks are added again (queued again from the server's page):
+    // the cover they had is not taken for there while its file is not, and is
+    // fetched again, once for the three.
+    lose();
+    let again: Vec<i64> = library.add_remote(&tracks).into_iter().flatten().collect();
+    assert_eq!(again, ids);
+    wait("the cover of the tracks added again", &|| {
+        library.art_path(&cover).is_file()
+    });
+    assert!(shown());
+    assert!(
+        ids.iter()
+            .all(|id| cover_of(*id).as_deref() == Some(&*cover))
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(asked.load(Ordering::SeqCst), 6);
+    // Added once more with the cover there: nothing is asked for.
+    let before = asked.load(Ordering::SeqCst);
+    library.add_remote(&tracks);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(asked.load(Ordering::SeqCst), before);
+}
+
 /// A session written by another version, with a value this one cannot read (a repeat
 /// mode it does not know, a number written as text), is read with that value at its
 /// default and the rest as it was: the stored queue is kept, not taken for none and

@@ -1563,6 +1563,14 @@ fn run_art_worker(inner: Arc<Inner>) {
                 jobs.failed.insert(art_id.clone());
             }
         }
+        // No file of the library has this picture: it may be the cover of a media
+        // server's track, which is fetched again from where it came (by the thread
+        // that fetches servers' covers, not here: a server may be slow or gone).
+        // When it has come, whoever asked is told as for one that was made. (Only
+        // now that the attempt is on record: its coming takes the record back.)
+        if !regenerated {
+            inner.refetch_remote_art(&art_id);
+        }
         // A cover made before pictures were turned upright that could not be made
         // again (it is a server's, or the disk of its songs is away) is shown as it
         // is: whoever asked for it is told to ask again, as for one that was made
