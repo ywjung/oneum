@@ -15,6 +15,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
@@ -63,6 +64,18 @@ public final class MainActivity extends NativeActivity {
     private static final String TAG = "OnEum";
     private static final int ASK_NOTIFICATIONS = 2;
     private static final int ASK_MUSIC = 3;
+    /**
+     * An answer to the question for a right that comes sooner than this was not given
+     * by a person: the system did not ask (see onRequestPermissionsResult).
+     */
+    private static final long NOT_ASKED_MS = 300;
+    /**
+     * Under this, with the right's name, it is kept that the system no longer asks
+     * for a right: the second "no" was seen. (Under the name alone earlier versions
+     * kept the same, but also after a question that was only put away. Such a mark
+     * may be right or wrong: see onRequestPermissionsResult for what is made of it.)
+     */
+    private static final String NO_LONGER_ASKED = "refused:";
     /** What became of a file that was offered (Native.onHandedOut). */
     private static final int HANDED_OUT_KEPT = 0;
     private static final int HANDED_OUT_PUT_AWAY = 1;
@@ -96,6 +109,12 @@ public final class MainActivity extends NativeActivity {
     /** Which file is offered under which request code. */
     private final SparseArray<String> handingOut = new SparseArray<>();
     private boolean askedForNotifications;
+    /**
+     * When the system was last asked for the right to read music, and whether it
+     * would have explained the question then (see onRequestPermissionsResult).
+     */
+    private long askedForMusicAt;
+    private boolean explainedBefore;
     /** 0: the app follows the phone's theme, 1: it is light, 2: it is dark. */
     private int appearance;
 
@@ -343,7 +362,10 @@ public final class MainActivity extends NativeActivity {
         // The right to read music was given in the settings meanwhile: when it is taken
         // away again there, the system asks anew, and so does the app.
         if (checkSelfPermission(musicPermission()) == PackageManager.PERMISSION_GRANTED) {
-            asked().edit().remove(musicPermission()).apply();
+            asked().edit()
+                    .remove(NO_LONGER_ASKED + musicPermission())
+                    .remove(musicPermission())
+                    .apply();
         }
         Native.onForeground(1);
     }
@@ -365,13 +387,38 @@ public final class MainActivity extends NativeActivity {
         }
         String permission = musicPermission();
         boolean given = results[0] == PackageManager.PERMISSION_GRANTED;
-        // Said no, and the system would not explain again: it does not ask any more
-        // (the second no), and the next ask goes to the settings instead.
-        asked().edit()
-                .putBoolean(permission, !given && !shouldShowRequestPermissionRationale(permission))
-                .apply();
+        boolean explains = shouldShowRequestPermissionRationale(permission);
+        // The system stops asking with the second "no", and that is when it stops
+        // offering to explain: the next ask goes to the settings instead.
+        boolean refusedForGood = !given && explainedBefore && !explains;
+        // Not given, and nothing to explain before or after: the question was put
+        // away without an answer (a touch beside it, Back), which changes nothing and
+        // lets the system ask again; or the system did not ask at all (it had stopped
+        // asking before that was kept here, or a policy of the phone forbids the
+        // right). Both come here as "not given".
+        boolean unanswered = !given && !explainedBefore && !explains;
+        boolean markedBefore = asked().getBoolean(permission, false);
+        android.content.SharedPreferences.Editor kept = asked().edit()
+                .putBoolean(NO_LONGER_ASKED + permission, refusedForGood);
+        if (!unanswered) {
+            // An earlier version's mark has done its work: the right is given, or the
+            // system showed by a real answer whether it still asks.
+            kept.remove(permission);
+        }
+        kept.apply();
         if (given) {
             Native.onForeground(1);
+            return;
+        }
+        // Where the system did not ask, the press that asked would do nothing: it
+        // leads to the settings. That it did not ask is told by an answer that came
+        // at once, or by an earlier version's mark (which may also stand after a
+        // question that was only put away: then the system has asked now, and the
+        // settings follow as they did with that version). Nothing is kept of this
+        // guess, so that a question put away in a hurry is asked again the next time.
+        boolean atOnce = SystemClock.elapsedRealtime() - askedForMusicAt < NOT_ASKED_MS;
+        if (unanswered && (atOnce || markedBefore)) {
+            showAppSettings();
         }
     }
 
@@ -621,22 +668,31 @@ public final class MainActivity extends NativeActivity {
     /**
      * Asks for the right to read music and audio. Where the system no longer asks (the
      * user said no to it twice), the app's page of the system's settings is shown.
+     * (Once the right is offered to be explained again, the system asks again: it was
+     * changed in the settings meanwhile.)
      */
     public void askMusicAccess() {
         runOnUiThread(() -> {
             String permission = musicPermission();
-            if (asked().getBoolean(permission, false)
-                    && !shouldShowRequestPermissionRationale(permission)) {
-                try {
-                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:" + getPackageName())));
-                } catch (RuntimeException error) {
-                    Log.w(TAG, "no settings page of the app", error);
-                }
+            boolean explains = shouldShowRequestPermissionRationale(permission);
+            if (asked().getBoolean(NO_LONGER_ASKED + permission, false) && !explains) {
+                showAppSettings();
                 return;
             }
+            explainedBefore = explains;
+            askedForMusicAt = SystemClock.elapsedRealtime();
             requestPermissions(new String[] {permission}, ASK_MUSIC);
         });
+    }
+
+    /** The app's page of the system's settings, where its rights are given. */
+    private void showAppSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (RuntimeException error) {
+            Log.w(TAG, "no settings page of the app", error);
+        }
     }
 
     public void askAllFilesAccess() {
