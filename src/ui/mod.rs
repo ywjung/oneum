@@ -1136,6 +1136,10 @@ impl OneumApp {
                 self.go(Nav::Songs);
                 self.history.clear();
             }
+            // (Nor is a playlist that is gone one to go back to: the Back button is
+            // there while there is something to go back to. See `back_from`.)
+            self.history
+                .retain(|nav| still_there(nav, &self.settings.smart_playlists, &self.playlists));
         }
         let (previous, previous_index) = (self.player.current, self.player.queue_index);
         self.player = self.core.player.snapshot();
@@ -1766,20 +1770,13 @@ impl OneumApp {
     }
 
     fn go_back(&mut self) {
-        while let Some(previous) = self.history.pop() {
-            // A smart playlist renamed or deleted since is passed over: going back to
-            // it would show an empty list under a name that is no longer there.
-            if let Nav::Smart(name) = &previous
-                && !self
-                    .settings
-                    .smart_playlists
-                    .iter()
-                    .any(|p| &p.name == name)
-            {
-                continue;
-            }
+        let back = back_from(
+            &mut self.history,
+            &self.settings.smart_playlists,
+            &self.playlists,
+        );
+        if let Some(previous) = back {
             self.nav = previous;
-            return;
         }
     }
 
@@ -4285,6 +4282,37 @@ fn restate_pins(pinned: &mut Vec<Pin>, restate: impl Fn(&Pin) -> Pin) {
     });
 }
 
+/// Whether the view `nav` is still there to go back to: a playlist while the library
+/// has it, a smart playlist while there is one of its name.
+fn still_there(
+    nav: &Nav,
+    smart: &[app::settings::SmartPlaylist],
+    playlists: &[PlaylistInfo],
+) -> bool {
+    match nav {
+        Nav::Smart(name) => smart.iter().any(|p| &p.name == name),
+        Nav::Playlist(id) => playlists.iter().any(|p| p.id == *id),
+        _ => true,
+    }
+}
+
+/// The view Back leads to: the last one of `history` that is still there. A playlist
+/// deleted since (while an album reached from it was open), or a smart playlist
+/// renamed or deleted since, is passed over and dropped: going back to it would show
+/// an empty list under a name that is no longer there.
+fn back_from(
+    history: &mut Vec<Nav>,
+    smart: &[app::settings::SmartPlaylist],
+    playlists: &[PlaylistInfo],
+) -> Option<Nav> {
+    while let Some(previous) = history.pop() {
+        if still_there(&previous, smart, playlists) {
+            return Some(previous);
+        }
+    }
+    None
+}
+
 /// Takes `items` out of the playlist `id` (on the edit thread), and says what the
 /// window is to be told of it: nothing, when none of them is in the playlist.
 fn remove_from_playlist(library: &Library, id: i64, items: &[i64]) -> Option<AppEvent> {
@@ -4777,6 +4805,53 @@ t8  INFO memory: mappings=3100 this run\n";
             ]
         );
         assert!(bad_exits("x  exit 0\ny  ended by the user\n").is_empty());
+    }
+
+    /// Back passes over what is no longer there: a playlist that was deleted while
+    /// an album reached from it was open, like a smart playlist that was renamed or
+    /// deleted. (It led into the deleted playlist: an empty list without a name.)
+    #[test]
+    fn back_passes_over_what_is_gone() {
+        let smart = |name: &str| app::settings::SmartPlaylist {
+            name: name.into(),
+            query: "rating:5".into(),
+        };
+        let playlist = |id: i64| PlaylistInfo {
+            id,
+            name: format!("List {id}"),
+            item_count: 0,
+        };
+        let (smarts, playlists) = ([smart("Loved")], [playlist(5)]);
+        // Songs, then a playlist, an album from it, the album's artist.
+        let visited = || vec![Nav::Songs, Nav::Playlist(5), Nav::Album(7)];
+        let mut history = visited();
+        assert_eq!(
+            back_from(&mut history, &smarts, &playlists),
+            Some(Nav::Album(7))
+        );
+        assert_eq!(
+            back_from(&mut history, &smarts, &playlists),
+            Some(Nav::Playlist(5))
+        );
+        assert_eq!(history, [Nav::Songs]);
+        // The playlist was deleted meanwhile: Back from the album leads past it.
+        let mut history = vec![Nav::Songs, Nav::Playlist(5)];
+        assert_eq!(back_from(&mut history, &smarts, &[]), Some(Nav::Songs));
+        assert!(history.is_empty());
+        // So for a smart playlist that is gone; one that is there is gone back to.
+        let mut history = vec![
+            Nav::Smart("Loved".into()),
+            Nav::Smart("Gone".into()),
+            Nav::Playlist(6),
+        ];
+        assert_eq!(
+            back_from(&mut history, &smarts, &playlists),
+            Some(Nav::Smart("Loved".into()))
+        );
+        // Nothing left to go back to.
+        let mut history = vec![Nav::Playlist(6)];
+        assert_eq!(back_from(&mut history, &smarts, &playlists), None);
+        assert!(history.is_empty());
     }
 
     /// A library in a temporary folder with three songs, and their ids.
