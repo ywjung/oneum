@@ -379,9 +379,12 @@ impl Browser {
             let mut folder = folder;
             let result = dav::listing(&folder.url, &credentials.access())
                 .map(|listing| {
-                    // The folder is kept by the address its server names it by (a
-                    // server may send a request on to another of its addresses):
-                    // what is in the folder lies under that one.
+                    // The folder is kept by the address that gave the listing: the
+                    // one that was typed, or the one its server sent the request on
+                    // to (another address of the same server, and no folder that
+                    // holds this one). What is in the folder lies under that one.
+                    // A name the server only writes in its listing is not taken
+                    // for the folder's address (see `dav::Listing::place`).
                     folder.url = listing.place;
                 })
                 .map_err(why_of);
