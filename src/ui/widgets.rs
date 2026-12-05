@@ -109,16 +109,35 @@ pub fn art_placeholder(ui: &Ui, rect: egui::Rect, radius: f32) {
     );
 }
 
-/// Paints a cover texture (or the placeholder) into `rect`.
-pub fn art(ui: &Ui, rect: egui::Rect, texture: Option<egui::TextureId>, radius: f32) {
-    match texture {
-        Some(id) => {
-            let image = egui::Image::new(egui::load::SizedTexture::new(id, rect.size()))
-                .corner_radius(radius);
-            image.paint_at(ui, rect);
-        }
+/// Paints a cover (or the placeholder) into `rect` so that it fills it: a picture of
+/// another shape than the rect shows its middle, cut to the rect's shape, and is never
+/// stretched. For a cover among others or beside text (a row, a cell of the grid, the
+/// player bar), where every cover takes the same place.
+pub fn art(ui: &Ui, rect: egui::Rect, cover: Option<super::art::Cover>, radius: f32) {
+    match cover {
+        Some(cover) => paint_cover(ui, rect, cover, cover.middle_for(rect.size()), radius),
         None => art_placeholder(ui, rect, radius),
     }
+}
+
+/// Paints a cover (or the placeholder) into `rect` whole: as large as fits, in the
+/// middle. For the places where the cover itself is looked at, large and with nothing
+/// beside it (Song Info, an album's page and the player on a phone): nothing of a
+/// booklet's page or a photograph is cut off there.
+pub fn art_whole(ui: &Ui, rect: egui::Rect, cover: Option<super::art::Cover>, radius: f32) {
+    let all = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    match cover {
+        Some(cover) => paint_cover(ui, cover.whole_in(rect), cover, all, radius),
+        None => art_placeholder(ui, rect, radius),
+    }
+}
+
+/// Paints the part `uv` of a cover's picture (0 to 1 each way) into `rect`.
+fn paint_cover(ui: &Ui, rect: egui::Rect, cover: super::art::Cover, uv: egui::Rect, radius: f32) {
+    egui::Image::new(egui::load::SizedTexture::new(cover.texture, rect.size()))
+        .uv(uv)
+        .corner_radius(radius)
+        .paint_at(ui, rect);
 }
 
 /// Centered message for empty views.

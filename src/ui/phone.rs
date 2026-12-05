@@ -2668,7 +2668,7 @@ impl OneumApp {
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
             let texture = self.art.get(album.art_id.as_deref(), true);
-            widgets::art(ui, rect, texture, 12.0);
+            widgets::art_whole(ui, rect, texture, 12.0);
             ui.add_space(12.0);
             let width = ui.available_width() - 2.0 * SIDE;
             ui.allocate_ui(vec2(width, 0.0), |ui| {
@@ -4193,7 +4193,7 @@ impl OneumApp {
                 let texture = self
                     .art
                     .get(track.as_ref().and_then(|t| t.art_id.as_deref()), true);
-                widgets::art(ui, art, texture, 14.0);
+                widgets::art_whole(ui, art, texture, 14.0);
             }
         }
 

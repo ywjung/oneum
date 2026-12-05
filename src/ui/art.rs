@@ -9,7 +9,7 @@
 //! plays on in the background) the worker waits with them, instead of filling memory
 //! with pictures that nobody sees.
 use crate::library::{ArtImage, Library};
-use eframe::egui;
+use eframe::egui::{self, Rect, Vec2, pos2, vec2};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -59,6 +59,44 @@ impl ArtSize {
     }
 }
 
+/// A cover that can be drawn: its texture, and the shape of its picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cover {
+    pub texture: egui::TextureId,
+    /// Width and height of the picture in pixels. A cover is not always square (a
+    /// scanned booklet, a cassette's inlay, a photograph).
+    pub size: Vec2,
+}
+
+impl Cover {
+    /// The part of the picture that fills a place of the size `place` without being
+    /// stretched: its middle, cut to the shape of the place (what stands over is cut
+    /// off on both sides alike). In the coordinates of a texture: 0 to 1 each way.
+    pub fn middle_for(self, place: Vec2) -> Rect {
+        let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        if !(self.size.x > 0.0 && self.size.y > 0.0 && place.x > 0.0 && place.y > 0.0) {
+            return all;
+        }
+        // How many times wider the picture's shape is than the place's.
+        let wider = (self.size.x / self.size.y) / (place.x / place.y);
+        let part = if wider > 1.0 {
+            vec2(1.0 / wider, 1.0)
+        } else {
+            vec2(1.0, wider)
+        };
+        Rect::from_center_size(all.center(), part)
+    }
+
+    /// Where in `place` the whole picture goes: as large as fits, in the middle.
+    pub fn whole_in(self, place: Rect) -> Rect {
+        if !(self.size.x > 0.0 && self.size.y > 0.0) {
+            return place;
+        }
+        let scale = (place.width() / self.size.x).min(place.height() / self.size.y);
+        Rect::from_center_size(place.center(), self.size * scale)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     id: String,
@@ -67,7 +105,18 @@ struct Key {
 
 struct Entry {
     texture: egui::TextureHandle,
+    /// The picture's width and height in pixels.
+    size: Vec2,
     last_used: u64,
+}
+
+impl Entry {
+    fn cover(&self) -> Cover {
+        Cover {
+            texture: self.texture.id(),
+            size: self.size,
+        }
+    }
 }
 
 /// Which textures go so that no more than `cap` are kept: those that were not on screen
@@ -219,6 +268,7 @@ impl ArtCache {
                         key,
                         Entry {
                             texture,
+                            size: vec2(image.width as f32, image.height as f32),
                             last_used: self.frame,
                         },
                     );
@@ -278,8 +328,8 @@ impl ArtCache {
         self.changes += 1;
     }
 
-    /// Texture for `art_id`, requesting it in the background when not loaded yet.
-    pub fn get(&mut self, art_id: Option<&str>, large: bool) -> Option<egui::TextureId> {
+    /// Cover for `art_id`, requesting it in the background when not loaded yet.
+    pub fn get(&mut self, art_id: Option<&str>, large: bool) -> Option<Cover> {
         let size = if large {
             ArtSize::Large
         } else {
@@ -288,16 +338,16 @@ impl ArtCache {
         self.get_sized(art_id, size)
     }
 
-    /// Texture for `art_id` in `size`, requesting it in the background when not loaded
+    /// Cover for `art_id` in `size`, requesting it in the background when not loaded
     /// yet. Until it is there, the cover in another size is shown if that is loaded.
-    pub fn get_sized(&mut self, art_id: Option<&str>, size: ArtSize) -> Option<egui::TextureId> {
+    pub fn get_sized(&mut self, art_id: Option<&str>, size: ArtSize) -> Option<Cover> {
         let key = Key {
             id: art_id?.to_string(),
             size,
         };
         if let Some(entry) = self.textures.get_mut(&key) {
             entry.last_used = self.frame;
-            return Some(entry.texture.id());
+            return Some(entry.cover());
         }
         self.ask(&key);
         let frame = self.frame;
@@ -312,7 +362,7 @@ impl ArtCache {
                 let entry = self.textures.get_mut(&stand_in)?;
                 // It is on screen too: it must not be thrown out from under it.
                 entry.last_used = frame;
-                Some(entry.texture.id())
+                Some(entry.cover())
             })
     }
 
@@ -538,6 +588,48 @@ mod tests {
         assert_eq!(requests.take(), Some(key(first_of_frame_2 + 1)));
     }
 
+    /// Until a cover is there in the size that is wanted, the same cover in another
+    /// size is shown, with the shape it has.
+    #[test]
+    fn a_cover_in_another_size_stands_in_until_the_wanted_one_is_there() {
+        let ctx = egui::Context::default();
+        let gate = Arc::new(Gate::default());
+        let mut cache = ArtCache::with_loader(
+            {
+                let gate = Arc::clone(&gate);
+                move |_, pixels| {
+                    if pixels == ArtSize::Large.pixels() {
+                        gate.wait();
+                    }
+                    // (Three wide for two high, whatever the size.)
+                    Some(picture(pixels / 2, pixels / 3))
+                }
+            },
+            ctx.clone(),
+        );
+        let mut small = None;
+        wait_for("the small cover", || {
+            cache.begin_frame(&ctx);
+            small = cache.get(Some("cover"), false);
+            small.is_some()
+        });
+        let small = small.unwrap();
+        assert_eq!(small.size, vec2(128.0, 85.0));
+        // The large one is being decoded: the small one is given for it.
+        cache.begin_frame(&ctx);
+        assert_eq!(cache.get(Some("cover"), true), Some(small));
+        gate.open();
+        let mut large = None;
+        wait_for("the large cover", || {
+            cache.begin_frame(&ctx);
+            large = cache
+                .get(Some("cover"), true)
+                .filter(|cover| *cover != small);
+            large.is_some()
+        });
+        assert_eq!(large.unwrap().size, vec2(320.0, 213.0));
+    }
+
     /// What has just come on screen is decoded before what waits from earlier frames;
     /// what is asked for in one frame, in the order it is drawn.
     #[test]
@@ -698,6 +790,123 @@ mod tests {
         frames(&mut cache, 1);
         cache.library_changed();
         frames(&mut cache, 2);
+    }
+
+    /// A cover that is not square fills its square with its middle: it is cut to the
+    /// square's shape, not pressed into it.
+    #[test]
+    fn a_cover_that_is_not_square_is_not_stretched_into_its_square() {
+        let ctx = egui::Context::default();
+        for (width, height) in [(300, 200), (200, 300), (256, 256)] {
+            let mut cache =
+                ArtCache::with_loader(move |_, _| Some(picture(width, height)), ctx.clone());
+            let mut cover = None;
+            wait_for("the cover", || {
+                cache.begin_frame(&ctx);
+                cover = cache.get(Some("cover"), false);
+                cover.is_some()
+            });
+            let place = egui::Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(240.0, 240.0));
+            let drawn = pictures_drawn(&ctx, |ui| {
+                super::super::widgets::art(ui, place, cover, 6.0);
+            });
+            assert_eq!(drawn.len(), 1, "one picture is drawn");
+            let (rect, uv) = drawn[0];
+            assert_eq!(rect, place, "the square is filled");
+            // The part of the picture that is shown has the shape of its place.
+            let shown = egui::vec2(uv.width() * width as f32, uv.height() * height as f32);
+            assert!(
+                (shown.x / shown.y - 1.0).abs() < 0.01,
+                "{width}x{height}: a part of {shown:?} pixels is shown in a square"
+            );
+            // It is the middle, and as much of it as fits.
+            assert!((uv.center() - egui::pos2(0.5, 0.5)).length() < 0.001);
+            assert!((uv.width().max(uv.height()) - 1.0).abs() < 0.001);
+
+            // Where the cover itself is looked at, all of it is shown: as large as
+            // fits into the square, in its middle, in its own shape.
+            let drawn = pictures_drawn(&ctx, |ui| {
+                super::super::widgets::art_whole(ui, place, cover, 6.0);
+            });
+            assert_eq!(drawn.len(), 1, "one picture is drawn");
+            let (rect, uv) = drawn[0];
+            assert_eq!(uv, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+            assert!(place.expand(0.001).contains_rect(rect));
+            assert!((rect.center() - place.center()).length() < 0.001);
+            assert!((rect.width().max(rect.height()) - 240.0).abs() < 0.001);
+            let shape = width as f32 / height as f32;
+            assert!((rect.width() / rect.height() - shape).abs() < 0.01);
+        }
+    }
+
+    /// The rectangles that `draw` paints with a picture: where each is, and which part
+    /// of its picture it shows.
+    fn pictures_drawn(
+        ctx: &egui::Context,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> Vec<(Rect, Rect)> {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| draw(ui));
+        // (The textures are not drawn anywhere here.)
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.brush.as_ref().map(|brush| (rect.rect, brush.uv)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Which part of a picture fills a place, and where a whole picture goes in one:
+    /// for a wide and a tall picture, in a square and in a place that is not one.
+    #[test]
+    fn a_picture_is_cut_to_its_place_or_fitted_into_it() {
+        let cover = |width: f32, height: f32| Cover {
+            texture: egui::TextureId::default(),
+            size: vec2(width, height),
+        };
+        let uv = |left: f32, top: f32, right: f32, bottom: f32| {
+            Rect::from_min_max(pos2(left, top), pos2(right, bottom))
+        };
+        let close =
+            |a: Rect, b: Rect| (a.min - b.min).length() < 0.001 && (a.max - b.max).length() < 0.001;
+        let square = vec2(100.0, 100.0);
+        // Three wide for two high: a sixth is cut off at the left and at the right.
+        let cut = cover(600.0, 400.0).middle_for(square);
+        assert!(close(cut, uv(1.0 / 6.0, 0.0, 5.0 / 6.0, 1.0)), "{cut:?}");
+        // Two wide for three high: a sixth at the top and at the bottom.
+        let cut = cover(400.0, 600.0).middle_for(square);
+        assert!(close(cut, uv(0.0, 1.0 / 6.0, 1.0, 5.0 / 6.0)), "{cut:?}");
+        // A square picture, and a picture of its place's shape: all of it.
+        assert_eq!(
+            cover(256.0, 256.0).middle_for(square),
+            uv(0.0, 0.0, 1.0, 1.0)
+        );
+        let cut = cover(600.0, 400.0).middle_for(vec2(150.0, 100.0));
+        assert!(close(cut, uv(0.0, 0.0, 1.0, 1.0)), "{cut:?}");
+        // A square picture in a wide place: its middle band.
+        let cut = cover(256.0, 256.0).middle_for(vec2(200.0, 100.0));
+        assert!(close(cut, uv(0.0, 0.25, 1.0, 0.75)), "{cut:?}");
+
+        let place = Rect::from_min_size(pos2(10.0, 20.0), square);
+        let fitted = cover(600.0, 400.0).whole_in(place);
+        let expected = Rect::from_center_size(place.center(), vec2(100.0, 200.0 / 3.0));
+        assert!(close(fitted, expected), "{fitted:?}");
+        let fitted = cover(400.0, 600.0).whole_in(place);
+        let expected = Rect::from_center_size(place.center(), vec2(200.0 / 3.0, 100.0));
+        assert!(close(fitted, expected), "{fitted:?}");
+        assert!(close(cover(256.0, 256.0).whole_in(place), place));
+        // (A small picture is made larger to fit, like every cover is.)
+        assert!(close(cover(32.0, 32.0).whole_in(place), place));
+
+        // No picture to speak of, or no place: nothing to divide by.
+        assert_eq!(cover(0.0, 0.0).middle_for(square), uv(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(
+            cover(300.0, 200.0).middle_for(Vec2::ZERO),
+            uv(0.0, 0.0, 1.0, 1.0)
+        );
+        assert_eq!(cover(0.0, 0.0).whole_in(place), place);
     }
 
     #[test]

@@ -2588,7 +2588,7 @@ impl OneumApp {
                 ui.vertical_centered(|ui| {
                     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
                     let texture = self.art.get(track.art_id.as_deref(), true);
-                    widgets::art(ui, rect, texture, 8.0);
+                    widgets::art_whole(ui, rect, texture, 8.0);
                 });
                 ui.add_space(8.0);
                 ui.add(
