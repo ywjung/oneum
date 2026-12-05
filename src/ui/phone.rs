@@ -1214,6 +1214,34 @@ fn artist_line<'a>(track: &'a Track, unknown: &'a str) -> &'a str {
     }
 }
 
+/// What is said after a scan that was asked for when a music folder may not be read. A
+/// desk is told where its system gives the consent. A phone (`phone`) is told what is
+/// done there: where reading music takes a right of the system (`by_right`: Android)
+/// that right is given from the app's settings; elsewhere (an iPhone) the folder was
+/// linked, and is linked again.
+pub(super) fn folder_denied_words(
+    s: &'static crate::i18n::Strings,
+    phone: bool,
+    by_right: bool,
+) -> &'static str {
+    match (phone, by_right) {
+        (false, _) => s.notice_folder_permission,
+        (true, true) => s.phone_folder_no_access,
+        (true, false) => s.phone_linked_no_access,
+    }
+}
+
+/// What is said while a scan that was asked for finds nothing for a long time. On a
+/// desk that is most likely the system asking whether the folder may be read; a phone
+/// asks no such thing while a folder is read, there it is the folder that is slow.
+pub(super) fn scan_waiting_words(s: &'static crate::i18n::Strings, phone: bool) -> &'static str {
+    if phone {
+        s.phone_scan_slow
+    } else {
+        s.scan_waiting_permission
+    }
+}
+
 /// Whether the pages of the library have a place for this song: the page of its album,
 /// those of its genres, its row among all songs. Not a song of a media server or of a
 /// network folder: it plays without being in the library, and a page that was opened
@@ -6494,6 +6522,100 @@ mod tests {
             at = words.pass(Vec::new(), 2, &second, Some(6), "na 6");
         }
         assert!((0.0..600.0).contains(&at), "line 6 stands at {at}");
+    }
+
+    /// A word of `text` that belongs to a desk: what is done there with a pointer, and
+    /// what its system is called and asks.
+    fn of_a_desk(text: &str) -> Option<&'static str> {
+        [
+            "클릭",
+            "click",
+            "Click",
+            "macOS",
+            "Finder",
+            "시스템 설정",
+            "System Settings",
+        ]
+        .into_iter()
+        .find(|word| text.contains(word))
+    }
+
+    /// A list with nothing in it tells how something gets into it. On the phone
+    /// screens that is not a right-click: it is the song's "more", which brings up
+    /// what a right-click does on a desk. In Korean and in English.
+    #[test]
+    fn an_empty_list_of_a_phone_tells_what_a_finger_does() {
+        use crate::i18n::{EN, KO};
+        let listen_again = [
+            Rediscover::Played,
+            Rediscover::Added,
+            Rediscover::MostPlayed,
+            Rediscover::Forgotten,
+        ];
+        for s in [&KO, &EN] {
+            for nav in [Nav::Favorites, Nav::Playlist(1)] {
+                let words = |phone| {
+                    OneumApp::empty_list_words(s, &nav, Rediscover::default(), false, phone)
+                };
+                let (_, title, hint) = words(true);
+                assert_eq!(of_a_desk(hint), None, "{nav:?}: {hint}");
+                assert!(hint.contains(s.phone_more), "{nav:?}: {hint}");
+                // On a desk it is said as it was, under the same title.
+                let (_, desk_title, desk_hint) = words(false);
+                assert_eq!(title, desk_title);
+                assert_ne!(hint, desk_hint);
+            }
+            // No other empty list of a phone speaks of a desk either.
+            let lists = [
+                Nav::Songs,
+                Nav::Albums,
+                Nav::Artists,
+                Nav::Genres,
+                Nav::Recent,
+                Nav::Album(1),
+                Nav::Artist("A".into()),
+                Nav::Genre("G".into()),
+                Nav::Smart("S".into()),
+                Nav::Folder(std::path::PathBuf::from("/music")),
+            ];
+            for nav in &lists {
+                for rediscover in listen_again {
+                    for searched in [false, true] {
+                        let (_, title, hint) =
+                            OneumApp::empty_list_words(s, nav, rediscover, searched, true);
+                        assert!(!title.is_empty(), "{nav:?}");
+                        assert_eq!(of_a_desk(title), None, "{nav:?}: {title}");
+                        assert_eq!(of_a_desk(hint), None, "{nav:?}: {hint}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What is said about a scan (a folder that may not be read; nothing found for a
+    /// long time) tells a phone what is done on a phone: not where macOS gives its
+    /// consent, nor of a question macOS asks. A desk is told as before.
+    #[test]
+    fn the_notices_of_a_scan_tell_a_phone_what_is_done_on_a_phone() {
+        use crate::i18n::{EN, KO};
+        for s in [&KO, &EN] {
+            for by_right in [false, true] {
+                let denied = folder_denied_words(s, true, by_right);
+                assert_eq!(of_a_desk(denied), None, "{denied}");
+                assert_eq!(
+                    folder_denied_words(s, false, by_right),
+                    s.notice_folder_permission
+                );
+            }
+            // (Where a right is given, and where a folder is linked: two things to do.)
+            assert_ne!(
+                folder_denied_words(s, true, true),
+                folder_denied_words(s, true, false)
+            );
+            let waiting = scan_waiting_words(s, true);
+            assert_eq!(of_a_desk(waiting), None, "{waiting}");
+            assert_eq!(scan_waiting_words(s, false), s.scan_waiting_permission);
+        }
     }
 
     /// "Find" shows the search tab and gives its field the keyboard: not behind a

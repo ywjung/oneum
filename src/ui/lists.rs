@@ -1096,27 +1096,44 @@ impl OneumApp {
     }
 
     pub(super) fn empty_list_message(&self, ui: &mut Ui, nav: &Nav, has_query: bool) {
-        let s = self.s();
-        let (icon, title, body) = if has_query {
-            (Icon::Search, s.empty_search, s.empty_search_hint)
-        } else {
-            match nav {
-                Nav::Favorites => (Icon::Heart, s.empty_favorites, s.empty_favorites_hint),
-                Nav::Recent => match self.rediscover {
-                    Rediscover::Played | Rediscover::MostPlayed => (Icon::Note, s.empty_recent, ""),
-                    Rediscover::Added => (Icon::Note, s.empty_search, ""),
-                    Rediscover::Forgotten => {
-                        (Icon::Clock, s.empty_forgotten, s.empty_forgotten_hint)
-                    }
-                },
-                Nav::Playlist(_) => (Icon::Queue, s.empty_playlist, s.empty_playlist_hint),
-                Nav::Genres => (Icon::Tag, s.empty_genres, s.empty_genres_hint),
-                Nav::Smart(_) => (Icon::Search, s.empty_search, s.smart_hint),
-                Nav::Folder(_) => (Icon::Folder, s.empty_search, ""),
-                _ => (Icon::Note, s.empty_search, ""),
-            }
-        };
+        let (icon, title, body) =
+            Self::empty_list_words(self.s(), nav, self.rediscover, has_query, self.phone_mode);
         widgets::empty_state(ui, icon, title, body);
+    }
+
+    /// What a list with nothing in it says: an icon, what is the matter, and what to
+    /// do about it. On the phone screens (`phone`) that is something done with a
+    /// finger: nothing is right-clicked there, a song's "more" brings up what a
+    /// right-click does on a desk.
+    pub(super) fn empty_list_words(
+        s: &'static crate::i18n::Strings,
+        nav: &Nav,
+        rediscover: Rediscover,
+        has_query: bool,
+        phone: bool,
+    ) -> (Icon, &'static str, &'static str) {
+        if has_query {
+            return (Icon::Search, s.empty_search, s.empty_search_hint);
+        }
+        match nav {
+            Nav::Favorites if phone => {
+                (Icon::Heart, s.empty_favorites, s.phone_empty_favorites_hint)
+            }
+            Nav::Playlist(_) if phone => {
+                (Icon::Queue, s.empty_playlist, s.phone_empty_playlist_hint)
+            }
+            Nav::Favorites => (Icon::Heart, s.empty_favorites, s.empty_favorites_hint),
+            Nav::Recent => match rediscover {
+                Rediscover::Played | Rediscover::MostPlayed => (Icon::Note, s.empty_recent, ""),
+                Rediscover::Added => (Icon::Note, s.empty_search, ""),
+                Rediscover::Forgotten => (Icon::Clock, s.empty_forgotten, s.empty_forgotten_hint),
+            },
+            Nav::Playlist(_) => (Icon::Queue, s.empty_playlist, s.empty_playlist_hint),
+            Nav::Genres => (Icon::Tag, s.empty_genres, s.empty_genres_hint),
+            Nav::Smart(_) => (Icon::Search, s.empty_search, s.smart_hint),
+            Nav::Folder(_) => (Icon::Folder, s.empty_search, ""),
+            _ => (Icon::Note, s.empty_search, ""),
+        }
     }
 
     /// Arrow keys, Home/End, Page Up/Down, Return, ⌘A and Delete for the song list.

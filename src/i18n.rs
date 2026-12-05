@@ -902,6 +902,11 @@ strings! {
     phone_search_here: "이 목록에서 검색", "Search This List";
     phone_search_here_hint: "이 목록에서 찾기", "Find in this list";
     phone_show_in_songs: "곡 목록에서 보기", "Show in Songs";
+    phone_empty_favorites_hint: "곡의 ‘더 보기’에서 즐겨찾기에 추가할 수 있습니다.", "Add songs to Favorites from their “More” menu.";
+    phone_empty_playlist_hint: "곡의 ‘더 보기’에서 이 플레이리스트에 추가할 수 있습니다.", "Add songs to this playlist from their “More” menu.";
+    phone_folder_no_access: "이 폴더를 읽을 권한이 없습니다. 설정 → 보관함에서 파일 접근을 허용한 뒤 다시 스캔하세요.", "OnEum is not allowed to read this folder. Allow file access in Settings → Library, then rescan.";
+    phone_linked_no_access: "이 폴더를 읽을 권한이 없습니다. 설정 → 보관함에서 연결을 해제한 뒤 폴더를 다시 연결하세요.", "OnEum is not allowed to read this folder. Unlink it in Settings → Library, then link the folder again.";
+    phone_scan_slow: "폴더를 읽는 데 시간이 걸리고 있습니다. 꽂은 저장 장치의 폴더라면 연결되어 있는지 확인하세요.", "Reading the folder is taking a while. If it is on a plugged-in drive, check that the drive is connected.";
     phone_apple_import_hint: "Mac의 Apple Music에서 파일 ▸ 보관함 ▸ 보관함 내보내기로 저장한 XML 파일을 이 휴대폰으로 옮긴 뒤 고르세요. 곡은 들어 있는 폴더와 파일 이름으로 찾으므로, Mac의 음악 폴더를 그대로 복사해 넣은 곡에 적용됩니다. 재생 횟수는 더하지 않고 큰 쪽을 남깁니다. 음악 파일은 바꾸지 않습니다.",
         "Bring the XML file saved with File ▸ Library ▸ Export Library… in Apple Music on a Mac over to this phone, then choose it. Songs are found by the folders they are in and their file names, so it applies to music copied from the Mac's music folder as it is. Play counts are not added up: the larger one is kept. Music files are not changed.";
     phone_match_rate_desc: "곡마다 그 곡의 샘플레이트로 내보내 달라고 iPhone에 요청합니다. 받아 주면 변환 없이 나갑니다.",

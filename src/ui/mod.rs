@@ -1216,7 +1216,12 @@ impl OneumApp {
             });
             if denied {
                 self.alert = Some(Toast {
-                    text: self.s().notice_folder_permission.into(),
+                    text: phone::folder_denied_words(
+                        self.s(),
+                        crate::platform::PHONE,
+                        crate::platform::STORAGE_NEEDS_ACCESS,
+                    )
+                    .into(),
                     warning: true,
                     action: None,
                     expires: None,
@@ -1246,7 +1251,7 @@ impl OneumApp {
                 .is_some_and(|t| t.elapsed() > Duration::from_secs(4))
         {
             self.toast = Some(Toast {
-                text: self.s().scan_waiting_permission.into(),
+                text: phone::scan_waiting_words(self.s(), crate::platform::PHONE).into(),
                 warning: false,
                 action: None,
                 expires: Some(Instant::now() + Duration::from_secs(20)),
