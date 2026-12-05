@@ -4503,49 +4503,21 @@ impl OneumApp {
     fn phone_seek_bar(&mut self, ui: &mut Ui) {
         let s = self.s();
         let current = self.player.current;
-        let duration_s = current.map_or(0.0, |c| c.duration_ms as f64 / 1000.0);
-        let live_s = self.player.position_now_ms() as f64 / 1000.0;
-        // After a seek the snapshot still shows the old position for a moment; keep the
-        // thumb where the finger put it until the player has caught up.
-        if let Some((target, since)) = self.seek_pending
-            && ((live_s - target).abs() < 1.5 || since.elapsed() > Duration::from_millis(1500))
-        {
-            self.seek_pending = None;
-        }
-        let pending = self.seek_pending.map(|(target, _)| target);
-        let mut shown = self
-            .seek_drag
-            .or(pending)
-            .unwrap_or(live_s)
-            .min(duration_s.max(0.0));
-        let enabled = current.is_some() && duration_s > 0.0;
+        // (What the finger holds, and when it is given up: see `SeekDrag`. A finger
+        // the system took chooses no place.)
+        let mut bar = self.seek_bar(ui.ctx());
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = ui.available_width();
             ui.spacing_mut().interact_size.y = 30.0;
-            let slider =
-                egui::Slider::new(&mut shown, 0.0..=duration_s.max(0.001)).show_value(false);
-            let response = ui.add_enabled(enabled, slider);
-            response.widget_info(|| egui::WidgetInfo::slider(true, shown, s.seek_bar));
-            if response.dragged() {
-                self.seek_drag = Some(shown);
-            } else if response.drag_stopped() && self.touch_taken {
-                // A finger the system took did not choose a place: the song plays on
-                // where it is.
-                self.seek_drag = None;
-            } else if response.drag_stopped() || response.changed() {
-                self.core
-                    .player
-                    .send(Command::SeekTo((shown * 1000.0) as u64));
-                self.seek_drag = None;
-                self.seek_pending = Some((shown, Instant::now()));
-            }
+            let response = self.seek_slider(ui, &mut bar);
             // The section that is marked for repeating: its ends, on the rail.
             if let Some(section) = self.player.section
-                && duration_s > 0.0
+                && bar.duration_s > 0.0
             {
-                super::player_bar::section_marks(ui, response.rect, section, duration_s);
+                super::player_bar::section_marks(ui, response.rect, section, bar.duration_s);
             }
         });
+        let shown = bar.shown_s;
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
         let dim = theme::dim(ui);
         ui.painter().text(
@@ -4556,14 +4528,9 @@ impl OneumApp {
             dim,
         );
         // At the right: the whole length or what is left of it; a tap changes which.
-        let total_ms = current.map_or(0, |c| c.duration_ms);
         let remaining = self.settings.show_remaining_time;
-        let text = if remaining {
-            let left = total_ms.saturating_sub((shown * 1000.0) as u64);
-            format!("-{}", format_time(left))
-        } else {
-            format_time(total_ms)
-        };
+        let total_ms = current.map(|current| current.duration_ms);
+        let text = super::player_bar::length_text(total_ms, shown, remaining);
         ui.painter().text(
             line.right_center(),
             Align2::RIGHT_CENTER,

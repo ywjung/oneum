@@ -610,7 +610,9 @@ pub struct OneumApp {
     queue_view: (f32, f32),
     /// Where the queue list was on screen in the previous frame.
     queue_rect: egui::Rect,
-    seek_drag: Option<f64>,
+    /// The thumb of the seek bar while the pointer holds it (the player bar's, or the
+    /// one of a phone's player), and in which song.
+    seek_drag: Option<player_bar::SeekDrag>,
     /// A seek that was sent but is not yet reflected in the player snapshot:
     /// `(target seconds, when)`. The thumb stays there instead of jumping back.
     seek_pending: Option<(f64, Instant)>,
