@@ -567,6 +567,30 @@ fn sidebar_fixed_height(pinned: usize) -> f32 {
 }
 const QUEUE_ROW: f32 = 44.0;
 
+/// Whether the library has the album `track` is of: only then does the album's name
+/// (or its cover) lead to the album. A media server's song is of an album the
+/// library has not (unless it has that very album too), and the page of an album
+/// that is not there gives way to the grid of all albums.
+pub(super) fn album_is_there(
+    snapshot: &crate::library::LibrarySnapshot,
+    track: &crate::model::Track,
+) -> bool {
+    snapshot.album_index(track.album_key).is_some()
+}
+
+/// The place of the next row of the queue list, the row of the entry `item`, and
+/// what the pointer does with it.
+///
+/// The row is known by its entry, not by its place among the rows that are drawn
+/// (which the list's place decides, and of which each uses up more than the one
+/// number the list counts on): what belongs to a row stays with its entry when the
+/// list moves, an open menu above all.
+fn queue_row(ui: &mut Ui, item: crate::playback::ItemId) -> (egui::Rect, egui::Response) {
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), QUEUE_ROW));
+    let id = ui.scope_id().with(("queue-row", item));
+    (rect, ui.interact(rect, id, Sense::click_and_drag()))
+}
+
 /// A full-width selectable row in the sidebar.
 /// How far to scroll per frame while something is dragged near the top or bottom edge of
 /// a list occupying `rect`; `None` away from the edges.
@@ -2061,10 +2085,7 @@ impl OneumApp {
                 } else {
                     snap.get(item.track)
                 };
-                let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), QUEUE_ROW),
-                    Sense::click_and_drag(),
-                );
+                let (rect, response) = queue_row(ui, item.id);
                 let title = track.map_or("—", |t| t.title.as_str());
                 let artist = track.map_or("", |t| t.artist.as_str());
                 let name = format!("{title}, {artist}");
@@ -2617,8 +2638,13 @@ impl OneumApp {
                         ui.add(egui::Label::new(RichText::new(artist).size(14.0)).wrap());
                     }
                 }
-                if !track.album.is_empty() && ui.link(&track.album).clicked() {
-                    actions.push(Action::Go(Nav::Album(track.album_key)));
+                // The album, as the artist: a link where the library has it.
+                if !track.album.is_empty() {
+                    if !album_is_there(&self.snapshot, &track) {
+                        ui.add(egui::Label::new(track.album.as_str()).wrap());
+                    } else if ui.link(&track.album).clicked() {
+                        actions.push(Action::Go(Nav::Album(track.album_key)));
+                    }
                 }
                 if !track.available {
                     ui.add_space(4.0);
@@ -3068,6 +3094,103 @@ mod tests {
             processing_lines("P", "None", &steps(&["a", "b", "c"]), 10.0, 1, measure),
             ["P: a · b · c"]
         );
+    }
+
+    /// A song's album is a link (and its cover a button) only where the library has
+    /// the album, so that it always leads somewhere. A media server's song is of an
+    /// album the library has not (the page of an album that is not there gave way to
+    /// the grid of all albums), unless the library has that very album too.
+    #[test]
+    fn an_album_leads_on_only_where_the_library_has_it() {
+        use crate::library::{LibrarySnapshot, album_key};
+        let of_album = |id, album: &str, artist: &str, path: &str| {
+            let path = std::path::PathBuf::from(path);
+            Track {
+                album: album.into(),
+                album_artist: artist.into(),
+                album_key: album_key(album, artist, false, &path),
+                path,
+                ..test_track(id)
+            }
+        };
+        let own = of_album(1, "Abbey Road", "The Beatles", "/music/abbey/01.flac");
+        let untitled = of_album(2, "", "", "/music/loose/02.flac");
+        let snapshot = LibrarySnapshot::from_tracks(vec![own.clone(), untitled.clone()]);
+        assert!(super::album_is_there(&snapshot, &own));
+        assert!(super::album_is_there(&snapshot, &untitled), "the folder's");
+        // (A server's songs have ids below nought and no file of their own.)
+        let served = of_album(-7, "Kind of Blue", "Miles Davis", "/dlna/7");
+        assert!(!super::album_is_there(&snapshot, &served));
+        let served_too = of_album(-8, "Abbey Road", "The Beatles", "/dlna/8");
+        assert!(super::album_is_there(&snapshot, &served_too));
+    }
+
+    /// A row of the queue is its entry, wherever the list stands: a menu opened on a
+    /// row stays that entry's when the list moves under it (it once became the menu
+    /// of the row that came to stand two places on, whose "Play Now" then played
+    /// another song, and went away when the list moved by one row).
+    #[test]
+    fn a_queue_rows_menu_stays_with_its_entry_when_the_list_moves() {
+        use super::{QUEUE_ROW, queue_row};
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        // One pass with the list moved to `offset`; returns the entries whose menu
+        // was shown in it.
+        let mut pass = |events: Vec<egui::Event>, offset: f32| {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 10.0 * QUEUE_ROW),
+                )),
+                events,
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut menus = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("queue")
+                    .auto_shrink([false, false])
+                    .vertical_scroll_offset(offset)
+                    .show_rows(ui, QUEUE_ROW, 100, |ui, range| {
+                        for index in range {
+                            let item = 1000 + index as crate::playback::ItemId;
+                            let (rect, response) = queue_row(ui, item);
+                            // (As the row draws its title and artist.)
+                            let _text = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                            response.context_menu(|ui| {
+                                menus.push(item);
+                                let _ = ui.button("Play Now");
+                            });
+                        }
+                    });
+            });
+            output.textures_delta.clear();
+            menus
+        };
+        let secondary = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(pass(Vec::new(), 0.0).is_empty());
+        // The menu of the sixth row from the top: the entry 1005.
+        let at = egui::pos2(100.0, 5.5 * QUEUE_ROW);
+        pass(
+            vec![egui::Event::PointerMoved(at), secondary(at, true)],
+            0.0,
+        );
+        pass(vec![secondary(at, false)], 0.0);
+        assert_eq!(pass(Vec::new(), 0.0), [1005]);
+        // The list moves on by one row, by two, by three: the menu is still 1005's.
+        for rows in [1.0, 2.0, 3.0] {
+            let offset = rows * QUEUE_ROW;
+            pass(Vec::new(), offset);
+            assert_eq!(pass(Vec::new(), offset), [1005], "moved by {rows} rows");
+        }
     }
 
     #[test]

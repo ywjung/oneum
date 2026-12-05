@@ -110,8 +110,17 @@ impl OneumApp {
             .and_then(|c| self.track(c.track_id))
             .cloned();
         let dim = theme::dim(ui);
-        let (rect, art_response) =
-            ui.allocate_exact_size(egui::Vec2::splat(ART_SIZE), Sense::click());
+        // The cover leads to the album where the library has it (a media server's
+        // song is of an album it has not): only there is it something to press.
+        let album_there = track
+            .as_ref()
+            .is_some_and(|track| super::panels::album_is_there(&self.snapshot, track));
+        let sense = if album_there {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, art_response) = ui.allocate_exact_size(egui::Vec2::splat(ART_SIZE), sense);
         let texture = self
             .art
             .get(track.as_ref().and_then(|t| t.art_id.as_deref()), false);
@@ -126,10 +135,12 @@ impl OneumApp {
         } else {
             track.album.as_str()
         };
-        // (A button to a screen reader, named for where it goes.)
-        let named = format!("{}: {album}", s.go_to_album);
-        art_response
-            .widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, &named));
+        if album_there {
+            // (A button to a screen reader, named for where it goes.)
+            let named = format!("{}: {album}", s.go_to_album);
+            art_response
+                .widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, &named));
+        }
         if art_response.on_hover_text(album).clicked() {
             // (From the mini player: the full window comes back to show it.)
             self.mini_toggle |= self.mini.is_some();
