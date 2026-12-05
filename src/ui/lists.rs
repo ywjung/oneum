@@ -602,6 +602,102 @@ fn follow_selection(
     }
 }
 
+/// What [`find_as_typed`] made of the keys of a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Typed {
+    /// Backspace was the letters' key: it is not "remove from the playlist".
+    took_backspace: bool,
+    /// The letters changed: they are forgotten a while after, in a pass that has to
+    /// come for it.
+    typing: bool,
+}
+
+/// Typing letters selects the first song of `state` whose title starts with them (or,
+/// failing that, contains them). The letters accumulate while typing continues, and
+/// Backspace takes the last one back. `typed` are the letters of this pass,
+/// `backspaces` how often Backspace was pressed in it, `now` its time; `title_of`
+/// gives the title of a row's song.
+fn find_as_typed<'a>(
+    state: &mut ListState,
+    typed: &str,
+    backspaces: usize,
+    now: std::time::Instant,
+    title_of: impl Fn(&Row) -> &'a str,
+) -> Typed {
+    let fresh = state
+        .typeahead_at
+        .is_some_and(|at| now.duration_since(at) < TYPEAHEAD_TIMEOUT);
+    if !fresh {
+        state.typeahead.clear();
+    }
+    // Right after letters, Backspace is their key, also once it has taken the last
+    // of them back: held down a little too long, it does not go on to take the song
+    // that was found out of the playlist.
+    let took_backspace = fresh && backspaces > 0;
+    let mut taken_back = false;
+    if took_backspace {
+        for _ in 0..backspaces {
+            taken_back |= state.typeahead.pop().is_some();
+        }
+    }
+    // A leading space is play/pause, not the start of a title.
+    let typed = if state.typeahead.is_empty() {
+        typed.trim_start()
+    } else {
+        typed
+    };
+    if typed.is_empty() && !took_backspace {
+        return Typed::default();
+    }
+    state.typeahead.push_str(typed);
+    state.typeahead_at = Some(now);
+    let made = Typed {
+        took_backspace,
+        typing: true,
+    };
+    // (No letters left, or none changed: what is selected stays.)
+    if state.typeahead.is_empty() || (typed.is_empty() && !taken_back) {
+        return made;
+    }
+    // Korean letters arrive as the keys that were pressed (nothing puts them
+    // together into syllables where no field is typed into): the titles are
+    // compared in that form then. `ㅎㅏㄴ` finds `한여름`.
+    let korean = crate::library::has_hangul(&state.typeahead);
+    let form = |text: &str| -> String {
+        if korean {
+            crate::library::typed_keys(text)
+        } else {
+            text.to_lowercase()
+        }
+    };
+    let needle = form(&state.typeahead);
+    if state
+        .typeahead_forms
+        .as_ref()
+        .is_none_or(|(made_korean, _)| *made_korean != korean)
+    {
+        let forms = state.rows.iter().map(|row| form(title_of(row))).collect();
+        state.typeahead_forms = Some((korean, forms));
+    }
+    let forms = state
+        .typeahead_forms
+        .as_ref()
+        .map_or(&[][..], |(_, forms)| forms.as_slice());
+    let found = forms
+        .iter()
+        .position(|title| title.starts_with(&needle))
+        .or_else(|| forms.iter().position(|title| title.contains(&needle)));
+    if let Some(index) = found {
+        let key = state.rows[index].key;
+        state.selection.clear();
+        state.selection.insert(key);
+        state.anchor = Some(key);
+        state.cursor = Some(key);
+        state.scroll_to = Some(index);
+    }
+    made
+}
+
 /// What a row of a list is told apart by.
 trait RowKey {
     fn key(&self) -> u64;
@@ -1052,7 +1148,7 @@ impl OneumApp {
         // Edit ▸ Select All arrives as a key event carrying its own modifiers, so the
         // event is matched rather than the keyboard state.
         let select_all = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A));
-        let (step, enter, delete, shift) = ui.input(|i| {
+        let (step, enter, delete_key, backspaces, shift) = ui.input(|i| {
             let plain = !i.modifiers.command && !i.modifiers.alt;
             let page = 12isize;
             let step = if !plain {
@@ -1077,14 +1173,22 @@ impl OneumApp {
                 // (Pressed, not held: the list is not started again and again. The
                 // arrows and Delete are held to go on.)
                 plain && self.key_presses.pressed(i, egui::Key::Enter),
-                plain && (i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)),
+                plain && i.key_pressed(egui::Key::Delete),
+                if plain {
+                    i.num_presses(egui::Key::Backspace)
+                } else {
+                    0
+                },
                 i.modifiers.shift,
             )
         });
         if select_all {
             state.selection = state.rows.iter().map(|r| r.key).collect();
         }
-        self.typeahead(ui, state);
+        // Backspace right after letters that were typed to find a song takes the last
+        // of them back: it is not "remove from the playlist" then.
+        let erased = self.typeahead(ui, state, backspaces);
+        let delete = delete_key || (backspaces > 0 && !erased);
         let position =
             |rows: &[Row], key: Option<u64>| key.and_then(|k| rows.iter().position(|r| r.key == k));
         if let Some(step) = step {
@@ -1134,11 +1238,12 @@ impl OneumApp {
         }
     }
 
-    /// Typing letters selects the first song whose title starts with them (or, failing
-    /// that, contains them). The letters accumulate while typing continues.
-    fn typeahead(&self, ui: &Ui, state: &mut ListState) {
+    /// Typing letters selects the first song whose title starts with them (see
+    /// [`find_as_typed`]). `backspaces`: how often Backspace was pressed in this pass;
+    /// returns whether it was the letters' key.
+    fn typeahead(&self, ui: &Ui, state: &mut ListState, backspaces: usize) -> bool {
         if egui::Popup::is_any_open(ui.ctx()) {
-            return;
+            return false;
         }
         let typed: String = ui.input(|i| {
             if i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt {
@@ -1155,65 +1260,14 @@ impl OneumApp {
                 })
                 .collect()
         });
+        let snapshot = &self.snapshot;
+        let title_of = |row: &Row| snapshot.tracks[row.idx as usize].title.as_str();
         let now = std::time::Instant::now();
-        let fresh = state
-            .typeahead_at
-            .is_some_and(|at| now.duration_since(at) < TYPEAHEAD_TIMEOUT);
-        if !fresh {
-            state.typeahead.clear();
+        let made = find_as_typed(state, &typed, backspaces, now, title_of);
+        if made.typing {
+            ui.ctx().request_repaint_after(TYPEAHEAD_TIMEOUT);
         }
-        // A leading space is play/pause, not the start of a title.
-        let typed = if state.typeahead.is_empty() {
-            typed.trim_start()
-        } else {
-            typed.as_str()
-        };
-        if typed.is_empty() {
-            return;
-        }
-        state.typeahead.push_str(typed);
-        state.typeahead_at = Some(now);
-        ui.ctx().request_repaint_after(TYPEAHEAD_TIMEOUT);
-        // Korean letters arrive as the keys that were pressed (nothing puts them
-        // together into syllables where no field is typed into): the titles are
-        // compared in that form then. `ㅎㅏㄴ` finds `한여름`.
-        let korean = crate::library::has_hangul(&state.typeahead);
-        let form = |text: &str| -> String {
-            if korean {
-                crate::library::typed_keys(text)
-            } else {
-                text.to_lowercase()
-            }
-        };
-        let needle = form(&state.typeahead);
-        if state
-            .typeahead_forms
-            .as_ref()
-            .is_none_or(|(made_korean, _)| *made_korean != korean)
-        {
-            let forms = state
-                .rows
-                .iter()
-                .map(|row| form(&self.snapshot.tracks[row.idx as usize].title))
-                .collect();
-            state.typeahead_forms = Some((korean, forms));
-        }
-        let forms = state
-            .typeahead_forms
-            .as_ref()
-            .map_or(&[][..], |(_, forms)| forms.as_slice());
-        let found = forms
-            .iter()
-            .position(|title| title.starts_with(&needle))
-            .or_else(|| forms.iter().position(|title| title.contains(&needle)));
-        if let Some(index) = found {
-            let key = state.rows[index].key;
-            state.selection.clear();
-            state.selection.insert(key);
-            state.anchor = Some(key);
-            state.cursor = Some(key);
-            state.scroll_to = Some(index);
-        }
+        made.took_backspace
     }
 
     fn track_list(
@@ -2383,8 +2437,8 @@ impl OneumApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        Follow, Rediscover, RowKey, cursor_after, folder_entries, follow_selection, genre_entries,
-        rediscover,
+        Follow, Rediscover, RowKey, cursor_after, find_as_typed, folder_entries, follow_selection,
+        genre_entries, rediscover,
     };
     use crate::model::{Track, TrackId, test_track};
     use crate::ui::Row;
@@ -2645,6 +2699,71 @@ mod tests {
         assert_eq!(cursor_after(&before, &rows(&[10, 30]), None), None);
         // A cursor that was in no row of the list before (another list's).
         assert_eq!(cursor_after(&before, &rows(&[10, 30]), Some(99)), None);
+    }
+
+    /// Letters typed into a list find a song, and Backspace takes the last of them
+    /// back: right after letters it is their key, not "remove from the playlist"
+    /// (which took the song that had just been found out of the playlist).
+    #[test]
+    fn backspace_takes_back_a_letter_typed_to_find_a_song() {
+        use crate::ui::ListState;
+        use std::time::{Duration, Instant};
+        let titles = ["Come Together", "Something", "Sun King", "Because"];
+        let rows: Vec<Row> = (0..titles.len())
+            .map(|i| Row {
+                key: 10 + i as u64,
+                idx: i as u32,
+            })
+            .collect();
+        let mut state = ListState {
+            rows,
+            ..Default::default()
+        };
+        let title_of = |row: &Row| titles[row.idx as usize];
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let selected = |state: &ListState| state.selection.iter().copied().collect::<Vec<_>>();
+        // Backspace with no letters typed is not theirs: it is "remove".
+        let made = find_as_typed(&mut state, "", 1, at(0), title_of);
+        assert_eq!((made.took_backspace, made.typing), (false, false));
+        // "s", "o": Something. But "su" was meant.
+        find_as_typed(&mut state, "s", 0, at(100), title_of);
+        let made = find_as_typed(&mut state, "o", 0, at(300), title_of);
+        assert_eq!((made.took_backspace, made.typing), (false, true));
+        assert_eq!(
+            (state.typeahead.as_str(), selected(&state)),
+            ("so", vec![11])
+        );
+        let made = find_as_typed(&mut state, "", 1, at(500), title_of);
+        assert_eq!((made.took_backspace, made.typing), (true, true));
+        assert_eq!(
+            (state.typeahead.as_str(), selected(&state)),
+            ("s", vec![11])
+        );
+        find_as_typed(&mut state, "u", 0, at(700), title_of);
+        assert_eq!(
+            (state.typeahead.as_str(), selected(&state)),
+            ("su", vec![12])
+        );
+        // Held down, Backspace takes all letters back (what the letters that are left
+        // find is selected: "s" again), and goes on being theirs when none is left:
+        // the song stays selected, and stays in the list.
+        for (n, ms) in [900, 950, 1000, 1050, 1900].into_iter().enumerate() {
+            let made = find_as_typed(&mut state, "", 1, at(ms), title_of);
+            assert!(made.took_backspace, "Backspace number {n}");
+        }
+        assert_eq!((state.typeahead.as_str(), selected(&state)), ("", vec![11]));
+        // Letters typed after that begin anew.
+        find_as_typed(&mut state, "b", 0, at(2000), title_of);
+        assert_eq!(
+            (state.typeahead.as_str(), selected(&state)),
+            ("b", vec![13])
+        );
+        // A while after the last letter, they are forgotten, and Backspace is "remove"
+        // again.
+        let made = find_as_typed(&mut state, "", 1, at(3500), title_of);
+        assert_eq!((made.took_backspace, made.typing), (false, false));
+        assert_eq!((state.typeahead.as_str(), selected(&state)), ("", vec![13]));
     }
 
     /// A row names its song by its place in the library it was built from. When the
