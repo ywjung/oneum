@@ -24,6 +24,9 @@ const ZETA: f32 = 0.8;
 /// A sample this close to full scale lights the peak lamp.
 const PEAK_LAMP_LEVEL: f32 = 0.989;
 const PEAK_LAMP_HOLD: Duration = Duration::from_millis(1200);
+/// The peaks of a reading count when the reading before was taken no longer ago than
+/// this (the longest step the needles take as one, see [`Needle::advance`]).
+const PEAK_READING_GAP: Duration = Duration::from_millis(250);
 /// Width of a dial relative to its height.
 pub const DIAL_ASPECT: f32 = 1.55;
 /// The needle sweeps this far to either side of straight up.
@@ -100,6 +103,8 @@ pub struct MeterState {
     pub needles: [Needle; 2],
     peak_until: [Option<Instant>; 2],
     last_frame: Option<Instant>,
+    /// When levels were last given to [`MeterState::update`].
+    last_reading: Option<Instant>,
 }
 
 impl MeterState {
@@ -111,11 +116,22 @@ impl MeterState {
             now.saturating_duration_since(last).as_secs_f32()
         });
         self.last_frame = Some(now);
+        // The peaks of a reading are the highest samples since the reading before
+        // (`audio::LevelMeter::read` hands them out once). After a time in which
+        // nobody read (the meters were put away, the window was hidden, the song was
+        // paused) they are the peaks of all that time: a lamp lit for them now would
+        // show clipping that is not in what is heard now.
+        let peaks_are_of_now = self
+            .last_reading
+            .is_some_and(|last| now.saturating_duration_since(last) <= PEAK_READING_GAP);
+        if levels.is_some() {
+            self.last_reading = Some(now);
+        }
         let mut busy = levels.is_some();
         for ch in 0..2 {
             let target = levels.map_or(0.0, |l| deflection(l.average[ch]));
             self.needles[ch].advance(target, dt);
-            if levels.is_some_and(|l| l.peak[ch] >= PEAK_LAMP_LEVEL) {
+            if peaks_are_of_now && levels.is_some_and(|l| l.peak[ch] >= PEAK_LAMP_LEVEL) {
                 self.peak_until[ch] = Some(now + PEAK_LAMP_HOLD);
             }
             if self.peak_until[ch].is_some_and(|until| until <= now) {
@@ -131,9 +147,11 @@ impl MeterState {
     }
 
     /// The meter is not being shown: forget the clock, so the first frame after it
-    /// comes back does not count the whole absence as one step.
+    /// comes back does not count the whole absence as one step, and when the levels
+    /// were last read, so the peaks of the absence light no lamp.
     pub fn suspend(&mut self) {
         self.last_frame = None;
+        self.last_reading = None;
     }
 }
 
@@ -597,5 +615,62 @@ mod tests {
         }
         assert!(meter.needles[0].position < 0.002 && !meter.peak_lit(0));
         assert!(now.duration_since(start) >= PEAK_LAMP_HOLD);
+    }
+
+    /// The peaks of a reading are the highest samples since the reading before. When
+    /// nobody read for a while (the meters were put away, the window was hidden, the
+    /// song was paused), that is a peak of some time ago: it lights no lamp now.
+    #[test]
+    fn a_peak_that_passed_unseen_lights_no_lamp() {
+        let quiet = crate::audio::Levels {
+            average: [0.1, 0.1],
+            peak: [0.2, 0.2],
+        };
+        let clipped = crate::audio::Levels {
+            average: [0.1, 0.1],
+            peak: [1.0, 1.0],
+        };
+        let frame = Duration::from_millis(16);
+        let start = Instant::now();
+
+        // The meters were put away and are shown again.
+        let mut meter = MeterState::default();
+        meter.update(Some(quiet), start);
+        meter.update(Some(quiet), start + frame);
+        meter.suspend();
+        let back = start + Duration::from_secs(60);
+        meter.update(Some(clipped), back);
+        assert!(!meter.peak_lit(0) && !meter.peak_lit(1));
+        // What is seen from then on lights them as ever.
+        meter.update(Some(quiet), back + frame);
+        assert!(!meter.peak_lit(0));
+        meter.update(Some(clipped), back + 2 * frame);
+        assert!(meter.peak_lit(0) && meter.peak_lit(1));
+
+        // Nothing was drawn for a while (a hidden window draws no frames).
+        let mut meter = MeterState::default();
+        meter.update(Some(quiet), start);
+        meter.update(Some(quiet), start + frame);
+        meter.update(Some(clipped), start + Duration::from_secs(5));
+        assert!(!meter.peak_lit(0) && !meter.peak_lit(1));
+
+        // The song was paused (no levels are read then) and goes on.
+        let mut meter = MeterState::default();
+        meter.update(Some(quiet), start);
+        meter.update(Some(quiet), start + frame);
+        let mut now = start + frame;
+        for _ in 0..200 {
+            now += frame;
+            meter.update(None, now);
+        }
+        meter.update(Some(clipped), now + frame);
+        assert!(!meter.peak_lit(0) && !meter.peak_lit(1));
+        meter.update(Some(clipped), now + 2 * frame);
+        assert!(meter.peak_lit(0) && meter.peak_lit(1));
+
+        // The very first reading: of the time before the meters were first drawn.
+        let mut meter = MeterState::default();
+        meter.update(Some(clipped), start);
+        assert!(!meter.peak_lit(0) && !meter.peak_lit(1));
     }
 }
