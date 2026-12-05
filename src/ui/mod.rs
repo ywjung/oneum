@@ -1439,7 +1439,7 @@ impl OneumApp {
         // Which keys are pressed in this pass, and which only held (before any of
         // the pass asks).
         let frame = ctx.cumulative_frame_nr();
-        ctx.input(|input| self.key_presses.begin_pass(frame, input));
+        ctx.input_mut(|input| self.key_presses.begin_pass(frame, input));
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files

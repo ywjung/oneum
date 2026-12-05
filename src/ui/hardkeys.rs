@@ -141,7 +141,7 @@ mod tests {
                 let mut pressed = false;
                 let mut output = ctx.run_ui(input, |ui| {
                     let frame = ui.ctx().cumulative_frame_nr();
-                    pressed = ui.ctx().input(|input| {
+                    pressed = ui.ctx().input_mut(|input| {
                         presses.begin_pass(frame, input);
                         presses.pressed(input, key)
                     });

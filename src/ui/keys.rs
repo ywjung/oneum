@@ -17,6 +17,17 @@
 //! any more. So a press that egui takes for a held key's still counts when the key
 //! sent nothing for longer than a held key ever waits between two presses
 //! ([`HELD_KEY_GAP`]): it was not held, it was let go of unseen.
+//!
+//! Space and Return do nothing anywhere that a held key should do again, and the UI
+//! library itself acts on each of their presses it finds in a pass's input: it
+//! presses the button (the switch, the stars) that has the keyboard, and it ends the
+//! typing into a one-line field. So the presses a held Space or Return sends are
+//! taken out of the pass's input before anything is drawn ([`KeyPresses::begin_pass`]):
+//! a focused play button paused and played in turn, a switch flipped on and on, and
+//! the name field of a question that a held Return had opened lost the keyboard at
+//! the key's next press. (The space a held Space types into a field is not the key's
+//! press but the text that comes with it, and stays. A field of several lines would
+//! want a held Return's presses back: there is none.)
 use eframe::egui::{Event, InputState, Key};
 use std::collections::HashMap;
 
@@ -38,14 +49,17 @@ pub(super) struct KeyPresses {
 
 impl KeyPresses {
     /// Goes through the input of the frame `frame` (`Context::cumulative_frame_nr`),
-    /// before anything in it asks [`Self::pressed`].
-    pub(super) fn begin_pass(&mut self, frame: u64, input: &InputState) {
+    /// before anything in it asks [`Self::pressed`] and before anything of it is
+    /// drawn: the presses a held Space or Return sends are taken out of the input
+    /// (see the module).
+    pub(super) fn begin_pass(&mut self, frame: u64, input: &mut InputState) {
         if self.frame == Some(frame) {
             return;
         }
         self.frame = Some(frame);
         self.now.clear();
-        for event in &input.events {
+        let time = input.time;
+        input.events.retain(|event| {
             let Event::Key {
                 key,
                 pressed: true,
@@ -53,16 +67,17 @@ impl KeyPresses {
                 ..
             } = event
             else {
-                continue;
+                return true;
             };
-            let before = self.last.insert(*key, input.time);
+            let before = self.last.insert(*key, time);
             // (What egui takes for a held key's press, of a key that sent nothing for
             // so long: its release was not seen. See the module.)
-            let held = *repeat && before.is_some_and(|at| input.time - at < HELD_KEY_GAP);
+            let held = *repeat && before.is_some_and(|at| time - at < HELD_KEY_GAP);
             if !held && !self.now.contains(key) {
                 self.now.push(*key);
             }
-        }
+            !(held && does_nothing_held(*key))
+        });
     }
 
     /// Whether `key` was pressed in this pass: it went down, and is not one that is
@@ -72,6 +87,12 @@ impl KeyPresses {
     pub(super) fn pressed(&self, input: &InputState, key: Key) -> bool {
         self.now.contains(&key) && input.key_pressed(key)
     }
+}
+
+/// The keys whose presses do nothing while the key is held, wherever they go: what
+/// they do is done once per press (see the module).
+fn does_nothing_held(key: Key) -> bool {
+    matches!(key, Key::Space | Key::Enter)
 }
 
 #[cfg(test)]
@@ -115,7 +136,7 @@ mod tests {
             let mut pressed = (false, false);
             let mut output = self.ctx.run_ui(input, |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
-                ui.ctx().input(|input| presses.begin_pass(frame, input));
+                ui.ctx().input_mut(|input| presses.begin_pass(frame, input));
                 pressed = ui.ctx().input(|input| {
                     (
                         presses.pressed(input, Key::Space),
@@ -207,7 +228,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
                 for _ in 0..2 {
-                    ui.ctx().input(|input| presses.begin_pass(frame, input));
+                    ui.ctx().input_mut(|input| presses.begin_pass(frame, input));
                     seen.push(ui.ctx().input(|input| presses.pressed(input, Key::Space)));
                 }
             });
@@ -243,7 +264,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut output = ctx.run_ui(input, |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
-            ui.ctx().input(|input| presses.begin_pass(frame, input));
+            ui.ctx().input_mut(|input| presses.begin_pass(frame, input));
             seen.push(ui.ctx().input(|input| presses.pressed(input, Key::Enter)));
             assert!(
                 ui.ctx()
@@ -253,5 +274,124 @@ mod tests {
         });
         output.textures_delta.clear();
         assert_eq!(seen, [true, false]);
+    }
+
+    /// What a held key does to a control that has the keyboard: the UI library
+    /// presses a focused button at every press of Space or Return it finds in the
+    /// input, a held key's too. A button with the keyboard is pressed once however
+    /// long the key is held (play and pause, a switch of Settings, a star more), and
+    /// again when the key is let go of and pressed again.
+    #[test]
+    fn a_held_key_presses_a_focused_button_once() {
+        for held in [Key::Space, Key::Enter] {
+            let ctx = egui::Context::default();
+            let mut presses = KeyPresses::default();
+            let mut clicks = 0;
+            let mut pass = |time: f64, events: Vec<Event>| {
+                let input = RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    ui.ctx().input_mut(|input| presses.begin_pass(frame, input));
+                    let button = ui.button("play");
+                    button.request_focus();
+                    clicks += usize::from(button.clicked());
+                });
+                output.textures_delta.clear();
+                clicks
+            };
+            assert_eq!(pass(1.0, Vec::new()), 0);
+            assert_eq!(pass(1.1, vec![key(held, true)]), 1, "{held:?} pressed");
+            // Held: its presses come after a wait, then quickly (two in a slow frame).
+            assert_eq!(pass(1.6, vec![key(held, true)]), 1, "{held:?} held");
+            assert_eq!(pass(1.65, vec![key(held, true), key(held, true)]), 1);
+            assert_eq!(pass(1.7, vec![key(held, false)]), 1);
+            assert_eq!(pass(1.8, vec![key(held, true)]), 2, "{held:?} again");
+            // Let go of and pressed again within one pass.
+            assert_eq!(pass(1.9, vec![key(held, false), key(held, true)]), 3);
+        }
+    }
+
+    /// Return held on a button that opens a question with a name to type: the field
+    /// is given the keyboard while the key is still down, and keeps it (the UI
+    /// library ends the typing into a one-line field at every Return it finds, a
+    /// held key's too: the field had lost the keyboard at once, and Return then
+    /// answered nothing). The next press of Return is the answer.
+    #[test]
+    fn a_held_return_does_not_end_the_typing_it_began() {
+        let ctx = egui::Context::default();
+        let mut presses = KeyPresses::default();
+        let mut name = String::from("Untitled");
+        // (Whether the field has the keyboard after the pass, whether Return answered.)
+        let mut pass = |time: f64, events: Vec<Event>, focus: bool| {
+            let input = RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut seen = (false, false);
+            let mut output = ctx.run_ui(input, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                ui.ctx().input_mut(|input| presses.begin_pass(frame, input));
+                let enter = ui.ctx().input(|input| presses.pressed(input, Key::Enter));
+                let field = ui.add(egui::TextEdit::singleline(&mut name));
+                if focus {
+                    field.request_focus();
+                }
+                seen = (field.has_focus(), field.lost_focus() && enter);
+            });
+            output.textures_delta.clear();
+            seen
+        };
+        // Return goes down (on the button that asks), and the question opens.
+        pass(1.0, vec![key(Key::Enter, true)], false);
+        assert_eq!(pass(1.02, Vec::new(), true), (true, false));
+        // Still held: the field keeps the keyboard, and nothing is answered.
+        assert_eq!(pass(1.5, vec![key(Key::Enter, true)], false), (true, false));
+        assert_eq!(
+            pass(1.55, vec![key(Key::Enter, true)], false),
+            (true, false)
+        );
+        assert_eq!(
+            pass(1.6, vec![key(Key::Enter, false)], false),
+            (true, false)
+        );
+        // Pressed for it: the typing ends, and that is the answer.
+        assert_eq!(pass(1.9, vec![key(Key::Enter, true)], false), (false, true));
+    }
+
+    /// The space a held Space types is not the key's press but the text that comes
+    /// with it: a held Space goes on typing spaces into a field.
+    #[test]
+    fn a_held_space_goes_on_typing_spaces() {
+        let ctx = egui::Context::default();
+        let mut presses = KeyPresses::default();
+        let mut text = String::new();
+        let typed = || vec![key(Key::Space, true), Event::Text(" ".into())];
+        let mut pass = |time: f64, events: Vec<Event>| {
+            let input = RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                ui.ctx().input_mut(|input| presses.begin_pass(frame, input));
+                let field = ui.add(egui::TextEdit::singleline(&mut text));
+                if !field.has_focus() {
+                    field.request_focus();
+                }
+            });
+            output.textures_delta.clear();
+        };
+        pass(1.0, Vec::new());
+        pass(1.1, Vec::new());
+        pass(1.2, typed());
+        pass(1.7, typed());
+        pass(1.75, typed());
+        assert_eq!(text, "   ");
     }
 }
