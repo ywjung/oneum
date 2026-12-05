@@ -1926,6 +1926,9 @@ impl<H: PlayerHost> Player<H> {
                     self.pause();
                     self.interrupted = true;
                 }
+                // Whether or not a song played: the system has stopped the stream,
+                // and it is started anew by whatever plays next (see the engine).
+                self.engine.stop_for_interruption();
             }
             Command::InterruptionOver { resume } => {
                 // Only a song that still stands paused where the interruption left it:

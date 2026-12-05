@@ -756,6 +756,25 @@ impl Engine {
         }
     }
 
+    /// Something else has taken the sound (a call, another app's music: an
+    /// interruption on a phone). The system stops the stream itself then, and the
+    /// library the stream is of marks it so: on an iPhone it is started again only
+    /// when the system says that playing may go on, which it does not always say.
+    /// What is known of the stream here would stay "running", and the next start
+    /// would start nothing: no sound, until the stall was noticed.
+    ///
+    /// So the stream is stopped here as well (after the fade the callback makes when
+    /// it still runs), and whoever plays next starts it in earnest. A stream that
+    /// is stopped already stays as it is.
+    pub fn stop_for_interruption(&mut self) {
+        self.fade_out_before_closing();
+        if let Sink::Device(stream) = &mut self.sink
+            && let Err(e) = stream.set_running(false)
+        {
+            tracing::debug!("could not stop the output stream: {e}");
+        }
+    }
+
     fn wake_stream(&mut self) {
         self.idle_since = if self.shared.is_playing() {
             None

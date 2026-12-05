@@ -45,10 +45,17 @@ pub fn activate() -> bool {
     }
 }
 
-/// Asked right before sound is made. The session was made the active one when the
-/// stream was opened ([`activate`]): there is nothing more to ask for here.
+/// Asked right before sound is made: whether the sound is this app's, or is now. The
+/// session is made the active one (again): it was when the stream was opened, but a
+/// stream outlives that. Something else that took the sound meanwhile (a call,
+/// another app's music) left the session inactive, and nothing makes it active again
+/// where the system does not say that playing may go on. A stream that is started
+/// then does not start (which reads as a lost device) or makes no sound.
+///
+/// Where the session is the active one this changes nothing. False while the system
+/// refuses (a call is on): no sound can be made then.
 pub fn claim() -> bool {
-    true
+    activate()
 }
 
 /// The player has answered the end of an interruption. Nothing depends on it here.
