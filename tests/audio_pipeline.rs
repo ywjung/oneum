@@ -572,6 +572,87 @@ fn aac_is_trimmed_to_the_music_whoever_encoded_it() {
     }
 }
 
+/// An MP4 track counts time in a scale of its own, which need not be its sample rate
+/// (most writers take the rate; some take a multiple of it, or milliseconds). The
+/// music of an AAC track in another scale is still all of what its edit list names:
+/// the track holds it. (Where the scale was not the rate, the length of the music
+/// was held against the length of the movie, which is the music's own without the
+/// priming in front of it: the priming's length was cut off the end.)
+#[test]
+fn aac_in_a_track_timed_in_another_scale_than_its_rate_keeps_its_end() {
+    let plain = fixture("gap_a.aac.m4a");
+    let mut file = std::fs::read(&plain).expect("fixture");
+    // The fixture's track with its time scale doubled: the scale, the track's length,
+    // the length of every packet and the place the edit begins at are all in ticks
+    // half as long. (The length of the edit is in the movie's scale and stays.)
+    let moov = file
+        .windows(4)
+        .rposition(|w| w == b"moov")
+        .expect("a moov box");
+    let payload = |file: &[u8], kind: &[u8; 4]| {
+        moov + 4
+            + file[moov..]
+                .windows(4)
+                .position(|w| w == kind)
+                .expect("the box")
+    };
+    let double = |file: &mut [u8], at: usize| {
+        let value: [u8; 4] = file[at..at + 4].try_into().unwrap();
+        let doubled = u32::from_be_bytes(value) * 2;
+        file[at..at + 4].copy_from_slice(&doubled.to_be_bytes());
+    };
+    // mdhd: version and flags, two dates, the time scale, the length.
+    let mdhd = payload(&file, b"mdhd");
+    assert_eq!(file[mdhd], 0, "version 0");
+    assert_eq!(file[mdhd + 12..mdhd + 16], 44_100u32.to_be_bytes());
+    double(&mut file, mdhd + 12);
+    double(&mut file, mdhd + 16);
+    // stts: version and flags, the number of entries, then (packets, length of each).
+    let stts = payload(&file, b"stts");
+    let entries: [u8; 4] = file[stts + 4..stts + 8].try_into().unwrap();
+    for entry in 0..u32::from_be_bytes(entries) as usize {
+        double(&mut file, stts + 8 + entry * 8 + 4);
+    }
+    // elst: version and flags, the number of edits, then (length, start, speed).
+    let elst = payload(&file, b"elst");
+    assert_eq!(file[elst..elst + 8], [0, 0, 0, 0, 0, 0, 0, 1], "one edit");
+    double(&mut file, elst + 8 + 4);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let scaled = dir.path().join("scaled.m4a");
+    std::fs::write(&scaled, &file).expect("written");
+
+    let info = TrackDecoder::open(&scaled).expect("opens").info().clone();
+    assert_eq!(info.total_frames, Some(44_100));
+    assert_eq!(
+        info,
+        TrackDecoder::open(&plain).expect("opens").info().clone()
+    );
+    // Sample for sample what the fixture is, to its last frame, and from any place.
+    let whole = decode_path(&plain);
+    assert_eq!(whole.len(), 44_100 * 2);
+    assert!(decode_path(&scaled) == whole);
+    for frame in [1_000, 22_050, 43_000] {
+        assert!(
+            decode_from(&scaled, frame) == decode_from(&plain, frame),
+            "from {frame}"
+        );
+    }
+
+    // An edit that claims more music than the track holds is still held to what the
+    // track holds, in either scale: all of it after the priming.
+    for (name, mut file) in [
+        ("long.m4a", std::fs::read(&plain).expect("fixture")),
+        ("long_scaled.m4a", file),
+    ] {
+        file[elst + 8..elst + 12].copy_from_slice(&60_000u32.to_be_bytes());
+        let long = dir.path().join(name);
+        std::fs::write(&long, file).expect("written");
+        let info = TrackDecoder::open(&long).expect("opens").info().clone();
+        assert_eq!(info.total_frames, Some(44_100), "{name}");
+        assert!(decode_path(&long) == whole, "{name}");
+    }
+}
+
 #[test]
 fn report_boundary_behaviour_of_other_lossy_formats() {
     for (first, second) in [("gap_a.ogg", "gap_b.ogg"), ("gap_a.mp2", "gap_b.mp2")] {

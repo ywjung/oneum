@@ -1103,6 +1103,8 @@ impl MediaDecoder {
         let track_id = track.id;
         let time_base = track.time_base;
         let stated_frames = track.num_frames;
+        // The track's length in the time it is counted in (the units of `time_base`).
+        let stated_length = track.duration.map(|length| length.get());
         let stated_delay = track.delay;
         let has_gapless_info = track.delay.is_some() || track.padding.is_some();
         let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
@@ -1159,6 +1161,20 @@ impl MediaDecoder {
         let reorder = (codec == "opus")
             .then(|| opus_channel_order(channels))
             .flatten();
+        // The track's own length in frames, the priming and the padding with it: as
+        // its reader counts it, which it does where the track's time is counted in
+        // frames; else from the track's length in the time it is counted in, rounded
+        // up, and by one unit more where a unit is longer than a frame (a length
+        // written in milliseconds is right to the millisecond). Not the length of
+        // the file as a whole, which the frames come from where the track names
+        // none: in an MP4 file that is the length of the edit, the music alone.
+        let own_frames = stated_frames.or_else(|| {
+            let (base, length) = (time_base?, stated_length?);
+            let frames_in = u128::from(base.numer.get()) * u128::from(sample_rate);
+            let units = u128::from(base.denom.get());
+            let frames = (u128::from(length) * frames_in).div_ceil(units) + frames_in / units;
+            u64::try_from(frames).ok()
+        });
         // AAC's priming and padding: the reader passes them on as audio. What the file
         // says about them is read here and applied while decoding.
         let trim = (codec == "aac" && !has_gapless_info)
@@ -1168,7 +1184,7 @@ impl MediaDecoder {
             // A note that claims more music than the track holds is wrong about the
             // length shown and sought in: the track's own length (less the priming) wins.
             .map(
-                |trim| match total_frames.map(|n| n.saturating_sub(trim.delay)) {
+                |trim| match own_frames.map(|n| n.saturating_sub(trim.delay)) {
                     Some(held) if held > 0 && trim.valid > held => Trim {
                         valid: held,
                         ..trim
