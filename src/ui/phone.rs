@@ -285,53 +285,75 @@ fn song_sheet_lines(
     lines: &[SongLine],
     now: &SongNow,
 ) -> Option<SongLine> {
+    use Look::{Plain, Warning};
     let mut tapped = None;
     for &line in lines {
-        let (icon, label, warning, answers) = match line {
-            SongLine::Relink => (Icon::Search, s.relink_song, false, now.missing),
-            SongLine::PlayNext => (Icon::Play, s.play_next, false, true),
-            SongLine::Enqueue => (Icon::Queue, s.add_to_queue, false, true),
-            SongLine::AddToPlaylist => (Icon::Playlist, s.add_to_playlist, false, true),
-            SongLine::Rating => (Icon::Tag, now.rating, false, true),
+        let (icon, label, look, answers) = match line {
+            SongLine::Relink => (Icon::Search, s.relink_song, Plain, now.missing),
+            SongLine::PlayNext => (Icon::Play, s.play_next, Plain, true),
+            SongLine::Enqueue => (Icon::Queue, s.add_to_queue, Plain, true),
+            SongLine::AddToPlaylist => (Icon::Playlist, s.add_to_playlist, Plain, true),
+            SongLine::Rating => (Icon::Tag, now.rating, Plain, true),
             SongLine::Favorite if now.favorite => {
-                (Icon::HeartFilled, s.remove_favorite, false, true)
+                (Icon::HeartFilled, s.remove_favorite, Plain, true)
             }
-            SongLine::Favorite => (Icon::Heart, s.add_favorite, false, true),
-            SongLine::GoToAlbum => (Icon::Album, s.go_to_album, false, true),
-            SongLine::GoToArtist => (Icon::Person, s.go_to_artist, false, now.artist),
-            SongLine::Info => (Icon::Info, s.song_info, false, true),
-            SongLine::ShowInFolder => (Icon::Folder, s.show_in_finder, false, true),
-            SongLine::ShowInSongs => (Icon::Note, s.phone_show_in_songs, false, true),
+            SongLine::Favorite => (Icon::Heart, s.add_favorite, Plain, true),
+            SongLine::GoToAlbum => (Icon::Album, s.go_to_album, Plain, true),
+            SongLine::GoToArtist => (Icon::Person, s.go_to_artist, Plain, now.artist),
+            SongLine::Info => (Icon::Info, s.song_info, Plain, true),
+            SongLine::ShowInFolder => (Icon::Folder, s.show_in_finder, Plain, true),
+            SongLine::ShowInSongs => (Icon::Note, s.phone_show_in_songs, Plain, true),
             // (The two that are about the song that plays: not said of another one.)
             SongLine::StopAfter => (
                 Icon::Pause,
                 s.menu_stop_after_current,
-                now.stop_after,
+                Look::Switch(now.stop_after),
                 now.playing,
             ),
-            SongLine::Section => (Icon::Repeat, now.section, now.repeating, now.playing),
-            SongLine::Sleep => (Icon::Clock, s.menu_sleep_timer, false, true),
-            SongLine::RemoveFromQueue => (Icon::Trash, s.remove_from_queue, true, true),
-            SongLine::RemoveFromPlaylist => (Icon::Trash, s.remove_from_playlist, true, true),
-            SongLine::RemoveFromLibrary => (Icon::Trash, s.remove_from_library, true, true),
+            // (Its words say what the next step is; the one that ends the repeating
+            // looks like what takes something away.)
+            SongLine::Section if now.repeating => (Icon::Repeat, now.section, Warning, now.playing),
+            SongLine::Section => (Icon::Repeat, now.section, Plain, now.playing),
+            SongLine::Sleep => (Icon::Clock, s.menu_sleep_timer, Plain, true),
+            SongLine::RemoveFromQueue => (Icon::Trash, s.remove_from_queue, Warning, true),
+            SongLine::RemoveFromPlaylist => (Icon::Trash, s.remove_from_playlist, Warning, true),
+            SongLine::RemoveFromLibrary => (Icon::Trash, s.remove_from_library, Warning, true),
         };
-        if sheet_line(ui, icon, label, warning, answers) {
+        if sheet_line(ui, icon, label, look, answers) {
             tapped = Some(line);
         }
     }
     tapped
 }
 
+/// How a line of a sheet looks, and what it is to a screen reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// A thing to do.
+    Plain,
+    /// A thing to do that takes something away.
+    Warning,
+    /// A switch, and whether it is on. One that is on is in the colour it always had
+    /// and has a tick at its right, as the choice of a sheet that is on has: its
+    /// colour alone told neither a screen reader nor every eye.
+    Switch(bool),
+}
+
 /// A line of a sheet: an icon and what it does. True when it was tapped. One that
 /// does not answer (`answers` false) is dimmed and is never tapped.
-fn sheet_line(ui: &mut Ui, icon: Icon, label: &str, warning: bool, answers: bool) -> bool {
+fn sheet_line(ui: &mut Ui, icon: Icon, label: &str, look: Look, answers: bool) -> bool {
     let sense = if answers {
         Sense::click()
     } else {
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), sense);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, answers, label));
+    response.widget_info(|| match look {
+        Look::Switch(on) => egui::WidgetInfo::selected(egui::Role::Switch, answers, on, label),
+        Look::Plain | Look::Warning => {
+            egui::WidgetInfo::labeled(egui::Role::Button, answers, label)
+        }
+    });
     if answers && held(ui, &response) {
         ui.painter()
             .rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
@@ -344,7 +366,9 @@ fn sheet_line(ui: &mut Ui, icon: Icon, label: &str, warning: bool, answers: bool
             color.gamma_multiply(0.5)
         }
     };
-    let color = dimmed(if warning {
+    let on = look == Look::Switch(true);
+    let marked = on || look == Look::Warning;
+    let color = dimmed(if marked {
         Color32::from_rgb(0xE0, 0x55, 0x55)
     } else {
         ui.visuals().strong_text_color()
@@ -356,17 +380,27 @@ fn sheet_line(ui: &mut Ui, icon: Icon, label: &str, warning: bool, answers: bool
             egui::Vec2::splat(22.0),
         ),
         icon,
-        if warning {
+        if marked {
             color
         } else {
             dimmed(theme::accent(ui.visuals().dark_mode))
         },
     );
+    let mut right = rect.right() - SIDE;
+    if on {
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(pos2(right - 14.0, rect.center().y), egui::Vec2::splat(20.0)),
+            Icon::Check,
+            color,
+        );
+        right -= 34.0;
+    }
     // (One line, cut off with an ellipsis at the sheet's edge: a long playlist's
     // name would run off the screen, or past the sheet onto what is dimmed.)
     let left = rect.left() + SIDE + 44.0;
     let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font(17.0), color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - SIDE - left).max(20.0));
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(20.0));
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(
         pos2(left, rect.center().y - galley.size().y / 2.0),
@@ -904,6 +938,17 @@ fn row_response(ui: &mut Ui, id_salt: &'static str) -> egui::Response {
             .rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     response
+}
+
+/// What a screen reader is told of a row of songs: its title, and that it can be
+/// pressed. While several rows are being chosen (`chosen`: whether this one is) it
+/// is a box that is ticked or not: the circle at the row's left says so to the eye
+/// only.
+fn song_row_info(response: &egui::Response, title: &str, chosen: Option<bool>) {
+    response.widget_info(|| match chosen {
+        Some(chosen) => egui::WidgetInfo::selected(egui::Role::CheckBox, true, chosen, title),
+        None => egui::WidgetInfo::labeled(egui::Role::Button, true, title),
+    });
 }
 
 /// The hairline below a row, starting at `left`.
@@ -2559,8 +2604,17 @@ impl OneumApp {
             };
             let rect = ui.max_rect();
             let response = row_response(ui, "song");
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &track.title));
+            // (While songs are being chosen a tap chooses the row or lets it go: taken
+            // first, so that what is told and drawn of the row is what the tap made
+            // of it.)
+            if let Some(chosen) = &mut chosen
+                && response.clicked()
+                && !chosen.remove(&row.key)
+            {
+                chosen.insert(row.key);
+            }
+            let is_chosen = chosen.as_ref().map(|chosen| chosen.contains(&row.key));
+            song_row_info(&response, &track.title, is_chosen);
             let dark = ui.visuals().dark_mode;
             if playlist.is_some_and(|id| self.phone.is_carried(ReorderList::Playlist(id), row.key))
             {
@@ -2572,12 +2626,8 @@ impl OneumApp {
             }
             let is_playing = playing == Some(track.id);
             let mut left = rect.left() + SIDE;
-            if let Some(chosen) = &chosen {
-                choice_circle(
-                    ui,
-                    pos2(left + 12.0, rect.center().y),
-                    chosen.contains(&row.key),
-                );
+            if let Some(is_chosen) = is_chosen {
+                choice_circle(ui, pos2(left + 12.0, rect.center().y), is_chosen);
                 left += 36.0;
             }
             if in_album {
@@ -2652,10 +2702,8 @@ impl OneumApp {
                 Some(RichText::new(below).font(font(13.5)).color(theme::dim(ui))),
             );
             row_line(ui, left);
-            if let Some(chosen) = &mut chosen {
-                if response.clicked() && !chosen.remove(&row.key) {
-                    chosen.insert(row.key);
-                }
+            // (While songs are being chosen the rows offer nothing else.)
+            if is_chosen.is_some() {
                 return;
             }
             if more_button(ui, s.phone_more, rect) || response.long_touched() {
@@ -4775,16 +4823,16 @@ impl OneumApp {
                 };
                 let rect = ui.max_rect();
                 let response = row_response(ui, "queue");
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, &track.title)
-                });
+                // (A tap chooses the entry or lets it go: taken first, so that what
+                // is told and drawn of the row is what the tap made of it.)
+                if selecting && response.clicked() && !self.queue_selection.remove(&item.id) {
+                    self.queue_selection.insert(item.id);
+                }
+                let chosen = self.queue_selection.contains(&item.id);
+                song_row_info(&response, &track.title, selecting.then_some(chosen));
                 let dark = ui.visuals().dark_mode;
                 let is_current = current == Some(item.id);
-                let chosen = self.queue_selection.contains(&item.id);
                 if selecting {
-                    if response.clicked() && !self.queue_selection.remove(&item.id) {
-                        self.queue_selection.insert(item.id);
-                    }
                     if is_current {
                         ui.painter().rect_filled(
                             rect,
@@ -5187,7 +5235,8 @@ impl OneumApp {
 
     /// A line of a sheet: an icon and what it does. True when it was tapped.
     fn sheet_item(ui: &mut Ui, icon: Icon, label: &str, warning: bool) -> bool {
-        sheet_line(ui, icon, label, warning, true)
+        let look = if warning { Look::Warning } else { Look::Plain };
+        sheet_line(ui, icon, label, look, true)
     }
 
     /// The heading of a sheet: what it is about.
@@ -6166,6 +6215,86 @@ mod tests {
                 false
             )
         );
+    }
+
+    /// What a screen reader is told of the thing called `words` after a pass: what it
+    /// is, and how it stands (ticked or on; `None` for what is neither).
+    fn told(output: &egui::FullOutput, words: &str) -> (egui::accesskit::Role, Option<bool>) {
+        let update = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("an accessibility tree");
+        update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(words))
+            .map(|(_, node)| {
+                let stands = node
+                    .toggled()
+                    .map(|toggled| toggled == egui::accesskit::Toggled::True);
+                (node.role(), stands)
+            })
+            .unwrap_or_else(|| panic!("nothing is called {words:?}"))
+    }
+
+    /// One pass of a UI that a screen reader listens to.
+    fn heard(draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), draw);
+        // (The font texture is not drawn anywhere here.)
+        output.textures_delta.clear();
+        output
+    }
+
+    /// While several songs are being chosen, a screen reader is told of every row
+    /// whether it is chosen: the circle at its left says so to the eye only. Outside
+    /// of that a row is something to press.
+    #[test]
+    fn a_row_tells_a_screen_reader_whether_it_is_chosen() {
+        use egui::accesskit::Role;
+        let rows = |choosing: bool| {
+            heard(|ui| {
+                virtual_rows(ui, "songs", 2, ROW, |ui, index| {
+                    let response = row_response(ui, "song");
+                    let title = ["First", "Second"][index];
+                    song_row_info(&response, title, choosing.then_some(index == 1));
+                });
+            })
+        };
+        let choosing = rows(true);
+        assert_eq!(told(&choosing, "First"), (Role::CheckBox, Some(false)));
+        assert_eq!(told(&choosing, "Second"), (Role::CheckBox, Some(true)));
+        let playing = rows(false);
+        assert_eq!(told(&playing, "First"), (Role::Button, None));
+        assert_eq!(told(&playing, "Second"), (Role::Button, None));
+    }
+
+    /// "Stop After Current Song" in the sheet of the song that plays is a switch: a
+    /// screen reader is told so, and whether it is on (it was told by its colour
+    /// alone). The lines beside it are things to do: the step of marking a section
+    /// says in its own words what it does next.
+    #[test]
+    fn the_switch_of_a_songs_sheet_tells_a_screen_reader_how_it_stands() {
+        use egui::accesskit::Role;
+        let lines = [SongLine::StopAfter, SongLine::Section, SongLine::Sleep];
+        for on in [false, true] {
+            let now = SongNow {
+                stop_after: on,
+                repeating: on,
+                ..song_now()
+            };
+            let sheet = heard(|ui| {
+                song_sheet_lines(ui, &crate::i18n::EN, &lines, &now);
+            });
+            assert_eq!(
+                told(&sheet, "Stop After Current Song"),
+                (Role::Switch, Some(on))
+            );
+            assert_eq!(told(&sheet, now.section), (Role::Button, None));
+            assert_eq!(told(&sheet, "Sleep Timer"), (Role::Button, None));
+        }
     }
 
     /// "Find" shows the search tab and gives its field the keyboard: not behind a
