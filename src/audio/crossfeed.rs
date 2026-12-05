@@ -168,7 +168,9 @@ impl Crossfeeder {
                     self.mix = 0.0;
                     self.build(self.target);
                 }
-            } else if self.mix < 1.0 {
+            } else if self.filters.is_some() && self.mix < 1.0 {
+                // (Only what is there fades in: switched off, the measure stays at
+                // nothing, where the next switching on begins.)
                 self.mix = (self.mix + self.fade_step).min(1.0);
             }
             let Some(f) = self.filters else {
@@ -384,6 +386,32 @@ mod tests {
                 .iter()
                 .zip(&input[tail..])
                 .all(|(x, y)| x.to_bits() == y.to_bits())
+        );
+    }
+
+    /// Switched off in the middle of a block, it stays faded out for the rest of the
+    /// block: switched on again it begins to fade in with the next sample. (The
+    /// measure of the fade went up again while nothing was there to fade, and the
+    /// next switching on first spent a whole fade taking it down.)
+    #[test]
+    fn switched_on_again_it_fades_in_at_once() {
+        let fade = (FADE_SECONDS * f64::from(RATE)) as usize;
+        let mut feeder = Crossfeeder::new(RATE, Crossfeed::Strong);
+        feeder.process(&mut tone(4 * fade, 100.0, false));
+        feeder.set(Crossfeed::Off);
+        // One block, several fades long.
+        feeder.process(&mut tone(4 * fade, 100.0, false));
+        assert!(feeder.is_bypassed());
+        assert_eq!(feeder.mix, 0.0);
+        feeder.set(Crossfeed::Strong);
+        // The right channel is silent going in: what it holds is the crossfeed's.
+        let mut block = tone(fade + 16, 100.0, false);
+        feeder.process(&mut block);
+        assert_eq!(feeder.mix, 1.0, "all the way in after one fade");
+        let early = &block[..fade];
+        assert!(
+            early.iter().skip(1).step_by(2).any(|s| s.abs() > 0.01),
+            "sound on the other side within the first fade"
         );
     }
 
