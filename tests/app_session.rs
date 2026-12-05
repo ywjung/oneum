@@ -477,6 +477,83 @@ fn what_the_player_says_of_a_song_taken_into_another_is_written_for_that_one() {
     library.shutdown();
 }
 
+/// Two rows of one file, each with a place left off in it, become one row while
+/// the app runs. The database keeps the place that was saved later; the player is
+/// told the same one, whichever of the two rows it was saved under, and what it
+/// saves from there on is that song's.
+#[test]
+fn of_two_places_left_off_the_player_is_told_the_later_one() {
+    use std::time::Duration;
+    // (`kept_is_later`: which of the two rows holds the place saved last.)
+    for kept_is_later in [false, true] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        for folder in [&old, &new] {
+            std::fs::create_dir_all(folder).expect("music dir");
+        }
+        write_wav(&old.join("song.wav"), 8000);
+        std::fs::copy(old.join("song.wav"), new.join("song.wav")).expect("copy");
+        let library = open(dir.path());
+        let old_root = library.add_folder(&old).expect("add folder");
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        library.add_folder(&new).expect("add folder");
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        let at = |path: &Path| {
+            let snapshot = library.snapshot();
+            let track = snapshot.tracks.iter().find(|t| t.path == path);
+            track.expect("scanned").id
+        };
+        let (gone, keep) = (at(&old.join("song.wav")), at(&new.join("song.wav")));
+        // (A song the listener marked is handed to the same file elsewhere when its
+        // folder goes.)
+        library.set_favorite(&[gone], true).expect("a favourite");
+        // The places as earlier runs left them: an hour apart.
+        let (gone_saved, keep_saved) = if kept_is_later {
+            (1_700_000_000, 1_700_003_600)
+        } else {
+            (1_700_003_600, 1_700_000_000)
+        };
+        {
+            let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+            for (track, position, saved) in
+                [(gone, 2_400_000, gone_saved), (keep, 600_000, keep_saved)]
+            {
+                db.execute(
+                    "INSERT INTO resume_points (track_id, position_ms, saved_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![track, position, saved],
+                )
+                .expect("a place");
+            }
+        }
+        let host = LibraryHost::new(library.clone(), || {});
+        assert_eq!(host.resume_point(gone), Some(2_400_000));
+        assert_eq!(host.resume_point(keep), Some(600_000));
+
+        library.remove_folder(old_root).expect("folder removed");
+        assert_eq!(host.merged_into(gone), Some(keep), "into the same file's");
+        let later = if kept_is_later { 600_000 } else { 2_400_000 };
+        assert_eq!(library.resume_point(keep), Some(later));
+        assert_eq!(
+            host.resume_point(keep),
+            Some(later),
+            "kept row saved later: {kept_is_later}"
+        );
+        assert_eq!(host.resume_point(gone), Some(later), "under its old id too");
+
+        // The play goes on from there: one place, the song's.
+        host.set_resume_point(gone, Some(2_500_000));
+        host.flush();
+        assert_eq!(host.resume_point(keep), Some(2_500_000));
+        assert_eq!(library.resume_point(keep), Some(2_500_000));
+        host.set_resume_point(keep, None);
+        host.flush();
+        assert_eq!(host.resume_point(keep), None);
+        assert_eq!(host.resume_point(gone), None);
+        assert_eq!(library.resume_point(keep), None);
+        library.shutdown();
+    }
+}
+
 /// A session written before the shuffled order had a place of its own keeps that
 /// order when it is read, and after it is saved again.
 #[test]

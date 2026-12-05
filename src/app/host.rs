@@ -85,7 +85,7 @@ pub struct LibraryHost {
     writer: Mutex<Option<Writer>>,
     /// The places remembered in long tracks, read once: asked for as a song starts,
     /// which must not wait for the database either.
-    resume: Mutex<HashMap<TrackId, u64>>,
+    resume: Mutex<HashMap<TrackId, Place>>,
     /// The stored session could not be read at the start (the database did not
     /// answer), so the player began with nothing: its empty queue is not the
     /// listener's, and is not written over the stored one (see `save_session`).
@@ -95,6 +95,15 @@ pub struct LibraryHost {
 struct Writer {
     jobs: Sender<Job>,
     thread: JoinHandle<()>,
+}
+
+/// A place left off in a track, and when it was saved (Unix seconds): where two
+/// rows become one, the database keeps the place that was saved later, and so does
+/// the host.
+#[derive(Clone, Copy)]
+struct Place {
+    position_ms: u64,
+    saved_at: i64,
 }
 
 enum Job {
@@ -115,7 +124,17 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl LibraryHost {
     pub fn new(library: Arc<Library>, on_change: impl Fn() + Send + Sync + 'static) -> Self {
-        let resume = library.resume_points();
+        let resume = library
+            .resume_points_dated()
+            .into_iter()
+            .map(|(track, (position_ms, saved_at))| {
+                let place = Place {
+                    position_ms,
+                    saved_at,
+                };
+                (track, place)
+            })
+            .collect();
         let (jobs, received) = channel::<Job>();
         let writing = library.clone();
         let thread = std::thread::Builder::new()
@@ -336,13 +355,21 @@ impl PlayerHost for LibraryHost {
         let id = self.as_it_is_now(id);
         let resume = held(&self.resume);
         // (The places were read once: one of a track that was taken into this one
-        // since, as the database has handed it over, is still under that track.)
-        resume.get(&id).copied().or_else(|| {
-            resume
-                .iter()
-                .find(|(was, _)| self.library.merged_into(**was) == Some(id))
-                .map(|(_, at)| *at)
-        })
+        // since is still under that track here. The database has handed it over
+        // unless the track's own was saved later, or at the same moment.)
+        let own = resume.get(&id).copied();
+        let handed = resume
+            .iter()
+            .filter(|(was, _)| **was != id && self.library.merged_into(**was) == Some(id))
+            // (Of two saved at the same moment always the same one.)
+            .max_by_key(|(was, place)| (place.saved_at, std::cmp::Reverse(**was)))
+            .map(|(_, place)| *place);
+        let place = match (own, handed) {
+            (Some(own), Some(handed)) if handed.saved_at > own.saved_at => Some(handed),
+            (Some(own), _) => Some(own),
+            (None, handed) => handed,
+        };
+        place.map(|place| place.position_ms)
     }
 
     fn set_resume_point(&self, id: TrackId, position_ms: Option<u64>) {
@@ -354,7 +381,13 @@ impl PlayerHost for LibraryHost {
             let mut resume = held(&self.resume);
             resume.retain(|was, _| self.library.merged_into(*was) != Some(id));
             match position_ms {
-                Some(ms) => resume.insert(id, ms),
+                Some(position_ms) => {
+                    let place = Place {
+                        position_ms,
+                        saved_at: crate::library::unix_now(),
+                    };
+                    resume.insert(id, place)
+                }
                 None => resume.remove(&id),
             };
         }

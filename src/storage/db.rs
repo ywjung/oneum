@@ -1996,13 +1996,28 @@ impl Db {
 
     /// Every remembered place, by track.
     pub fn resume_points(&self) -> SqlResult<Vec<(TrackId, u64)>> {
+        let dated = self.resume_points_dated()?;
+        Ok(dated
+            .into_iter()
+            .map(|(track, (position_ms, _))| (track, position_ms))
+            .collect())
+    }
+
+    /// Every remembered place with the moment it was saved (Unix seconds), by track:
+    /// `(position, saved at)`. Where two rows become one, the place that was saved
+    /// later is kept (see `hand_resume_point`), and who keeps the places beside the
+    /// database has to tell the same.
+    pub fn resume_points_dated(&self) -> SqlResult<Vec<(TrackId, (u64, i64))>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT track_id, position_ms FROM resume_points")?;
+            .prepare("SELECT track_id, position_ms, saved_at FROM resume_points")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, TrackId>(0)?,
-                r.get::<_, i64>(1)?.max(0).cast_unsigned(),
+                (
+                    r.get::<_, i64>(1)?.max(0).cast_unsigned(),
+                    r.get::<_, i64>(2)?,
+                ),
             ))
         })?;
         rows.collect()
