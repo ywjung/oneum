@@ -4,7 +4,8 @@
 //! [`FakeServer`] is a small DLNA media server: a device description, a
 //! ContentDirectory that browses a tree given by the test, the tree's files with and
 //! without `Range`, cover pictures, and a socket that answers searches. It counts
-//! what it is asked and can be told to refuse ranges or to go silent.
+//! what it is asked and can be told to refuse ranges, to answer them in parts of a
+//! size of its own, or to go silent.
 //!
 //! [`HttpServer`] is what it is built on: it answers every request with whatever a
 //! closure returns, byte for byte, for tests that need answers no real server sends.
@@ -376,6 +377,9 @@ struct State {
     range_requests: AtomicUsize,
     offset_requests: AtomicUsize,
     refuse_ranges: AtomicBool,
+    /// The most bytes of a file one answer to a `Range` request holds (0: all that
+    /// was asked for).
+    part_limit: AtomicUsize,
     stall: AtomicBool,
 }
 
@@ -417,6 +421,7 @@ impl FakeServer {
             range_requests: AtomicUsize::new(0),
             offset_requests: AtomicUsize::new(0),
             refuse_ranges: AtomicBool::new(false),
+            part_limit: AtomicUsize::new(0),
             stall: AtomicBool::new(false),
         });
         let http = {
@@ -492,6 +497,13 @@ impl FakeServer {
     /// While set, `Range` headers are ignored: every file is sent whole, with 200.
     pub fn set_refuse_ranges(&self, refuse: bool) {
         self.state.refuse_ranges.store(refuse, Ordering::Release);
+    }
+
+    /// From now on an answer to a `Range` request holds at most `bytes` of the file
+    /// (0: all that was asked for), and says so in its `Content-Range`: what some
+    /// servers do with a request for "everything from here on".
+    pub fn set_part_limit(&self, bytes: usize) {
+        self.state.part_limit.store(bytes, Ordering::Release);
     }
 
     /// While set, requests are accepted and never answered.
@@ -740,16 +752,22 @@ impl State {
             return response(200, "OK", &[kind], &track.body);
         }
         match range {
-            Some(Range::Bytes(start, end)) => response(
-                206,
-                "Partial Content",
-                &[
-                    kind,
-                    ("Accept-Ranges", "bytes"),
-                    ("Content-Range", &format!("bytes {start}-{end}/{len}")),
-                ],
-                &track.body[start..=end],
-            ),
+            Some(Range::Bytes(start, end)) => {
+                let end = match self.part_limit.load(Ordering::Acquire) {
+                    0 => end,
+                    limit => end.min(start + limit - 1),
+                };
+                response(
+                    206,
+                    "Partial Content",
+                    &[
+                        kind,
+                        ("Accept-Ranges", "bytes"),
+                        ("Content-Range", &format!("bytes {start}-{end}/{len}")),
+                    ],
+                    &track.body[start..=end],
+                )
+            }
             Some(Range::Outside) => response(
                 416,
                 "Range Not Satisfiable",

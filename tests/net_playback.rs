@@ -230,6 +230,99 @@ fn a_connection_cut_in_the_middle_of_a_song_is_made_anew() {
     }
 }
 
+/// Some servers give a file in parts of a size of their own: asked for everything
+/// from a place on, they answer with the next so many bytes, and say in the answer
+/// where the part ends. The end of such an answer is not the end of the file: the next
+/// part is asked for, and the song is whole, taken into memory or read as it comes,
+/// from its start and after a seek. (Once the end of the first part read by the
+/// decoder was the end of the song, without a word.)
+#[test]
+fn a_server_that_answers_in_parts_of_its_own_size_gives_the_whole_song() {
+    let server = serve(&KINDS);
+    // 64 KiB a part (the uncompressed fixtures are three parts), and 4 KiB (every
+    // fixture is several).
+    for limit in [64 << 10, 4 << 10] {
+        server.set_part_limit(limit);
+        for (n, (name, _)) in KINDS.iter().enumerate() {
+            for seek in [None, Some(20_000)] {
+                let expected = from_file(name, seek);
+                assert!(!expected.is_empty());
+                for in_memory in [true, false] {
+                    let heard = from_server(&server.media_url(n), in_memory, seek);
+                    assert!(
+                        heard == expected,
+                        "{name} in parts of {limit} bytes, from {seek:?}, in memory: \
+                         {in_memory}: {} of {} samples",
+                        heard.len(),
+                        expected.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A server whose answers end early again and again (the connection is closed in the
+/// middle of the first answer, and right after the head of every one that follows) is
+/// a song that could not be read, not a song at its end: played on as if it were, it
+/// would be over after a third of it without a word.
+#[test]
+fn answers_that_keep_ending_early_are_an_error_not_the_end() {
+    use net_support::{HttpServer, Reply, response};
+    let body = std::fs::read(fixture("gap_a.flac")).expect("fixture");
+    let server = HttpServer::start(move |request| {
+        let from: usize = request
+            .header("range")
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.trim_end_matches('-').parse().ok())
+            .unwrap_or(0);
+        let part = &body[from.min(body.len())..];
+        // (The file's last bytes, which the reader looks at for tags when it opens
+        // the file, are given whole.)
+        if from + 4096 >= body.len() {
+            let range = format!("bytes {from}-{}/{}", body.len() - 1, body.len());
+            return Reply::Bytes(response(
+                206,
+                "Partial Content",
+                &[("Content-Type", "audio/flac"), ("Content-Range", &range)],
+                part,
+            ));
+        }
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/flac\r\n\
+             Accept-Ranges: bytes\r\nContent-Range: bytes {from}-{}/{}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() - 1,
+            body.len(),
+            part.len()
+        );
+        let mut bytes = head.into_bytes();
+        if from == 0 {
+            bytes.extend_from_slice(&part[..part.len() * 3 / 5]);
+        }
+        Reply::Bytes(bytes)
+    });
+    let whole = from_file("gap_a.flac", None).len();
+    for in_memory in [true, false] {
+        let file = RemoteFile::open(&server.url("/song.flac")).expect("the server answers");
+        let (mut decoder, _) =
+            TrackDecoder::open_remote_within(file, &budget(in_memory)).expect("opens");
+        let (mut read, mut block) = (0, Vec::new());
+        let ended = loop {
+            match decoder.next(&mut block) {
+                Ok(true) => read += block.len(),
+                Ok(false) => break true,
+                Err(_) => break false,
+            }
+        };
+        assert!(read > 0 && read < whole, "{read} of {whole} samples");
+        assert!(
+            !ended,
+            "in memory: {in_memory}: the song is not over, it could not be read"
+        );
+    }
+}
+
 /// A track of a server that is fed anew (a seek, the next round of a repeated section,
 /// a setting that begins the feed again) is read on from where it is in memory: the
 /// server is not asked for the file a second time.

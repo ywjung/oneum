@@ -60,6 +60,22 @@ pub(crate) struct HttpOrigin {
     idle: Mutex<Vec<Cursor>>,
     /// False once the server has answered a request for a part with the whole file.
     ranges: AtomicBool,
+    /// The file's length, if the server said it: an answer that ends before it is not
+    /// the end of the file (see `read_at`).
+    len: Option<u64>,
+}
+
+/// A read that failed because the connection closed in the middle of an answer, said
+/// in another way: "unexpected end" is what a file that is cut off on disk reads as,
+/// and a decoder plays such a file up to there and takes it for over. Of a server's
+/// file whose length is known nothing is over there: it could not be read.
+fn not_the_end(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof => {
+            io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string())
+        }
+        _ => error,
+    }
 }
 
 impl HttpOrigin {
@@ -83,6 +99,7 @@ impl HttpOrigin {
             credentials,
             idle: Mutex::new(vec![Cursor { at: 0, stream }]),
             ranges: AtomicBool::new(ranges),
+            len,
         };
         Ok((origin, len))
     }
@@ -159,7 +176,7 @@ impl Origin for HttpOrigin {
             }
         }
         let mut cursor = self.cursor_at(offset)?;
-        let n = match read_some(&mut cursor.stream, buf) {
+        let mut n = match read_some(&mut cursor.stream, buf) {
             Ok(n) => n,
             // The connection stalled or was cut (the network away for a moment, a
             // server that closes what has been open for long): the same place is
@@ -169,9 +186,25 @@ impl Origin for HttpOrigin {
             Err(error) => {
                 tracing::debug!(%error, "a connection to a track's server failed: asking anew");
                 cursor = self.new_cursor_at(offset)?;
-                read_some(&mut cursor.stream, buf)?
+                read_some(&mut cursor.stream, buf).map_err(not_the_end)?
             }
         };
+        // An answer may hold less than was asked for: a server may give "everything
+        // from here on" in parts of a size of its own, and says in each where it
+        // ends. Where an answer is over before the file is, the file goes on in the
+        // next one. A server that then gives nothing there has not come to the end
+        // of the file either: read as "nothing more", the song would be over in its
+        // middle without a word.
+        if n == 0 && self.len.is_some_and(|len| offset < len) {
+            cursor = self.new_cursor_at(offset)?;
+            n = read_some(&mut cursor.stream, buf).map_err(not_the_end)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "the server's answer ends before the file does",
+                ));
+            }
+        }
         if n > 0 {
             cursor.at += n as u64;
             let mut idle = self.idle();
