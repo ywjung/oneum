@@ -1559,6 +1559,51 @@ fn a_folder_renamed_only_in_its_letters_case_does_not_double_its_songs() {
     );
 }
 
+/// The same rename of a folder whose songs are the tracks of a CUE sheet. A sheet's
+/// track is no file that the disk could be asked about under its name: that the old
+/// spelling is the new one's is known by what the walk met.
+#[test]
+fn a_sheets_folder_renamed_only_in_its_letters_case_does_not_double_its_tracks() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("live/image.wav"), 6000, "Whole", "IU", "Live");
+    fs::write(
+        music.join("live/image.cue"),
+        "PERFORMER \"IU\"\nTITLE \"Live\"\nFILE \"image.wav\" WAVE\n\
+         \x20 TRACK 01 AUDIO\n    TITLE \"First\"\n    INDEX 01 00:00:00\n\
+         \x20 TRACK 02 AUDIO\n    TITLE \"Second\"\n    INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    write_tagged_wav(&music.join("other.wav"), 300, "Other", "Someone", "Else");
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["First", "Other", "Second"]);
+    let first = by_title(&library, "First");
+    library.set_favorite(&[first.id], true).unwrap();
+    library.record_play(first.id);
+    let playlist = library.create_playlist("mix").unwrap();
+    library.add_to_playlist(playlist, &[first.id]).unwrap();
+
+    fs::rename(music.join("live"), music.join("LIVE")).unwrap();
+    rescan(&library);
+    assert_eq!(
+        titles(&library),
+        ["First", "Other", "Second"],
+        "no track is there twice"
+    );
+    let after = library.track(first.id).expect("the row is the one it was");
+    assert_eq!(after.path, music.join("LIVE/image.cue/01"));
+    assert!(after.available && after.favorite);
+    assert_eq!(after.play_count, 1);
+    assert_eq!(library.playlist_items(playlist).len(), 1);
+    // And it stays so.
+    rescan(&library);
+    assert_eq!(titles(&library), ["First", "Other", "Second"]);
+    assert_eq!(
+        library.track(first.id).unwrap().path,
+        music.join("LIVE/image.cue/01")
+    );
+}
+
 /// The same rename seen by the watcher while the app runs: it asks for the folder
 /// under both spellings (on a disk that does not tell them apart both are there).
 /// Scanned in part like that, the songs are still each one song.
@@ -1583,6 +1628,56 @@ fn a_folder_renamed_in_its_letters_case_while_watched_does_not_double_its_songs(
     library.debug_rescan_dirs(&[music.join("IU")]);
     wait_scan(&library);
     assert_eq!(library.snapshot().len(), 2);
+}
+
+/// A file opened under another spelling of its path than the one the library has for
+/// it (here the disk's spelling of now, after a rename in the letters' case that no
+/// scan has seen yet; elsewhere a playlist's spelling, on a system that hands a path
+/// back as it was asked for) is the song the library has: one file, one song.
+#[test]
+fn a_file_opened_under_another_spelling_is_the_song_the_library_has() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("iu/song a.wav"), 300, "Song A", "IU", "Album");
+    fs::write(
+        music.join("iu/live.cue"),
+        "FILE \"live.wav\" WAVE\n\
+         \x20 TRACK 01 AUDIO\n    TITLE \"First\"\n    INDEX 01 00:00:00\n\
+         \x20 TRACK 02 AUDIO\n    TITLE \"Second\"\n    INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    write_tagged_wav(&music.join("iu/live.wav"), 6000, "Whole", "IU", "Live");
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["First", "Second", "Song A"]);
+    let a = by_title(&library, "Song A");
+    let second = by_title(&library, "Second");
+    let reads = library.debug_tag_reads();
+
+    fs::rename(music.join("iu"), music.join("IU")).unwrap();
+    if !music.join("iu/song a.wav").exists() {
+        // A disk that tells the cases apart: the files are given both names.
+        fs::create_dir(music.join("iu")).unwrap();
+        for name in ["song a.wav", "live.cue", "live.wav"] {
+            fs::hard_link(music.join("IU").join(name), music.join("iu").join(name)).unwrap();
+        }
+    }
+    assert_eq!(
+        library.import_files(&[music.join("IU/song a.wav")]),
+        [a.id],
+        "the file under the other spelling"
+    );
+    // A sheet's track, as a playlist of this app names it.
+    assert_eq!(
+        library.import_files(&[music.join("IU/live.cue/02")]),
+        [second.id],
+        "the sheet's track under the other spelling"
+    );
+    assert_eq!(
+        titles(&library),
+        ["First", "Second", "Song A"],
+        "no second song for the same file"
+    );
+    assert_eq!(library.debug_tag_reads(), reads, "nothing was read again");
 }
 
 /// A collection brought to another music folder the careful way: copied, the new

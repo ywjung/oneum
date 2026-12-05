@@ -2083,12 +2083,37 @@ impl Library {
             let id = state.id_of_path(path)?;
             state.tracks.get(&id).map(|e| (id, e.track.available))
         };
+        // The track that is `path` under another spelling: its path differs only in
+        // what a disk may not tell apart, and both name one file. Not every system
+        // hands a path back in the disk's own spelling (Linux and Android give it as
+        // it was asked for, a Mac and Windows as the disk has it), and the library's
+        // spelling may be an older one than the disk's (a folder renamed in its
+        // letters' case since it was scanned). Looked for among the tracks `alike`
+        // passes, which is to be cheap and narrow: a path is folded only for those,
+        // and the disk asked only about the ones that fold alike.
+        let known_otherwise = |path: &Path, alike: &dyn Fn(&Track) -> bool| {
+            let folded = scan::folded_spelling(path);
+            let candidates: Vec<(TrackId, bool, PathBuf)> = lock(&inner.state)
+                .tracks
+                .values()
+                .map(|entry| &entry.track)
+                .filter(|track| alike(track))
+                .filter(|track| track.path != path && scan::folded_spelling(&track.path) == folded)
+                .map(|track| (track.id, track.available, track.path.clone()))
+                .collect();
+            let file = cue::backing_file(path);
+            candidates
+                .into_iter()
+                .find(|(_, _, other)| scan::same_file(file, cue::backing_file(other)))
+                .map(|(id, available, _)| (id, available))
+        };
 
         // Pass 1: find out which paths the library already has. A path that is not
         // known as written is resolved to its on-disk spelling (symbolic links, letter
         // case on a case-insensitive volume, Unicode form) and looked up again under
-        // the spelling the library uses for that location. No lock is held while the
-        // file system is asked.
+        // the spelling the library uses for that location; and where that is not the
+        // library's spelling either, the file is looked for under another one. No lock
+        // is held while the file system is asked.
         let mut results: Vec<Vec<TrackId>> = vec![Vec::new(); paths.len()];
         // The CUE sheets of a folder, as (audio file, sheet, its track numbers).
         let mut sheets_of: HashMap<PathBuf, Vec<FolderSheet>> = HashMap::new();
@@ -2117,7 +2142,13 @@ impl Library {
                     continue; // the sheet does not exist
                 };
                 let (sheet_path, root_id) = lock(&inner.state).library_path(&canonical);
-                known = lookup(&cue::track_path(&sheet_path, number));
+                let track_path = cue::track_path(&sheet_path, number);
+                known = lookup(&track_path).or_else(|| {
+                    // (Among the tracks of that number of the library's sheets.)
+                    known_otherwise(&track_path, &|track| {
+                        track.path.file_name() == track_path.file_name()
+                    })
+                });
                 if known.is_none() {
                     match fresh_sheets
                         .iter_mut()
@@ -2132,7 +2163,11 @@ impl Library {
                 && let Ok(canonical) = fs::canonicalize(&absolute)
             {
                 let (library_path, root_id) = lock(&inner.state).library_path(&canonical);
-                known = lookup(&library_path);
+                known = lookup(&library_path).or_else(|| {
+                    // (Among the tracks of the file's size.)
+                    let size = fs::metadata(&library_path).ok()?.len();
+                    known_otherwise(&library_path, &|track| track.file_size == size)
+                });
                 location = Some((library_path, root_id));
             }
             if let Some((id, available)) = known {

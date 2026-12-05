@@ -1043,6 +1043,100 @@ pub(crate) fn sheet_track_length(start: u64, next: Option<u64>, total_ms: u64) -
     (end_ms > start_ms).then(|| end_ms - start_ms)
 }
 
+/// A path's spelling without what a disk may not tell apart: the case of its letters
+/// and the form of its composed letters. Paths that fold alike may name one file
+/// (whether they do is for [`same_file`] to say).
+pub(super) fn folded_spelling(path: &Path) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.to_string_lossy()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Paths in the spelling the disk has for them (they were met by a walk, which takes
+/// its names from the listing of each folder), by their folded spelling: what a path
+/// under which a file merely answers may be another spelling of.
+///
+/// What the system says a path "really" is does not tell this everywhere: a Mac and
+/// Windows answer with the disk's own spelling, Linux and Android (whose shared
+/// storage does not tell the cases apart) with the path as it was asked for; and a
+/// sheet's track is no file to ask about at all.
+#[derive(Default)]
+pub(super) struct Spellings(HashMap<String, Vec<PathBuf>>);
+
+impl Spellings {
+    pub(super) fn of<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut spellings: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for path in paths {
+            spellings
+                .entry(folded_spelling(path))
+                .or_default()
+                .push(path.to_path_buf());
+        }
+        Spellings(spellings)
+    }
+
+    /// The paths that are `path` spelled otherwise (never `path` itself).
+    pub(super) fn others_of<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+        self.0
+            .get(&folded_spelling(path))
+            .into_iter()
+            .flatten()
+            .map(PathBuf::as_path)
+            .filter(move |other| *other != path)
+    }
+}
+
+/// Whether two paths name one file: both answer, and with the same file. (Two names
+/// that differ only in the case of their letters are one file on one disk and two on
+/// another.)
+pub(super) fn same_file(one: &Path, other: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(one), fs::metadata(other)) {
+            (Ok(one), Ok(other)) => one.dev() == other.dev() && one.ino() == other.ino(),
+            _ => false,
+        }
+    }
+    // (Windows gives one path for a file, in the disk's spelling, under every
+    // spelling the file answers to.)
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(one), fs::canonicalize(other)) {
+            (Ok(one), Ok(other)) => one == other,
+            _ => false,
+        }
+    }
+}
+
+/// What folders list, each read once: the names as the disk has them, and folded
+/// (see [`folded_spelling`]).
+#[derive(Default)]
+struct Listings(HashMap<PathBuf, (HashSet<std::ffi::OsString>, HashSet<String>)>);
+
+impl Listings {
+    /// Whether the folder above `path` lists it under another spelling, and not
+    /// under this one. (A folder that cannot be listed lists nothing.)
+    fn spell_otherwise(&mut self, path: &Path) -> bool {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let (names, folded) = self.0.entry(parent.to_path_buf()).or_insert_with(|| {
+            let names: HashSet<std::ffi::OsString> = fs::read_dir(parent)
+                .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+                .unwrap_or_default();
+            let folded = names
+                .iter()
+                .map(|name| folded_spelling(Path::new(name)))
+                .collect();
+            (names, folded)
+        });
+        !names.contains(name) && folded.contains(&folded_spelling(Path::new(name)))
+    }
+}
+
 /// A folder asked for in part under a spelling the disk does not keep (its letters
 /// in another case, a letter in its other form: a folder renamed so while it is
 /// watched is asked for under both names), or one the library has songs under in
@@ -1055,13 +1149,7 @@ fn widen_respelled(
     root_path: &Path,
     dirs: BTreeSet<PathBuf>,
 ) -> BTreeSet<PathBuf> {
-    use unicode_normalization::UnicodeNormalization;
-    let fold = |path: &Path| -> String {
-        path.to_string_lossy()
-            .nfc()
-            .collect::<String>()
-            .to_lowercase()
-    };
+    let fold = folded_spelling;
     // The folders the library has songs in (under this music folder), by their
     // folded spelling.
     let spellings: HashMap<String, HashSet<PathBuf>> = {
@@ -1083,15 +1171,20 @@ fn widen_respelled(
         }
         spellings
     };
+    let mut listings = Listings::default();
     dirs.into_iter()
         .map(|dir| {
             if dir == root_path {
                 return dir;
             }
+            // Where the system does not answer with the disk's spelling (see
+            // `Spellings`), the listing of the folder above has it. (Asked only of a
+            // folder that answers: one that is gone is there under no other spelling,
+            // whatever is listed beside where it was.)
             let on_disk = fs::canonicalize(&dir)
                 .ok()
                 .map(|real| lock(&inner.state).library_path(&real).0);
-            let respelled = on_disk.is_some_and(|now| now != dir);
+            let respelled = on_disk.is_some_and(|now| now != dir || listings.spell_otherwise(&dir));
             let known_otherwise = spellings
                 .get(&fold(&dir))
                 .is_some_and(|known| known.iter().any(|spelled| *spelled != dir));
@@ -2431,13 +2524,37 @@ fn finish_scan(
     // other case, a composed letter in its other form), and that is in the library
     // under its name of now. There it is a song of its own; the old one would
     // otherwise stay beside it for good, with all the listener did with it.
+    // The name of now is the one the walk met the file under: what the system says
+    // the old path really is tells it on some systems only, and of a sheet's track on
+    // none (see `Spellings`). What the system says does tell, everywhere, where a link
+    // leads: a file reached through a link that is not followed any more (it leads
+    // into music that is scanned where it is) is in the library where it really lies.
+    // (The spellings are made when first asked for, which is seldom: what the walk
+    // met of the known files, and what this scan took in.)
+    let met = std::cell::OnceCell::new();
     let respelled = |path: &Path| -> bool {
-        let Ok(real) = fs::canonicalize(path) else {
-            return false;
-        };
-        let state = lock(&inner.state);
-        let (now, _) = state.library_path(&real);
-        now != path && state.id_of_path(&now).is_some()
+        let elsewhere = fs::canonicalize(path).is_ok_and(|real| {
+            let state = lock(&inner.state);
+            let (now, _) = state.library_path(&real);
+            now != path && state.id_of_path(&now).is_some()
+        });
+        if elsewhere {
+            return true;
+        }
+        let met = met.get_or_init(|| {
+            let state = lock(&inner.state);
+            Spellings::of(
+                walk.encountered.iter().map(PathBuf::as_path).chain(
+                    new_ids
+                        .iter()
+                        .filter_map(|id| state.tracks.get(id))
+                        .map(|entry| entry.track.path.as_path()),
+                ),
+            )
+        });
+        let file = super::cue::backing_file(path);
+        met.others_of(path)
+            .any(|now| same_file(file, super::cue::backing_file(now)))
     };
     let mut missing: Vec<(&Path, TrackId)> = known
         .iter()
@@ -3026,6 +3143,97 @@ mod tests {
                 PathBuf::from("/m/c")
             ]
         );
+    }
+
+    /// What a path that merely answers is another spelling of is told by the paths the
+    /// walk met (the disk's own spelling), not by asking the system what the path
+    /// really is: letters in another case, composed letters in their other form, a
+    /// sheet's track (no file to ask about) as much as a file. The spelling the walk
+    /// met is no other spelling of itself.
+    #[test]
+    fn another_spelling_is_told_by_what_the_walk_met() {
+        let met = [
+            "/m/IU/song a.wav",
+            "/m/IU/Live.cue/01",
+            "/m/Beyonc\u{e9}/halo.flac",
+            "/m/b/other.wav",
+        ];
+        let spellings = Spellings::of(met.iter().map(Path::new));
+        let others = |path: &str| -> Vec<String> {
+            spellings
+                .others_of(Path::new(path))
+                .map(|other| other.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(others("/m/iu/song a.wav"), ["/m/IU/song a.wav"]);
+        assert_eq!(others("/m/iu/live.cue/01"), ["/m/IU/Live.cue/01"]);
+        assert_eq!(
+            others("/m/Beyonce\u{301}/halo.flac"),
+            ["/m/Beyonc\u{e9}/halo.flac"]
+        );
+        assert!(others("/m/IU/song a.wav").is_empty());
+        assert!(others("/m/iu/song b.wav").is_empty());
+        assert!(others("/m/iu/live.cue/02").is_empty());
+        assert!(others("/m/iu").is_empty());
+    }
+
+    /// A folder asked for under a spelling the disk does not keep is told by the
+    /// listing of the folder above it, which has the disk's names, whether or not the
+    /// folder answers to the name asked.
+    #[test]
+    fn a_folders_other_spelling_is_told_by_the_listing_above_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("IU/Album")).unwrap();
+        fs::create_dir_all(dir.path().join("Beyonc\u{e9}")).unwrap();
+        let mut listings = Listings::default();
+        assert!(listings.spell_otherwise(&dir.path().join("iu")));
+        assert!(!listings.spell_otherwise(&dir.path().join("IU")));
+        assert!(!listings.spell_otherwise(&dir.path().join("IU/Album")));
+        assert!(listings.spell_otherwise(&dir.path().join("IU/album")));
+        assert!(!listings.spell_otherwise(&dir.path().join("other")));
+        // A composed letter and its other form. (Most disks keep the name as it was
+        // made, some in the decomposed form whatever was asked.)
+        let (composed, decomposed) = ("Beyonc\u{e9}", "Beyonce\u{301}");
+        let kept_as_made = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name() == composed);
+        let (listed, other) = if kept_as_made {
+            (composed, decomposed)
+        } else {
+            (decomposed, composed)
+        };
+        assert!(!listings.spell_otherwise(&dir.path().join(listed)));
+        assert!(listings.spell_otherwise(&dir.path().join(other)));
+        // Nothing is listed above a path that has no folder above it.
+        assert!(!listings.spell_otherwise(Path::new("/")));
+        assert!(!listings.spell_otherwise(&dir.path().join("gone/iu")));
+    }
+
+    /// Two paths are one file when both answer with the same file: under one name,
+    /// under two names of one file, and (where the disk does not tell them apart)
+    /// under names that differ in the case of their letters. Two files are two, and a
+    /// path that does not answer is no file.
+    #[test]
+    fn one_file_is_told_from_two_by_the_file_not_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("Song.wav");
+        let other = dir.path().join("other.wav");
+        fs::write(&song, b"one").unwrap();
+        fs::write(&other, b"one").unwrap();
+        assert!(same_file(&song, &song));
+        assert!(!same_file(&song, &other));
+        assert!(!same_file(&song, &dir.path().join("gone.wav")));
+        assert!(!same_file(&dir.path().join("gone.wav"), &song));
+        #[cfg(unix)]
+        {
+            let second_name = dir.path().join("linked.wav");
+            fs::hard_link(&song, &second_name).unwrap();
+            assert!(same_file(&song, &second_name));
+        }
+        // Whether `song.wav` is `Song.wav` is the disk's to say.
+        let lower = dir.path().join("song.wav");
+        assert_eq!(same_file(&song, &lower), lower.exists());
     }
 
     /// A sheet's track whose audio file cannot be examined just now is not gone; one
