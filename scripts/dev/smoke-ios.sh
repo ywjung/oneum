@@ -107,6 +107,10 @@ side = max(min(w - 56, body - 308), 120)
 spare = max(body - 308 - side, 0)
 controls = top + 50 + 8 + side + 16 + 0.6 * spare
 print(f"PLAY_X={28 + step * 2.5:.0f} NEXT_X={28 + step * 3.5:.0f} PLAY_Y={controls + 156:.0f}")
+# The volume of the app below the buttons: the speaker, then the slider to 32 short of the
+# right edge. A quarter of the way along it, and a place far to the right of it on
+# the cover, where a tap does nothing.
+print(f"VOL_X={58 + (w - 90) * 0.25:.0f} VOL_Y={controls + 156 + 72:.0f} BESIDE_X={w - 40:.0f}")
 print(f"COVER_Y={top + 50 + 8 + 0.3 * spare + side / 2:.0f}")
 # The "more" button beside the title of the song that plays, and in the sheet it puts
 # up (thirteen lines under a heading, more than the sheet shows at once on most phones:
@@ -215,9 +219,26 @@ ui 'wait 1200' 'dump p2.json'
 check p2.json 'd["position_ms"] > 1500' "the position advances"
 ui "click 150 $MINI" 'wait 600' 'dump p3.json'
 check p3.json 'p["player_open"] and not p["queue_open"]' "the bar of the playing song opens the player"
-ui "click $PLAY_X $PLAY_Y" 'wait 500' 'dump p4.json' "click $PLAY_X $PLAY_Y" 'wait 700' 'dump p5.json'
+ui "click $PLAY_X $PLAY_Y" 'wait 500' 'dump p4.json'
 check p4.json 'd["state"] == "Paused"' "the play button pauses"
-check p5.json 'd["state"] == "Playing"' "and resumes"
+# A finger on the app's volume (paused: silent) is taken away by the system, as by the
+# swipe to another app; back in the app, a tap far from the slider must not move it.
+ui "finger down $VOL_X $VOL_Y" "finger move $((VOL_X + 2)) $VOL_Y" 'wait 300' 'dump u1.json' \
+   "finger cancel $((VOL_X + 2)) $VOL_Y" 'wait 300' 'dump u2.json' "tap $BESIDE_X $COVER_Y" 'wait 400' 'dump u3.json' \
+   'volume 0' 'wait 300' 'dump u4.json'
+check u1.json 'd["state"] == "Paused" and 0.1 < d["volume"] < 0.45' "a finger on the app's volume sets it"
+python3 - "$PROFILE/u1.json" "$PROFILE/u2.json" "$PROFILE/u3.json" <<'PY'
+import json, sys
+held, taken, tapped = (json.load(open(f))["volume"] for f in sys.argv[1:4])
+ok = abs(taken - held) < 1e-4 and abs(tapped - held) < 1e-4
+print(("  ok   " if ok else "  FAIL ") + "taken away by the system, it keeps that volume, and a tap elsewhere afterwards does not move it")
+if not ok:
+    print("       held, taken, after the tap:", held, taken, tapped)
+sys.exit(0 if ok else 1)
+PY
+check u4.json 'd["volume"] == 0 and d["state"] == "Paused"' "the volume is set back to 0 before playing on"
+ui "click $PLAY_X $PLAY_Y" 'wait 700' 'dump p5.json'
+check p5.json 'd["state"] == "Playing" and d["volume"] == 0' "and resumes"
 ui "click $NEXT_X $PLAY_Y" 'wait 1000' 'dump p6.json'
 check p6.json 'd["queue_index"] == 1 and d["state"] == "Playing"' "next"
 ui "click $RIGHT $HEAD" 'wait 500' 'dump p7.json' "click 150 $((TOP + 50 + 34 + 31))" 'wait 1000' 'dump p8.json'

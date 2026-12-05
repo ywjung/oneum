@@ -10,8 +10,8 @@
 //!   tap X Y · hold X Y [MS] · swipe X1 Y1 X2 Y2 [STEPS] (a finger on a touch screen:
 //!   touch events with the pointer events a touch screen sends along; a swipe moves
 //!   one step a frame, so it carries the speed that lets a list coast on)
-//!   finger down|move|up X Y (the parts of a gesture one by one, to look at the screen
-//!   while a finger is still on it)
+//!   finger down|move|up|cancel X Y (the parts of a gesture one by one, to look at the
+//!   screen while a finger is still on it; `cancel` is the system taking the touch away)
 //!   shot FILE.png · dump FILE.json · open PATH · volume V · quit
 //!   oskey KEYCODE [cmd] [shift] [alt] (real OS key event; the app has to be the active one)
 //!   menukey KEYCODE [cmd] [shift] [alt] (the same key handed to the menu bar; works in the background)
@@ -291,6 +291,8 @@ impl Automation {
                     "down" => egui::TouchPhase::Start,
                     "move" => egui::TouchPhase::Move,
                     "up" => egui::TouchPhase::End,
+                    // Taken away by the system (the swipe to another app, a call).
+                    "cancel" => egui::TouchPhase::Cancel,
                     _ => return,
                 };
                 self.steps.push_back(Step::Input(touch(p, phase), none));

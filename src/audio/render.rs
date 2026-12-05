@@ -753,6 +753,38 @@ mod tests {
         assert!((left.last().expect("sample") - 0.1).abs() < 1e-4);
     }
 
+    /// The output is opened anew (the route changed, the system reset its audio, the
+    /// next song wants another rate) with the volume turned down: the new stream starts
+    /// at that volume, not at full scale with a ramp down to it. (Its renderer shares
+    /// the volume the player set; a song that opens on a beat is not faded in at all.)
+    #[test]
+    fn a_new_stream_starts_at_the_volume_already_set() {
+        for from_start in [true, false] {
+            let shared = RenderShared::new(1.0);
+            shared.set_volume_gain(0.1);
+            let (mut r, mut link) = render_pair(shared.clone(), 48_000);
+            let (mut f, _tx, _) = feed(1, &[1.0; 4000], false);
+            f.from_start = from_start;
+            link.incoming.push(f).expect("push");
+            shared.set_playing(true);
+            let mut out = vec![0.0; 2000];
+            r.render(&mut out, 2);
+            assert!(
+                out.iter().all(|s| *s <= 0.1 + 1e-6),
+                "never above the set volume ({from_start}): {:?}",
+                &out[..4]
+            );
+            if from_start {
+                assert!(
+                    out.iter().all(|s| (s - 0.1).abs() < 1e-6),
+                    "a song from its start: every sample at the set volume"
+                );
+            } else {
+                assert!((out[1998] - 0.1).abs() < 1e-6, "faded in to the set volume");
+            }
+        }
+    }
+
     #[test]
     fn levels_follow_the_programme_not_the_volume() {
         let (shared, mut r, mut link) = setup(48_000);

@@ -32,6 +32,7 @@ mod smart_editor;
 mod spectrum;
 mod stats_view;
 pub mod theme;
+mod touch;
 mod widgets;
 
 use crate::app::settings::{MAX_PINS, Pin, RightPanel, Settings};
@@ -563,6 +564,8 @@ pub struct OneumApp {
     /// `ONEUM_WINDOW_MENU` forces it elsewhere, to look at it).
     window_menu: bool,
     automation: Option<automation::Automation>,
+    /// Lets go of a touch the system took away (see `touch`).
+    touch_cancels: touch::TouchCancels,
     ui_requests: Arc<Mutex<Vec<UiRequest>>>,
     events_tx: Sender<AppEvent>,
     events_rx: Receiver<AppEvent>,
@@ -750,6 +753,7 @@ impl OneumApp {
             window_menu: crate::platform::MENU_IN_WINDOW
                 || std::env::var_os("ONEUM_WINDOW_MENU").is_some(),
             automation: automation::Automation::from_env(),
+            touch_cancels: touch::TouchCancels::default(),
             ui_requests: Arc::new(Mutex::new(Vec::new())),
             events_tx,
             events_rx,
@@ -4117,8 +4121,6 @@ impl eframe::App for OneumApp {
         {
             ctx.memory_mut(|memory| memory.surrender_focus(focused));
         }
-        #[cfg(not(target_os = "android"))]
-        let _ = ctx;
         // The picture all glyphs are kept in is as wide as the largest texture the
         // device takes (8192 pixels here) and doubles its height when it is full, up
         // to a square: 256 MB, sent whole to the graphics device at every doubling.
@@ -4131,6 +4133,11 @@ impl eframe::App for OneumApp {
         if let Some(automation) = self.automation.as_mut() {
             automation.step(raw);
         }
+        // A finger the system took away (the swipe to another app, a call) lets go of
+        // what it held, as no tap (see `touch`). After the script's steps: a scripted
+        // cancel is let go of as a real one.
+        let max_click_dist = ctx.options(|options| options.input_options.max_click_dist);
+        self.touch_cancels.let_go(&mut raw.events, max_click_dist);
         // What the screen keeps for itself (status bar, home indicator), where the
         // system says so; see `platform::ios::scene`.
         // Whether the system is set to dark, where the window system does not tell.
