@@ -1782,21 +1782,29 @@ impl Library {
     pub fn remove_folder(&self, root_id: i64) -> Result<(), LibraryError> {
         // Forget the folder first: from here on no new scan of it can start, and the
         // watcher stops caring about it. Then stop a scan that is already running;
-        // its batches check the cancel flag under the database lock.
+        // its batches check the cancel flag under the database lock. The scan is told
+        // to stop before the database is let go: a batch that got the database in
+        // between found the folder gone and its scan still wanted, and its files went
+        // in as files opened by themselves, which stayed when the folder's rows went.
+        // (The scan queue's own lock is taken inside the database lock here and
+        // nowhere the other way round.)
         let (at, root, links) = {
             let _db = lock(&self.inner.db);
-            let mut state = lock(&self.inner.state);
-            let Some(at) = state.roots.iter().position(|root| root.id == root_id) else {
-                return Err(LibraryError::NotFound);
+            let removed = {
+                let mut state = lock(&self.inner.state);
+                let Some(at) = state.roots.iter().position(|root| root.id == root_id) else {
+                    return Err(LibraryError::NotFound);
+                };
+                let root = state.roots.remove(at);
+                let (links, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.links)
+                    .into_iter()
+                    .partition(|link| link.root_id == root_id);
+                state.links = kept;
+                (at, root, links)
             };
-            let root = state.roots.remove(at);
-            let (links, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.links)
-                .into_iter()
-                .partition(|link| link.root_id == root_id);
-            state.links = kept;
-            (at, root, links)
+            self.inner.scan.cancel_root(root_id);
+            removed
         };
-        self.inner.scan.cancel_root(root_id);
         self.hand_to_twins(root_id);
 
         // The app quits while the songs were being handed over (their files may be

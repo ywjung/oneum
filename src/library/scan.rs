@@ -3067,6 +3067,54 @@ mod tests {
         assert!(is_hidden(std::ffi::OsStr::new("._track.mp3")));
         assert!(!is_hidden(std::ffi::OsStr::new("track.mp3")));
     }
+
+    /// A music folder is removed while it is scanned: from the moment the folder is
+    /// gone from the library until its scan has been told to stop, nobody else gets
+    /// the database. A batch of that scan written in between found the folder gone
+    /// and its scan not cancelled, and went in as files opened by themselves: songs
+    /// of the folder that stayed when the folder went.
+    #[test]
+    fn a_folder_that_goes_takes_the_database_until_its_scan_is_told_to_stop() {
+        use crate::library::{Library, LibraryPaths};
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        fs::create_dir_all(&music).unwrap();
+        crate::library::tests::write_wav(&music.join("a.wav"));
+        let (library, _) = Library::open(LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .unwrap();
+        let root_id = library.add_folder(&music).unwrap();
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+
+        // A scan of the folder is running, as far as the queue knows, and the queue
+        // is held: the removal cannot get as far as telling that scan to stop.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut queue = lock(&library.inner.scan.state);
+        queue.current = Some((Some(root_id), Arc::clone(&cancel)));
+        let removal = {
+            let library = Arc::clone(&library);
+            std::thread::spawn(move || library.remove_folder(root_id))
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while lock(&library.inner.state).root(root_id).is_some() {
+            assert!(Instant::now() < deadline, "the folder did not go");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (Time for the removal to let go of the database, if it does.)
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(
+            library.inner.db.try_lock().is_err(),
+            "the database is free while the folder's scan has not been told to stop"
+        );
+        drop(queue);
+        removal.join().unwrap().unwrap();
+        assert!(cancel.load(Ordering::Relaxed), "the scan was told to stop");
+        assert!(library.snapshot().is_empty());
+        lock(&library.inner.scan.state).current = None;
+    }
     #[test]
     fn directories_inside_others_are_left_out_and_paths_are_found_in_them() {
         let dirs: BTreeSet<PathBuf> = ["/m/a", "/m/a/b", "/m/ab", "/m/c/d", "/m/c/d/e/f", "/m/c"]
