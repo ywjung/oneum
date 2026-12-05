@@ -763,7 +763,12 @@ pub mod nowplaying {
     ) -> windows::core::Result<()> {
         let Some(info) = info else {
             controls.SetPlaybackStatus(MediaPlaybackStatus::Stopped)?;
-            return controls.DisplayUpdater()?.ClearAll();
+            // What the display shows is what it was last told with `Update`: clearing
+            // alone changes only what will be told next, and the overlay would go on
+            // naming the song that is no longer there.
+            let updater = controls.DisplayUpdater()?;
+            updater.ClearAll()?;
+            return updater.Update();
         };
         controls.SetPlaybackStatus(if info.playing {
             MediaPlaybackStatus::Playing
