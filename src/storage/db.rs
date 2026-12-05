@@ -1526,7 +1526,7 @@ impl Db {
             params![id, unix_secs],
         )?;
         let row = tx.last_insert_rowid();
-        drop_oldest_plays(&tx)?;
+        drop_oldest_plays(&tx, Some(row))?;
         tx.commit()?;
         Ok(Some(row))
     }
@@ -2214,13 +2214,21 @@ fn known_listened(stored: Option<i64>) -> Option<u64> {
 /// Drops the oldest plays beyond what the history keeps. The history is read in the
 /// order of time (see [`merge_plays_in`]), so the oldest are the oldest in time,
 /// whenever their rows were written.
-fn drop_oldest_plays(conn: &Connection) -> SqlResult<()> {
+///
+/// `counted` is the row of a play that was counted just now. It stays whatever its
+/// time says, and the oldest of the others go: with a clock that is behind the plays
+/// that are kept (set back, or ahead when they were counted) the play that is going
+/// on would be the oldest, and go at once with the row its time listened is written
+/// to.
+fn drop_oldest_plays(conn: &Connection, counted: Option<i64>) -> SqlResult<()> {
     let rows: i64 = conn.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
     if rows > HISTORY_KEEP_ROWS {
+        // (`IS NOT` of no row at all holds for every row.)
         conn.execute(
             "DELETE FROM history WHERE id IN ( \
-                 SELECT id FROM history ORDER BY played_at DESC, id DESC LIMIT -1 OFFSET ?1)",
-            params![HISTORY_KEEP_ROWS],
+                 SELECT id FROM history WHERE id IS NOT ?2 \
+                 ORDER BY played_at DESC, id DESC LIMIT -1 OFFSET ?1)",
+            params![HISTORY_KEEP_ROWS - i64::from(counted.is_some()), counted],
         )?;
     }
     Ok(())
@@ -2274,7 +2282,7 @@ fn merge_plays_in(tx: &rusqlite::Transaction<'_>, plays: &[Play]) -> SqlResult<u
         }
     }
     if added > 0 {
-        drop_oldest_plays(tx)?;
+        drop_oldest_plays(tx, None)?;
     }
     Ok(added)
 }
@@ -4003,6 +4011,62 @@ mod tests {
         assert_eq!(row_of(&db, 1002), None);
         assert!(row_of(&db, 50_000).is_some());
         assert_eq!(row_of(&db, 60_000), Some(now));
+    }
+
+    /// A play counted while the clock is behind every play the full history keeps
+    /// (set back, or ahead when those were counted) is in the history all the same:
+    /// the row it was given is there for its time listened, and the oldest of the
+    /// others goes instead.
+    #[test]
+    fn a_play_counted_with_the_clock_behind_stays_in_a_full_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let id = db
+            .upsert_tracks(&[sample_track("/m/a.flac", None)])
+            .unwrap()[0];
+        // A full history: plays at 1001 to 21000.
+        db.conn
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2) \
+                 INSERT INTO history (track_id, played_at) SELECT ?1, 1000 + i FROM n",
+                params![id, HISTORY_KEEP_ROWS],
+            )
+            .unwrap();
+        let row_of = |db: &Db, at: i64| -> Option<i64> {
+            db.conn
+                .query_row(
+                    "SELECT id FROM history WHERE played_at = ?1",
+                    params![at],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        let count = |db: &Db| -> i64 {
+            db.conn
+                .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+                .unwrap()
+        };
+        let row = db.record_play_row(id, 500).unwrap().unwrap();
+        assert_eq!(row_of(&db, 500), Some(row), "the play just counted is kept");
+        assert!(db.set_listened_row(row, 61_000).unwrap());
+        assert_eq!(count(&db), HISTORY_KEEP_ROWS);
+        assert_eq!(row_of(&db, 1001), None, "the oldest of the others went");
+        assert!(row_of(&db, 1002).is_some());
+        assert_eq!(db.plays_since(0).unwrap()[0], (id, 500, Some(61_000)));
+        // The next one, the clock still behind: it stays, and the one before it is
+        // now the oldest of the others.
+        let next = db.record_play_row(id, 510).unwrap().unwrap();
+        assert_eq!(row_of(&db, 510), Some(next));
+        assert_eq!(count(&db), HISTORY_KEEP_ROWS);
+        assert_eq!(row_of(&db, 500), None);
+        assert!(row_of(&db, 1002).is_some());
+        // Plays that come in from another record are no plays of now: the oldest go,
+        // those that came in among them.
+        assert_eq!(db.merge_plays(&[(id, 400, None)]).unwrap(), 1);
+        assert_eq!(count(&db), HISTORY_KEEP_ROWS);
+        assert_eq!(row_of(&db, 400), None);
+        assert_eq!(row_of(&db, 510), Some(next));
     }
 
     /// A link made by hand is taken back by the rows that named the song (its plays,
