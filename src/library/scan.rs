@@ -886,6 +886,20 @@ fn home_dir() -> Option<PathBuf> {
         .and_then(|home| super::resolved(&home).ok())
 }
 
+/// The rules by which text of old tags is repaired (`legacy`), as a number that goes
+/// up when they change what an earlier reading made of a file. A music folder whose
+/// songs were last read by other rules has those of them read again that the change
+/// may concern, by its next whole scan that is recorded.
+///
+/// 2: Western words in Latin-1 with two accented letters in a row are no longer made
+/// Korean ("CORAÇÃO" was kept as "CORA플O").
+const TEXT_RULES: &str = "2";
+
+/// The `kv` key under which the rules a music folder was last read by are kept.
+fn text_rules_key(root_id: i64) -> String {
+    format!("text_rules_{root_id}")
+}
+
 fn is_hidden(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().first() == Some(&b'.')
 }
@@ -1617,6 +1631,16 @@ fn scan_root(
     }
     tracing::debug!(root = %root_path.display(), full, dirs = scan_dirs.len(), "scan started");
 
+    // Whether this folder's songs were last read by rules for old text that have
+    // changed since: what those rules may have got wrong is read again by a whole
+    // scan, once (the mark is written when that scan is recorded).
+    let text_rules_old = full
+        && lock(&inner.db)
+            .kv_get(&text_rules_key(root_id))
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(TEXT_RULES);
     // Tracks the library already has in the scanned area, including individually
     // registered files that live under this folder (they are adopted by it).
     let scanned: HashSet<&Path> = scan_dirs.iter().map(PathBuf::as_path).collect();
@@ -1644,7 +1668,10 @@ fn scan_root(
                         needs_touch: !t.available || t.root_id != Some(root_id),
                         reread: [&t.title, &t.artist, &t.album_artist, &t.album, &t.genre]
                             .into_iter()
-                            .any(|text| tags::would_read_differently(text)),
+                            .any(|text| {
+                                tags::would_read_differently(text)
+                                    || (text_rules_old && tags::may_have_been_misread(text))
+                            }),
                         art_id: t.art_id.clone(),
                         folder_art: entry.folder_art,
                     },
@@ -3137,6 +3164,9 @@ fn finish_scan(
         }
         match db.set_root_scanned(root_id, began) {
             Ok(()) => {
+                if let Err(err) = db.kv_set(&text_rules_key(root_id), TEXT_RULES) {
+                    tracing::warn!(%err, "could not record the rules the tags were read by");
+                }
                 if let Some(root) = lock(&inner.state).root_mut(root_id) {
                     root.last_scan_at = Some(began);
                 }

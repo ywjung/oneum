@@ -769,6 +769,18 @@ pub(crate) fn would_read_differently(text: &str) -> bool {
     super::legacy::repair(text).is_some()
 }
 
+/// True if a tag value that is in the library may have been made Korean by mistake
+/// by an earlier version: a word that holds a Hangul syllable beside a plain letter
+/// ("CORA플O" for "CORAÇÃO", read from a tag in Latin-1). Most such words are what
+/// they look like ("MC몽"); the file says which, so the scan reads it again once
+/// (see `scan::TEXT_RULES`).
+pub(crate) fn may_have_been_misread(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        word.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+            && word.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
 fn clean(text: &str) -> String {
     // Korean from an old code page, declared as Latin-1 by the tag.
     let repaired = super::legacy::repair(text);

@@ -2347,6 +2347,55 @@ fn a_rescan_reads_tags_edited_without_a_new_file_time() {
     assert_eq!(titles(&library), ["Song Z"]);
 }
 
+/// A title that an earlier version made Korean by mistake (a Western word in Latin-1
+/// with two accented letters in a row, kept as "CORA플O") is put right without the
+/// file changing: the first whole scan by the rules of now reads again, once, the
+/// songs whose words hold Hangul beside plain letters. What really is such a word
+/// ("MC몽") is read the same again, and none of them after that.
+#[test]
+fn text_an_earlier_version_made_korean_by_mistake_is_read_again_once() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 300, "CORAÇÃO", "Artist", "Album");
+    write_tagged_wav(&music.join("b.wav"), 300, "MC몽", "Artist", "Album");
+    write_tagged_wav(&music.join("c.wav"), 300, "Plain", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["CORAÇÃO", "MC몽", "Plain"]);
+    drop(library);
+    // The library as the version before left it: the title as that one read it, and
+    // no word of the rules it was read by.
+    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    assert_eq!(
+        database
+            .execute(
+                "UPDATE tracks SET title = 'CORA플O' WHERE title = 'CORAÇÃO'",
+                []
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        database
+            .execute("DELETE FROM kv WHERE key LIKE 'text_rules_%'", [])
+            .unwrap(),
+        1,
+        "a whole scan writes down the rules it read by"
+    );
+    drop(database);
+
+    let library = env.open();
+    rescan(&library);
+    assert_eq!(titles(&library), ["CORAÇÃO", "MC몽", "Plain"]);
+    assert_eq!(
+        library.debug_tag_reads(),
+        2,
+        "the two that hold Hangul beside letters"
+    );
+    rescan(&library);
+    assert_eq!(library.debug_tag_reads(), 2, "once");
+    assert_eq!(titles(&library), ["CORAÇÃO", "MC몽", "Plain"]);
+}
+
 /// Such an edit made while a scan is under way, after the scan has looked at the
 /// file, is found by the next scan: a scan is recorded as of when it began. (It was
 /// recorded as of when it ended, and whatever changed between the look at a file and
