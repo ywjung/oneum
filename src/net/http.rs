@@ -698,9 +698,9 @@ fn fetch(
         })
     };
     if access.fresh
-        && let Some((user, _)) = access.account
+        && let Some((user, password)) = access.account
     {
-        auth::try_anew(&server, user);
+        auth::try_anew(&server, user, password);
     }
     let mut authorization: Option<String> = ahead(&url);
     let mut asked = false;
@@ -730,10 +730,11 @@ fn fetch(
         if here && let Some((user, password)) = access.account {
             if head.status != 401 {
                 if authorization.is_some() {
-                    auth::note_accepted(&server, user);
+                    auth::note_accepted(&server, user, password);
                 }
             } else if asked
-                || (authorization.is_some() && auth::refused_ahead(&server, user, &head.challenges))
+                || (authorization.is_some()
+                    && auth::refused_ahead(&server, user, password, &head.challenges))
             {
                 // The answer to what it had just asked is not taken either (or the
                 // one given ahead, to a question that still stands).

@@ -16,6 +16,10 @@
 //! A name and password that a server has refused are not given to it again for a
 //! while ([`note_refused`]): a NAS counts failed sign-ins and shuts out the device
 //! that fails too often, and a queue of songs would otherwise fail twice for each.
+//! That is kept for each password on its own (by its hash): two folders of one
+//! server may be kept under one name with two passwords, the one of today and the
+//! one before it was changed there, and the right one being taken says nothing of
+//! the other.
 use md5::{Digest as _, Md5};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -261,20 +265,14 @@ pub(super) fn answer(
     answer_counted(challenges, user, password, method, uri, 1, true)
 }
 
-/// The most servers and names whose questions are remembered.
+/// The most servers and names whose questions are remembered, and the most names
+/// and passwords of which it is remembered what a server made of them.
 const MAX_REMEMBERED: usize = 64;
 
 /// What a server asked the last time, and how often it has been answered.
 struct Asked {
     challenges: Vec<String>,
     answers: u32,
-    /// The server has taken an answer to it in this run.
-    accepted: bool,
-    /// Refusals since the server last took an answer (see [`note_refused`]).
-    refusals: u32,
-    /// The address the last of them was for: the same one refused again (a song
-    /// opened ahead, and again when its turn comes) is still one address.
-    refused_path: Option<String>,
 }
 
 /// Refusals in a row of different addresses, by a server that took the name and
@@ -290,14 +288,44 @@ static ASKED: LazyLock<Mutex<HashMap<(String, String), Asked>>> =
 /// How long a name and password that were refused are not given again.
 const REFUSED_FOR: Duration = Duration::from_secs(600);
 
-/// A name and password a server has refused: the password by its hash (a new
-/// password is tried at once), and when.
-struct Refused {
-    password: [u8; 32],
-    at: Instant,
+/// What has become of one name and password at a server in this run.
+#[derive(Default)]
+struct Standing {
+    /// The server has taken an answer made with them.
+    accepted: bool,
+    /// Refusals since the server last took one (see [`note_refused`]).
+    refusals: u32,
+    /// The address the last of them was for: the same one refused again (a song
+    /// opened ahead, and again when its turn comes) is still one address.
+    refused_path: Option<String>,
+    /// Since when they are held back: the server refused them in a way that says
+    /// they are not right.
+    held_since: Option<Instant>,
 }
 
-static REFUSED: LazyLock<Mutex<HashMap<(String, String), Refused>>> =
+impl Standing {
+    /// Whether they are held back at `now`. Once the while is over they are tried
+    /// once more, and held back again at the first refusal: the server has taken
+    /// nothing of them since.
+    fn is_held_at(&self, now: Instant) -> bool {
+        self.held_since
+            .is_some_and(|since| now.saturating_duration_since(since) < REFUSED_FOR)
+    }
+
+    fn is_held(&self) -> bool {
+        self.is_held_at(Instant::now())
+    }
+}
+
+/// Server, name, and the password by its hash (the password itself is never
+/// remembered).
+type Account = (String, String, [u8; 32]);
+
+/// By server, name and password. Not by server and name alone: what the server
+/// makes of one password (it took it, it refused it) would then pass for what it
+/// makes of another, and a password it refused would be given to it again as soon
+/// as another one of the same name had been asked about.
+static STANDING: LazyLock<Mutex<HashMap<Account, Standing>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn hash_of(password: &str) -> [u8; 32] {
@@ -306,32 +334,67 @@ fn hash_of(password: &str) -> [u8; 32] {
     hash
 }
 
-fn is_refused(server: &str, user: &str, password: &str) -> bool {
-    let mut refused = REFUSED.lock().unwrap_or_else(|p| p.into_inner());
-    let key = (server.to_string(), user.to_string());
-    match refused.get(&key) {
-        Some(found) if found.at.elapsed() < REFUSED_FOR && found.password == hash_of(password) => {
-            true
-        }
-        Some(_) => {
-            refused.remove(&key);
-            false
-        }
-        None => false,
+fn account(server: &str, user: &str, password: &str) -> Account {
+    (server.to_string(), user.to_string(), hash_of(password))
+}
+
+/// The standing of `account`, to be written to: made anew when there is none, with
+/// room made for it when there are as many as are remembered.
+fn standing_of(standing: &mut HashMap<Account, Standing>, account: Account) -> &mut Standing {
+    if !standing.contains_key(&account) {
+        make_room(standing);
     }
+    standing.entry(account).or_default()
+}
+
+/// Makes room for one more when [`MAX_REMEMBERED`] are remembered. What says
+/// nothing any more goes first (a password that is neither held back nor one the
+/// server took), then the passwords the server took (the next refusal of such a one
+/// counts at once: the careful side), and one that is held back only when all of
+/// them are: the one held the longest. Forgetting one of those sooner would give a
+/// refused password back to the server.
+fn make_room(standing: &mut HashMap<Account, Standing>) {
+    if standing.len() < MAX_REMEMBERED {
+        return;
+    }
+    standing.retain(|_, found| found.is_held() || found.accepted);
+    if standing.len() < MAX_REMEMBERED {
+        return;
+    }
+    standing.retain(|_, found| found.is_held());
+    if standing.len() < MAX_REMEMBERED {
+        return;
+    }
+    let longest = standing
+        .iter()
+        .min_by_key(|(_, found)| found.held_since)
+        .map(|(account, _)| account.clone());
+    if let Some(longest) = longest {
+        standing.remove(&longest);
+    }
+}
+
+/// Whether `user` and `password` are being held back from `server`.
+fn is_refused(server: &str, user: &str, password: &str) -> bool {
+    STANDING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&account(server, user, password))
+        .is_some_and(Standing::is_held)
 }
 
 /// The server answered 401 to an answer made for what it had just asked: name or
 /// password is not right. They are not given to it again for [`REFUSED_FOR`] (the
-/// requests are made as nobody), unless the password changes or the listener tries
-/// them anew ([`try_anew`]).
+/// requests are made as nobody), until the listener tries them anew ([`try_anew`]).
+/// Another password of the same name is another matter: it is tried at once, and
+/// it does not bring this one back.
 ///
-/// Not at once when the server took them earlier in this run: one refusal is then
-/// of one address (a folder the name has no right to), and the rest goes on working.
-/// A second address refused with nothing taken between them is the password that was changed on
-/// the server: given on, each song of a queue would be two more failed sign-ins, and
-/// a NAS shuts out a device after ten or so. And not when the server says its
-/// question had grown old (`stale`): the answer was right.
+/// Not at once when the server took this very password earlier in this run: one
+/// refusal is then of one address (a folder the name has no right to), and the rest
+/// goes on working. A second address refused with nothing taken between them is the
+/// password that was changed on the server: given on, each song of a queue would be
+/// two more failed sign-ins, and a NAS shuts out a device after ten or so. And not
+/// when the server says its question had grown old (`stale`): the answer was right.
 pub(super) fn note_refused(
     server: &str,
     path: &str,
@@ -339,8 +402,6 @@ pub(super) fn note_refused(
     user: &str,
     password: &str,
 ) {
-    let key = (server.to_string(), user.to_string());
-    let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
     let stale = challenges.iter().flat_map(|c| challenges_of(c)).any(|c| {
         let (name, rest) = scheme(&c);
         name.eq_ignore_ascii_case("digest")
@@ -351,34 +412,25 @@ pub(super) fn note_refused(
     if stale {
         return;
     }
-    if let Some(before) = asked.get_mut(&key)
-        && before.accepted
-    {
-        if before.refused_path.as_deref() != Some(path) {
-            before.refusals += 1;
-            before.refused_path = Some(path.to_string());
+    let mut standing = STANDING.lock().unwrap_or_else(|p| p.into_inner());
+    let found = standing_of(&mut standing, account(server, user, password));
+    if found.accepted {
+        if found.refused_path.as_deref() != Some(path) {
+            found.refusals += 1;
+            found.refused_path = Some(path.to_string());
         }
-        if before.refusals < REFUSALS_THAT_SAY_THE_PASSWORD {
+        if found.refusals < REFUSALS_THAT_SAY_THE_PASSWORD {
             return;
         }
-        // (From now on as by a server that has taken nothing: see `refused_ahead`.)
-        before.accepted = false;
-        before.refusals = 0;
-        before.refused_path = None;
+        // (From now on as a password the server has taken nothing of: see
+        // `refused_ahead`.)
+        found.accepted = false;
+        found.refusals = 0;
+        found.refused_path = None;
     }
     // (What the server asked stays remembered: another password answers it ahead.)
-    drop(asked);
-    let mut refused = REFUSED.lock().unwrap_or_else(|p| p.into_inner());
-    if refused.len() >= MAX_REMEMBERED {
-        refused.clear();
-    }
-    refused.insert(
-        key,
-        Refused {
-            password: hash_of(password),
-            at: Instant::now(),
-        },
-    );
+    found.held_since = Some(Instant::now());
+    drop(standing);
     tracing::warn!(
         "a server refused the name and password it was given: not given again for a while"
     );
@@ -386,32 +438,46 @@ pub(super) fn note_refused(
 
 /// Whether a 401 to a request that was answered ahead says that name or password
 /// is not right: the server asks the very question that was answered (the same
-/// nonce, not grown old), and it has not taken an answer in this run. Answering it
-/// once more would be one more failed sign-in with the same end.
-pub(super) fn refused_ahead(server: &str, user: &str, challenges: &[String]) -> bool {
-    let asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
-    asked
+/// nonce, not grown old), and it has not taken an answer made with this password in
+/// this run. Answering it once more would be one more failed sign-in with the same
+/// end.
+pub(super) fn refused_ahead(
+    server: &str,
+    user: &str,
+    password: &str,
+    challenges: &[String],
+) -> bool {
+    let the_same_question = ASKED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
         .get(&(server.to_string(), user.to_string()))
-        .is_some_and(|before| !before.accepted && before.challenges == challenges)
+        .is_some_and(|before| before.challenges == challenges);
+    the_same_question
+        && !STANDING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&account(server, user, password))
+            .is_some_and(|found| found.accepted)
 }
 
-/// The server took an answer (anything but 401 came back to a request with one).
-pub(super) fn note_accepted(server: &str, user: &str) {
-    let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(asked) = asked.get_mut(&(server.to_string(), user.to_string())) {
-        asked.accepted = true;
-        asked.refusals = 0;
-        asked.refused_path = None;
-    }
+/// The server took an answer made with `password` (anything but 401 came back to a
+/// request with one).
+pub(super) fn note_accepted(server: &str, user: &str, password: &str) {
+    let mut standing = STANDING.lock().unwrap_or_else(|p| p.into_inner());
+    let found = standing_of(&mut standing, account(server, user, password));
+    found.accepted = true;
+    found.refusals = 0;
+    found.refused_path = None;
 }
 
 /// The listener is trying a name and password now (a folder's form): an earlier
-/// refusal does not stand in the way.
-pub(super) fn try_anew(server: &str, user: &str) {
-    REFUSED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&(server.to_string(), user.to_string()));
+/// refusal of them does not stand in the way. (Of them: another password of the
+/// name that was refused stays held back.)
+pub(super) fn try_anew(server: &str, user: &str, password: &str) {
+    let mut standing = STANDING.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(found) = standing.get_mut(&account(server, user, password)) {
+        found.held_since = None;
+    }
 }
 
 /// Whether `challenges` (the values of a server's `WWW-Authenticate` headers) take
@@ -473,21 +539,11 @@ pub(super) fn answer_asked(
     if asked.len() >= MAX_REMEMBERED {
         asked.clear();
     }
-    let (accepted, refusals, refused_path) = asked.get(&key).map_or((false, 0, None), |before| {
-        (
-            before.accepted,
-            before.refusals,
-            before.refused_path.clone(),
-        )
-    });
     asked.insert(
         key,
         Asked {
             challenges: challenges.to_vec(),
             answers: 1,
-            accepted,
-            refusals,
-            refused_path,
         },
     );
     Some(answer)
@@ -849,7 +905,7 @@ mod tests {
         // Refused again with the first one, then tried anew from the form.
         note_refused(server, "/", &[digest.to_string()], "me", "right");
         assert_eq!(asked(server, digest, "right"), None);
-        try_anew(server, "me");
+        try_anew(server, "me", "right");
         assert!(asked(server, digest, "right").is_some());
     }
 
@@ -865,12 +921,12 @@ mod tests {
         let digest = r#"Digest realm="x", qop="auth", nonce="n1""#;
         let refuse = |path: &str| note_refused(server, path, &[digest.to_string()], "me", "word");
         assert!(asked(server, digest, "word").is_some());
-        note_accepted(server, "me");
+        note_accepted(server, "me", "word");
         refuse("/music/a.flac");
         assert!(answer_ahead(server, "me", "word", "GET", "/", true).is_some());
         // (Asked anew, it is still the server that took the answer.)
         assert!(asked(server, digest, "word").is_some());
-        note_accepted(server, "me");
+        note_accepted(server, "me", "word");
         refuse("/music/a.flac");
         refuse("/music/a.flac");
         refuse("/music/a.flac");
@@ -884,7 +940,7 @@ mod tests {
         assert_eq!(answer_ahead(server, "me", "word", "GET", "/", true), None);
         // The password typed again in the folder's form is tried again, and so is a
         // new one.
-        try_anew(server, "me");
+        try_anew(server, "me", "word");
         assert!(asked(server, digest, "word").is_some());
         assert!(asked(server, digest, "new word").is_some());
 
@@ -893,6 +949,118 @@ mod tests {
         assert!(asked(server, digest, "word").is_some());
         note_refused(server, "/", &[stale.to_string()], "me", "word");
         assert!(asked(server, stale, "word").is_some());
+    }
+
+    /// Two folders of one server under one name, one kept with the password as it
+    /// is now and one with the password before it was changed there. The old one is
+    /// refused and held back, and stays held back however often the right one is
+    /// given and taken in between: each time it went out again would be one more
+    /// failed sign-in, and a NAS shuts out the device that fails too often.
+    #[test]
+    fn another_password_of_the_same_name_does_not_bring_a_refused_one_back() {
+        let server = "https://two-folders.test";
+        let basic = r#"Basic realm="x""#;
+        assert!(asked(server, basic, "right").is_some());
+        note_accepted(server, "me", "right");
+        note_refused(server, "/b/1", &[basic.to_string()], "me", "old");
+        note_refused(server, "/b/2", &[basic.to_string()], "me", "old");
+        for turn in 0..3 {
+            assert_eq!(
+                answer_ahead(server, "me", "old", "GET", "/b/3", true),
+                None,
+                "turn {turn}"
+            );
+            assert_eq!(asked(server, basic, "old"), None, "turn {turn}");
+            // The other folder's songs go on being read with the right one.
+            assert!(answer_ahead(server, "me", "right", "GET", "/a/1", true).is_some());
+            note_accepted(server, "me", "right");
+        }
+    }
+
+    /// What a server took is the password it was given, not the name. A password it
+    /// never took is not right at its first refusal, though it has taken another of
+    /// the same name (counted with that one, the refusal would pass for an address
+    /// the name has no right to, and the old password would go out with the next
+    /// song as well). The one it took keeps its standing: one address refused to it
+    /// is still one address. And the listener trying one of them anew tries that
+    /// one, not the other.
+    #[test]
+    fn what_a_server_makes_of_one_password_says_nothing_of_another() {
+        let server = "https://one-name.test";
+        let basic = r#"Basic realm="x""#;
+        let challenges = [basic.to_string()];
+        assert!(asked(server, basic, "right").is_some());
+        note_accepted(server, "me", "right");
+        // Answered ahead with the old password, the server asks the same again:
+        // that is its no to a password it never took.
+        assert!(refused_ahead(server, "me", "old", &challenges));
+        assert!(!refused_ahead(server, "me", "right", &challenges));
+        note_refused(server, "/b/1", &challenges, "me", "old");
+        assert_eq!(answer_ahead(server, "me", "old", "GET", "/b/2", true), None);
+        // One address refused to the password the server took: the address.
+        note_refused(server, "/a/private/1", &challenges, "me", "right");
+        assert!(answer_ahead(server, "me", "right", "GET", "/a/2", true).is_some());
+        // The right one typed again in its folder's form does not try the old one.
+        try_anew(server, "me", "right");
+        note_accepted(server, "me", "right");
+        assert_eq!(asked(server, basic, "old"), None);
+        assert_eq!(answer_ahead(server, "me", "old", "GET", "/b/2", true), None);
+        // The old one typed again in its own is tried once, and held back again.
+        try_anew(server, "me", "old");
+        assert!(asked(server, basic, "old").is_some());
+        note_refused(server, "/b/", &challenges, "me", "old");
+        assert_eq!(asked(server, basic, "old"), None);
+        // (Another server, or another name, knows nothing of all this.)
+        assert!(asked("https://other-name.test", basic, "old").is_some());
+        assert!(answer_asked(server, &challenges, "you", "old", "GET", "/").is_some());
+    }
+
+    /// A password is held back for a while, not for good: after it, it is tried
+    /// once more.
+    #[test]
+    fn a_refused_password_is_held_back_for_a_while() {
+        let since = Instant::now();
+        let held = Standing {
+            held_since: Some(since),
+            ..Standing::default()
+        };
+        assert!(held.is_held_at(since));
+        assert!(held.is_held_at(since + REFUSED_FOR - Duration::from_millis(1)));
+        assert!(!held.is_held_at(since + REFUSED_FOR));
+        assert!(!Standing::default().is_held_at(since));
+    }
+
+    /// Of how many names and passwords it is remembered what a server made of them
+    /// is limited, and one that is held back is the last to be forgotten: forgotten,
+    /// it would be given to the server again. What goes first is what says nothing
+    /// any more, then the passwords a server took. Only when every one is held back
+    /// does one of those go: the one held the longest.
+    #[test]
+    fn a_password_that_is_held_back_is_the_last_to_be_forgotten() {
+        let of = |n: usize| account(&format!("https://nas-{n}.test"), "me", "word");
+        let mut standing = HashMap::new();
+        let refused = account("https://nas.test", "me", "wrong");
+        standing_of(&mut standing, refused.clone()).held_since = Some(Instant::now());
+        for n in 0..3 * MAX_REMEMBERED {
+            standing_of(&mut standing, of(n)).accepted = n % 2 == 0;
+            assert!(standing.len() <= MAX_REMEMBERED);
+        }
+        assert!(standing.get(&refused).is_some_and(Standing::is_held));
+        // (The last one that was added is there: room was made for it.)
+        assert!(standing.contains_key(&of(3 * MAX_REMEMBERED - 1)));
+
+        let mut standing = HashMap::new();
+        let first = Instant::now();
+        for n in 0..MAX_REMEMBERED {
+            standing_of(&mut standing, of(n)).held_since =
+                Some(first + Duration::from_millis(n as u64));
+        }
+        standing_of(&mut standing, refused.clone()).held_since =
+            Some(first + Duration::from_secs(1));
+        assert_eq!(standing.len(), MAX_REMEMBERED);
+        assert!(!standing.contains_key(&of(0)), "the one held the longest");
+        assert!((1..MAX_REMEMBERED).all(|n| standing.contains_key(&of(n))));
+        assert!(standing.contains_key(&refused));
     }
 
     /// Over a connection that is not TLS the password itself is never given: a

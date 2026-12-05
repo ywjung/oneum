@@ -368,6 +368,37 @@ fn a_refused_password_is_not_given_again_and_again() {
     }
 }
 
+/// Two folders of one server under one name: one kept with the password as it is
+/// now, the other with the one before it was changed on the server. A queue with
+/// songs of both asks for them in turn. The old password is given once and then
+/// held back, whatever the right one meets in between: given with every song of its
+/// folder, it would be a failed sign-in each time, and a NAS shuts the device out
+/// after a few.
+#[test]
+fn an_old_password_is_held_back_while_the_right_one_is_in_use() {
+    let (server, seen) = serve(Asks::Digest);
+    let root = server.url("/dav/");
+    let old = Access {
+        account: Some((USER, "the one before")),
+        ..Access::default()
+    };
+    for _ in 0..4 {
+        assert!(dav::list(&root, &account()).is_ok());
+        assert!(matches!(dav::list(&root, &old), Err(NetError::Status(401))));
+    }
+    let failed = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request.header("authorization").is_some() && !allowed(request, Asks::Digest)
+        })
+        .count();
+    assert_eq!(failed, 1, "sign-ins the server counted as failed");
+    // The right one was never in the way of it: asked once, then given ahead.
+    assert!(dav::list(&root, &account()).is_ok());
+}
+
 /// A server that sends a request on to another of its own addresses is answered
 /// there for that address (an answer names the address it was made for), and not
 /// asked twice.
