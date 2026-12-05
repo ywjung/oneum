@@ -676,6 +676,11 @@ pub(crate) fn link_leads_too_far(target: &Path, root: &Path, home: Option<&Path>
 /// contents, or what is kept about it. A tagger that keeps the file's time as it was
 /// leaves the size and the time the same, and only this tells of the new tags.
 /// (Windows keeps no such time: there such an edit is seen when the time changes.)
+///
+/// `since` is when the last whole scan that was recorded began (see `finish_scan`).
+/// Both times are in whole seconds: a change in the very second that scan began
+/// counts as seen by it (as it was, unless it came in what was left of that second
+/// once the scan had looked at the file).
 fn changed_since(meta: &fs::Metadata, since: Option<i64>) -> bool {
     #[cfg(unix)]
     {
@@ -1547,7 +1552,7 @@ fn scan_root(
     // Every track with a higher id than this was added by this scan.
     let newest_before = lock(&inner.state).tracks.keys().copied().max().unwrap_or(0);
     // A whole scan also reads again what changed on the disk since the last one
-    // without a new time of its own (see `changed_since`).
+    // began without a new time of its own (see `changed_since`).
     let changed_after = full
         .then(|| {
             lock(&inner.state)
@@ -1555,6 +1560,8 @@ fn scan_root(
                 .and_then(|root| root.last_scan_at)
         })
         .flatten();
+    // When this one begins: what it is recorded as of (see `finish_scan`).
+    let began = unix_now();
 
     let walk = std::thread::scope(|scope| {
         let walker = {
@@ -1665,6 +1672,7 @@ fn scan_root(
                 &walk,
                 &new_ids,
                 newest_before,
+                began,
                 cancel,
             );
             if full && shown {
@@ -2696,8 +2704,14 @@ fn other_tracks_exist(
         .any(|path| super::cue::backing_file(path).is_file())
 }
 
-/// Handles tracks whose files were not found, and records the scan time. Only called
+/// Handles tracks whose files were not found, and records the scan. Only called
 /// after a walk that saw the whole scanned area.
+///
+/// The scan is recorded as of `began`, when it began, not as of now: each file was
+/// looked at some time after that, and what changes in it from then on is for the
+/// next scan to find (`changed_since`), however long this one went on. Recorded as
+/// of its end, every change made while it ran, after its look at the file, was
+/// taken for seen.
 ///
 /// Returns whether the scan showed the folder to be the one the library knows (a
 /// file known from before is there): only then does it mean anything that some other
@@ -2712,6 +2726,7 @@ fn finish_scan(
     walk: &WalkResult,
     new_ids: &[TrackId],
     newest_before: TrackId,
+    began: i64,
     cancel: &AtomicBool,
 ) -> bool {
     refresh_folder_art(inner, known, walk, cancel);
@@ -3008,11 +3023,10 @@ fn finish_scan(
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
-        let now = unix_now();
-        match db.set_root_scanned(root_id, now) {
+        match db.set_root_scanned(root_id, began) {
             Ok(()) => {
                 if let Some(root) = lock(&inner.state).root_mut(root_id) {
-                    root.last_scan_at = Some(now);
+                    root.last_scan_at = Some(began);
                 }
             }
             Err(err) => tracing::warn!(%err, "could not record the scan time"),

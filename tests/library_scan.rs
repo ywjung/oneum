@@ -2347,6 +2347,54 @@ fn a_rescan_reads_tags_edited_without_a_new_file_time() {
     assert_eq!(titles(&library), ["Song Z"]);
 }
 
+/// Such an edit made while a scan is under way, after the scan has looked at the
+/// file, is found by the next scan: a scan is recorded as of when it began. (It was
+/// recorded as of when it ended, and whatever changed between the look at a file and
+/// the end of the scan, minutes for a large library, was taken for seen.)
+#[test]
+fn a_rescan_reads_tags_edited_while_the_scan_before_was_under_way() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let song = music.join("a.wav");
+    write_tagged_wav(&song, 300, "Song A", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["Song A"]);
+    let modified = fs::metadata(&song).unwrap().modified().unwrap();
+
+    // A scan that takes a while: it has a new file to take in, and is held up where
+    // it writes what it read (another connection has the database), as a long scan
+    // is by all the files it has still to read.
+    write_tagged_wav(&music.join("b.wav"), 320, "Song B", "Artist", "Album");
+    let reads = library.debug_tag_reads();
+    let other = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    library.rescan();
+    // It has read the new file, so it has been past the first one.
+    wait_until("the scan to read the new file", TIMEOUT, || {
+        library.debug_tag_reads() > reads
+    });
+    // (The times are compared in whole seconds.)
+    std::thread::sleep(Duration::from_millis(1100));
+    write_tagged_wav(&song, 300, "Song Z", "Artist", "Album");
+    fs::File::options()
+        .write(true)
+        .open(&song)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(library.scan_status().running, "the scan is still under way");
+    other.execute_batch("ROLLBACK").unwrap();
+    wait_scan(&library);
+    assert_eq!(
+        titles(&library),
+        ["Song A", "Song B"],
+        "that scan had looked at the file before"
+    );
+
+    rescan(&library);
+    assert_eq!(titles(&library), ["Song B", "Song Z"]);
+}
+
 #[test]
 fn symlinks_are_followed_and_loops_terminate() {
     let env = TestEnv::new();
