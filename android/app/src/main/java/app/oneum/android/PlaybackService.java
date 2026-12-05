@@ -600,7 +600,8 @@ public final class PlaybackService extends Service {
      * system refuses that to a service a notification started, Android 12), and the
      * press would do nothing. Its buttons start the activity that shows nothing
      * instead, as the widget's do: it tells the app if the app is there, and opens it
-     * if not.
+     * if not. (That activity may run over the lock screen, see the manifest: a press
+     * there is not to wait for the phone to be unlocked.)
      */
     private Notification.Action action(int icon, int label, String action, boolean attached) {
         int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;

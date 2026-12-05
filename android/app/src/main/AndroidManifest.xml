@@ -83,13 +83,20 @@
                 android:resource="@xml/now_playing_widget" />
         </receiver>
 
-        <!-- What the widget's buttons start: it shows nothing, tells the app if the
-             app is there, and opens it if not. -->
+        <!-- What the widget's buttons start, and those of a notification the playback
+             service no longer holds: it shows nothing, tells the app if the app is
+             there, and opens it if not. It may run over the lock screen: a press on
+             the lock screen's player after a long pause would otherwise wait until
+             the phone is unlocked (an activity that may not be shown there is not
+             started there). Nothing of the app comes to the lock screen by this: the
+             activity draws nothing and ends at once, and the app's own screen, where
+             it is opened, stays behind the lock. -->
         <activity
             android:name=".WidgetActionActivity"
             android:excludeFromRecents="true"
             android:exported="false"
             android:noHistory="true"
+            android:showWhenLocked="true"
             android:taskAffinity=""
             android:theme="@android:style/Theme.NoDisplay" />
     </application>
