@@ -5,11 +5,12 @@ import android.content.Intent;
 import android.os.Bundle;
 
 /**
- * What a button of the home screen widget starts: an activity that shows nothing. If
- * the app is there, it is told (previous, play or pause, next) as its notification's
- * buttons tell it; if it is not, there is nothing that could play, and the app is
- * opened. (An activity, not a broadcast: only an activity may open another from behind
- * the screen.)
+ * What a button of the home screen widget starts, and a button of a notification that
+ * is not the playback service's own (see PlaybackService.action): an activity that
+ * shows nothing. If the app is there, it is told (previous, play or pause, next) as
+ * the buttons of the service's notification tell it; if it is not, there is nothing
+ * that could play, and the app is opened. (An activity, not a broadcast or a service:
+ * only an activity may open another from behind the screen.)
  */
 public final class WidgetActionActivity extends Activity {
     @Override

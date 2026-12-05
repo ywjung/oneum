@@ -108,6 +108,7 @@ public final class MainActivity extends NativeActivity {
         tellEnvironment();
         super.onCreate(savedInstanceState);
         up = true;
+        PlaybackService.startAfresh(this);
         Window window = getWindow();
         // The app draws under the system's bars and keeps clear of them itself.
         window.setDecorFitsSystemWindows(false);
@@ -380,7 +381,7 @@ public final class MainActivity extends NativeActivity {
         // good, it saves what it keeps and the process ends (this call does not return).
         up = false;
         NowPlayingWidget.appGone(this);
-        PlaybackService.end();
+        PlaybackService.end(this);
         // Not finishing, for a change of the configuration: the system makes the
         // screen anew for a change it does not leave to the app (an overlay, a font),
         // and means to show the app again at once. It does not, once the process has
@@ -538,7 +539,7 @@ public final class MainActivity extends NativeActivity {
      * right after this call.
      */
     public void relaunch() {
-        PlaybackService.end();
+        PlaybackService.end(this);
         startActivity(new Intent(this, RelaunchActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(RelaunchActivity.PID, android.os.Process.myPid()));
@@ -768,8 +769,8 @@ public final class MainActivity extends NativeActivity {
 
     public void stopPlayback() {
         runOnUiThread(() -> {
-            PlaybackService.end();
-            // (The notification goes with the service; the widgets are told.)
+            // (The notification goes too, also one the service no longer shows.)
+            PlaybackService.end(this);
             NowPlayingWidget.nothing(this);
         });
     }

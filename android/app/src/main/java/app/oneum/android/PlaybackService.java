@@ -37,6 +37,13 @@ import android.view.KeyEvent;
  * The service is started when music first plays and stays for as long as the app has
  * something to play; it is in the foreground while music plays and for a while after a
  * pause.
+ *
+ * The notification is the service's own only while the service is in the foreground:
+ * the system takes that one away with the app's process. One that is shown without the
+ * foreground (after a long pause, or where the foreground was refused) stays when the
+ * system ends the app, so its buttons are made to open the app then (see
+ * {@link #action}); and whatever is on show is taken away when nothing is left to play
+ * or the app goes (see {@link #end}).
  */
 public final class PlaybackService extends Service {
     private static final String TAG = "OnEum";
@@ -82,8 +89,14 @@ public final class PlaybackService extends Service {
         }
     }
 
-    /** The service while it runs (main thread only, like everything here). */
-    private static PlaybackService running;
+    /**
+     * The service from when it is made until it is ended or the system takes it away.
+     * Never one that has gone: what the app says after {@link #end} starts a new
+     * service and is not shown by the old one, which the system destroys a moment
+     * later. (Main thread only, like everything here, but for the one {@link #end} of
+     * an app that ends itself: see MainActivity.relaunch.)
+     */
+    private static volatile PlaybackService running;
     private static State latest;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -100,6 +113,14 @@ public final class PlaybackService extends Service {
 
     private MediaSession session;
     private PowerManager.WakeLock awake;
+    /**
+     * A start command has come. Until then a service that was asked for with
+     * startForegroundService must not be stopped: the system ends the whole app for
+     * one that goes before it has been in the foreground.
+     */
+    private boolean started;
+    /** Ended, or taken away by the system: it holds and shows nothing any more. */
+    private boolean gone;
     private boolean foreground;
     /** Whether leaveForeground is waiting for its time. */
     private boolean leaving;
@@ -117,10 +138,15 @@ public final class PlaybackService extends Service {
     private final Runnable leaveForeground = () -> {
         leaving = false;
         State state = latest;
-        if (foreground && !lostForAWhile && (state == null || !state.playing)) {
-            stopForeground(STOP_FOREGROUND_DETACH);
-            foreground = false;
+        if (gone || !foreground || lostForAWhile || state == null || state.playing) {
+            return;
         }
+        stopForeground(STOP_FOREGROUND_DETACH);
+        foreground = false;
+        // The notification is no longer the service's and stays if the system ends the
+        // app: it is shown again with the buttons that can open the app then.
+        getSystemService(NotificationManager.class)
+                .notify(NOTIFICATION, notification(state, false));
     };
 
     private final BroadcastReceiver noisy = new BroadcastReceiver() {
@@ -135,8 +161,9 @@ public final class PlaybackService extends Service {
     static void update(Context context, State state) {
         latest = state;
         NowPlayingWidget.show(context, state);
-        if (running != null) {
-            running.show(state);
+        PlaybackService service = running;
+        if (service != null) {
+            service.show(state);
         } else if (state.playing) {
             try {
                 context.startForegroundService(new Intent(context, PlaybackService.class));
@@ -227,7 +254,7 @@ public final class PlaybackService extends Service {
         if (service != null && state != null) {
             // An app that is not on the screen may ask for the sound only from a
             // foreground service (Android 15): the service goes there first.
-            service.goForeground(service.notification(state));
+            service.goForeground(state);
         }
         boolean got = ask();
         if (!got && service != null && state != null && !state.playing) {
@@ -267,12 +294,32 @@ public final class PlaybackService extends Service {
         }
     }
 
-    /** Nothing is left to play (or the app is going). */
-    static void end() {
+    /**
+     * Nothing is left to play (or the app is going): the service goes, and with it
+     * whatever is on show. Also a notification no service of this process shows any
+     * more: the system stops a service that has left the foreground about a minute
+     * after the app left the screen, and the notification stays then; and one that an
+     * earlier run of the app left behind (the system ended that run without a word).
+     */
+    static void end(Context context) {
         latest = null;
-        if (running != null) {
-            running.stopSelf();
+        PlaybackService service = running;
+        if (service != null && service.started) {
+            service.release();
+            service.stopSelf();
         }
+        // (A service that still waits for its start command goes when that comes, by
+        // way of the foreground: see onStartCommand.)
+        context.getSystemService(NotificationManager.class).cancel(NOTIFICATION);
+    }
+
+    /**
+     * The app starts. A notification an earlier run left on show is taken away (the
+     * system ended that run without a word): what it says of a song, and whether the
+     * song plays, is not this run's, which shows its own when music first plays.
+     */
+    static void startAfresh(Context context) {
+        context.getSystemService(NotificationManager.class).cancel(NOTIFICATION);
     }
 
     @Override
@@ -328,29 +375,35 @@ public final class PlaybackService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        started = true;
         String action = intent == null ? null : intent.getAction();
-        boolean asked = ACTION_PREVIOUS.equals(action) || ACTION_TOGGLE.equals(action)
-                || ACTION_NEXT.equals(action);
-        if (asked && !MainActivity.up) {
-            // A button of a notification that outlived the app: there is no player to
-            // tell (and its code is not loaded in a process the system has just made
-            // for this service). The app is opened instead, as from the widget.
-            startActivity(new Intent(this, MainActivity.class)
-                    .setAction(Intent.ACTION_MAIN)
-                    .addCategory(Intent.CATEGORY_LAUNCHER)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        } else if (ACTION_PREVIOUS.equals(action)) {
-            Native.onMedia(5, 0);
-        } else if (ACTION_TOGGLE.equals(action)) {
-            Native.onMedia(2, 0);
-        } else if (ACTION_NEXT.equals(action)) {
-            Native.onMedia(4, 0);
+        // A button of the notification, where the app is. In a process the system has
+        // just made for this service (the notification outlived the app) there is no
+        // player to tell, and its code is not loaded.
+        if (MainActivity.up) {
+            if (ACTION_PREVIOUS.equals(action)) {
+                Native.onMedia(5, 0);
+            } else if (ACTION_TOGGLE.equals(action)) {
+                Native.onMedia(2, 0);
+            } else if (ACTION_NEXT.equals(action)) {
+                Native.onMedia(4, 0);
+            }
+        }
+        if (gone) {
+            // Ended while this command was on its way (a button: the app's own start
+            // of the service makes a new one after `end`). Nothing more is shown.
+            return START_NOT_STICKY;
         }
         State state = latest;
         if (state == null) {
-            // Started with nothing to show (the system brought the service back).
-            goForeground(notification(new State("OnEum", "", "", 0, 0, false, 1f, "")));
-            stopSelf();
+            // Started with nothing to show: the app ended the playing before the
+            // service got here, or this is a button of a notification that outlived
+            // the app. The service goes, and takes that notification along. It does
+            // not open the app: the system refuses that to a service a notification
+            // started (Android 12). The buttons of a notification that can outlive
+            // the app open it themselves (see `action`).
+            goForeground(new State("OnEum", "", "", 0, 0, false, 1f, ""));
+            end(this);
         } else {
             // A service started with startForegroundService has to go to the foreground
             // whatever has happened since it was asked for: the music may have been
@@ -358,7 +411,7 @@ public final class PlaybackService extends Service {
             // go there for a paused state). Without this the system ends the whole app
             // a few seconds later, as one that has a bug.
             if (!foreground) {
-                goForeground(notification(state));
+                goForeground(state);
             }
             show(state);
         }
@@ -373,21 +426,44 @@ public final class PlaybackService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         // Swiped away: the activity goes, and with it the app (see MainActivity). Only
-        // for the app's own task. A button of the home screen widget runs in a task of
-        // its own (WidgetActionActivity), which is gone as soon as it has passed the
-        // press on, and the system tells of that here too: stopping for it took the
+        // for the app's own task. A button of the home screen widget (and of a
+        // notification that is not the service's own) runs in a task of its own
+        // (WidgetActionActivity), which is gone as soon as it has passed the press on,
+        // and the system tells of that here too: stopping for it took the
         // notification, the session and the foreground away from an app that plays on.
         ComponentName root = rootIntent == null ? null : rootIntent.getComponent();
         if (root == null || MainActivity.class.getName().equals(root.getClassName())) {
-            stopSelf();
+            end(this);
         }
         super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
-        running = null;
+        // (All given back already if the app ended the service. If the system took it
+        // away, a notification that was shown without the foreground stays: its
+        // buttons tell the app, or open it.)
+        release();
+        super.onDestroy();
+    }
+
+    /**
+     * Gives back what the service holds, once: when the app ends it, or when the
+     * system destroys it. From then on it is not the running service, so that nothing
+     * the app says afterwards is shown by a service that is going (it would be lost
+     * with it: no foreground, no notification and no sound until the next change).
+     * (One at a time: an app that ends itself calls {@link #end} from its own thread.)
+     */
+    private synchronized void release() {
+        if (gone) {
+            return;
+        }
+        gone = true;
+        if (running == this) {
+            running = null;
+        }
         MAIN.removeCallbacks(leaveForeground);
+        leaving = false;
         try {
             unregisterReceiver(noisy);
         } catch (RuntimeException error) {
@@ -407,7 +483,7 @@ public final class PlaybackService extends Service {
         session.setActive(false);
         session.release();
         stopForeground(STOP_FOREGROUND_REMOVE);
-        super.onDestroy();
+        foreground = false;
     }
 
     /** Shows `state` in the session and the notification, and follows playing/paused. */
@@ -435,12 +511,11 @@ public final class PlaybackService extends Service {
                 .build());
         session.setActive(true);
 
-        Notification notification = notification(state);
         if (state.playing) {
             // In this order: an app that is not on the screen may ask for the sound only
             // from a foreground service (Android 15). Asked before, playing on from the
             // notification after another app had played was refused.
-            goForeground(notification);
+            goForeground(state);
             MAIN.removeCallbacks(leaveForeground);
             leaving = false;
             // The app asks before it makes sound (claim); this is for a start that did
@@ -459,27 +534,34 @@ public final class PlaybackService extends Service {
                 leaving = true;
                 MAIN.postDelayed(leaveForeground, pausedForegroundMs);
             }
-            getSystemService(NotificationManager.class).notify(NOTIFICATION, notification);
+            getSystemService(NotificationManager.class)
+                    .notify(NOTIFICATION, notification(state, foreground));
             if (awake.isHeld()) {
                 awake.release();
             }
         }
     }
 
-    private void goForeground(Notification notification) {
+    /** Goes to the foreground with the notification of `state`, or stays there with it. */
+    private void goForeground(State state) {
         try {
-            startForeground(NOTIFICATION, notification,
+            startForeground(NOTIFICATION, notification(state, true),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             foreground = true;
         } catch (RuntimeException error) {
             // Not allowed from the background on newer Androids unless the user or a
             // media button asked: the notification is shown without it.
             Log.w(TAG, "cannot go to the foreground", error);
-            getSystemService(NotificationManager.class).notify(NOTIFICATION, notification);
+            getSystemService(NotificationManager.class)
+                    .notify(NOTIFICATION, notification(state, foreground));
         }
     }
 
-    private Notification notification(State state) {
+    /**
+     * The notification of `state`. `attached`: it is the service's own, shown with the
+     * service in the foreground (see {@link #action} for what that changes).
+     */
+    private Notification notification(State state, boolean attached) {
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_note)
                 .setContentTitle(state.title)
@@ -490,11 +572,14 @@ public final class PlaybackService extends Service {
                 .setOngoing(state.playing)
                 .setShowWhen(false)
                 .setOnlyAlertOnce(true)
-                .addAction(action(R.drawable.ic_prev, R.string.action_previous, ACTION_PREVIOUS))
+                .addAction(action(R.drawable.ic_prev, R.string.action_previous, ACTION_PREVIOUS,
+                        attached))
                 .addAction(state.playing
-                        ? action(R.drawable.ic_pause, R.string.action_pause, ACTION_TOGGLE)
-                        : action(R.drawable.ic_play, R.string.action_play, ACTION_TOGGLE))
-                .addAction(action(R.drawable.ic_next, R.string.action_next, ACTION_NEXT))
+                        ? action(R.drawable.ic_pause, R.string.action_pause, ACTION_TOGGLE,
+                                attached)
+                        : action(R.drawable.ic_play, R.string.action_play, ACTION_TOGGLE,
+                                attached))
+                .addAction(action(R.drawable.ic_next, R.string.action_next, ACTION_NEXT, attached))
                 .setStyle(new Notification.MediaStyle()
                         .setMediaSession(session.getSessionToken())
                         .setShowActionsInCompactView(0, 1, 2));
@@ -504,10 +589,26 @@ public final class PlaybackService extends Service {
         return builder.build();
     }
 
-    private Notification.Action action(int icon, int label, String action) {
-        PendingIntent intent = PendingIntent.getService(this, 0,
-                new Intent(this, PlaybackService.class).setAction(action),
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    /**
+     * A button of the notification. Of the service's own notification (`attached`) it
+     * starts this service, which tells the app: nothing comes to the screen, also not
+     * on the lock screen. The system takes that notification away with the app's
+     * process, so the service is never started by it without the app.
+     *
+     * A notification that is shown without the foreground stays when the system ends
+     * the app. A service started by its button could not open the app then (the
+     * system refuses that to a service a notification started, Android 12), and the
+     * press would do nothing. Its buttons start the activity that shows nothing
+     * instead, as the widget's do: it tells the app if the app is there, and opens it
+     * if not.
+     */
+    private Notification.Action action(int icon, int label, String action, boolean attached) {
+        int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        PendingIntent intent = attached
+                ? PendingIntent.getService(this, 0,
+                        new Intent(this, PlaybackService.class).setAction(action), flags)
+                : PendingIntent.getActivity(this, 0,
+                        new Intent(this, WidgetActionActivity.class).setAction(action), flags);
         return new Notification.Action.Builder(
                 Icon.createWithResource(this, icon), getString(label), intent).build();
     }
