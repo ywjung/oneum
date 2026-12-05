@@ -32,6 +32,14 @@ const FADE_WAIT_MAX: Duration = Duration::from_millis(120);
 const FADE_OUT: Duration = Duration::from_millis(10);
 /// A close this soon after a feed drained is the player reacting to that drain.
 const TAIL_WINDOW: Duration = Duration::from_millis(100);
+/// A stream that the system ends for a change of the route this soon after it ended
+/// the one before follows it "in a row" (see [`RerouteRow`]). Longer than the player
+/// waits before it plays on after such a change, with the time a stream takes to be
+/// opened and to be ended again.
+const REROUTE_ROW: Duration = Duration::from_secs(10);
+/// The most changes of the route in a row that are taken for what they are said to
+/// be. Earbuds that connect move the sound once or twice.
+const MAX_REROUTES_IN_A_ROW: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
@@ -101,6 +109,39 @@ fn loss_of(reroutes: bool, present: Option<bool>, start_failed: Option<bool>) ->
         // A stream that was only just opened and does not start is an output that
         // does not work: told as such, and not opened again and again.
         Some(false) => Loss::Device,
+    }
+}
+
+/// Streams the system ended "for a change of the route", one soon after the other.
+///
+/// Where the system routes the sound by itself, a stream that is reported lost while
+/// its output is still there is opened anew, and the song plays on. That is right for
+/// a change of the route, of which there are one or two when headphones connect. It is
+/// not for an output that ends every stream right after it is started (a driver that
+/// fails, a device that keeps falling off): the song would be started again and again,
+/// silently and without an end. So such ends are counted while they follow each other
+/// closely, and one more than [`MAX_REROUTES_IN_A_ROW`] is a lost device, which is
+/// what every one of them was before a change of the route was told apart.
+#[derive(Debug, Default)]
+struct RerouteRow {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl RerouteRow {
+    /// A stream was ended for a change of the route at `now`. False when it is one
+    /// too many in a row: the device counts as lost (and the counting begins anew).
+    fn another(&mut self, now: Instant) -> bool {
+        let follows = self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < REROUTE_ROW);
+        self.count = if follows { self.count + 1 } else { 1 };
+        self.last = Some(now);
+        if self.count > MAX_REROUTES_IN_A_ROW {
+            *self = Self::default();
+            return false;
+        }
+        true
     }
 }
 
@@ -174,6 +215,8 @@ pub struct Engine {
     /// The stream would not start (see `wake_stream`), and whether it had run before.
     /// Answered in the next poll.
     start_failed: Option<bool>,
+    /// The changes of the route that have just followed each other.
+    reroutes: RerouteRow,
 }
 
 /// The rates an output that does not tell its rates has refused when it was asked
@@ -239,6 +282,7 @@ impl Engine {
             offline_routed: None,
             offline_asked: None,
             start_failed: None,
+            reroutes: RerouteRow::default(),
         }
     }
 
@@ -951,7 +995,16 @@ impl Engine {
             // (Reported lost as well: then that is what happened to the stream, and
             // that it would not start only follows from it.)
             let start_failed = start_failed.filter(|_| !signal.lost);
-            match loss_of(reroutes, present, start_failed) {
+            let loss = match loss_of(reroutes, present, start_failed) {
+                // One change of the route after the other, without an end: an
+                // output that does not work (see `RerouteRow`).
+                Loss::Rerouted if !self.reroutes.another(Instant::now()) => {
+                    tracing::warn!("the output ends every stream that is started on it");
+                    Loss::Device
+                }
+                loss => loss,
+            };
+            match loss {
                 Loss::Device => {
                     tracing::warn!("output device lost");
                     self.drop_output();
@@ -1155,6 +1208,68 @@ mod tests {
             events.clear();
             engine.poll(&mut events);
             assert!(events.is_empty(), "{routed:?}: {events:?}");
+        }
+    }
+
+    /// An output that ends every stream right after it was started (and is "still
+    /// there" each time) is not a change of the route, whatever the system says: a
+    /// song would be started on it again and again, without a sound and without a
+    /// word. After a few such ends in a row the device counts as lost, and the
+    /// listener is told.
+    #[test]
+    fn streams_that_end_one_right_after_the_other_are_a_lost_device() {
+        let (mut engine, _renderer) =
+            Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+        engine.set_offline_routed(Some(true));
+        let mut told = Vec::new();
+        for _ in 0..20 {
+            engine.active = Some(FeedHandle::stand_in(1, 48_000, false));
+            engine.output_signals().signal_lost();
+            engine.poll(&mut told);
+        }
+        // As many as are believed, then lost; and counted anew from there.
+        let row = MAX_REROUTES_IN_A_ROW as usize;
+        for (at, event) in told.iter().enumerate() {
+            let expected = if (at + 1) % (row + 1) == 0 {
+                EngineEvent::DeviceLost
+            } else {
+                EngineEvent::OutputRerouted
+            };
+            assert_eq!(*event, expected, "the {at}th of {told:?}");
+        }
+        assert_eq!(told.len(), 20);
+    }
+
+    /// Changes of the route are "in a row" while each comes soon after the one
+    /// before. One that comes after a quiet while begins a row of its own: a
+    /// listener may connect and take off headphones all day.
+    #[test]
+    fn changes_of_the_route_are_counted_only_while_they_follow_closely() {
+        let start = Instant::now();
+        let soon = REROUTE_ROW / 4;
+        let mut row = RerouteRow::default();
+        let mut now = start;
+        for _ in 0..MAX_REROUTES_IN_A_ROW {
+            assert!(row.another(now));
+            now += soon;
+        }
+        assert!(!row.another(now), "one too many");
+        // After a quiet while every one is the first again, however many there are.
+        let mut row = RerouteRow::default();
+        let mut now = start;
+        for _ in 0..3 * MAX_REROUTES_IN_A_ROW {
+            assert!(row.another(now));
+            now += REROUTE_ROW;
+        }
+        // Closely, then a pause, then closely again: neither row is too long.
+        let mut row = RerouteRow::default();
+        let mut now = start;
+        for _ in 0..2 {
+            for _ in 0..MAX_REROUTES_IN_A_ROW {
+                assert!(row.another(now));
+                now += soon;
+            }
+            now += REROUTE_ROW;
         }
     }
 }
