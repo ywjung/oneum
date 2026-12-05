@@ -123,11 +123,13 @@ enum SearchKind {
 #[derive(Debug, Clone, PartialEq)]
 enum Sheet {
     /// A song: in a playlist (playlist, item) or in the queue (item), if it was
-    /// reached there.
+    /// reached there. `lines` is what the sheet offers, decided when it comes up (see
+    /// [`song_lines`]).
     Track {
         track: TrackId,
         playlist: Option<(i64, i64)>,
         queue_item: Option<u64>,
+        lines: Vec<SongLine>,
     },
     /// Which playlist to add these songs to.
     AddToPlaylist(Vec<TrackId>),
@@ -147,6 +149,228 @@ enum Sheet {
     Selection(Nav),
     /// What can be done with the entries chosen in the queue.
     QueueSelection,
+}
+
+/// A line of the sheet of a song.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SongLine {
+    Relink,
+    PlayNext,
+    Enqueue,
+    AddToPlaylist,
+    Rating,
+    Favorite,
+    GoToAlbum,
+    GoToArtist,
+    Info,
+    ShowInFolder,
+    ShowInSongs,
+    StopAfter,
+    Section,
+    Sleep,
+    RemoveFromQueue,
+    RemoveFromPlaylist,
+    RemoveFromLibrary,
+}
+
+/// What is known of a song when its sheet comes up, as far as it decides which lines
+/// the sheet has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SongFacts {
+    /// Its file is gone.
+    missing: bool,
+    /// It is a song of a media server or of a network folder, not one of the library.
+    remote: bool,
+    /// The library has a page of its artist.
+    artist: bool,
+    /// It is the song that plays.
+    playing: bool,
+    /// It was reached in the queue.
+    in_queue: bool,
+    /// It was reached in a playlist.
+    in_playlist: bool,
+    /// The phone has a file manager that can be asked to show a folder.
+    file_manager: bool,
+}
+
+/// The lines of the sheet of a song, from its top.
+///
+/// They are decided once, when the sheet comes up, and kept with it. Which lines there
+/// are depends on things that change while the sheet is up: the song that plays ends
+/// and another begins (four lines are for the playing song only), a scan finds a file
+/// again. Decided anew in every frame, the lines below such a line moved to another
+/// place the moment it came or went: "Remove from Queue" to where "Show in Songs" had
+/// been, under a finger on its way down. A line whose ground is gone stays where it
+/// is, and answers nothing (see [`song_sheet_lines`]).
+fn song_lines(facts: SongFacts) -> Vec<SongLine> {
+    let mut lines = Vec::with_capacity(16);
+    // A song whose file is gone: first, the way to link it to a file.
+    if facts.missing {
+        lines.push(SongLine::Relink);
+    }
+    lines.extend([
+        SongLine::PlayNext,
+        SongLine::Enqueue,
+        SongLine::AddToPlaylist,
+        // The stars it has, and the way to give it others.
+        SongLine::Rating,
+        SongLine::Favorite,
+    ]);
+    // (A song of a media server is in no album of the library, nor in a folder of the
+    // phone: the desk leaves those out too.)
+    if !facts.remote {
+        lines.push(SongLine::GoToAlbum);
+    }
+    if facts.artist {
+        lines.push(SongLine::GoToArtist);
+    }
+    lines.push(SongLine::Info);
+    // The folder the file is in, in the phone's file manager.
+    if facts.file_manager && !facts.remote {
+        lines.push(SongLine::ShowInFolder);
+    }
+    if facts.playing {
+        lines.extend([
+            // Where it is among all songs (on a desk: a click on its title).
+            SongLine::ShowInSongs,
+            SongLine::StopAfter,
+            // A section of the song to play over and over: where it begins, where it
+            // ends, and off again, one step at each choice.
+            SongLine::Section,
+            SongLine::Sleep,
+        ]);
+    }
+    // What takes the song away comes last: out of where it was reached.
+    lines.push(if facts.in_queue {
+        SongLine::RemoveFromQueue
+    } else if facts.in_playlist {
+        SongLine::RemoveFromPlaylist
+    } else {
+        SongLine::RemoveFromLibrary
+    });
+    lines
+}
+
+/// What the lines of a song's sheet say and answer to now: what can change while the
+/// sheet is up without a line coming or going.
+#[derive(Debug, Clone, Copy)]
+struct SongNow {
+    /// The stars the song has, in words.
+    rating: &'static str,
+    favorite: bool,
+    /// The song is the one that plays: the lines about the playing song are about it.
+    playing: bool,
+    /// Its file is (still) gone.
+    missing: bool,
+    /// The library (still) has a page of its artist.
+    artist: bool,
+    /// Playing stops after the song that plays.
+    stop_after: bool,
+    /// What the next step of marking a section to repeat is called, and whether one
+    /// is being repeated (the step ends it).
+    section: &'static str,
+    repeating: bool,
+}
+
+/// Draws the lines of a song's sheet, each in its place, and says which one was
+/// tapped. A line whose ground is gone since the sheet came up (the song is no longer
+/// the one that plays, its file was found) is shown dimmed and answers nothing: it
+/// keeps its place, so that no other line comes under the finger.
+fn song_sheet_lines(
+    ui: &mut Ui,
+    s: &crate::i18n::Strings,
+    lines: &[SongLine],
+    now: &SongNow,
+) -> Option<SongLine> {
+    let mut tapped = None;
+    for &line in lines {
+        let (icon, label, warning, answers) = match line {
+            SongLine::Relink => (Icon::Search, s.relink_song, false, now.missing),
+            SongLine::PlayNext => (Icon::Play, s.play_next, false, true),
+            SongLine::Enqueue => (Icon::Queue, s.add_to_queue, false, true),
+            SongLine::AddToPlaylist => (Icon::Playlist, s.add_to_playlist, false, true),
+            SongLine::Rating => (Icon::Tag, now.rating, false, true),
+            SongLine::Favorite if now.favorite => {
+                (Icon::HeartFilled, s.remove_favorite, false, true)
+            }
+            SongLine::Favorite => (Icon::Heart, s.add_favorite, false, true),
+            SongLine::GoToAlbum => (Icon::Album, s.go_to_album, false, true),
+            SongLine::GoToArtist => (Icon::Person, s.go_to_artist, false, now.artist),
+            SongLine::Info => (Icon::Info, s.song_info, false, true),
+            SongLine::ShowInFolder => (Icon::Folder, s.show_in_finder, false, true),
+            SongLine::ShowInSongs => (Icon::Note, s.phone_show_in_songs, false, true),
+            // (The two that are about the song that plays: not said of another one.)
+            SongLine::StopAfter => (
+                Icon::Pause,
+                s.menu_stop_after_current,
+                now.stop_after,
+                now.playing,
+            ),
+            SongLine::Section => (Icon::Repeat, now.section, now.repeating, now.playing),
+            SongLine::Sleep => (Icon::Clock, s.menu_sleep_timer, false, true),
+            SongLine::RemoveFromQueue => (Icon::Trash, s.remove_from_queue, true, true),
+            SongLine::RemoveFromPlaylist => (Icon::Trash, s.remove_from_playlist, true, true),
+            SongLine::RemoveFromLibrary => (Icon::Trash, s.remove_from_library, true, true),
+        };
+        if sheet_line(ui, icon, label, warning, answers) {
+            tapped = Some(line);
+        }
+    }
+    tapped
+}
+
+/// A line of a sheet: an icon and what it does. True when it was tapped. One that
+/// does not answer (`answers` false) is dimmed and is never tapped.
+fn sheet_line(ui: &mut Ui, icon: Icon, label: &str, warning: bool, answers: bool) -> bool {
+    let sense = if answers {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, answers, label));
+    if answers && held(ui, &response) {
+        ui.painter()
+            .rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    // (As much as the UI library dims what is disabled.)
+    let dimmed = |color: Color32| {
+        if answers {
+            color
+        } else {
+            color.gamma_multiply(0.5)
+        }
+    };
+    let color = dimmed(if warning {
+        Color32::from_rgb(0xE0, 0x55, 0x55)
+    } else {
+        ui.visuals().strong_text_color()
+    });
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(
+            pos2(rect.left() + SIDE + 14.0, rect.center().y),
+            egui::Vec2::splat(22.0),
+        ),
+        icon,
+        if warning {
+            color
+        } else {
+            dimmed(theme::accent(ui.visuals().dark_mode))
+        },
+    );
+    // (One line, cut off with an ellipsis at the sheet's edge: a long playlist's
+    // name would run off the screen, or past the sheet onto what is dimmed.)
+    let left = rect.left() + SIDE + 44.0;
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font(17.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - SIDE - left).max(20.0));
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        pos2(left, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    response.clicked()
 }
 
 /// A window that lies over these screens and takes the touches and the keys while it
@@ -2376,13 +2600,9 @@ impl OneumApp {
                 }
                 return;
             }
-            let sheet = Sheet::Track {
-                track: track.id,
-                playlist: playlist.map(|id| (id, row.key as i64)),
-                queue_item: None,
-            };
             if more_button(ui, s.phone_more, rect) || response.long_touched() {
-                self.phone.sheet = Some(sheet);
+                let in_playlist = playlist.map(|id| (id, row.key as i64));
+                self.phone.sheet = Some(self.phone_song_sheet(track, in_playlist, None));
             } else if response.clicked() {
                 let tracks: Vec<TrackId> = rows
                     .iter()
@@ -3834,11 +4054,7 @@ impl OneumApp {
                 ui.visuals().text_color(),
             );
             if more_response.clicked() {
-                self.phone.sheet = Some(Sheet::Track {
-                    track: track.id,
-                    playlist: None,
-                    queue_item: None,
-                });
+                self.phone.sheet = Some(self.phone_song_sheet(track, None, None));
             }
         }
         ui.add_space(10.0);
@@ -4615,11 +4831,7 @@ impl OneumApp {
                     return;
                 }
                 if more_button(ui, s.phone_more, rect) || response.long_touched() {
-                    self.phone.sheet = Some(Sheet::Track {
-                        track: track.id,
-                        playlist: None,
-                        queue_item: Some(item.id),
-                    });
+                    self.phone.sheet = Some(self.phone_song_sheet(track, None, Some(item.id)));
                 } else if response.clicked() {
                     self.core.player.send(Command::JumpTo(item.id));
                 }
@@ -4948,44 +5160,7 @@ impl OneumApp {
 
     /// A line of a sheet: an icon and what it does. True when it was tapped.
     fn sheet_item(ui: &mut Ui, icon: Icon, label: &str, warning: bool) -> bool {
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-        if held(ui, &response) {
-            ui.painter()
-                .rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
-        }
-        let color = if warning {
-            Color32::from_rgb(0xE0, 0x55, 0x55)
-        } else {
-            ui.visuals().strong_text_color()
-        };
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(
-                pos2(rect.left() + SIDE + 14.0, rect.center().y),
-                egui::Vec2::splat(22.0),
-            ),
-            icon,
-            if warning {
-                color
-            } else {
-                theme::accent(ui.visuals().dark_mode)
-            },
-        );
-        // (One line, cut off with an ellipsis at the sheet's edge: a long playlist's
-        // name would run off the screen, or past the sheet onto what is dimmed.)
-        let left = rect.left() + SIDE + 44.0;
-        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font(17.0), color);
-        job.wrap =
-            egui::text::TextWrapping::truncate_at_width((rect.right() - SIDE - left).max(20.0));
-        let galley = ui.painter().layout_job(job);
-        ui.painter().galley(
-            pos2(left, rect.center().y - galley.size().y / 2.0),
-            galley,
-            color,
-        );
-        response.clicked()
+        sheet_line(ui, icon, label, warning, true)
     }
 
     /// The heading of a sheet: what it is about.
@@ -5019,141 +5194,89 @@ impl OneumApp {
                 track,
                 playlist,
                 queue_item,
+                lines,
             } => {
                 let Some(track) = self.track(*track).cloned() else {
                     return true;
                 };
                 Self::sheet_heading(ui, &track.title, artist_line(&track, s.unknown_artist));
+                let artist = self.phone_artist_page(&track);
+                let now = SongNow {
+                    rating: self.rating_words(track.rating),
+                    favorite: track.favorite,
+                    playing: self.player.current.map(|c| c.track_id) == Some(track.id),
+                    missing: self.is_missing_song(track.id),
+                    artist: artist.is_some(),
+                    stop_after: self.player.stop_after_current,
+                    section: self.section_step(),
+                    repeating: self
+                        .player
+                        .section
+                        .is_some_and(|section| section.to_ms.is_some()),
+                };
+                let Some(tapped) = song_sheet_lines(ui, s, lines, &now) else {
+                    return false;
+                };
                 let ids = vec![track.id];
-                // A song whose file is gone: first, the way to link it to a file.
-                if self.is_missing_song(track.id)
-                    && Self::sheet_item(ui, Icon::Search, s.relink_song, false)
-                {
-                    actions.push(Action::RelinkMissing(track.id));
-                    return true;
-                }
-                if Self::sheet_item(ui, Icon::Play, s.play_next, false) {
-                    actions.push(Action::PlayNext(ids));
-                    return true;
-                }
-                if Self::sheet_item(ui, Icon::Queue, s.add_to_queue, false) {
-                    actions.push(Action::Enqueue(ids));
-                    self.info_toast(self.lang.added_to_queue(1));
-                    return true;
-                }
-                if Self::sheet_item(ui, Icon::Playlist, s.add_to_playlist, false) {
-                    self.phone.sheet = Some(Sheet::AddToPlaylist(ids));
-                    return false;
-                }
-                let (icon, label) = if track.favorite {
-                    (Icon::HeartFilled, s.remove_favorite)
-                } else {
-                    (Icon::Heart, s.add_favorite)
-                };
-                // The stars it has, and the way to give it others.
-                if Self::sheet_item(ui, Icon::Tag, self.rating_words(track.rating), false) {
-                    self.phone.sheet = Some(Sheet::Rating(ids));
-                    return false;
-                }
-                if Self::sheet_item(ui, icon, label, false) {
-                    actions.push(Action::SetFavorite(ids, !track.favorite));
-                    return true;
-                }
-                // (A song of a media server is in no album of the library, nor in
-                // a folder of the phone: the desk leaves those out too.)
-                let remote = crate::library::Library::is_remote(track.id);
-                if !remote && Self::sheet_item(ui, Icon::Album, s.go_to_album, false) {
-                    actions.push(Action::Go(Nav::Album(track.album_key)));
-                    return true;
-                }
-                // The artist as the artist pages group the song (as the desktop's menu
-                // finds it): its album artist, in whatever case, or else its own
-                // artist (a compilation's "Various Artists" has no page).
-                let grouped_under = if track.album_artist.is_empty() {
-                    &track.artist
-                } else {
-                    &track.album_artist
-                };
-                let artist = self
-                    .snapshot
-                    .artists()
-                    .iter()
-                    .find(|a| a.name.eq_ignore_ascii_case(grouped_under))
-                    .or_else(|| {
-                        self.snapshot
-                            .artists()
-                            .iter()
-                            .find(|a| a.name.eq_ignore_ascii_case(&track.artist))
-                    })
-                    .map(|a| a.name.clone());
-                if let Some(artist) = artist
-                    && Self::sheet_item(ui, Icon::Person, s.go_to_artist, false)
-                {
-                    actions.push(Action::Go(Nav::Artist(artist)));
-                    return true;
-                }
-                if Self::sheet_item(ui, Icon::Info, s.song_info, false) {
-                    self.phone.sheet = Some(Sheet::Info(track.id));
-                    return false;
-                }
-                // The folder the file is in, in the phone's file manager.
-                if crate::platform::PHONE_FILE_MANAGER
-                    && !remote
-                    && Self::sheet_item(ui, Icon::Folder, s.show_in_finder, false)
-                {
-                    actions.push(Action::Reveal(track.id));
-                    return true;
-                }
-                if self.player.current.map(|c| c.track_id) == Some(track.id) {
-                    // Where it is among all songs (on a desk: a click on its title).
-                    if Self::sheet_item(ui, Icon::Note, s.phone_show_in_songs, false) {
+                match tapped {
+                    SongLine::Relink => actions.push(Action::RelinkMissing(track.id)),
+                    SongLine::PlayNext => actions.push(Action::PlayNext(ids)),
+                    SongLine::Enqueue => {
+                        actions.push(Action::Enqueue(ids));
+                        self.info_toast(self.lang.added_to_queue(1));
+                    }
+                    SongLine::AddToPlaylist => {
+                        self.phone.sheet = Some(Sheet::AddToPlaylist(ids));
+                        return false;
+                    }
+                    SongLine::Rating => {
+                        self.phone.sheet = Some(Sheet::Rating(ids));
+                        return false;
+                    }
+                    SongLine::Favorite => actions.push(Action::SetFavorite(ids, !track.favorite)),
+                    SongLine::GoToAlbum => actions.push(Action::Go(Nav::Album(track.album_key))),
+                    SongLine::GoToArtist => {
+                        if let Some(artist) = artist {
+                            actions.push(Action::Go(Nav::Artist(artist)));
+                        }
+                    }
+                    SongLine::Info => {
+                        self.phone.sheet = Some(Sheet::Info(track.id));
+                        return false;
+                    }
+                    SongLine::ShowInFolder => actions.push(Action::Reveal(track.id)),
+                    SongLine::ShowInSongs => {
                         if let Some(state) = self.views.get_mut(&Nav::Songs) {
                             state.query.clear();
                         }
                         self.phone.reveal = Some((Nav::Songs, track.id));
                         actions.push(Action::Go(Nav::Songs));
-                        return true;
                     }
-                    let on = self.player.stop_after_current;
-                    if Self::sheet_item(ui, Icon::Pause, s.menu_stop_after_current, on) {
-                        self.core.player.send(Command::SetStopAfterCurrent(!on));
-                        return true;
+                    SongLine::StopAfter => {
+                        self.core
+                            .player
+                            .send(Command::SetStopAfterCurrent(!now.stop_after));
                     }
-                    // A section of the song to play over and over: where it begins,
-                    // where it ends, and off again, one step at each choice.
-                    let repeating = self
-                        .player
-                        .section
-                        .is_some_and(|section| section.to_ms.is_some());
-                    if Self::sheet_item(ui, Icon::Repeat, self.section_step(), repeating) {
-                        self.core.player.send(Command::MarkSection);
-                        return true;
-                    }
-                    if Self::sheet_item(ui, Icon::Clock, s.menu_sleep_timer, false) {
+                    SongLine::Section => self.core.player.send(Command::MarkSection),
+                    SongLine::Sleep => {
                         self.phone.sheet = Some(Sheet::Sleep);
                         return false;
                     }
+                    SongLine::RemoveFromQueue => {
+                        if let Some(item) = queue_item {
+                            self.core.player.send(Command::RemoveItems(vec![*item]));
+                        }
+                    }
+                    SongLine::RemoveFromPlaylist => {
+                        if let Some((playlist, item)) = playlist {
+                            actions.push(Action::RemoveFromPlaylist(*playlist, vec![*item]));
+                        }
+                    }
+                    SongLine::RemoveFromLibrary => {
+                        actions.push(Action::RemoveFromLibrary(vec![track.id]));
+                    }
                 }
-                if let Some(item) = queue_item
-                    && Self::sheet_item(ui, Icon::Trash, s.remove_from_queue, true)
-                {
-                    self.core.player.send(Command::RemoveItems(vec![*item]));
-                    return true;
-                }
-                if let Some((playlist, item)) = playlist
-                    && Self::sheet_item(ui, Icon::Trash, s.remove_from_playlist, true)
-                {
-                    actions.push(Action::RemoveFromPlaylist(*playlist, vec![*item]));
-                    return true;
-                }
-                if queue_item.is_none()
-                    && playlist.is_none()
-                    && Self::sheet_item(ui, Icon::Trash, s.remove_from_library, true)
-                {
-                    actions.push(Action::RemoveFromLibrary(vec![track.id]));
-                    return true;
-                }
-                false
+                true
             }
             Sheet::AddToPlaylist(tracks) => {
                 Self::sheet_heading(ui, s.add_to_playlist, &self.lang.song_count(tracks.len()));
@@ -5440,6 +5563,53 @@ impl OneumApp {
         true
     }
 
+    /// The artist's page a song leads to, by the name the artist pages have: the
+    /// artist as those pages group the song (as the desktop's menu finds it), its album
+    /// artist, in whatever case, or else its own artist (a compilation's "Various
+    /// Artists" has no page).
+    fn phone_artist_page(&self, track: &Track) -> Option<String> {
+        let grouped_under = if track.album_artist.is_empty() {
+            &track.artist
+        } else {
+            &track.album_artist
+        };
+        let artists = self.snapshot.artists();
+        artists
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(grouped_under))
+            .or_else(|| {
+                artists
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(&track.artist))
+            })
+            .map(|a| a.name.clone())
+    }
+
+    /// The sheet of a song, reached in a playlist (playlist, item) or in the queue
+    /// (item) if it was: its lines are decided here, as things are when it comes up.
+    fn phone_song_sheet(
+        &self,
+        track: &Track,
+        playlist: Option<(i64, i64)>,
+        queue_item: Option<u64>,
+    ) -> Sheet {
+        let facts = SongFacts {
+            missing: self.is_missing_song(track.id),
+            remote: crate::library::Library::is_remote(track.id),
+            artist: self.phone_artist_page(track).is_some(),
+            playing: self.player.current.map(|c| c.track_id) == Some(track.id),
+            in_queue: queue_item.is_some(),
+            in_playlist: playlist.is_some(),
+            file_manager: crate::platform::PHONE_FILE_MANAGER,
+        };
+        Sheet::Track {
+            track: track.id,
+            playlist,
+            queue_item,
+            lines: song_lines(facts),
+        }
+    }
+
     /// The songs of an artist, album by album.
     fn phone_artist_tracks(&self, name: &str) -> Vec<TrackId> {
         let snapshot = &self.snapshot;
@@ -5618,6 +5788,254 @@ mod tests {
                 Back::Leave,
             ]
         );
+    }
+
+    /// The lines of a song's sheet on the screen of a phone, from the top of the screen.
+    struct SheetLines {
+        ctx: egui::Context,
+        time: f64,
+        /// Where the first line began in the last pass.
+        top: f32,
+    }
+
+    impl SheetLines {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                time: 0.0,
+                top: 0.0,
+            }
+        }
+
+        /// One pass with these events: the line that was tapped in it.
+        fn pass(
+            &mut self,
+            events: Vec<egui::Event>,
+            lines: &[SongLine],
+            now: &SongNow,
+        ) -> Option<SongLine> {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1000.0))),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let top = &mut self.top;
+            let mut tapped = None;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                *top = ui.cursor().top();
+                tapped = song_sheet_lines(ui, &crate::i18n::EN, lines, now);
+            });
+            // (The font texture is not drawn anywhere here.)
+            output.textures_delta.clear();
+            tapped
+        }
+
+        /// A finger goes down at `at` and up again: the line that takes it for a tap.
+        fn tap(&mut self, at: egui::Pos2, lines: &[SongLine], now: &SongNow) -> Option<SongLine> {
+            let finger = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]
+            };
+            let down = self.pass(finger(true), lines, now);
+            let up = self.pass(finger(false), lines, now);
+            self.pass(vec![egui::Event::PointerGone], lines, now);
+            down.or(up)
+        }
+
+        /// The middle of the place `line` had among `lines`, as they were drawn.
+        fn place(&self, lines: &[SongLine], line: SongLine) -> egui::Pos2 {
+            let index = lines.iter().position(|each| *each == line).unwrap();
+            pos2(200.0, self.top + 52.0 * (index as f32 + 0.5))
+        }
+    }
+
+    fn song_now() -> SongNow {
+        SongNow {
+            rating: "No Stars",
+            favorite: false,
+            playing: true,
+            missing: false,
+            artist: true,
+            stop_after: false,
+            section: "Repeat Section: Start Here (A)",
+            repeating: false,
+        }
+    }
+
+    /// The sheet of the song that plays is up when that song ends and the next one
+    /// begins. Its lines stay where they are: a finger on its way to "Show in Songs"
+    /// lands on that, not on "Remove from Queue" (which came to stand there when the
+    /// four lines of the playing song went), and what takes the song out of the queue
+    /// is where it was. The two lines that are about the song that plays answer
+    /// nothing, now that this is not it.
+    #[test]
+    fn the_lines_of_a_songs_sheet_stay_put_when_another_song_begins() {
+        // As the sheet came up: the playing song, reached in the queue.
+        let lines = song_lines(SongFacts {
+            playing: true,
+            in_queue: true,
+            artist: true,
+            ..SongFacts::default()
+        });
+        let mut now = song_now();
+        let mut sheet = SheetLines::new();
+        sheet.pass(Vec::new(), &lines, &now);
+        let in_songs = sheet.place(&lines, SongLine::ShowInSongs);
+        let remove = sheet.place(&lines, SongLine::RemoveFromQueue);
+        assert_eq!(
+            sheet.tap(in_songs, &lines, &now),
+            Some(SongLine::ShowInSongs)
+        );
+        assert_eq!(
+            sheet.tap(remove, &lines, &now),
+            Some(SongLine::RemoveFromQueue)
+        );
+        // The next song begins.
+        now.playing = false;
+        sheet.pass(Vec::new(), &lines, &now);
+        assert_eq!(
+            sheet.tap(in_songs, &lines, &now),
+            Some(SongLine::ShowInSongs),
+            "the line under the finger is the one that was there"
+        );
+        assert_eq!(
+            sheet.tap(remove, &lines, &now),
+            Some(SongLine::RemoveFromQueue)
+        );
+        for of_the_playing_song in [SongLine::StopAfter, SongLine::Section] {
+            let at = sheet.place(&lines, of_the_playing_song);
+            assert_eq!(sheet.tap(at, &lines, &now), None, "{of_the_playing_song:?}");
+        }
+        let sleep = sheet.place(&lines, SongLine::Sleep);
+        assert_eq!(sheet.tap(sleep, &lines, &now), Some(SongLine::Sleep));
+    }
+
+    /// The other way round: the sheet of a song of the queue is up when that song
+    /// begins to play. No line is put in above "Remove from Queue".
+    #[test]
+    fn the_lines_of_a_songs_sheet_stay_put_when_its_song_begins_to_play() {
+        let lines = song_lines(SongFacts {
+            in_queue: true,
+            artist: true,
+            ..SongFacts::default()
+        });
+        let mut now = SongNow {
+            playing: false,
+            ..song_now()
+        };
+        let mut sheet = SheetLines::new();
+        sheet.pass(Vec::new(), &lines, &now);
+        let remove = sheet.place(&lines, SongLine::RemoveFromQueue);
+        let info = sheet.place(&lines, SongLine::Info);
+        now.playing = true;
+        sheet.pass(Vec::new(), &lines, &now);
+        assert_eq!(
+            sheet.tap(remove, &lines, &now),
+            Some(SongLine::RemoveFromQueue)
+        );
+        assert_eq!(sheet.tap(info, &lines, &now), Some(SongLine::Info));
+    }
+
+    /// A line that came with the sheet and has lost its ground keeps its place and
+    /// answers nothing: the way to link a missing song to a file, once its file is
+    /// back; the way to its artist, once the library has no such page.
+    #[test]
+    fn a_line_whose_ground_is_gone_keeps_its_place_and_answers_nothing() {
+        let lines = song_lines(SongFacts {
+            missing: true,
+            artist: true,
+            ..SongFacts::default()
+        });
+        assert_eq!(lines[0], SongLine::Relink);
+        let mut now = SongNow {
+            playing: false,
+            missing: true,
+            ..song_now()
+        };
+        let mut sheet = SheetLines::new();
+        sheet.pass(Vec::new(), &lines, &now);
+        let relink = sheet.place(&lines, SongLine::Relink);
+        let artist = sheet.place(&lines, SongLine::GoToArtist);
+        let remove = sheet.place(&lines, SongLine::RemoveFromLibrary);
+        assert_eq!(sheet.tap(relink, &lines, &now), Some(SongLine::Relink));
+        assert_eq!(sheet.tap(artist, &lines, &now), Some(SongLine::GoToArtist));
+        now.missing = false;
+        now.artist = false;
+        sheet.pass(Vec::new(), &lines, &now);
+        assert_eq!(sheet.tap(relink, &lines, &now), None);
+        assert_eq!(sheet.tap(artist, &lines, &now), None);
+        assert_eq!(
+            sheet.tap(remove, &lines, &now),
+            Some(SongLine::RemoveFromLibrary)
+        );
+    }
+
+    /// The lines of a song's sheet, in their order, for the songs the verification
+    /// scripts tap them of (by their place, counted from the top or from the end).
+    #[test]
+    fn the_lines_of_a_songs_sheet_are_in_their_places() {
+        use SongLine::*;
+        // The song that plays, from the player's "more": thirteen lines, "Show in
+        // Songs" the ninth.
+        let playing = song_lines(SongFacts {
+            playing: true,
+            artist: true,
+            ..SongFacts::default()
+        });
+        assert_eq!(
+            playing,
+            [
+                PlayNext,
+                Enqueue,
+                AddToPlaylist,
+                Rating,
+                Favorite,
+                GoToAlbum,
+                GoToArtist,
+                Info,
+                ShowInSongs,
+                StopAfter,
+                Section,
+                Sleep,
+                RemoveFromLibrary,
+            ]
+        );
+        // A song of a list where the phone has a file manager: what is known about it
+        // is the third line from the end, taking it out of the library the last.
+        let listed = song_lines(SongFacts {
+            artist: true,
+            file_manager: true,
+            ..SongFacts::default()
+        });
+        assert_eq!(
+            listed[listed.len() - 3..],
+            [Info, ShowInFolder, RemoveFromLibrary]
+        );
+        // A missing song: first, the way to link it to a file. In a playlist the last
+        // line takes it out of that, in the queue out of the queue.
+        let missing = song_lines(SongFacts {
+            missing: true,
+            in_playlist: true,
+            ..SongFacts::default()
+        });
+        assert_eq!(missing.first(), Some(&Relink));
+        assert_eq!(missing.last(), Some(&RemoveFromPlaylist));
+        assert!(!missing.contains(&GoToArtist));
+        let queued = song_lines(SongFacts {
+            in_queue: true,
+            ..SongFacts::default()
+        });
+        assert_eq!(queued.last(), Some(&RemoveFromQueue));
     }
 
     /// "Find" shows the search tab and gives its field the keyboard: not behind a
