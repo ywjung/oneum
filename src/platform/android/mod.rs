@@ -137,6 +137,11 @@ pub mod menu {
             Some(Self)
         }
     }
+
+    /// There is no menu bar to be open.
+    pub fn is_tracking() -> bool {
+        false
+    }
 }
 
 pub mod power {

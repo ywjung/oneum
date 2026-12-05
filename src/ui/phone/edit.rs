@@ -549,6 +549,11 @@ impl OneumApp {
         let (at, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
         if !down {
             self.phone.reorder = None;
+            // A finger the system took (a call, the swipe to another app) put nothing
+            // down: the row stays where it was.
+            if self.touch_taken {
+                return None;
+            }
             return drop_place(carried.from, carried.to.min(count));
         }
         let at = at?;

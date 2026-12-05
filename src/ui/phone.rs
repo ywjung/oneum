@@ -1053,11 +1053,16 @@ impl OneumApp {
         }
     }
 
+    /// The info sheet of `track` is up (and not on its way down).
+    pub(super) fn phone_shows_info_of(&self, track: TrackId) -> bool {
+        self.phone.sheet == Some(Sheet::Info(track)) && self.phone.sheet_leaving.is_none()
+    }
+
     /// The song that plays went from `from` to `to`: the info sheet of the song that
     /// played shows the one that plays now (see `follow_playback`). Not one that is on
     /// its way down: asked for another song, it would come back up.
     pub(super) fn phone_follow_playback(&mut self, from: TrackId, to: TrackId) {
-        if self.phone.sheet == Some(Sheet::Info(from)) && self.phone.sheet_leaving.is_none() {
+        if self.phone_shows_info_of(from) {
             self.phone.sheet = Some(Sheet::Info(to));
         }
     }
@@ -1171,7 +1176,9 @@ impl OneumApp {
             }
         } else if self.phone.back_dragging {
             self.phone.back_dragging = false;
-            if self.phone.back_drag > width * 0.33 || speed > 500.0 {
+            // (A finger the system took did not pull the page back: on Android the
+            // system goes back itself when it took the pull from the edge.)
+            if !self.touch_taken && (self.phone.back_drag > width * 0.33 || speed > 500.0) {
                 let from = self.phone.back_drag / width;
                 self.phone.pop(from);
             }
@@ -3393,7 +3400,9 @@ impl OneumApp {
         if pull.drag_stopped() {
             self.phone.player_dragging = false;
             let flung = ui.input(|i| i.pointer.velocity().y) > 700.0;
-            if self.phone.player_drag > 110.0 || flung {
+            // (Not by a finger the system took: a pull from the top of the screen that
+            // turned out to be the notifications or Control Center.)
+            if !self.touch_taken && (self.phone.player_drag > 110.0 || flung) {
                 self.phone.player_open = false;
             }
         }
@@ -3943,6 +3952,10 @@ impl OneumApp {
             response.widget_info(|| egui::WidgetInfo::slider(true, shown, s.seek_bar));
             if response.dragged() {
                 self.seek_drag = Some(shown);
+            } else if response.drag_stopped() && self.touch_taken {
+                // A finger the system took did not choose a place: the song plays on
+                // where it is.
+                self.seek_drag = None;
             } else if response.drag_stopped() || response.changed() {
                 self.core
                     .player
@@ -4662,7 +4675,7 @@ impl OneumApp {
                         if pull.drag_stopped() {
                             self.phone.sheet_dragging = false;
                             let flung = ui.input(|i| i.pointer.velocity().y) > 600.0;
-                            if self.phone.sheet_drag > 70.0 || flung {
+                            if !self.touch_taken && (self.phone.sheet_drag > 70.0 || flung) {
                                 close = true;
                             }
                         }

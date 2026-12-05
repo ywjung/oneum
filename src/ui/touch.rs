@@ -18,6 +18,22 @@
 //! told so with one move out there before the release. egui reads the moves of a frame
 //! only for that and for where the pointer ends up, which is the release's place: no
 //! widget is shown the place out there, and no speed is made of it.
+//!
+//! What else it takes care of:
+//! - The release ends its pass. A widget whose drag ends is given the place the pointer
+//!   has at the end of the pass: a touch that comes after it in the same input would
+//!   set the slider to its own place after all. So what comes after the release waits
+//!   for the next pass.
+//! - The app is told that a taken touch was let go of in this pass ([`LetGo::taken`]):
+//!   what the finger was in the middle of and that is done when it lets go (pulling a
+//!   page back or the player down, carrying a row, seeking) is given up, not done.
+//! - A pass that showed nothing (the window hidden) is given by eframe to the next one
+//!   again, before the new input. That part was gone through already, and is not gone
+//!   through twice (it would let go of the same touch again).
+//! - When the end of the followed finger never reached here (Android lets the input of
+//!   a window go with the window, a verification script takes the real fingers out
+//!   while it runs), the next finger `egui-winit` makes the pointer is followed anew,
+//!   and a press of the lost one that egui still holds is let go of first, as above.
 use eframe::egui::{Event, Modifiers, PointerButton, Pos2, TouchId, TouchPhase, Vec2};
 
 /// The touch that stands for the pointer, as `egui-winit` chooses it: the first finger
@@ -33,22 +49,85 @@ struct Followed {
     pressed: bool,
 }
 
+impl Followed {
+    /// The events that let go of its press where it is, as no tap (see the module).
+    fn release(&self, max_click_dist: f32) -> [Event; 3] {
+        let far = self.origin + Vec2::splat(max_click_dist.max(0.0) + 1.0);
+        [
+            Event::PointerMoved(far),
+            Event::PointerButton {
+                pos: self.at,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            },
+            Event::PointerGone,
+        ]
+    }
+}
+
+/// How many events [`Followed::release`] puts in.
+const RELEASE_LEN: usize = 3;
+
+/// What [`TouchCancels::let_go`] did to a pass's input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct LetGo {
+    /// A touch the system took is let go of in this pass: what it was in the middle of
+    /// and that is done when a finger lets go is given up instead.
+    pub taken: bool,
+    /// Input waits for the next pass, which has to come soon.
+    pub held: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TouchCancels {
     followed: Option<Followed>,
+    /// What came after a release that was put in: the next pass's.
+    held: Vec<Event>,
+    /// The input as the last call left it, and that pass's time: given again when that
+    /// pass showed nothing.
+    last: Vec<Event>,
+    last_time: Option<f64>,
+    /// A taken touch was let go of in `last`.
+    last_taken: bool,
 }
 
 impl TouchCancels {
-    /// Ends the press of a cancelled touch in `events` (this frame's input, in order),
-    /// as described in the module. `max_click_dist` is egui's: how far a tap may move.
-    pub(super) fn let_go(&mut self, events: &mut Vec<Event>, max_click_dist: f32) {
-        let mut i = 0;
+    /// Ends the press of a cancelled touch in `events` (this pass's input, in order), as
+    /// described in the module. `time` is this pass's time, `shown_time` that of the last
+    /// pass egui went through (its input's time), `max_click_dist` egui's: how far a tap
+    /// may move.
+    pub(super) fn let_go(
+        &mut self,
+        events: &mut Vec<Event>,
+        time: Option<f64>,
+        shown_time: f64,
+        max_click_dist: f32,
+    ) -> LetGo {
+        // The input of a pass that egui did not go through comes first again.
+        let again =
+            self.last_time.is_some_and(|last| last != shown_time) && events.starts_with(&self.last);
+        let start = if again { self.last.len() } else { 0 };
+        let mut taken = again && self.last_taken;
+        if !self.held.is_empty() {
+            events.splice(start..start, std::mem::take(&mut self.held));
+        }
+        let mut i = start;
         while i < events.len() {
             match &events[i] {
                 Event::Touch { id, phase, pos, .. } => {
                     let (id, phase, pos) = (*id, *phase, *pos);
-                    match (phase, self.followed) {
-                        (TouchPhase::Start, None) => {
+                    let followed = self.followed.filter(|f| f.id == id);
+                    match phase {
+                        TouchPhase::Start if self.followed.is_none() || made_pointer(events, i) => {
+                            if let Some(lost) = self.followed.take().filter(|f| f.pressed) {
+                                // The end of the finger before never came: its press
+                                // is let go of first, and this finger waits.
+                                events.splice(i..i, lost.release(max_click_dist));
+                                self.held = events.split_off(i + RELEASE_LEN);
+                                taken = true;
+                                break;
+                            }
                             self.followed = Some(Followed {
                                 id,
                                 origin: pos,
@@ -56,22 +135,23 @@ impl TouchCancels {
                                 pressed: false,
                             });
                         }
-                        (TouchPhase::End, Some(f)) if f.id == id => self.followed = None,
-                        (TouchPhase::Cancel, Some(f)) if f.id == id => {
+                        TouchPhase::End if followed.is_some() => self.followed = None,
+                        TouchPhase::Cancel if followed.is_some() => {
                             self.followed = None;
-                            if f.pressed {
-                                let far = f.origin + Vec2::splat(max_click_dist.max(0.0) + 1.0);
-                                let release = Event::PointerButton {
-                                    pos: f.at,
-                                    button: PointerButton::Primary,
-                                    pressed: false,
-                                    modifiers: Modifiers::default(),
-                                };
-                                events.splice(
-                                    i + 1..i + 1,
-                                    [Event::PointerMoved(far), release, Event::PointerGone],
-                                );
-                                i += 3;
+                            if let Some(f) = followed.filter(|f| f.pressed) {
+                                let after = i + 1;
+                                events.splice(after..after, f.release(max_click_dist));
+                                // The pointer's own "gone" may stay; whatever else of
+                                // the pointer comes after waits for the next pass.
+                                let mut end = after + RELEASE_LEN;
+                                while matches!(events.get(end), Some(Event::PointerGone)) {
+                                    end += 1;
+                                }
+                                if let Some(next) = events[end..].iter().position(of_a_pointer) {
+                                    self.held = events.split_off(end + next);
+                                }
+                                taken = true;
+                                break;
                             }
                         }
                         _ => {}
@@ -97,12 +177,46 @@ impl TouchCancels {
             }
             i += 1;
         }
+        self.last = events.clone();
+        self.last_time = time;
+        self.last_taken = taken;
+        LetGo {
+            taken,
+            held: !self.held.is_empty(),
+        }
     }
+}
+
+/// `egui-winit` makes the finger that starts at `events[i]` the pointer: it sends the
+/// pointer's move and press right after the touch (only for that finger).
+fn made_pointer(events: &[Event], i: usize) -> bool {
+    matches!(
+        (events.get(i + 1), events.get(i + 2)),
+        (
+            Some(Event::PointerMoved(_)),
+            Some(Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: true,
+                ..
+            })
+        )
+    )
+}
+
+/// An event of a pointer or a finger: one that tells egui where the pointer is.
+fn of_a_pointer(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerMoved(_)
+            | Event::PointerButton { .. }
+            | Event::Touch { .. }
+            | Event::MouseWheel { .. }
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TouchCancels;
+    use super::{LetGo, TouchCancels};
     use eframe::egui::{
         self, Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Sense, TouchDeviceId,
         TouchId, TouchPhase, pos2, vec2,
@@ -139,6 +253,12 @@ mod tests {
         time: f64,
         volume: f32,
         clicks: usize,
+        /// The input of passes that showed nothing, kept for the next one (as eframe
+        /// keeps it while the window is hidden).
+        pending: Vec<Event>,
+        /// What `let_go` said of the last pass, and the input egui was given in it.
+        said: LetGo,
+        given: Vec<Event>,
     }
 
     const SLIDER_Y: f32 = 610.0;
@@ -152,16 +272,31 @@ mod tests {
                 time: 0.0,
                 volume: 0.2,
                 clicks: 0,
+                pending: Vec::new(),
+                said: LetGo::default(),
+                given: Vec::new(),
             };
             screen.frame(Vec::new());
             screen
         }
 
-        /// One frame with these events, 50 ms after the one before.
-        fn frame(&mut self, mut events: Vec<Event>) {
-            let max_click_dist = self.ctx.options(|o| o.input_options.max_click_dist);
-            self.cancels.let_go(&mut events, max_click_dist);
+        /// The input of a pass 50 ms after the one before, as `raw_input_hook` leaves it.
+        fn hooked(&mut self, new: Vec<Event>) -> Vec<Event> {
+            let mut events = std::mem::take(&mut self.pending);
+            events.extend(new);
             self.time += 0.05;
+            let max_click_dist = self.ctx.options(|o| o.input_options.max_click_dist);
+            let shown = self.ctx.input(|i| i.time);
+            self.said = self
+                .cancels
+                .let_go(&mut events, Some(self.time), shown, max_click_dist);
+            events
+        }
+
+        /// One pass with these events.
+        fn frame(&mut self, new: Vec<Event>) {
+            let events = self.hooked(new);
+            self.given = events.clone();
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))),
                 events,
@@ -185,11 +320,38 @@ mod tests {
             output.textures_delta.clear();
         }
 
+        /// A pass that shows nothing (the window is hidden): eframe runs the hook and
+        /// keeps the input for the next pass.
+        fn hidden(&mut self, new: Vec<Event>) {
+            self.pending = self.hooked(new);
+        }
+
         /// A tap: down in one frame, up in the next.
         fn tap(&mut self, id: u64, at: Pos2) {
             self.frame(finger(id, TouchPhase::Start, at));
             self.frame(finger(id, TouchPhase::End, at));
             self.frame(Vec::new());
+        }
+
+        /// Holds the slider with a finger, a little way along it.
+        fn hold_slider(&mut self, id: u64) -> f32 {
+            let held = pos2(80.0, SLIDER_Y);
+            self.frame(finger(id, TouchPhase::Start, held));
+            self.frame(finger(id, TouchPhase::Move, held + vec2(2.0, 1.0)));
+            let set = self.volume;
+            assert!(
+                (0.1..0.4).contains(&set),
+                "the finger set the volume: {set}"
+            );
+            set
+        }
+
+        /// Releases egui was given in the last pass.
+        fn releases(&self) -> usize {
+            self.given
+                .iter()
+                .filter(|e| matches!(e, Event::PointerButton { pressed: false, .. }))
+                .count()
         }
     }
 
@@ -300,7 +462,118 @@ mod tests {
             Event::PointerGone,
         ];
         let before = events.clone();
-        cancels.let_go(&mut events, 6.0);
+        let said = cancels.let_go(&mut events, Some(1.0), 0.0, 6.0);
+        assert_eq!(said, LetGo::default());
         assert_eq!(events, before);
+    }
+
+    /// The system takes the finger that holds the volume, and the next finger comes in
+    /// the same input (a long frame, or a pass that showed nothing given again): the
+    /// release ends its pass, and the next finger is the next pass's. (In one pass the
+    /// slider was set to the next finger's place, as without the release.)
+    #[test]
+    fn a_taken_touch_and_the_next_one_in_one_pass() {
+        let mut screen = Screen::new();
+        let set = screen.hold_slider(1);
+        let elsewhere = pos2(390.0, 300.0);
+        let mut both = finger(1, TouchPhase::Cancel, pos2(82.0, SLIDER_Y + 1.0));
+        both.extend(finger(2, TouchPhase::Start, elsewhere));
+        both.extend(finger(2, TouchPhase::End, elsewhere));
+        screen.frame(both);
+        assert!(screen.said.taken && screen.said.held, "{:?}", screen.said);
+        assert_eq!(screen.volume, set, "the release keeps the volume");
+        screen.frame(Vec::new());
+        assert!(!screen.said.held);
+        screen.frame(Vec::new());
+        assert_eq!(
+            screen.volume, set,
+            "and the next finger, elsewhere, leaves it"
+        );
+        // A tap on the button right behind a taken touch is still that tap, once.
+        let set = screen.hold_slider(3);
+        let mut both = finger(3, TouchPhase::Cancel, pos2(82.0, SLIDER_Y + 1.0));
+        both.extend(finger(4, TouchPhase::Start, BUTTON));
+        both.extend(finger(4, TouchPhase::End, BUTTON));
+        screen.frame(both);
+        screen.frame(Vec::new());
+        screen.frame(Vec::new());
+        assert_eq!(screen.volume, set);
+        assert_eq!(screen.clicks, 1, "the tap after it presses the button");
+    }
+
+    /// The app is told in which pass a taken touch is let go of, and only then: also
+    /// when the cancel came while the window showed nothing and reaches egui later.
+    #[test]
+    fn the_pass_of_a_taken_touch_is_told() {
+        let mut screen = Screen::new();
+        screen.frame(finger(1, TouchPhase::Start, BUTTON));
+        assert!(!screen.said.taken);
+        screen.frame(finger(1, TouchPhase::End, BUTTON));
+        assert!(!screen.said.taken, "a finger lifted is no taken touch");
+        screen.hold_slider(2);
+        screen.frame(finger(2, TouchPhase::Cancel, pos2(82.0, SLIDER_Y + 1.0)));
+        assert!(screen.said.taken);
+        screen.frame(Vec::new());
+        assert!(!screen.said.taken, "only in its own pass");
+        screen.hold_slider(3);
+        screen.hidden(finger(3, TouchPhase::Cancel, pos2(82.0, SLIDER_Y + 1.0)));
+        screen.frame(Vec::new());
+        assert!(screen.said.taken, "the pass egui goes through has it");
+        screen.frame(Vec::new());
+        assert!(!screen.said.taken);
+    }
+
+    /// eframe gives the input of passes that showed nothing to the next pass again,
+    /// through the hook: a touch that went down and was taken while the window was
+    /// hidden is let go of once, not again with every such pass.
+    #[test]
+    fn input_given_again_is_gone_through_once() {
+        let mut screen = Screen::new();
+        screen.hidden(finger(1, TouchPhase::Start, BUTTON));
+        screen.hidden(finger(1, TouchPhase::Cancel, BUTTON));
+        for _ in 0..4 {
+            screen.hidden(Vec::new());
+        }
+        assert!(screen.pending.len() <= 8, "kept: {:?}", screen.pending);
+        screen.frame(Vec::new());
+        assert_eq!(screen.releases(), 1, "given: {:?}", screen.given);
+        assert_eq!(screen.clicks, 0);
+        assert!(!screen.ctx.input(|i| i.pointer.any_down()));
+        screen.tap(2, BUTTON);
+        assert_eq!(screen.clicks, 1);
+    }
+
+    /// The end of the followed finger never came (Android lets the input of a window go
+    /// with the window; a verification script takes the real fingers out). The next
+    /// finger that is made the pointer is followed anew, and the press egui still holds
+    /// is let go of first: as no tap, and not as a move of the slider to the new finger.
+    #[test]
+    fn a_finger_whose_end_was_lost() {
+        // The same id again (Android's first finger is always 0), a few points from
+        // where the lost one went down: the cancel of the new one is no tap either.
+        let mut screen = Screen::new();
+        screen.frame(finger(0, TouchPhase::Start, pos2(43.0, 43.0)));
+        screen.frame(finger(0, TouchPhase::Start, BUTTON));
+        assert!(screen.said.taken && screen.said.held, "{:?}", screen.said);
+        screen.frame(Vec::new());
+        screen.frame(finger(0, TouchPhase::Cancel, BUTTON));
+        screen.frame(Vec::new());
+        assert_eq!(screen.clicks, 0, "neither press was a tap");
+        assert!(!screen.ctx.input(|i| i.pointer.any_down()));
+        screen.tap(0, BUTTON);
+        assert_eq!(screen.clicks, 1, "the next tap is one");
+        // Another id (an iPhone's): the slider the lost finger held keeps its value.
+        let mut screen = Screen::new();
+        let set = screen.hold_slider(0xAAA);
+        let elsewhere = pos2(390.0, 300.0);
+        screen.frame(finger(0xBBB, TouchPhase::Start, elsewhere));
+        screen.frame(Vec::new());
+        screen.frame(finger(0xBBB, TouchPhase::Cancel, elsewhere));
+        screen.frame(Vec::new());
+        screen.tap(0xCCC, elsewhere);
+        assert_eq!(
+            screen.volume, set,
+            "the volume stays where the lost finger left it"
+        );
     }
 }

@@ -474,6 +474,12 @@ pub mod menu {
             Some(Self)
         }
     }
+
+    /// The menu bar is drawn in the window, and an open menu of it is an egui popup:
+    /// the app sees that one itself. Nothing else is open here.
+    pub fn is_tracking() -> bool {
+        false
+    }
 }
 
 pub mod nowplaying {

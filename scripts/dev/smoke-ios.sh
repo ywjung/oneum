@@ -161,6 +161,13 @@ check c5.json 'p["page"] is None and p["depth"][0] == 0' "back twice is the firs
 echo "== touch"
 ui "tap 200 $MENU0" 'wait 600' "swipe 4 $((TOP + 300)) 260 $((TOP + 304)) 12" 'wait 700' 'dump g1.json'
 check g1.json 'p["page"] is None and not p["moving"]' "a finger pulling from the left edge goes back"
+# The same pull, taken by the system on its way (as Android's own back gesture takes one
+# from the edge, and then goes back itself): the page stays.
+ui "tap 200 $MENU0" 'wait 600' "finger down 4 $((TOP + 300))" "finger move 60 $((TOP + 301))" \
+   "finger move 140 $((TOP + 302))" "finger move 260 $((TOP + 303))" 'wait 100' "finger cancel 260 $((TOP + 303))" \
+   'wait 700' 'dump g1b.json' "tap 26 $HEAD" 'wait 600' 'dump g1c.json'
+check g1b.json 'p["page"] is not None and not p["moving"]' "a pull from the left edge that the system takes does not go back"
+check g1c.json 'p["page"] is None' "…and the back button still does"
 ui "tap 200 $MENU0" 'wait 600' "tap $((W - 30)) $SONG0" 'wait 600' 'dump g2.json' \
    "tap 200 $SHEET_UP1" 'wait 700' 'dump g2b.json' \
    "tap 200 $((TOP + 20))" 'wait 600' 'dump g3.json' "tap 26 $HEAD" 'wait 600' 'dump g4.json'
@@ -237,6 +244,11 @@ if not ok:
 sys.exit(0 if ok else 1)
 PY
 check u4.json 'd["volume"] == 0 and d["state"] == "Paused"' "the volume is set back to 0 before playing on"
+# A pull down from the top of the player that the system takes (the notifications,
+# Control Center): the player stays open.
+ui "finger down 200 $((TOP + 20))" "finger move 200 $((TOP + 90))" "finger move 200 $((TOP + 180))" \
+   "finger move 200 $((TOP + 270))" 'wait 100' "finger cancel 200 $((TOP + 270))" 'wait 700' 'dump u5.json'
+check u5.json 'p["player_open"] and d["state"] == "Paused"' "a pull down from the top that the system takes leaves the player open"
 ui "click $PLAY_X $PLAY_Y" 'wait 700' 'dump p5.json'
 check p5.json 'd["state"] == "Playing" and d["volume"] == 0' "and resumes"
 ui "click $NEXT_X $PLAY_Y" 'wait 1000' 'dump p6.json'

@@ -2,8 +2,52 @@
 //! what they do, so menu commands and in-window controls share one code path.
 use crate::i18n::Strings;
 use crate::platform::MenuAction;
+use block2::RcBlock;
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{AboutMetadata, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use objc2_app_kit::{NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification};
+use objc2_foundation::{NSNotification, NSNotificationCenter};
+use std::ptr::NonNull;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A menu of the menu bar is open (the listener is in it).
+static TRACKING: AtomicBool = AtomicBool::new(false);
+
+/// A menu of the menu bar is open. What is chosen in it is meant for what was on
+/// screen when it was opened: the app leaves that as it is meanwhile (see
+/// `ui::OneumApp::settle_playback_move`).
+pub fn is_tracking() -> bool {
+    TRACKING.load(Ordering::Relaxed)
+}
+
+/// Keeps [`is_tracking`] up to date. AppKit says when the menu bar (or a menu of its
+/// own) begins and ends being in use, with the menu it starts from: one of each.
+fn observe_tracking() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let center = NSNotificationCenter::defaultCenter();
+        // SAFETY: AppKit's notification name constants, valid for the process lifetime.
+        let names = unsafe {
+            [
+                (NSMenuDidBeginTrackingNotification, true),
+                (NSMenuDidEndTrackingNotification, false),
+            ]
+        };
+        for (name, open) in names {
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                TRACKING.store(open, Ordering::Relaxed);
+            });
+            // SAFETY: valid AppKit notification names; the block is copied by the
+            // center and only touches process-global state.
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+            };
+            // Observed for the whole process lifetime.
+            std::mem::forget(token);
+        }
+    });
+}
 
 const ACTIONS: &[(&str, MenuAction)] = &[
     ("settings", MenuAction::Settings),
@@ -282,6 +326,7 @@ impl AppMenu {
         menu.init_for_nsapp();
         window.set_as_windows_menu_for_nsapp();
         help.set_as_help_menu_for_nsapp();
+        observe_tracking();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if let Some((_, action)) = ACTIONS.iter().find(|(id, _)| event.id.0 == *id) {
                 on_action(*action);

@@ -510,15 +510,16 @@ enum Follow {
 }
 
 /// Where the selection of `rows` goes when the song that plays changes from `from` to
-/// `to` (`track_of`: the song of a row). Only a selection of one row, of `from`, moves:
-/// several songs selected were chosen to be something together, and another song was
-/// chosen for itself.
+/// `to` (`track_of`: the song of a row), the queue having gone `step` places on. Only a
+/// selection of one row, of `from`, moves: several songs selected were chosen to be
+/// something together, and another song was chosen for itself.
 fn follow_selection(
     rows: &[Row],
     selection: &HashSet<u64>,
     track_of: impl Fn(&Row) -> Option<TrackId>,
     from: TrackId,
     to: TrackId,
+    step: isize,
 ) -> Follow {
     let mut selected = selection.iter();
     let (Some(&key), None) = (selected.next(), selected.next()) else {
@@ -530,14 +531,20 @@ fn follow_selection(
     if from == to || track_of(&rows[at]) != Some(from) {
         return Follow::Stay;
     }
-    // The first row of that song below the one that played (a list is played going
-    // down), else the first above it: of a song that is in a playlist twice, the one
-    // that playing the list has come to.
-    rows[at + 1..]
-        .iter()
-        .chain(&rows[..at])
-        .find(|row| track_of(row) == Some(to))
-        .map_or(Follow::LetGo, |row| Follow::To(row.key))
+    // Of a song that the list holds twice, the copy as many rows on as the queue went
+    // places (a list that is played is the queue, in its order): the next one for the
+    // next song, the one before for Previous, the first for a queue that starts over.
+    // Where the queue is in another order (shuffled), the nearest copy to that place;
+    // of two as near, the one further down.
+    let wanted = at as isize + step;
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| track_of(row) == Some(to))
+        .min_by_key(|(i, _)| {
+            let i = *i as isize;
+            ((i - wanted).abs(), i < wanted)
+        })
+        .map_or(Follow::LetGo, |(_, row)| Follow::To(row.key))
 }
 
 /// What a row of a list is told apart by.
@@ -580,28 +587,33 @@ impl OneumApp {
         )
     }
 
-    /// The song that plays went from `from` to `to`: in every song list whose one
-    /// selected song was `from`, the selection moves to the row of `to`, or is let go
-    /// when the list does not have it (see [`follow_selection`]). The info panel shows
-    /// the selected song, and then what plays: either way it follows the music. The
-    /// list is not scrolled: the listener may be looking at another part of it.
-    pub(super) fn follow_in_lists(&mut self, from: TrackId, to: TrackId) {
-        let lists: Vec<Nav> = self
-            .views
-            .iter()
-            .filter(|(nav, state)| nav.lists_songs() && state.selection.len() == 1)
-            .map(|(nav, _)| nav.clone())
-            .collect();
-        for nav in lists {
+    /// The song that plays went from `moved.from` to `moved.to`: in every song list
+    /// whose one selected song was `from` when it did (and still is), the selection
+    /// moves to the row of `to`, or is let go when the list does not have it (see
+    /// [`follow_selection`]). The info panel shows the selected song, and then what
+    /// plays: either way it follows the music. The list is not scrolled: the listener
+    /// may be looking at another part of it.
+    pub(super) fn follow_in_lists(&mut self, moved: &super::PlaybackMove) {
+        let super::PlaybackMove { from, to, step, .. } = *moved;
+        for (nav, _) in &moved.lists {
+            // (Not when another row was chosen since: of a song that no longer played.)
+            if self
+                .views
+                .get(nav)
+                .and_then(|state| moved.row_of(nav, &state.selection))
+                .is_none()
+            {
+                continue;
+            }
             // (Its rows as they are now: one not on screen may be older than the
             // library, and a row's song is found by its place in the library.)
-            self.ensure_rows(&nav);
+            self.ensure_rows(nav);
             let snapshot = &self.snapshot;
-            let Some(state) = self.views.get_mut(&nav) else {
+            let Some(state) = self.views.get_mut(nav) else {
                 continue;
             };
             let track_of = |row: &Row| snapshot.tracks.get(row.idx as usize).map(|t| t.id);
-            match follow_selection(&state.rows, &state.selection, track_of, from, to) {
+            match follow_selection(&state.rows, &state.selection, track_of, from, to, step) {
                 Follow::Stay => {}
                 Follow::To(key) => {
                     state.selection = HashSet::from([key]);
@@ -2458,29 +2470,39 @@ mod tests {
             })
             .collect();
         let track_of = |row: &Row| songs.get(row.idx as usize).copied();
-        let follow = |selected: &[u64], from: TrackId, to: TrackId| {
+        let follow = |selected: &[u64], from: TrackId, to: TrackId, step: isize| {
             let selection: HashSet<u64> = selected.iter().copied().collect();
-            follow_selection(&rows, &selection, track_of, from, to)
+            follow_selection(&rows, &selection, track_of, from, to, step)
         };
         // The song that played was selected: the selection goes to the one after it.
-        assert_eq!(follow(&[100], 1, 2), Follow::To(101));
-        assert_eq!(follow(&[102], 3, 4), Follow::To(104));
+        assert_eq!(follow(&[100], 1, 2, 1), Follow::To(101));
+        assert_eq!(follow(&[102], 3, 4, 1), Follow::To(104));
         // Back to the one before (Previous).
-        assert_eq!(follow(&[102], 3, 1), Follow::To(100));
-        // A song that is in the list twice: the row below the one that played first,
-        // then the first one above it.
-        assert_eq!(follow(&[102], 3, 2), Follow::To(103));
-        assert_eq!(follow(&[104], 4, 2), Follow::To(101));
+        assert_eq!(follow(&[102], 3, 1, -2), Follow::To(100));
+        // A song that is in the list twice: the copy the queue went to. On to the next
+        // one, or back with Previous: the neighbour either way (Previous from the last
+        // row once went to the first copy).
+        assert_eq!(follow(&[102], 3, 2, 1), Follow::To(103));
+        assert_eq!(follow(&[102], 3, 2, -1), Follow::To(101));
+        assert_eq!(follow(&[104], 4, 2, -1), Follow::To(103));
+        // A jump to the first copy (a tap on it in the queue), and a queue that starts
+        // over at its first song (repeat all): the copy that far away.
+        assert_eq!(follow(&[104], 4, 2, -3), Follow::To(101));
+        assert_eq!(follow(&[104], 4, 1, -4), Follow::To(100));
+        // Not known how far (0), or in another order: the nearest copy, the lower one
+        // of two as near.
+        assert_eq!(follow(&[102], 3, 2, 0), Follow::To(103));
+        assert_eq!(follow(&[100], 1, 2, 7), Follow::To(103));
         // The song that plays now is not in the list: nothing is selected any more.
-        assert_eq!(follow(&[100], 1, 9), Follow::LetGo);
+        assert_eq!(follow(&[100], 1, 9, 1), Follow::LetGo);
         // Another song than the one that played is selected: it stays.
-        assert_eq!(follow(&[102], 1, 2), Follow::Stay);
+        assert_eq!(follow(&[102], 1, 2, 1), Follow::Stay);
         // Several songs, among them the one that played: they stay.
-        assert_eq!(follow(&[100, 102], 1, 2), Follow::Stay);
+        assert_eq!(follow(&[100, 102], 1, 2, 1), Follow::Stay);
         // Nothing selected (the info shows what plays anyway), a selection that is in
         // no row, the same song again: nothing to do.
-        assert_eq!(follow(&[], 1, 2), Follow::Stay);
-        assert_eq!(follow(&[999], 1, 2), Follow::Stay);
-        assert_eq!(follow(&[100], 1, 1), Follow::Stay);
+        assert_eq!(follow(&[], 1, 2, 1), Follow::Stay);
+        assert_eq!(follow(&[999], 1, 2, 1), Follow::Stay);
+        assert_eq!(follow(&[100], 1, 1, 0), Follow::Stay);
     }
 }
