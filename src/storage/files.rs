@@ -120,9 +120,12 @@ impl BroughtIn {
 /// naming those that could not be brought in (one that cannot be read: not downloaded
 /// from a cloud drive yet, no right to it, a disk that fails). Half an album is told
 /// as half an album.
+///
+/// What copies that were cut off left in the folders that are written to (see
+/// [`copy_whole`]) goes first: nothing else ever takes those hidden files away.
 pub fn take_in_telling(from: &Path, into: &Path, told: &mut BroughtIn) -> io::Result<PathBuf> {
     let top = from.parent().unwrap_or(Path::new(""));
-    bring_in(from, into, top, told)
+    bring_in(from, into, top, told, true)
 }
 
 /// The files that music brought into the app's folder left out since this was asked
@@ -145,7 +148,15 @@ static BROUGHT_IN: std::sync::Mutex<BroughtIn> = std::sync::Mutex::new(BroughtIn
     left_out: Vec::new(),
 });
 
-fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::Result<PathBuf> {
+/// `first_into`: nothing was written into `into` by this call yet (a file is the
+/// first of its folder, or the one thing that was asked for).
+fn bring_in(
+    from: &Path,
+    into: &Path,
+    top: &Path,
+    told: &mut BroughtIn,
+    first_into: bool,
+) -> io::Result<PathBuf> {
     let name = from
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing to name it by"))?;
@@ -159,9 +170,10 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
             named
         };
         std::fs::create_dir_all(&to)?;
+        clear_leftovers(&to);
         for entry in std::fs::read_dir(from)? {
             let path = entry?.path();
-            if let Err(error) = bring_in(&path, &to, top, told) {
+            if let Err(error) = bring_in(&path, &to, top, told, false) {
                 tracing::warn!("left out {}: {error}", for_log(&path));
                 // (A folder that cannot be read is named as one thing; a file that
                 // is not downloaded, by its own name and not by its stub's.)
@@ -181,6 +193,9 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
                 io::ErrorKind::NotFound,
                 "not downloaded from the cloud drive yet",
             ));
+        }
+        if first_into {
+            clear_leftovers(into);
         }
         let to = free_name(into, name, Some(from))?;
         if !to.exists() {
@@ -202,11 +217,96 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
 /// song, and not a name taken either.
 pub fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
     let part = unfinished(to);
+    let copying = Copying::begin(&part);
     std::fs::copy(from, &part)
         .and_then(|_| std::fs::rename(&part, to))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&part);
+        .inspect_err(|_| copying.remove_what_it_wrote())
+}
+
+/// The hidden names (see [`unfinished`]) that copies of this process are being
+/// written under, each with how many copies: a file of such a name that none of them
+/// writes was left by a copy that was cut off. By the name alone, whatever the
+/// folder: one folder is reached by more than one spelling of its path, and a file
+/// that is being written must never be taken for a leftover. (So a leftover stays a
+/// little longer while a file of the same name is copied to another folder.)
+static COPYING: std::sync::Mutex<std::collections::BTreeMap<std::ffi::OsString, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A copy that is being written under a hidden name, for as long as this lives.
+struct Copying<'a> {
+    part: &'a Path,
+    name: std::ffi::OsString,
+}
+
+impl<'a> Copying<'a> {
+    /// Says that a copy is about to be written to `part`. What an earlier copy left
+    /// there goes first, unless another copy is being written under the name right
+    /// now: it may be a file that cannot be written (the copy of a read-only file is
+    /// read-only), and this copy would fail on it.
+    fn begin(part: &'a Path) -> Self {
+        let name = part.file_name().unwrap_or_default().to_os_string();
+        let mut copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
+        let copies = copying.entry(name.clone()).or_default();
+        *copies += 1;
+        if *copies == 1 {
+            let _ = std::fs::remove_file(part);
+        }
+        Self { part, name }
+    }
+
+    /// After a copy that failed: nothing of it stays (unless another copy is being
+    /// written under the name, whose file it is as well).
+    fn remove_what_it_wrote(&self) {
+        let copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
+        if copying.get(&self.name) == Some(&1) {
+            let _ = std::fs::remove_file(self.part);
+        }
+    }
+}
+
+impl Drop for Copying<'_> {
+    fn drop(&mut self) {
+        let mut copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(copies) = copying.get_mut(&self.name) {
+            *copies -= 1;
+            if *copies == 0 {
+                copying.remove(&self.name);
+            }
+        }
+    }
+}
+
+/// Whether `name` is one a copy is written under (see [`unfinished`]): ".oneum-",
+/// sixteen digits of a number in base sixteen, ".part".
+fn is_unfinished(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(".oneum-")?.strip_suffix(".part"))
+        .is_some_and(|number| {
+            number.len() == 16
+                && number
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
+}
+
+/// Removes what copies that were cut off left in `folder` itself: the files of the
+/// app's own hidden naming that no copy of this process is being written under. A
+/// copy cannot begin under a name while it is looked at here, and one that began
+/// before is left alone.
+fn clear_leftovers(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !is_unfinished(&name) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
+        if !copying.contains_key(&name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// `path` as it is spelled below the one of `folders` it lies in (or is): the folder
@@ -232,8 +332,9 @@ pub fn spelled_within(path: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
 
 /// Where the file that will be `to` is while it is being copied: a hidden name beside
 /// it (the scan and the watcher pass those over), made from its own, so that the next
-/// copy to the same place writes over what an earlier one left. Short whatever the
-/// file is called: a name near the longest a volume takes has no room for more.
+/// copy to the same place takes the place of what an earlier one left. Short whatever
+/// the file is called: a name near the longest a volume takes has no room for more.
+/// (What is left under such a name is told by its form: see `is_unfinished`.)
 fn unfinished(to: &Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -453,6 +554,121 @@ mod tests {
         assert_eq!(names, ["03 노래.flac"], "nothing is left beside it");
         // Another file gets another name for its copy.
         assert_ne!(unfinished(&inside.join("04 노래.flac")), part);
+    }
+
+    /// What copies that were cut off left in a folder goes when music is brought
+    /// into that folder again, whatever is brought: the hidden files of the app's
+    /// own naming, there and in the folders below that are written to. Nothing else
+    /// goes: not a file that only looks like one, not one in a folder that is not
+    /// written to.
+    #[test]
+    fn what_copies_that_were_cut_off_left_goes_with_the_next_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, inside) = (dir.path().join("outside"), dir.path().join("inside"));
+        let (album, beside) = (inside.join("Album"), inside.join("Beside"));
+        for folder in [&outside.join("Album"), &album, &beside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(outside.join("song.flac"), b"a song").unwrap();
+        std::fs::write(outside.join("Album").join("01.flac"), b"another").unwrap();
+        let left = ".oneum-0123456789abcdef.part";
+        let kept = [
+            ".oneum-0123456789abcdef.part.txt",
+            ".oneum-0123456789ABCDE0.part",
+            ".oneum-0123.part",
+            "x.oneum-0123456789abcdef.part",
+            "song.part",
+        ];
+        for folder in [&inside, &album, &beside] {
+            std::fs::write(folder.join(left), b"half").unwrap();
+        }
+        for name in kept {
+            std::fs::write(inside.join(name), b"someone's").unwrap();
+        }
+        // (A folder of that name is no file of ours.)
+        std::fs::create_dir_all(inside.join(".oneum-00000000000000aa.part")).unwrap();
+
+        take_in(&outside.join("song.flac"), &inside).unwrap();
+        assert!(
+            !inside.join(left).exists(),
+            "gone from the folder written to"
+        );
+        assert!(album.join(left).exists() && beside.join(left).exists());
+        for name in kept {
+            assert!(inside.join(name).exists(), "{name}");
+        }
+        assert!(inside.join(".oneum-00000000000000aa.part").is_dir());
+        assert_eq!(std::fs::read(inside.join("song.flac")).unwrap(), b"a song");
+
+        // A folder: what it is written into is cleared, the folder beside it is not.
+        take_in(&outside.join("Album"), &inside).unwrap();
+        assert!(!album.join(left).exists());
+        assert!(beside.join(left).exists());
+        assert_eq!(std::fs::read(album.join("01.flac")).unwrap(), b"another");
+    }
+
+    /// What a copy that was cut off left may be a file that cannot be written (the
+    /// copy of a read-only file is read-only): the next copy under that name is made
+    /// all the same, at the first try.
+    #[test]
+    fn a_leftover_that_cannot_be_written_does_not_stop_the_next_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, inside) = (dir.path().join("outside"), dir.path().join("inside"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        // (A name no other test copies under: see `COPYING`.)
+        let song = outside.join("a song that was read-only.flac");
+        std::fs::write(&song, b"the whole song").unwrap();
+        let to = inside.join("a song that was read-only.flac");
+        let part = unfinished(&to);
+        std::fs::write(&part, b"the wh").unwrap();
+        let mut read_only = std::fs::metadata(&part).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&part, read_only).unwrap();
+
+        copy_whole(&song, &to).expect("copied at the first try");
+        assert_eq!(std::fs::read(&to).unwrap(), b"the whole song");
+        assert!(!part.exists());
+    }
+
+    /// A copy that is being written by this process is no leftover: bringing other
+    /// music into its folder meanwhile leaves its hidden file alone, under whatever
+    /// spelling of the folder's path, and a second copy under the same name does not
+    /// take the first one's file away as it begins or fails.
+    #[test]
+    fn a_copy_that_is_being_written_is_not_cleared_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let part = unfinished(&inside.join("a song being copied.flac"));
+        let copying = Copying::begin(&part);
+        std::fs::write(&part, b"so far").unwrap();
+
+        clear_leftovers(&inside);
+        clear_leftovers(&inside.join("..").join("inside"));
+        assert_eq!(std::fs::read(&part).unwrap(), b"so far");
+        let second = Copying::begin(&part);
+        assert!(
+            part.exists(),
+            "not taken away by a second copy as it begins"
+        );
+        second.remove_what_it_wrote();
+        assert!(part.exists(), "nor as it fails");
+        drop(second);
+        clear_leftovers(&inside);
+        assert!(part.exists(), "the first is still being written");
+
+        // Once nothing is written under the name, what is there is a leftover.
+        drop(copying);
+        clear_leftovers(&inside);
+        assert!(!part.exists());
+        assert!(
+            COPYING
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|name| Some(name.as_os_str()) != part.file_name())
+        );
     }
 
     /// A file that is copied whole has its name only when all of it is there, and a
