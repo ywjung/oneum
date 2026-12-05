@@ -2436,6 +2436,8 @@ impl OneumApp {
     /// Whether Settings may go away now. Not while a correction is edited in it:
     /// what was not saved of it would be dropped without a word (every way of
     /// closing Settings asks this, a shortcut to another sheet as much as Escape).
+    /// The pages of a phone ask the same of the page the editor is on: see
+    /// `Phone::go_back`.
     pub(super) fn settings_may_close(&mut self) -> bool {
         if self.settings_open && self.peq_edit.is_some() {
             self.info_toast(self.s().notice_correction_editing);
@@ -4673,6 +4675,8 @@ impl eframe::App for OneumApp {
         // A correction that is being made on screen is heard while it is made. When
         // the place of its editor goes away (Settings is closed), so does what was
         // not saved of it: it would be heard on, with nothing on screen to say so.
+        // (The ways out of that place ask first, and leave it open while the editor
+        // is: `settings_may_close` on a desk, `Phone::go_back` on a phone.)
         let editor_there = match self.phone_mode {
             true => self.phone.holds_settings(),
             false => self.settings_open,

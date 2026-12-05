@@ -98,6 +98,10 @@ enum Page {
     Settings(SettingsPage),
 }
 
+/// The page on which a correction is made on screen: its editor is part of the
+/// playback settings.
+const EDITOR_PAGE: Page = Page::Settings(SettingsPage::Playback);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     Library,
@@ -776,6 +780,36 @@ impl Phone {
         self.selecting = None;
         self.reorder = None;
         self.searching = None;
+    }
+
+    /// Goes back a page, as the back button, the system's Back and a pull from the
+    /// left edge do (see `pop`). False when the page stays: a correction is being
+    /// edited on it (`editing`), and what was not saved of that would go with the
+    /// page, without a word. Settings on a desk do not close either while their
+    /// editor is open (`OneumApp::settings_may_close`): the editor has its own Save
+    /// and Cancel.
+    ///
+    /// Every way out of a page goes through here or through [`Phone::go_first`]. (The
+    /// pages of a tab stay when another tab is shown: that is no way out of them.)
+    fn go_back(&mut self, from: f32, editing: bool) -> bool {
+        if editing && self.page() == Some(&EDITOR_PAGE) {
+            // (A page that was pulled from the edge settles back where it was.)
+            self.back_dragging = false;
+            return false;
+        }
+        self.pop(from);
+        true
+    }
+
+    /// Shows the first page of the open tab, as a tap on its tab does. False when the
+    /// pages above it stay: one of them is the page of a correction that is being
+    /// edited (see [`Phone::go_back`]).
+    fn go_first(&mut self, editing: bool) -> bool {
+        if editing && self.stacks[self.tab_index()].contains(&EDITOR_PAGE) {
+            return false;
+        }
+        self.show_tab(self.tab);
+        true
     }
 
     /// Shows another tab (or the first page of the one that is open).
@@ -1536,14 +1570,38 @@ impl OneumApp {
         if self.phone.tab != Tab::Settings {
             self.phone.show_tab(Tab::Settings);
         }
-        match page.map(Page::Settings) {
-            None => self.phone.stack().clear(),
-            Some(page) if self.phone.page() == Some(&page) => self.phone.pop(0.0),
-            Some(page) => {
-                self.phone.stack().clear();
-                self.phone.push(page);
-            }
+        let page = page.map(Page::Settings);
+        if page.is_some() && self.phone.page() == page.as_ref() {
+            self.phone_go_back(0.0);
+            return;
         }
+        // (The pages that are open make way: not one on which a correction is being
+        // edited, which is then what the tab shows, with the reason why.)
+        if self.phone_go_first()
+            && let Some(page) = page
+        {
+            self.phone.push(page);
+        }
+    }
+
+    /// Goes back a page, unless a correction is being edited on it: the listener is
+    /// told then, as on a desk, and the page stays (see [`Phone::go_back`]).
+    fn phone_go_back(&mut self, from: f32) {
+        let editing = self.peq_edit.is_some();
+        if !self.phone.go_back(from, editing) {
+            self.info_toast(self.s().notice_correction_editing);
+        }
+    }
+
+    /// Shows the first page of the open tab, with the same exception (see
+    /// [`Phone::go_first`]). Whether it is shown.
+    fn phone_go_first(&mut self) -> bool {
+        let editing = self.peq_edit.is_some();
+        let gone = self.phone.go_first(editing);
+        if !gone {
+            self.info_toast(self.s().notice_correction_editing);
+        }
+        gone
     }
 
     /// Opens the player with `view` in the place of the cover; the cover comes back if
@@ -1674,7 +1732,7 @@ impl OneumApp {
                 // the list of servers Back leaves the page like any other.
                 let in_server = matches!(self.phone.page(), Some(Page::List(Nav::Network)));
                 if !(in_server && self.network.up()) {
-                    self.phone.pop(0.0);
+                    self.phone_go_back(0.0);
                 }
             }
             Back::FirstTab => self.phone.show_tab(Tab::Library),
@@ -1856,7 +1914,7 @@ impl OneumApp {
             // system goes back itself when it took the pull from the edge.)
             if !self.touch_taken && (self.phone.back_drag > width * 0.33 || speed > 500.0) {
                 let from = self.phone.back_drag / width;
-                self.phone.pop(from);
+                self.phone_go_back(from);
             }
         }
     }
@@ -1942,7 +2000,7 @@ impl OneumApp {
                 // servers.
                 let in_server = matches!(page, Some(Page::List(Nav::Network)));
                 if !(in_server && self.network.up()) {
-                    self.phone.pop(0.0);
+                    self.phone_go_back(0.0);
                 }
                 return;
             }
@@ -3877,7 +3935,12 @@ impl OneumApp {
                 color,
             );
             if response.clicked() {
-                self.phone.show_tab(tab);
+                // (The open tab's own: back to its first page, if its pages may go.)
+                if tab == self.phone.tab {
+                    self.phone_go_first();
+                } else {
+                    self.phone.show_tab(tab);
+                }
             }
         }
     }
@@ -6188,6 +6251,62 @@ mod tests {
             lines[lines.len() - 4..],
             [StopAfter, Section, Sleep, RemoveFromQueue]
         );
+    }
+
+    /// The phone with `page` open above the first page of `tab`, come to rest.
+    fn phone_on(tab: Tab, page: &Page) -> Phone {
+        let mut phone = Phone::new();
+        phone.show_tab(tab);
+        phone.push(page.clone());
+        phone.transition = None;
+        phone
+    }
+
+    /// A correction that is being made on the playback page of Settings is not lost
+    /// by leaving that page: Back (the button, the system's, a pull from the edge)
+    /// and the way to the tab's first page (a tap on the tab, the shortcut to
+    /// Settings) leave the page where it is while the editor is open, and say so by
+    /// their answer. (The page went, and what was not saved went with it, without a
+    /// word.) Without an editor, and on every other page, they go as ever.
+    #[test]
+    fn the_page_of_a_correction_being_edited_is_not_left() {
+        let playback = Page::Settings(SettingsPage::Playback);
+        let editing = true;
+        let mut phone = phone_on(Tab::Settings, &playback);
+        assert!(!phone.go_back(0.0, editing), "Back");
+        assert_eq!(phone.page(), Some(&playback));
+        assert!(phone.transition.is_none(), "no page slides off");
+        assert!(!phone.go_first(editing), "the tab's first page");
+        assert_eq!(phone.page(), Some(&playback));
+        assert!(phone.holds_settings());
+        // A pull from the edge that was refused is let go: the page settles back.
+        phone.back_dragging = true;
+        phone.back_drag = 200.0;
+        assert!(!phone.go_back(0.5, editing));
+        assert!(!phone.back_dragging);
+        assert_eq!(phone.page(), Some(&playback));
+
+        // Nothing is being edited: the page goes.
+        assert!(phone.go_back(0.0, false));
+        assert_eq!(phone.page(), None);
+        let mut phone = phone_on(Tab::Settings, &playback);
+        assert!(phone.go_first(false));
+        assert_eq!(phone.page(), None);
+
+        // The other pages are not the editor's: of Settings, and of another tab while
+        // the editor waits on its own (the pages of a tab stay when another is shown).
+        let equalizer = Page::Settings(SettingsPage::Equalizer);
+        let mut phone = phone_on(Tab::Settings, &equalizer);
+        assert!(phone.go_back(0.0, editing));
+        let mut phone = phone_on(Tab::Settings, &playback);
+        phone.show_tab(Tab::Library);
+        phone.push(Page::List(Nav::Albums));
+        phone.push(Page::List(Nav::Album(7)));
+        assert!(phone.go_back(0.0, editing));
+        assert_eq!(phone.page(), Some(&Page::List(Nav::Albums)));
+        assert!(phone.go_first(editing));
+        assert_eq!(phone.page(), None);
+        assert!(phone.holds_settings(), "the editor's page is still there");
     }
 
     /// A library whose artist is written "IU" by the songs of one album and "iu" by
