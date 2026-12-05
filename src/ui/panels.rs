@@ -2551,17 +2551,11 @@ impl OneumApp {
     /// The song the info panel shows: the one asked for (Song Info), else the selected
     /// song of the list, else what is playing. (When the song that plays changes, the
     /// first two move on with it if they were it: see `follow_playback`.)
-    pub(super) fn info_song(&self) -> Option<TrackId> {
-        let selected = self.views.get(&self.nav).and_then(|state| {
-            let key = state.anchor.filter(|a| state.selection.contains(a))?;
-            let row = state.rows.iter().find(|r| r.key == key)?;
-            match self.nav {
-                Nav::Albums | Nav::Artists | Nav::Artist(_) | Nav::Genres => None,
-                _ => self.snapshot.tracks.get(row.idx as usize).map(|t| t.id),
-            }
-        });
+    pub(super) fn info_song(&mut self) -> Option<TrackId> {
+        // (The selected song by the list's rows as they are now, not as the list was
+        // last drawn: the panel is laid out before the list. See `selected_songs`.)
         self.info_track
-            .or(selected)
+            .or_else(|| self.selected_song())
             .or(self.player.current.map(|c| c.track_id))
     }
 

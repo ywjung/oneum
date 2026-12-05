@@ -260,7 +260,8 @@ struct GenreEntry {
 }
 
 /// One row of a list: `key` identifies the row for selection (track id, playlist item
-/// id, album key …), `idx` is an index into the snapshot's tracks/albums/artists.
+/// id, album key …), `idx` is an index into the snapshot's tracks/albums/artists: the
+/// snapshot the row was built from, and no other (see [`ListState::rows_as_of`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Row {
     key: u64,
@@ -281,6 +282,8 @@ struct ListState {
     /// Row the keyboard cursor is on; a shift-range spans from `anchor` to here.
     cursor: Option<u64>,
     rows: Vec<Row>,
+    /// The state of the library `rows` was built from (its generation).
+    rows_generation: Option<u64>,
     /// Inputs `rows` was built from: library generation, playlists generation, query, sort.
     built: Option<RowsStamp>,
     scroll_to: Option<usize>,
@@ -292,6 +295,17 @@ struct ListState {
     /// the keys of the Korean letters), made at the first letter after the rows were
     /// built: not again for every letter, over every row.
     typeahead_forms: Option<(bool, Vec<String>)>,
+}
+
+impl ListState {
+    /// The rows, for one who looks up their songs (albums, artists) in the library as
+    /// it is at `generation`: none unless they were built from that very state of it.
+    /// A row's `idx` is a place in the library it was built from; in the library as
+    /// it is later, that place is another song's, or nobody's. (Where the list is
+    /// drawn the rows are built first, see `ensure_rows`, and are read as they are.)
+    fn rows_as_of(&self, generation: u64) -> Option<&[Row]> {
+        (self.rows_generation == Some(generation)).then_some(&self.rows[..])
+    }
 }
 
 /// Things decided while drawing that are carried out after the frame's borrows end.
@@ -1412,7 +1426,7 @@ impl OneumApp {
 
     /// Tracks the menu's "Song" commands act on: the selection of the list that has the
     /// keys, in display order, and the row the keyboard cursor is on.
-    fn selected_tracks(&self) -> (Vec<TrackId>, Option<TrackId>) {
+    fn selected_tracks(&mut self) -> (Vec<TrackId>, Option<TrackId>) {
         if self.key_pane == KeyPane::Queue {
             let tracks: Vec<TrackId> = self
                 .player
@@ -1428,29 +1442,7 @@ impl OneumApp {
                 .or(tracks.first().copied());
             return (tracks, focus);
         }
-        if matches!(
-            self.nav,
-            Nav::Albums | Nav::Artists | Nav::Artist(_) | Nav::Genres
-        ) {
-            return (Vec::new(), None);
-        }
-        let Some(state) = self.views.get(&self.nav) else {
-            return (Vec::new(), None);
-        };
-        let id_of = |row: &Row| self.snapshot.tracks.get(row.idx as usize).map(|t| t.id);
-        let tracks: Vec<TrackId> = state
-            .rows
-            .iter()
-            .filter(|r| state.selection.contains(&r.key))
-            .filter_map(id_of)
-            .collect();
-        let focus = state
-            .cursor
-            .or(state.anchor)
-            .and_then(|key| state.rows.iter().find(|r| r.key == key))
-            .and_then(id_of)
-            .or(tracks.first().copied());
-        (tracks, focus)
+        self.selected_songs()
     }
 
     /// A "Song" menu command. Without a selection it applies to the playing track (as
@@ -3703,7 +3695,13 @@ impl OneumApp {
     }
 
     /// Machine-readable summary of what the app currently shows (for verification scripts).
-    fn state_json(&self, ctx: &egui::Context) -> serde_json::Value {
+    fn state_json(&mut self, ctx: &egui::Context) -> serde_json::Value {
+        // (Written before the pass draws: the rows of the list that is shown are made
+        // what they are for the library now, as drawing would. A row names what it
+        // shows by its place in the library: see `ListState::rows_as_of`.)
+        let nav = self.nav.clone();
+        self.ensure_rows(&nav);
+        let info_song = self.info_song();
         let p = &self.player;
         let title = |id: TrackId| self.track(id).map(|t| t.title.clone());
         let view = self.views.get(&self.nav);
@@ -3838,7 +3836,7 @@ impl OneumApp {
                 .unwrap_or_default()
         );
         // The song the info panel shows (or would, were it open).
-        state["info_title"] = serde_json::json!(self.info_song().and_then(title));
+        state["info_title"] = serde_json::json!(info_song.and_then(title));
         state["theme"] = serde_json::json!(format!("{:?}", self.settings.theme));
         state["show_format_column"] = serde_json::json!(self.settings.show_format_column);
         state["replaygain"] = serde_json::json!(format!(

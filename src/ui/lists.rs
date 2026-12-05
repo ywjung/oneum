@@ -458,6 +458,49 @@ fn selected_tracks(snap: &LibrarySnapshot, rows: &[Row], selection: &HashSet<u64
         .collect()
 }
 
+/// The songs a command acts on in a song list (`state`): those of its selected rows,
+/// in the order they are shown, and the song of the row the keyboard is on (else the
+/// first of them). `snapshot` is the library at `generation`: from rows that were
+/// built from another state of it, nothing is read (see [`ListState::rows_as_of`]).
+pub(super) fn songs_of_selection(
+    snapshot: &LibrarySnapshot,
+    generation: u64,
+    state: &ListState,
+) -> (Vec<TrackId>, Option<TrackId>) {
+    let Some(rows) = state.rows_as_of(generation) else {
+        return (Vec::new(), None);
+    };
+    let id_of = |row: &Row| snapshot.tracks.get(row.idx as usize).map(|t| t.id);
+    let tracks: Vec<TrackId> = rows
+        .iter()
+        .filter(|r| state.selection.contains(&r.key))
+        .filter_map(id_of)
+        .collect();
+    let focus = state
+        .cursor
+        .or(state.anchor)
+        .and_then(|key| rows.iter().find(|r| r.key == key))
+        .and_then(id_of)
+        .or(tracks.first().copied());
+    (tracks, focus)
+}
+
+/// The song of the row a song list's selection began at, while that row is selected:
+/// the one the info panel shows. `snapshot` is the library at `generation` (as for
+/// [`songs_of_selection`]).
+pub(super) fn song_of_anchor(
+    snapshot: &LibrarySnapshot,
+    generation: u64,
+    state: &ListState,
+) -> Option<TrackId> {
+    let key = state.anchor.filter(|a| state.selection.contains(a))?;
+    let row = state
+        .rows_as_of(generation)?
+        .iter()
+        .find(|r| r.key == key)?;
+    snapshot.tracks.get(row.idx as usize).map(|t| t.id)
+}
+
 fn click_select(
     state_rows: &[Row],
     selection: &mut HashSet<u64>,
@@ -644,6 +687,39 @@ impl OneumApp {
         }
     }
 
+    /// The songs a command of the menus acts on in the list that is shown (see
+    /// [`songs_of_selection`]); none where what is shown is not a list of songs.
+    ///
+    /// The rows of a list are built when it is drawn, and a row names its song by its
+    /// place in the library. What reads them elsewhere (this, [`Self::selected_song`],
+    /// a dump for verification) may come before the list is drawn again: a command of
+    /// the menus is carried out as soon as it comes, also while the window is hidden
+    /// or shows the mini player and no list is drawn at all, and the info panel is
+    /// laid out before the list. So the rows are made what they are for the library
+    /// as it is now first.
+    pub(super) fn selected_songs(&mut self) -> (Vec<TrackId>, Option<TrackId>) {
+        if !self.nav.lists_songs() {
+            return (Vec::new(), None);
+        }
+        let nav = self.nav.clone();
+        self.ensure_rows(&nav);
+        self.views.get(&nav).map_or((Vec::new(), None), |state| {
+            songs_of_selection(&self.snapshot, self.lib_generation, state)
+        })
+    }
+
+    /// The song that is selected in the list that is shown, for the info panel (see
+    /// [`song_of_anchor`], and [`Self::selected_songs`] for the rows).
+    pub(super) fn selected_song(&mut self) -> Option<TrackId> {
+        if !self.nav.lists_songs() {
+            return None;
+        }
+        let nav = self.nav.clone();
+        self.ensure_rows(&nav);
+        let state = self.views.get(&nav)?;
+        song_of_anchor(&self.snapshot, self.lib_generation, state)
+    }
+
     /// Rebuilds the row list of `nav` when the library, the query or the sort changed.
     pub(super) fn ensure_rows(&mut self, nav: &Nav) {
         let mode = self.rediscover;
@@ -732,6 +808,7 @@ impl OneumApp {
                 .sum()
         };
         state.rows = rows;
+        state.rows_generation = Some(self.lib_generation);
         state.typeahead_forms = None;
         let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
         self.perf.last_rows_build_ms = build_ms;
@@ -2568,6 +2645,53 @@ mod tests {
         assert_eq!(cursor_after(&before, &rows(&[10, 30]), None), None);
         // A cursor that was in no row of the list before (another list's).
         assert_eq!(cursor_after(&before, &rows(&[10, 30]), Some(99)), None);
+    }
+
+    /// A row names its song by its place in the library it was built from. When the
+    /// library has changed since (a scan found a song that comes before), the place is
+    /// another song's: rows older than the library are not read for their songs. (A
+    /// command of the menus that came before the list was drawn again once acted on
+    /// the neighbour of the selected song, and Song Info showed it.)
+    #[test]
+    fn rows_older_than_the_library_are_not_read_for_their_songs() {
+        use crate::library::LibrarySnapshot;
+        use crate::ui::ListState;
+        let song = |id: TrackId, title: &str| Track {
+            title: title.into(),
+            ..test_track(id)
+        };
+        let (a, b, c): (TrackId, TrackId, TrackId) = (1, 2, 3);
+        // The list of all songs, built while the library held B and C; C is selected.
+        let before = LibrarySnapshot::from_tracks(vec![song(b, "B"), song(c, "C")]);
+        let rows: Vec<Row> = [b, c]
+            .into_iter()
+            .map(|id| Row {
+                key: id as u64,
+                idx: before.index_of(id).unwrap(),
+            })
+            .collect();
+        let state = ListState {
+            rows,
+            rows_generation: Some(7),
+            selection: HashSet::from([c as u64]),
+            anchor: Some(c as u64),
+            cursor: Some(c as u64),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::songs_of_selection(&before, 7, &state),
+            (vec![c], Some(c))
+        );
+        assert_eq!(super::song_of_anchor(&before, 7, &state), Some(c));
+        // A scan brings A, which comes before both: every place is one further on.
+        let now = LibrarySnapshot::from_tracks(vec![song(a, "A"), song(b, "B"), song(c, "C")]);
+        assert_eq!(now.index_of(b), before.index_of(c), "B is where C was");
+        // The rows are of the library as it was: nothing is read from them (not B).
+        assert_eq!(super::songs_of_selection(&now, 8, &state), (vec![], None));
+        assert_eq!(super::song_of_anchor(&now, 8, &state), None);
+        assert!(state.rows_as_of(8).is_none() && state.rows_as_of(7).is_some());
+        // Rows that were never built are of no library.
+        assert!(ListState::default().rows_as_of(0).is_none());
     }
 
     /// The selection follows the music when it was the song that played, alone: to
