@@ -1,5 +1,7 @@
 //! Offline verification of the decode → feed → renderer path (no audio device involved).
 //! Fixtures are synthesized by `scripts/gen-fixtures.sh`.
+mod net_support;
+
 use oneum::audio::decoder::TrackDecoder;
 use oneum::audio::render::Renderer;
 use oneum::audio::{
@@ -3031,6 +3033,124 @@ fn a_track_whose_follower_cannot_be_opened_ends_as_it_does() {
             .any(|event| matches!(event, EngineEvent::TrackFailed { .. })),
         "and the failure is told"
     );
+}
+
+/// A song that breaks off while the end of the song before it still fades out under
+/// it (its server goes away in the middle of the file) ends as a song does that is as
+/// short as what was read of it: its end, mixed with that fade like the rest of it,
+/// and then what is left of the fade. (What the rate conversion still held of the
+/// broken song once went out behind the fade: a piece of the new song after the old
+/// one had faded to nothing. At another speed, what the pacer still held of it went
+/// out in front of the rest of the fade as it was, with nothing of the old song
+/// under it.)
+#[test]
+fn a_song_that_breaks_off_under_the_fade_of_the_one_before_ends_in_that_fade() {
+    use net_support::{HttpServer, Reply, response};
+    use oneum::audio::remote::RemoteFile;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The server sends the first three fifths of the file and closes the connection;
+    // asked for the rest, it fails. (Not for the file's last bytes, which the reader
+    // looks at for tags when it opens the file.)
+    let body = std::fs::read(fixture("gap_b.flac")).expect("fixture");
+    let sent = body.len() * 3 / 5;
+    let server = HttpServer::start(move |request| {
+        let from: usize = request
+            .header("range")
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.trim_end_matches('-').parse().ok())
+            .unwrap_or(0);
+        if from + 4096 >= body.len() {
+            let range = format!("bytes {from}-{}/{}", body.len() - 1, body.len());
+            return Reply::Bytes(response(
+                206,
+                "Partial Content",
+                &[("Content-Type", "audio/flac"), ("Content-Range", &range)],
+                &body[from.min(body.len())..],
+            ));
+        }
+        if from != 0 {
+            return Reply::Bytes(response(500, "Internal Server Error", &[], b""));
+        }
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/flac\r\n\
+             Accept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() - 1,
+            body.len(),
+            body.len()
+        );
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(&body[..sent]);
+        Reply::Bytes(bytes)
+    });
+    let url = server.url("/broken.flac");
+    // What can be read of it before it breaks: read as the feed reads it.
+    let file = RemoteFile::open(&url).expect("the server answers");
+    let (mut decoder, _) = TrackDecoder::open_remote(file).expect("opens");
+    let (mut read, mut block) = (Vec::new(), Vec::new());
+    let broke = loop {
+        match decoder.next(&mut block) {
+            Ok(true) => read.extend_from_slice(&block),
+            Ok(false) => break false,
+            Err(_) => break true,
+        }
+    };
+    assert!(broke, "the song breaks off: it does not end");
+    let frames = read.len() / 2;
+    assert!(
+        frames > 4_410 && frames < 30_000,
+        "{frames} frames were read of it"
+    );
+    // The same song, as short as that, in a file of its own (the fixture has the same
+    // samples on both channels, as the files `write_wav` writes have).
+    let samples: Vec<i16> = read
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|frame| {
+            assert_eq!(frame[0], frame[1]);
+            (frame[0] * 32_768.0).round() as i16
+        })
+        .collect();
+    let short = dir.path().join("short.wav");
+    write_wav(&short, 44_100, &samples);
+    assert!(decode_path(&short) == read, "the same samples");
+
+    // Through the rate conversion, and at another speed. The fade (0.8 s) is longer
+    // than what there is of the second song: the first is still fading when it breaks.
+    for (out_rate, speed) in [(48_000u32, 1.0f32), (44_100, 1.25)] {
+        let set_up = |engine: &mut Engine| engine.set_speed(speed);
+        let ended = play_set_up(
+            &[fixture("gap_a.wav"), short.clone()],
+            out_rate,
+            800,
+            set_up,
+        );
+        assert!(ended.failures().is_empty(), "{:?}", ended.failures());
+        let broken = play_set_up(
+            &[fixture("gap_a.wav"), PathBuf::from(&url)],
+            out_rate,
+            800,
+            set_up,
+        );
+        assert_eq!(
+            broken.failures(),
+            vec![(2, PlaybackErrorKind::FileUnreadable)],
+            "the failure is told"
+        );
+        assert_eq!(broken.started(), ended.started());
+        assert_eq!(
+            broken.frames(),
+            ended.frames(),
+            "at {out_rate} Hz and {speed} times the speed"
+        );
+        let diff = max_abs_diff(&broken.pcm, &ended.pcm);
+        assert!(
+            diff == 0.0,
+            "at {out_rate} Hz and {speed} times the speed: differs by {diff} from the \
+             song that ends there"
+        );
+    }
 }
 
 /// Opus and WavPack against another decoder: files made here with ffmpeg from noise, a

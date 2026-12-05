@@ -1399,9 +1399,11 @@ impl Worker {
             }
             tail_out!(&mut tail);
         }
-        release_held!();
-        // (A pacer that went on into a song that could not be opened: what it holds
-        // of the song before, and what the converters around it hold.)
+        // What the pacer holds, and the converters around it: of the song that broke
+        // off, or of the song before one that could not be opened (into which the
+        // pacer went on). It lies behind what was held back of that song, and under
+        // it the end of the song before goes on fading where it still does: the way
+        // the end of a song goes that is over before that fade is (in the loop).
         if let Some(mut pacer) = pacer.take() {
             paced.clear();
             if let Some(mut old) = resampler.take() {
@@ -1423,18 +1425,32 @@ impl Worker {
                 }
                 None => &mut paced,
             };
-            stages!(ready);
-        }
-        if let Some((tail, done)) = mixing.take() {
-            released = rest_of(&tail, done);
-            stages!(&mut released);
+            deliver!(ready, Some(0), 0);
         }
         // (At another speed the converter stands before the pacer, at a rate of its
         // own: what it still holds is not at the output's rate, and was given to the
         // pacer above.)
-        if let Some(mut rs) = resampler.take().filter(|_| !pacing) {
+        resampled.clear();
+        if let Some(mut rs) = resampler.take().filter(|_| !pacing)
+            && rs.flush(&mut resampled).is_err()
+        {
             resampled.clear();
-            if rs.flush(&mut resampled).is_ok() {
+        }
+        // What the rate conversion still held of a song that broke off is the end of
+        // what there is of it: in its place behind what was held back, mixed with the
+        // fade like the rest. Only then what is left of that fade (all of the end of
+        // the song before, as it is, where the song that was to be mixed with it
+        // never gave a frame). Written the other way round, a piece of the broken
+        // song was heard after the song before it had faded to nothing.
+        if let Some((tail, mut done)) = mixing.take() {
+            mix_in(&tail, &mut done, &mut resampled);
+            held.extend(resampled.iter());
+            release_held!();
+            released = rest_of(&tail, done);
+            stages!(&mut released);
+        } else {
+            release_held!();
+            if !resampled.is_empty() {
                 stages!(&mut resampled);
             }
         }
