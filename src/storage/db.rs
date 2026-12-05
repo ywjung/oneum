@@ -18,6 +18,12 @@ pub const DB_FILE_NAME: &str = "library.db";
 /// Number of history rows kept; older plays are trimmed when new ones are recorded.
 const HISTORY_KEEP_ROWS: i64 = 20_000;
 
+/// The longest a play can have been listened to: a week of sound in one playthrough
+/// of one song, which no listener's play comes near. A longer time is a damaged
+/// record's (library data that was taken in), and is read as not known: the
+/// statistics add these times up, and a few such numbers go over the edge of theirs.
+pub const MAX_LISTENED_MS: u64 = 7 * 24 * 3_600_000;
+
 /// Ordered migration list. Entry `i` upgrades the schema from version `i` to `i + 1`;
 /// the current version is stored in `PRAGMA user_version`.
 const MIGRATIONS: &[&str] = &[
@@ -2194,12 +2200,15 @@ fn merge_listening_in(tx: &rusqlite::Transaction<'_>, rows: &[ListeningRow]) -> 
 
 /// A row of the history as a play: `track_id, played_at, listened_ms`.
 fn play_of_row(row: &Row<'_>) -> SqlResult<Play> {
-    let listened: Option<i64> = row.get(2)?;
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        listened.and_then(|ms| u64::try_from(ms).ok()),
-    ))
+    Ok((row.get(0)?, row.get(1)?, known_listened(row.get(2)?)))
+}
+
+/// The time listened a history row holds, where it is one a play can have (not
+/// negative, not beyond [`MAX_LISTENED_MS`]): any other is not known.
+fn known_listened(stored: Option<i64>) -> Option<u64> {
+    stored
+        .and_then(|ms| u64::try_from(ms).ok())
+        .filter(|ms| *ms <= MAX_LISTENED_MS)
 }
 
 /// Drops the oldest plays beyond what the history keeps. The history is read in the
@@ -2231,10 +2240,9 @@ fn merge_plays_in(tx: &rusqlite::Transaction<'_>, plays: &[Play]) -> SqlResult<u
         let mut stmt =
             tx.prepare("SELECT id, track_id, played_at, listened_ms FROM history ORDER BY id")?;
         let rows = stmt.query_map([], |row| {
-            let listened: Option<i64> = row.get(3)?;
             Ok((
                 (row.get(1)?, row.get(2)?),
-                (row.get(0)?, listened.is_some_and(|ms| ms >= 0)),
+                (row.get(0)?, known_listened(row.get(3)?).is_some()),
             ))
         })?;
         rows.collect::<SqlResult<_>>()?
@@ -2248,6 +2256,8 @@ fn merge_plays_in(tx: &rusqlite::Transaction<'_>, plays: &[Play]) -> SqlResult<u
     let mut fill = tx.prepare("UPDATE history SET listened_ms = ?2 WHERE id = ?1")?;
     let mut added = 0usize;
     for &(track, when, listened) in plays {
+        // (A time no play lasts is not known, whoever says it.)
+        let listened = listened.filter(|ms| *ms <= MAX_LISTENED_MS);
         match known.get_mut(&(track, when)) {
             Some((row, timed)) => {
                 if let (false, Some(ms)) = (*timed, listened) {
@@ -3898,6 +3908,47 @@ mod tests {
                 (ids[2], 250, Some(2_000)),
             ],
             "the play of the track that was counted last is its latest in time"
+        );
+    }
+
+    /// A time listened that no play lasts (a damaged record, taken in as it was by an
+    /// earlier version, or coming in now) is not known: read as none, not written,
+    /// and a time that is known takes its place when plays come in.
+    #[test]
+    fn a_time_listened_that_no_play_lasts_is_not_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let id = db
+            .upsert_tracks(&[sample_track("/m/a.flac", None)])
+            .unwrap()[0];
+        let damaged = db.record_play_row(id, 100).unwrap().unwrap();
+        db.conn
+            .execute(
+                "UPDATE history SET listened_ms = ?2 WHERE id = ?1",
+                params![damaged, i64::MAX],
+            )
+            .unwrap();
+        let long = db.record_play_row(id, 200).unwrap().unwrap();
+        assert!(db.set_listened_row(long, MAX_LISTENED_MS).unwrap());
+        assert_eq!(
+            db.plays_since(0).unwrap(),
+            [(id, 100, None), (id, 200, Some(MAX_LISTENED_MS))]
+        );
+        let added = db
+            .merge_plays(&[
+                (id, 100, Some(u64::MAX)),
+                (id, 300, Some(MAX_LISTENED_MS + 1)),
+            ])
+            .unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(db.merge_plays(&[(id, 100, Some(61_000))]).unwrap(), 0);
+        assert_eq!(
+            db.plays_since(0).unwrap(),
+            [
+                (id, 100, Some(61_000)),
+                (id, 200, Some(MAX_LISTENED_MS)),
+                (id, 300, None)
+            ]
         );
     }
 

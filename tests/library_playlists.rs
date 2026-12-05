@@ -1294,6 +1294,147 @@ fn library_data_that_fails_halfway_is_taken_in_whole_at_the_next_try() {
     whole(&other);
 }
 
+/// Lists of one name that come in beside a list of that name that is here are each
+/// kept, marked and counted on: "Mix (2)", "Mix (3)", "Mix (4)" from library data,
+/// "Mix (Apple Music)", "Mix (Apple Music 2)" from another player's export. Taken in
+/// again, none of them is made a second time.
+#[test]
+fn lists_of_one_name_that_come_in_are_marked_and_counted_on() {
+    let env = TestEnv::new();
+    let (library, ids) = library_with_tracks(&env);
+    for song in &ids[..3] {
+        let list = library.create_playlist("Mix").unwrap();
+        library.add_to_playlist(list, &[*song]).unwrap();
+    }
+    let file = env.dir.path().join("data.json");
+    library.export_data(&file, &[]).expect("writes");
+
+    let there = TestEnv::new();
+    let (other, theirs) = library_with_tracks(&there);
+    let own = other.create_playlist("Mix").unwrap();
+    other.add_to_playlist(own, &[theirs[4]]).unwrap();
+    let lists = |library: &Library| -> Vec<(String, Vec<TrackId>)> {
+        let mut lists: Vec<_> = library
+            .playlists()
+            .into_iter()
+            .map(|list| (list.name.clone(), track_ids(library, list.id)))
+            .collect();
+        lists.sort();
+        lists
+    };
+    let named = |names: &[(&str, TrackId)]| -> Vec<(String, Vec<TrackId>)> {
+        let mut lists: Vec<_> = names
+            .iter()
+            .map(|(name, song)| (name.to_string(), vec![*song]))
+            .collect();
+        lists.sort();
+        lists
+    };
+    assert_eq!(other.import_data(&file).expect("takes in").playlists, 3);
+    let after_data = [
+        ("Mix", theirs[4]),
+        ("Mix (2)", theirs[0]),
+        ("Mix (3)", theirs[1]),
+        ("Mix (4)", theirs[2]),
+    ];
+    assert_eq!(lists(&other), named(&after_data));
+    assert_eq!(other.import_data(&file).expect("takes in").playlists, 0);
+    assert_eq!(lists(&other), named(&after_data));
+
+    // Another player's export with two lists of that name, of other songs again.
+    let location = |id: TrackId| file_url(&other.track(id).unwrap().path.to_string_lossy());
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Tracks</key><dict>
+<key>1</key><dict><key>Track ID</key><integer>1</integer><key>Location</key><string>{}</string></dict>
+<key>2</key><dict><key>Track ID</key><integer>2</integer><key>Location</key><string>{}</string></dict>
+</dict><key>Playlists</key><array>
+<dict><key>Name</key><string>Mix</string><key>Playlist Items</key><array>
+  <dict><key>Track ID</key><integer>1</integer></dict></array></dict>
+<dict><key>Name</key><string>Mix</string><key>Playlist Items</key><array>
+  <dict><key>Track ID</key><integer>2</integer></dict></array></dict>
+</array></dict></plist>"#,
+        location(theirs[3]),
+        location(theirs[4]),
+    );
+    let export = there.dir.path().join("Library.xml");
+    fs::write(&export, xml).unwrap();
+    assert_eq!(
+        other
+            .import_apple_music(&export)
+            .expect("imports")
+            .playlists,
+        1
+    );
+    let mut after_export = after_data.to_vec();
+    // (The second of them is the list that is here under the bare name already.)
+    after_export.push(("Mix (Apple Music)", theirs[3]));
+    assert_eq!(lists(&other), named(&after_export));
+    assert_eq!(
+        other
+            .import_apple_music(&export)
+            .expect("imports")
+            .playlists,
+        0
+    );
+    // A third list of that name, in a later export.
+    let later = fs::read_to_string(&export)
+        .unwrap()
+        .replace(&location(theirs[4]), &location(theirs[1]));
+    fs::write(&export, later).unwrap();
+    assert_eq!(
+        other
+            .import_apple_music(&export)
+            .expect("imports")
+            .playlists,
+        1
+    );
+    after_export.push(("Mix (Apple Music 2)", theirs[1]));
+    assert_eq!(lists(&other), named(&after_export));
+}
+
+/// A damaged library data file says things no library holds: plays listened to for
+/// longer than anyone lives, a song played four thousand million times. Taken in,
+/// none of that is kept as it is: the statistics still add up (they went over the
+/// edge of the numbers), and the song has the plays it had.
+#[test]
+fn library_data_that_says_what_no_library_holds_is_taken_in_without_it() {
+    let env = TestEnv::new();
+    let (library, ids) = library_with_tracks(&env);
+    library.record_play(ids[0]);
+    let file = env.dir.path().join("data.json");
+    library.export_data(&file, &[]).expect("writes");
+    let mut data: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let song = data["plays"][0][0].clone();
+    data["plays"] = serde_json::json!([
+        [song, 1_500_000_000],
+        [song, 1_500_000_100],
+        [song, 1_500_000_200],
+        [song, 1_500_000_300]
+    ]);
+    data["listened"] = serde_json::json!([u64::MAX, u64::MAX, u64::MAX, 61_000]);
+    data["songs"][song.as_u64().unwrap() as usize]["plays"] = serde_json::json!(u32::MAX);
+    fs::write(&file, data.to_string()).unwrap();
+
+    let there = TestEnv::new();
+    let (other, theirs) = library_with_tracks(&there);
+    other.import_data(&file).expect("takes in");
+    let plays = other.plays_since(0);
+    assert_eq!(plays.len(), 4);
+    let times: Vec<Option<u64>> = plays.iter().map(|play| play.2).collect();
+    assert_eq!(times, [None, None, None, Some(61_000)]);
+    let snapshot = other.snapshot();
+    let stats = oneum::library::stats::listening(&snapshot, &plays);
+    let length = snapshot.get(theirs[0]).unwrap().duration_ms;
+    assert_eq!(stats.listened_ms, 3 * length + 61_000);
+    assert_eq!(
+        other.track(theirs[0]).unwrap().play_count,
+        0,
+        "a count no listener reaches is not the song's"
+    );
+}
+
 /// Library data taken in while a song plays leaves the play that is going on where it
 /// is: how long it is listened to is still written to it afterwards, not lost with a
 /// history that was written anew around it.

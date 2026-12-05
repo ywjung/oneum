@@ -3164,6 +3164,14 @@ impl Library {
     ) -> Result<usize, LibraryError> {
         let lists = |mut existing: Vec<(String, Vec<TrackId>)>| {
             let known = existing.len();
+            // (This runs while the database is held, for a record that may be a
+            // damaged file with thousands of lists of one name: the names that are
+            // taken are looked up, not walked through for every list and every mark
+            // that is tried, and the marks of a name are counted on from where the
+            // last one of that name stopped.)
+            let mut taken: HashSet<String> =
+                existing.iter().map(|(name, _)| name.clone()).collect();
+            let mut marks_tried: HashMap<&str, u32> = HashMap::new();
             for ListIn {
                 name,
                 tracks,
@@ -3184,24 +3192,34 @@ impl Library {
                 }
                 // A name that stands for another list here gets a mark, and where that
                 // one is taken too, the next ("Drive (2)", "Drive (3)").
-                let taken = |wanted: &str| existing.iter().any(|(known, _)| known == wanted);
-                let name = if !taken(name) {
+                let name = if !taken.contains(name) {
                     name.clone()
                 } else {
                     // (A mark that is a number counts on; one that is a word gets a
                     // number behind it.)
                     let counted = mark.parse::<u32>().ok();
-                    let mut marked = format!("{name} ({mark})");
-                    let mut number = counted.unwrap_or(1);
-                    while taken(&marked) {
+                    let first = counted.unwrap_or(1);
+                    let marked_with = |number: u32| {
+                        if number == first {
+                            format!("{name} ({mark})")
+                        } else if counted.is_some() {
+                            format!("{name} ({number})")
+                        } else {
+                            format!("{name} ({mark} {number})")
+                        }
+                    };
+                    // (Names are only added here, so what was taken up to the mark
+                    // that was given last for this name is taken still.)
+                    let mut number = marks_tried.get(name.as_str()).copied().unwrap_or(first);
+                    let mut marked = marked_with(number);
+                    while taken.contains(&marked) {
                         number += 1;
-                        marked = match counted {
-                            Some(_) => format!("{name} ({number})"),
-                            None => format!("{name} ({mark} {number})"),
-                        };
+                        marked = marked_with(number);
                     }
+                    marks_tried.insert(name.as_str(), number);
                     marked
                 };
+                taken.insert(name.clone());
                 existing.push((name, tracks.clone()));
             }
             existing.split_off(known)

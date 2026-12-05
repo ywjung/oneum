@@ -10,13 +10,31 @@
 //! song has none here; twice changes nothing more. Music files are neither read nor changed by any of this.
 use super::{Library, LibraryError, apple, lock};
 use crate::model::TrackId;
+use crate::storage::db::MAX_LISTENED_MS;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
 
-/// A file larger than this is not library data.
-pub const MAX_FILE_BYTES: u64 = 256 << 20;
+/// A file larger than this is not library data. (What the app writes for a hundred
+/// thousand songs is some twenty megabytes. A file is read whole and taken apart in
+/// memory, which takes a few times its size: on a phone not much more than this.)
+pub const MAX_FILE_BYTES: u64 = 128 << 20;
+/// The most plays a song is taken to have: one that plays without a pause for twenty
+/// years does not reach it. A larger count is a damaged file's, not the song's, and
+/// the higher of two counts is kept for good.
+const MAX_PLAY_COUNT: u32 = 1_000_000;
+/// The most plays remembered one by one that are read, the latest of them: more than
+/// the history keeps, and no more than a file of the app's holds.
+const MAX_PLAYS: usize = 100_000;
+/// The most playlists that are read, the first of them, and the longest name one is
+/// given: a file that holds more is damaged, and every list that comes in is looked
+/// for among those that are here while the database is held.
+const MAX_PLAYLISTS: usize = 10_000;
+const MAX_NAME_CHARS: usize = 300;
+/// The most songs of a playlist that are read, its first: what a playlist read from
+/// a file of its own may hold.
+const MAX_PLAYLIST_SONGS: usize = super::m3u::MAX_ENTRIES;
 /// What the file says it is.
 const FORMAT: &str = "oneum-library-data";
 /// The version this build writes, and the newest it reads.
@@ -182,6 +200,10 @@ pub fn parse(bytes: &[u8]) -> Result<LibraryData, Unreadable> {
     for song in &mut data.songs {
         song.added = song.added.filter(|at| plausible_moment(*at, now));
         song.last_played = song.last_played.filter(|at| plausible_moment(*at, now));
+        // (As with the moments: a count no listener reaches is not known, not kept.)
+        if song.plays > MAX_PLAY_COUNT {
+            song.plays = 0;
+        }
     }
     let songs = data.songs.len();
     let known = |index: &u32| (*index as usize) < songs;
@@ -197,11 +219,29 @@ pub fn parse(bytes: &[u8]) -> Result<LibraryData, Unreadable> {
     data.plays.retain(|_| *keep.next().unwrap_or(&true));
     let mut keep = kept.iter();
     data.listened.retain(|_| *keep.next().unwrap_or(&true));
+    // A time listened no play lasts is not known: added up for the statistics, a few
+    // of them go over the edge of the numbers.
+    for listened in &mut data.listened {
+        *listened = listened.filter(|ms| *ms <= MAX_LISTENED_MS);
+    }
+    // (Oldest first: the latest are at the end.)
+    let beyond = data.plays.len().saturating_sub(MAX_PLAYS);
+    data.plays.drain(..beyond);
+    if !data.listened.is_empty() {
+        data.listened.drain(..beyond);
+    }
     data.playlists.retain_mut(|playlist| {
         let empty = playlist.songs.is_empty();
         playlist.songs.retain(known);
         !playlist.name.trim().is_empty() && (empty || !playlist.songs.is_empty())
     });
+    data.playlists.truncate(MAX_PLAYLISTS);
+    for playlist in &mut data.playlists {
+        playlist.songs.truncate(MAX_PLAYLIST_SONGS);
+        if let Some((end, _)) = playlist.name.char_indices().nth(MAX_NAME_CHARS) {
+            playlist.name.truncate(end);
+        }
+    }
     data.searches
         .retain(|search| !search.name.trim().is_empty() && !search.query.trim().is_empty());
     Ok(data)
@@ -555,6 +595,56 @@ mod tests {
         let read = parse(&serde_json::to_vec(&sample()).unwrap()).unwrap();
         assert_eq!(read.songs[0].added, Some(1_600_000_000));
         assert_eq!(read.songs[0].last_played, Some(1_700_000_000));
+    }
+
+    /// What a damaged file says that no library holds is not taken as it is: a time
+    /// listened no play lasts and a count of plays no listener reaches are not
+    /// known, a name as long as a page is cut, and of more lists, songs in a list
+    /// and plays than a library keeps the first (of plays: the latest) are read.
+    #[test]
+    fn what_no_library_holds_is_left_out_or_cut() {
+        let mut data = sample();
+        data.songs[0].plays = u32::MAX;
+        data.songs[1].plays = MAX_PLAY_COUNT;
+        data.plays = vec![(0, 1_700_000_000), (1, 1_700_000_001), (0, 1_700_000_002)];
+        data.listened = vec![
+            Some(u64::MAX),
+            Some(MAX_LISTENED_MS),
+            Some(MAX_LISTENED_MS + 1),
+        ];
+        data.playlists[0].name = "가".repeat(MAX_NAME_CHARS + 7);
+        let read = parse(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(read.songs[0].plays, 0);
+        assert_eq!(read.songs[1].plays, MAX_PLAY_COUNT);
+        assert_eq!(read.listened, [None, Some(MAX_LISTENED_MS), None]);
+        assert_eq!(read.playlists[0].name, "가".repeat(MAX_NAME_CHARS));
+        assert_eq!(read.playlists[0].songs, [1, 0]);
+
+        let mut many = sample();
+        many.playlists = (0..MAX_PLAYLISTS + 3)
+            .map(|n| Playlist {
+                name: format!("L{n}"),
+                songs: vec![0],
+            })
+            .collect();
+        many.playlists[0].songs = vec![1; MAX_PLAYLIST_SONGS + 5];
+        many.plays = (0..MAX_PLAYS + 4)
+            .map(|n| (0, 1_600_000_000 + n as i64))
+            .collect();
+        many.listened = (0..MAX_PLAYS + 4).map(|n| Some(n as u64)).collect();
+        let read = parse(&serde_json::to_vec(&many).unwrap()).unwrap();
+        assert_eq!(read.playlists.len(), MAX_PLAYLISTS);
+        assert_eq!(read.playlists[0].songs.len(), MAX_PLAYLIST_SONGS);
+        assert_eq!(read.playlists[MAX_PLAYLISTS - 1].name, "L9999");
+        assert_eq!(read.plays.len(), MAX_PLAYS);
+        assert_eq!(read.plays[0], (0, 1_600_000_004));
+        assert_eq!(read.listened.len(), MAX_PLAYS);
+        assert_eq!(read.listened[0], Some(4));
+        // Without the times (an earlier build's file) the plays are cut all the same.
+        many.listened.clear();
+        let read = parse(&serde_json::to_vec(&many).unwrap()).unwrap();
+        assert_eq!(read.plays.len(), MAX_PLAYS);
+        assert!(read.listened.is_empty());
     }
 
     #[test]
