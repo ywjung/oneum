@@ -55,6 +55,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// How soon a move that waits for an open menu is looked at again (see
+/// `settle_playback_move`).
+const MENU_LOOK_AGAIN: Duration = Duration::from_millis(100);
+
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "mp2", "mp1", "flac", "wav", "aif", "aiff", "m4a", "mp4", "m4b", "ogg", "oga", "opus",
     "wv", "ape", "dsf", "dff", "mka", "webm",
@@ -99,8 +103,8 @@ pub enum Nav {
     Network,
 }
 
-/// The song that plays went from `from` to `to`, and what showed `from` when it did
-/// waits to be moved on to `to` (see `OneumApp::settle_playback_move`).
+/// The song that plays went from `from` to `to`, and what showed the song that played
+/// when it changed waits to be moved on to `to` (see `OneumApp::settle_playback_move`).
 #[derive(Debug, Clone, PartialEq)]
 struct PlaybackMove {
     from: TrackId,
@@ -108,20 +112,35 @@ struct PlaybackMove {
     /// How many places the queue went (the next song: 1, the one before: -1; 0 when it
     /// cannot be told). Of a song that a list holds twice, it tells which copy plays.
     step: isize,
-    /// Song Info showed `from` when the song changed.
-    info: bool,
-    /// The phone's info sheet showed `from` then.
-    sheet: bool,
-    /// The song lists whose one selected row it was then (by the row's key). What the
-    /// listener chooses after the change (Song Info, another row) is not moved: it was
+    /// The song Song Info showed when it was the one that played and gave way: it moves
+    /// on (`from`, or a song in between when the song changed more than once).
+    info: Option<TrackId>,
+    /// The same for the phone's info sheet.
+    sheet: Option<TrackId>,
+    /// The song lists whose one selected row was the song that played when it gave way.
+    /// What the listener chooses after that (Song Info, a row) is not moved: it was
     /// chosen of a song that no longer played.
-    lists: Vec<(Nav, u64)>,
+    lists: Vec<Shown>,
+    /// Noted while a menu of the menu bar was open: what is chosen in it was asked of
+    /// the song before.
+    in_menu: bool,
+}
+
+/// One song list's selected row, of `song`, the song that played and gave way.
+#[derive(Debug, Clone, PartialEq)]
+struct Shown {
+    nav: Nav,
+    key: u64,
+    song: TrackId,
+    /// How many places the queue had gone before `song` gave way (of the whole move).
+    before: isize,
 }
 
 impl PlaybackMove {
     /// The song that plays went from `from` to `to`, the queue `step` places on, while
     /// Song Info showed `info_track`, the phone's info sheet showed `from` (`sheet`) or
-    /// not, and the song lists had these `selections`.
+    /// not, and the song lists had these `selections`. On a phone songs are chosen in a
+    /// list to act on them, not to be shown: those stay (`phone`).
     fn new<'a>(
         from: TrackId,
         to: TrackId,
@@ -129,52 +148,77 @@ impl PlaybackMove {
         info_track: Option<TrackId>,
         sheet: bool,
         selections: impl IntoIterator<Item = (&'a Nav, &'a HashSet<u64>)>,
+        phone: bool,
     ) -> Self {
         let lists = selections
             .into_iter()
-            .filter(|(nav, selection)| nav.lists_songs() && selection.len() == 1)
+            .filter(|(nav, selection)| !phone && nav.lists_songs() && selection.len() == 1)
             .filter_map(|(nav, selection)| {
                 let key = *selection.iter().next()?;
                 // A row of any other list than a playlist is its song: one that is not
                 // `from` has nothing to move (and its list nothing to rebuild).
-                (matches!(nav, Nav::Playlist(_)) || key == from as u64).then(|| (nav.clone(), key))
+                (matches!(nav, Nav::Playlist(_)) || key == from as u64).then(|| Shown {
+                    nav: nav.clone(),
+                    key,
+                    song: from,
+                    before: 0,
+                })
             })
             .collect();
         Self {
             from,
             to,
             step,
-            info: info_track == Some(from),
-            sheet,
+            info: (info_track == Some(from)).then_some(from),
+            sheet: sheet.then_some(from),
             lists,
+            in_menu: false,
         }
     }
 
-    /// The song went on again before the move was made, to `to` and `step` places
-    /// further: what showed the first one moves on to the last.
-    fn then(self, to: TrackId, step: isize) -> Self {
+    /// The song went on again (`more`: from the song this one went to) before the move
+    /// was made: what showed the first one, and what showed the one in between when it
+    /// gave way, moves on to the last.
+    fn then(self, more: PlaybackMove) -> Self {
+        let before = self.step;
+        let mut lists = self.lists;
+        lists.extend(more.lists.into_iter().map(|shown| Shown {
+            before: shown.before + before,
+            ..shown
+        }));
         Self {
-            to,
-            step: self.step + step,
-            ..self
+            from: self.from,
+            to: more.to,
+            step: self.step + more.step,
+            info: self.info.or(more.info),
+            sheet: self.sheet.or(more.sheet),
+            lists,
+            in_menu: self.in_menu || more.in_menu,
         }
     }
 
     /// What Song Info shows once the move is made, when it shows `info_track` now.
     fn info_after(&self, info_track: Option<TrackId>) -> Option<TrackId> {
         match info_track {
-            Some(id) if self.info && id == self.from => Some(self.to),
+            Some(id) if Some(id) == self.info => Some(self.to),
             other => other,
         }
     }
 
-    /// The row of the list `nav` that moves, when its selection is `selection` now: the
-    /// one it had when the song changed, while nothing else was chosen since.
-    fn row_of(&self, nav: &Nav, selection: &HashSet<u64>) -> Option<u64> {
-        self.lists
-            .iter()
-            .find(|(of, key)| of == nav && selection.len() == 1 && selection.contains(key))
-            .map(|(_, key)| *key)
+    /// Song Info was asked for meanwhile: it shows what was asked for.
+    fn chose_info(&mut self) {
+        self.info = None;
+    }
+
+    /// A row of the list `nav` was chosen meanwhile: it stays as chosen.
+    fn chose_in(&mut self, nav: &Nav) {
+        self.lists.retain(|shown| &shown.nav != nav);
+    }
+
+    /// Whether the selected row of `shown`'s list is still the one it was (`selection`:
+    /// that list's selection now).
+    fn still_selected(shown: &Shown, selection: &HashSet<u64>) -> bool {
+        selection.len() == 1 && selection.contains(&shown.key)
     }
 }
 
@@ -644,6 +688,8 @@ pub struct OneumApp {
     automation: Option<automation::Automation>,
     /// Lets go of a touch the system took away (see `touch`).
     touch_cancels: touch::TouchCancels,
+    /// The input of a pass that showed nothing, which eframe gives again.
+    given_again: touch::GivenAgain,
     /// A touch the system took is let go of in this pass: what the finger was in the
     /// middle of (pulling a page back or the player down, carrying a row, seeking) is
     /// given up, not done.
@@ -836,6 +882,7 @@ impl OneumApp {
                 || std::env::var_os("ONEUM_WINDOW_MENU").is_some(),
             automation: automation::Automation::from_env(),
             touch_cancels: touch::TouchCancels::default(),
+            given_again: touch::GivenAgain::default(),
             touch_taken: false,
             ui_requests: Arc::new(Mutex::new(Vec::new())),
             events_tx,
@@ -1074,22 +1121,21 @@ impl OneumApp {
         self.player = self.core.player.snapshot();
         if self.player.current.map(|c| c.item_id) != previous.map(|c| c.item_id) {
             self.queue_scroll_to_current = true;
-            // What showed the song that played moves on to the one that plays now
-            // (when nothing plays any more there is nothing to move on to): noted now,
-            // as it is now, and done at the end of a pass (`settle_playback_move`).
-            self.playback_moved = match (previous, self.player.current) {
-                (Some(before), Some(now)) => {
-                    let step = match (previous_index, self.player.queue_index) {
-                        (Some(was), Some(is)) => is as isize - was as isize,
-                        _ => 0,
-                    };
-                    Some(match self.playback_moved.take() {
-                        Some(moved) => moved.then(now.track_id, step),
-                        None => self.playback_move(before.track_id, now.track_id, step),
-                    })
-                }
-                _ => None,
-            };
+            // What showed the song that played moves on to the one that plays now:
+            // noted now, as it is now, and done once nothing acts on it any more
+            // (`settle_playback_move`). When nothing plays any more, what was noted
+            // still moves on, to the song that played last.
+            if let (Some(before), Some(now)) = (previous, self.player.current) {
+                let step = match (previous_index, self.player.queue_index) {
+                    (Some(was), Some(is)) => is as isize - was as isize,
+                    _ => 0,
+                };
+                let more = self.playback_move(before.track_id, now.track_id, step);
+                self.playback_moved = Some(match self.playback_moved.take() {
+                    Some(moved) => moved.then(more),
+                    None => more,
+                });
+            }
         }
         if self.player.notice_seq != self.last_notice_seq {
             self.last_notice_seq = self.player.notice_seq;
@@ -1312,6 +1358,13 @@ impl OneumApp {
         if !opened.is_empty() {
             self.open_paths(opened);
         }
+        // While the window shows nothing, no pass draws to make the move at its end.
+        if !ctx
+            .input(|input| input.viewport().visible())
+            .unwrap_or(true)
+        {
+            self.settle_unseen_playback_move(ctx);
+        }
         self.handle_requests();
         // Closing the window hides it; the app keeps running and playing (docs/UX.md).
         // Where there is no Dock to bring it back from, closing the window quits.
@@ -1392,14 +1445,15 @@ impl OneumApp {
         (tracks, focus)
     }
 
-    /// A "Song" menu command. Without a selection it applies to the playing track.
+    /// A "Song" menu command. Without a selection it applies to the playing track (as
+    /// shown: see `song_without_selection`).
     fn song_command(&mut self, request: UiRequest) {
         let (mut tracks, mut focus) = self.selected_tracks();
         if tracks.is_empty()
-            && let Some(current) = self.player.current
+            && let Some(current) = self.song_without_selection()
         {
-            tracks.push(current.track_id);
-            focus = Some(current.track_id);
+            tracks.push(current);
+            focus = Some(current);
         }
         let Some(focus) = focus.or(tracks.first().copied()) else {
             return;
@@ -1578,21 +1632,22 @@ impl OneumApp {
     /// The song that plays went from `from` to `to` (the queue `step` places on): what
     /// shows `from` now, and so will move on with it.
     fn playback_move(&self, from: TrackId, to: TrackId, step: isize) -> PlaybackMove {
-        // (Songs chosen in a list on a phone are chosen for something to be done with
-        // them, not to be shown: they stay.)
         let selections = self
             .views
             .iter()
-            .filter(|_| !self.phone_mode)
             .map(|(nav, state)| (nav, &state.selection));
-        PlaybackMove::new(
-            from,
-            to,
-            step,
-            self.info_track,
-            self.phone_shows_info_of(from),
-            selections,
-        )
+        PlaybackMove {
+            in_menu: crate::platform::menu::is_tracking(),
+            ..PlaybackMove::new(
+                from,
+                to,
+                step,
+                self.info_track,
+                self.phone_shows_info_of(from),
+                selections,
+                self.phone_mode,
+            )
+        }
     }
 
     /// Moves what showed the song that played on to the one that plays now, once
@@ -1601,16 +1656,51 @@ impl OneumApp {
     /// of a Mac), and what the menus and shortcuts asked for is done first: all of that
     /// was asked of what was on screen, the song that played.
     fn settle_playback_move(&mut self, ctx: &egui::Context) {
-        if self.playback_moved.is_none()
-            || egui::Popup::is_any_open(ctx)
-            || crate::platform::menu::is_tracking()
-        {
+        if self.playback_moved.is_none() {
+            return;
+        }
+        if egui::Popup::is_any_open(ctx) || crate::platform::menu::is_tracking() {
+            // (A menu that closes wakes nothing: it is looked at again shortly.)
+            ctx.request_repaint_after(MENU_LOOK_AGAIN);
             return;
         }
         self.handle_requests();
         if let Some(moved) = self.playback_moved.take() {
             self.follow_playback(&moved);
+            // What this pass drew is from before the move.
+            ctx.request_repaint();
         }
+    }
+
+    /// The window shows nothing (closed, minimised, covered): no pass draws, and
+    /// `settle_playback_move` does not come. What showed the song that played is moved
+    /// on before what is asked for now is done (a command of the menu bar or its key:
+    /// meant for the song that plays, as nothing else is shown), unless it was noted
+    /// while a menu was open: what was chosen in that menu goes first.
+    fn settle_unseen_playback_move(&mut self, ctx: &egui::Context) {
+        let Some(moved) = &self.playback_moved else {
+            return;
+        };
+        if crate::platform::menu::is_tracking() {
+            ctx.request_repaint_after(MENU_LOOK_AGAIN);
+            return;
+        }
+        if moved.in_menu {
+            self.handle_requests();
+        }
+        if let Some(moved) = self.playback_moved.take() {
+            self.follow_playback(&moved);
+        }
+    }
+
+    /// The song a command of the Song menu means when no song is chosen: the one that
+    /// played when what shows it was last moved on (a menu opened before the song
+    /// changed was opened for it), else the one that plays.
+    fn song_without_selection(&self) -> Option<TrackId> {
+        self.playback_moved
+            .as_ref()
+            .map(|moved| moved.from)
+            .or(self.player.current.map(|current| current.track_id))
     }
 
     /// The song that plays went from `moved.from` to `moved.to`: the next song, Next or
@@ -1621,13 +1711,9 @@ impl OneumApp {
     /// `follow_in_lists`). Several songs selected stay as they are, and so does a
     /// selection of another song, and what was chosen after the change.
     fn follow_playback(&mut self, moved: &PlaybackMove) {
-        let PlaybackMove { from, to, .. } = *moved;
-        if from == to {
-            return;
-        }
         self.info_track = moved.info_after(self.info_track);
-        if moved.sheet {
-            self.phone_follow_playback(from, to);
+        if let Some(song) = moved.sheet {
+            self.phone_follow_playback(song, moved.to);
         }
         self.follow_in_lists(moved);
     }
@@ -2776,6 +2862,10 @@ impl OneumApp {
             Action::ShowInfo(id) => {
                 self.info_track = Some(id);
                 self.settings.right_panel = RightPanel::Info;
+                // Asked for now: it is not moved on with a song that changed before.
+                if let Some(moved) = self.playback_moved.as_mut() {
+                    moved.chose_info();
+                }
             }
             Action::RemoveFromPlaylist(id, items) => self.edit(move |library| {
                 // Removing is a single key press, so it must be undoable. What it is
@@ -3689,6 +3779,11 @@ impl OneumApp {
                 .and_then(|c| self.snapshot.get(c.track_id))
                 .map(|t| t.rating)
         );
+        state["current_favorite"] = serde_json::json!(
+            p.current
+                .and_then(|c| self.snapshot.get(c.track_id))
+                .map(|t| t.favorite)
+        );
         state["current_path"] = serde_json::json!(
             p.current
                 .and_then(|c| self.track(c.track_id))
@@ -4235,6 +4330,10 @@ pub(crate) fn next_repeat(mode: RepeatMode) -> RepeatMode {
 
 impl eframe::App for OneumApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // The input of a pass that showed nothing comes again first: gone through then.
+        let given_again = self
+            .given_again
+            .len(&raw.events, ctx.input(|input| input.time));
         // The on-screen keyboard of Android was put away by the user: the field that
         // was typed into lets go, so that a tap on it brings the keyboard back.
         #[cfg(target_os = "android")]
@@ -4253,18 +4352,24 @@ impl eframe::App for OneumApp {
             *side = (*side).min(PHONE_GLYPH_PICTURE_SIDE);
         }
         if let Some(automation) = self.automation.as_mut() {
-            automation.step(raw);
+            automation.step(raw, given_again);
         }
         // A finger the system took away (the swipe to another app, a call) lets go of
         // what it held, as no tap (see `touch`). After the script's steps: a scripted
         // cancel is let go of as a real one.
         let max_click_dist = ctx.options(|options| options.input_options.max_click_dist);
-        let shown_time = ctx.input(|input| input.time);
         let said = self
             .touch_cancels
-            .let_go(&mut raw.events, raw.time, shown_time, max_click_dist);
+            .let_go(&mut raw.events, given_again, max_click_dist);
         self.touch_taken = said.taken;
-        if said.held {
+        // What waits comes in the next pass (when the window shows something: while it
+        // shows nothing, it would only be held again, pass after pass).
+        let shown = raw
+            .viewports
+            .get(&raw.viewport_id)
+            .and_then(|viewport| viewport.visible())
+            .unwrap_or(true);
+        if said.held && shown {
             ctx.request_repaint();
         }
         // What the screen keeps for itself (status bar, home indicator), where the
@@ -4355,6 +4460,9 @@ impl eframe::App for OneumApp {
                 Typed::Enter => key(egui::Key::Enter),
             });
         }
+        // The input as the hook leaves it: eframe gives it again when the pass shows
+        // nothing (see `touch::GivenAgain`).
+        self.given_again.remember(&raw.events, raw.time);
     }
 
     /// Runs for every pass, also while the window is hidden or fully covered (then
@@ -4735,8 +4843,8 @@ t8  INFO memory: mappings=3100 this run\n";
     }
 
     /// What showed the song that played when it changed is what moves on with it, and
-    /// only while it still does: Song Info asked for, or another row chosen, after the
-    /// change (in a menu opened before it, say) stays as chosen.
+    /// only while it still does: Song Info asked for, or a row chosen, after the change
+    /// (in a menu opened before it, say) stays as chosen.
     #[test]
     fn what_was_chosen_after_the_song_changed_stays() {
         let (a, b, c, x): (TrackId, TrackId, TrackId, TrackId) = (1, 2, 3, 9);
@@ -4751,36 +4859,63 @@ t8  INFO memory: mappings=3100 this run\n";
         let selections = || views.iter().map(|(nav, selection)| (nav, selection));
         // Song Info was shut, and asked for the song that played after it ended (from
         // the menu of its row): it shows that song, as asked.
-        let moved = PlaybackMove::new(a, b, 1, None, false, selections());
+        let moved = PlaybackMove::new(a, b, 1, None, false, selections(), false);
         assert_eq!(moved.info_after(Some(a)), Some(a));
         assert_eq!(moved.info_after(None), None);
         // Song Info showed the song that played when it changed: it moves on, unless
-        // another song was asked for since.
-        let moved = PlaybackMove::new(a, b, 1, Some(a), false, selections());
+        // another song was asked for since, or the same one was asked for again (from
+        // the menu bar, whose menu was open when the song changed).
+        let mut moved = PlaybackMove::new(a, b, 1, Some(a), false, selections(), false);
         assert_eq!(moved.info_after(Some(a)), Some(b));
         assert_eq!(moved.info_after(Some(x)), Some(x));
+        let mut asked_again = moved.clone();
+        asked_again.chose_info();
+        assert_eq!(asked_again.info_after(Some(a)), Some(a));
         // The lists that move: one row selected, of the song that played (a playlist's
         // rows are its items: told when the move is made). Not another song's, not two
         // rows, not a list of albums: those lists are not even rebuilt.
-        assert_eq!(
-            moved.lists,
-            [(Nav::Songs, a as u64), (Nav::Playlist(5), 70)]
-        );
+        let navs: Vec<(Nav, u64)> = moved.lists.iter().map(|s| (s.nav.clone(), s.key)).collect();
+        assert_eq!(navs, [(Nav::Songs, a as u64), (Nav::Playlist(5), 70)]);
         // Still that row: it moves. Another row chosen since, or one more: it stays.
-        assert_eq!(moved.row_of(&Nav::Songs, &one(a)), Some(a as u64));
-        assert_eq!(moved.row_of(&Nav::Songs, &one(x)), None);
-        assert_eq!(
-            moved.row_of(&Nav::Songs, &HashSet::from([a as u64, x as u64])),
-            None
-        );
-        assert_eq!(moved.row_of(&Nav::Favorites, &one(x)), None);
+        let songs = &moved.lists[0];
+        assert!(PlaybackMove::still_selected(songs, &one(a)));
+        assert!(!PlaybackMove::still_selected(songs, &one(x)));
+        assert!(!PlaybackMove::still_selected(
+            songs,
+            &HashSet::from([a as u64, x as u64])
+        ));
+        // A row of the list chosen anew since (the same one, too): that list stays.
+        moved.chose_in(&Nav::Songs);
+        assert!(moved.lists.iter().all(|shown| shown.nav != Nav::Songs));
         // The song went on again before the move was made: what showed the first one
-        // moves on to the last, the queue's steps added up.
-        let later = moved.then(c, 1);
+        // moves on to the last, and so does what showed the one in between when it
+        // gave way (the queue's steps counted from there).
+        let first = PlaybackMove::new(a, b, 1, None, false, selections(), false);
+        let between = [(Nav::Favorites, one(b))];
+        let more = PlaybackMove::new(
+            b,
+            c,
+            1,
+            Some(b),
+            false,
+            between.iter().map(|(nav, selection)| (nav, selection)),
+            false,
+        );
+        let later = first.then(more);
         assert_eq!((later.from, later.to, later.step), (a, c, 2));
-        assert_eq!(later.info_after(Some(a)), Some(c));
+        assert_eq!(later.info_after(Some(b)), Some(c));
+        let favorites = later
+            .lists
+            .iter()
+            .find(|s| s.nav == Nav::Favorites)
+            .unwrap();
+        assert_eq!(
+            (favorites.song, favorites.key, later.step - favorites.before),
+            (b, b as u64, 1)
+        );
         // A phone's lists are not followed (songs are chosen there to act on them).
-        let phone = PlaybackMove::new(a, b, 1, None, true, std::iter::empty());
-        assert!(phone.lists.is_empty() && phone.sheet);
+        let phone = PlaybackMove::new(a, b, 1, None, true, selections(), true);
+        assert!(phone.lists.is_empty());
+        assert_eq!(phone.sheet, Some(a));
     }
 }

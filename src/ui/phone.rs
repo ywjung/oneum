@@ -815,7 +815,7 @@ impl OneumApp {
     /// keyboard (where the phone passes those on), or from the menu bar of a Mac on
     /// which these screens are tried out.
     pub(super) fn phone_request(&mut self, request: UiRequest) {
-        let current = self.player.current.map(|current| current.track_id);
+        let current = self.song_without_selection();
         match request {
             UiRequest::Settings => self.phone_show_settings(None),
             UiRequest::Equalizer => self.phone_show_settings(Some(SettingsPage::Equalizer)),

@@ -288,13 +288,21 @@ check if5.json 'd["right_panel"] == "Info" and d["current"] == d["first_rows"][5
 check if6.json 'd["nav"] == "Favorites" and d["rows"] == 1 and d["selected_titles"] == [d["current"]]' "in Favorites, its one song is selected while it plays"
 check if7.json 'd["nav"] == "Favorites" and d["selected"] == 0 and d["info_title"] == d["current"] and d["current"] != d["first_rows"][0]' "…the next song is not in the list: nothing is selected, and the info shows what plays"
 # A song's menu is open when the next song comes: the selection waits for the menu
-# (which acts on what it was opened with), and Song Info chosen in it then shows the
-# song it was asked for, not the one that plays by then. Once the menu is shut, the
-# selection moves on.
+# (which acts on what it was opened with), and Song Info asked for meanwhile (here by
+# the menu bar's command, as its key would) then shows the song it was asked for, not
+# the one that plays by then. Once the menu is shut, the selection moves on.
 ui 'dclick 400 93' 'wait 1200' 'rclick 400 93' 'wait 400' 'menukey 124 cmd' 'wait 900' 'dump im1.json' \
    'menu song_info' 'wait 500' 'key Escape' 'wait 600' 'dump im2.json' 'menu toggle_info' 'wait 300'
 check im1.json 'd["current"] == d["first_rows"][1] and d["selected_titles"] == [d["first_rows"][0]]' "a song's menu is open when the next song comes: the selection waits"
-check im2.json 'd["info_title"] == d["first_rows"][0] and d["selected_titles"] == [d["first_rows"][1]]' "…Song Info chosen in it shows that song, and the selection moves on once the menu is shut"
+check im2.json 'd["info_title"] == d["first_rows"][0] and d["selected_titles"] == [d["first_rows"][1]]' "…Song Info asked for meanwhile shows that song, and the selection moves on once the menu is shut"
+# The window closed while a song plays: when the next one comes, a command of the Song
+# menu (Favorite) is for the song that plays, as nothing else is shown; and the
+# selection is on that song when the window is back.
+ui 'dclick 400 93' 'wait 1200' 'hide' 'wait 600' 'menukey 124 cmd' 'wait 1200' 'menu song_toggle_favorite' 'wait 600' \
+   'dump ih1.json' 'activate' 'wait 900' 'dump ih2.json' 'menu song_toggle_favorite' 'wait 600' 'dump ih3.json'
+check ih1.json 'd["current"] == d["first_rows"][1] and d["current_favorite"] is True' "the window closed, the next song comes: Song ▸ Favorite gives the song that plays its heart"
+check ih2.json 'd["selected_titles"] == [d["current"]]' "…and with the window back, the selection is on it"
+check ih3.json 'd["current_favorite"] is False' "…(and its heart is taken away again)"
 
 echo "== find behind a dialog"
 # Edit ▸ Find while the new playlist's name is being typed: the keyboard stays in

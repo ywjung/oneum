@@ -8,17 +8,28 @@ use muda::{AboutMetadata, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu
 use objc2_app_kit::{NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification};
 use objc2_foundation::{NSNotification, NSNotificationCenter};
 use std::ptr::NonNull;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
 
 /// A menu of the menu bar is open (the listener is in it).
 static TRACKING: AtomicBool = AtomicBool::new(false);
+/// When the last one closed.
+static CLOSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long after a menu closes it still counts as open: what was chosen in it is sent
+/// as the menu goes, and is in by then whatever AppKit's order.
+const CLOSING: Duration = Duration::from_millis(100);
 
-/// A menu of the menu bar is open. What is chosen in it is meant for what was on
-/// screen when it was opened: the app leaves that as it is meanwhile (see
-/// `ui::OneumApp::settle_playback_move`).
+/// A menu of the menu bar is open, or closed a moment ago. What is chosen in it is
+/// meant for what was on screen when it was opened: the app leaves that as it is
+/// meanwhile (see `ui::OneumApp::settle_playback_move`).
 pub fn is_tracking() -> bool {
     TRACKING.load(Ordering::Relaxed)
+        || CLOSED_AT
+            .lock()
+            .ok()
+            .and_then(|closed| *closed)
+            .is_some_and(|at| at.elapsed() < CLOSING)
 }
 
 /// Keeps [`is_tracking`] up to date. AppKit says when the menu bar (or a menu of its
@@ -36,6 +47,9 @@ fn observe_tracking() {
         };
         for (name, open) in names {
             let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                if !open && let Ok(mut closed) = CLOSED_AT.lock() {
+                    *closed = Some(Instant::now());
+                }
                 TRACKING.store(open, Ordering::Relaxed);
             });
             // SAFETY: valid AppKit notification names; the block is copied by the

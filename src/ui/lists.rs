@@ -528,7 +528,9 @@ fn follow_selection(
     let Some(at) = rows.iter().position(|row| row.key == key) else {
         return Follow::Stay;
     };
-    if from == to || track_of(&rows[at]) != Some(from) {
+    // (The same song again is another copy of it when the queue went on: a playlist
+    // that holds it twice in a row.)
+    if (from == to && step == 0) || track_of(&rows[at]) != Some(from) {
         return Follow::Stay;
     }
     // Of a song that the list holds twice, the copy as many rows on as the queue went
@@ -537,14 +539,20 @@ fn follow_selection(
     // Where the queue is in another order (shuffled), the nearest copy to that place;
     // of two as near, the one further down.
     let wanted = at as isize + step;
-    rows.iter()
+    let found = rows
+        .iter()
         .enumerate()
-        .filter(|(_, row)| track_of(row) == Some(to))
+        .filter(|(i, row)| *i != at && track_of(row) == Some(to))
         .min_by_key(|(i, _)| {
             let i = *i as isize;
             ((i - wanted).abs(), i < wanted)
-        })
-        .map_or(Follow::LetGo, |(_, row)| Follow::To(row.key))
+        });
+    match found {
+        Some((_, row)) => Follow::To(row.key),
+        // No other copy of the same song: the row stays (it is the song that plays).
+        None if from == to => Follow::Stay,
+        None => Follow::LetGo,
+    }
 }
 
 /// What a row of a list is told apart by.
@@ -594,26 +602,32 @@ impl OneumApp {
     /// plays: either way it follows the music. The list is not scrolled: the listener
     /// may be looking at another part of it.
     pub(super) fn follow_in_lists(&mut self, moved: &super::PlaybackMove) {
-        let super::PlaybackMove { from, to, step, .. } = *moved;
-        for (nav, _) in &moved.lists {
+        for shown in &moved.lists {
             // (Not when another row was chosen since: of a song that no longer played.)
-            if self
+            if !self
                 .views
-                .get(nav)
-                .and_then(|state| moved.row_of(nav, &state.selection))
-                .is_none()
+                .get(&shown.nav)
+                .is_some_and(|state| super::PlaybackMove::still_selected(shown, &state.selection))
             {
                 continue;
             }
             // (Its rows as they are now: one not on screen may be older than the
             // library, and a row's song is found by its place in the library.)
-            self.ensure_rows(nav);
+            self.ensure_rows(&shown.nav);
             let snapshot = &self.snapshot;
-            let Some(state) = self.views.get_mut(nav) else {
+            let Some(state) = self.views.get_mut(&shown.nav) else {
                 continue;
             };
             let track_of = |row: &Row| snapshot.tracks.get(row.idx as usize).map(|t| t.id);
-            match follow_selection(&state.rows, &state.selection, track_of, from, to, step) {
+            let step = moved.step - shown.before;
+            match follow_selection(
+                &state.rows,
+                &state.selection,
+                track_of,
+                shown.song,
+                moved.to,
+                step,
+            ) {
                 Follow::Stay => {}
                 Follow::To(key) => {
                     state.selection = HashSet::from([key]);
@@ -1534,6 +1548,10 @@ impl OneumApp {
             // The list has the keys now, and the info panel follows the selection again.
             self.key_pane = KeyPane::List;
             self.info_track = None;
+            // Chosen now: it is not moved on with a song that changed before.
+            if let Some(moved) = self.playback_moved.as_mut() {
+                moved.chose_in(nav);
+            }
         }
         self.views.insert(nav.clone(), state);
     }
@@ -2504,5 +2522,22 @@ mod tests {
         assert_eq!(follow(&[], 1, 2, 1), Follow::Stay);
         assert_eq!(follow(&[999], 1, 2, 1), Follow::Stay);
         assert_eq!(follow(&[100], 1, 1, 0), Follow::Stay);
+        // The same song again, another copy of it (a playlist that holds it twice in a
+        // row, or once more further on): the copy the queue went to. Without another
+        // copy the row stays.
+        let twice: [TrackId; 4] = [7, 7, 8, 7];
+        let rows: Vec<Row> = (0..twice.len())
+            .map(|i| Row {
+                key: 200 + i as u64,
+                idx: i as u32,
+            })
+            .collect();
+        let track_of = |row: &Row| twice.get(row.idx as usize).copied();
+        let follow = |selected: u64, from: TrackId, to: TrackId, step: isize| {
+            follow_selection(&rows, &HashSet::from([selected]), track_of, from, to, step)
+        };
+        assert_eq!(follow(200, 7, 7, 1), Follow::To(201));
+        assert_eq!(follow(201, 7, 7, 2), Follow::To(203));
+        assert_eq!(follow(202, 8, 8, 1), Follow::Stay);
     }
 }

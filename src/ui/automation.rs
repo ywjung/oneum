@@ -422,14 +422,20 @@ impl Automation {
         }
     }
 
-    /// Called from `raw_input_hook`: performs at most one step per frame.
-    pub(super) fn step(&mut self, raw: &mut egui::RawInput) {
+    /// Called from `raw_input_hook`: performs at most one step per frame. The first
+    /// `given_again` events of the input are a pass's that showed nothing, given again
+    /// (see `touch::GivenAgain`): they were looked at then, and hold the script's own
+    /// events of that pass.
+    pub(super) fn step(&mut self, raw: &mut egui::RawInput, given_again: usize) {
         self.read_new_lines();
         // While a script is under way the real pointer stays out of it: a mouse that
         // moves over the window between a scripted press and its release would turn
         // the click into a drag, and a check would fail for no fault of the app.
         if !self.steps.is_empty() || self.wait_until.is_some() {
-            raw.events.retain(|event| !of_a_real_pointer(event));
+            let given_again = given_again.min(raw.events.len());
+            let mut new = raw.events.split_off(given_again);
+            new.retain(|event| !of_a_real_pointer(event));
+            raw.events.extend(new);
         }
         if let Some(until) = self.wait_until {
             if Instant::now() < until {
@@ -516,14 +522,14 @@ mod tests {
 
         // The script's own move is there, the mouse's is not; a key that was typed stays.
         let mut raw = frame(vec![Event::PointerMoved(elsewhere), typed.clone()]);
-        channel.step(&mut raw);
+        channel.step(&mut raw, 0);
         assert_eq!(moves(&raw), [at]);
         assert!(raw.events.contains(&typed));
 
         // Between the press and its release, and while the script waits, nothing of the
         // mouse comes through: neither a move nor its leaving the window.
         let mut raw = frame(vec![Event::PointerMoved(elsewhere)]);
-        channel.step(&mut raw);
+        channel.step(&mut raw, 0);
         assert!(moves(&raw).is_empty());
         assert!(
             raw.events
@@ -531,14 +537,14 @@ mod tests {
                 .any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
         );
         let mut raw = frame(vec![Event::PointerMoved(elsewhere), Event::PointerGone]);
-        channel.step(&mut raw);
+        channel.step(&mut raw, 0);
         assert!(raw.events.is_empty(), "the wait begins: {:?}", raw.events);
         let mut raw = frame(vec![Event::PointerMoved(elsewhere)]);
-        channel.step(&mut raw);
+        channel.step(&mut raw, 0);
         assert!(raw.events.is_empty(), "still waiting: {:?}", raw.events);
         std::thread::sleep(Duration::from_millis(40));
         let mut raw = frame(vec![Event::PointerMoved(elsewhere)]);
-        channel.step(&mut raw);
+        channel.step(&mut raw, 0);
         assert!(moves(&raw).is_empty());
         assert!(
             raw.events
@@ -548,7 +554,30 @@ mod tests {
 
         // With the script done the mouse is the listener's again.
         let mut raw = frame(vec![Event::PointerMoved(elsewhere)]);
-        channel.step(&mut raw);
+        channel.step(&mut raw, 0);
         assert_eq!(moves(&raw), [elsewhere]);
+    }
+
+    /// The input of a pass that showed nothing comes again in front of the next pass's
+    /// (eframe keeps it): what was let through then (the script's own events, a release
+    /// put in for a finger the system took) stays; only what is new is looked at.
+    #[test]
+    fn what_a_hidden_pass_let_through_is_not_taken_out_again() {
+        let at = pos2(10.0, 10.0);
+        let elsewhere = pos2(300.0, 200.0);
+        let none = Modifiers::NONE;
+        let mut channel = channel(vec![Step::Wait(1000)]);
+        let given = vec![
+            button(at, PointerButton::Primary, false, none),
+            Event::PointerGone,
+        ];
+        let mut events = given.clone();
+        events.push(Event::PointerMoved(elsewhere));
+        let mut raw = frame(events);
+        channel.step(&mut raw, given.len());
+        assert_eq!(
+            raw.events, given,
+            "kept as it was, the mouse's move left out"
+        );
     }
 }
