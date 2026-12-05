@@ -977,7 +977,10 @@ impl Lang {
     pub fn scan_progress(self, found: u64) -> String {
         match self {
             Lang::Ko => format!("스캔 중 · {}곡 확인", group_digits(found as usize)),
-            Lang::En => format!("Scanning · {} files checked", group_digits(found as usize)),
+            Lang::En => format!(
+                "Scanning · {} checked",
+                en_count(found as usize, "file", "files")
+            ),
         }
     }
 
@@ -1052,8 +1055,8 @@ impl Lang {
                     format!("{m} min")
                 };
                 format!(
-                    "{} plays · {length} · {}",
-                    group_digits(plays),
+                    "{} · {length} · {}",
+                    en_count(plays, "play", "plays"),
                     self.song_count(songs)
                 )
             }
@@ -1760,6 +1763,33 @@ mod tests {
                 .check_progress(false, 3, 3, 0, 0)
                 .starts_with("Checked 3 files")
         );
+    }
+
+    /// A count of one takes the singular in English: the statistics of a library that
+    /// was played once, and a scan that has looked at its first file.
+    #[test]
+    fn one_play_is_one_play_and_one_file_checked_is_one_file() {
+        assert_eq!(
+            Lang::En.stats_summary(1, 3 * 60_000, 1),
+            "1 play · 3 min · 1 song"
+        );
+        assert_eq!(
+            Lang::En.stats_summary(1_234, (56 * 60 + 7) * 60_000, 890),
+            "1,234 plays · 56 h 7 min · 890 songs"
+        );
+        assert_eq!(Lang::En.stats_summary(0, 0, 0), "0 plays · 0 min · 0 songs");
+        assert_eq!(Lang::En.scan_progress(1), "Scanning · 1 file checked");
+        assert_eq!(Lang::En.scan_progress(0), "Scanning · 0 files checked");
+        assert_eq!(
+            Lang::En.scan_progress(1_234),
+            "Scanning · 1,234 files checked"
+        );
+        // Korean has one form for every count.
+        assert_eq!(
+            Lang::Ko.stats_summary(1, 3 * 60_000, 1),
+            "1회 재생 · 3분 · 1곡"
+        );
+        assert_eq!(Lang::Ko.scan_progress(1), "스캔 중 · 1곡 확인");
     }
 
     #[test]
