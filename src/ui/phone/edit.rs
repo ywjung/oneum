@@ -4,7 +4,7 @@
 //! What a desk does with column headers, ⌘-clicks and dragging rows.
 use super::super::icons::{self, Icon};
 use super::super::{Action, Nav, OneumApp, Row, theme};
-use super::{Reorder, SIDE, Sheet, font, held, pill_button};
+use super::{Phone, Reorder, ReorderList, SIDE, Sheet, font, held, pill_button};
 use crate::i18n::Strings;
 use crate::library::SortKey;
 use crate::model::TrackId;
@@ -493,19 +493,38 @@ impl OneumApp {
             None => false,
         }
     }
+}
 
-    /// The handle at the right of a row by which it is carried to another place. Taking
-    /// hold of it begins that; [`Self::follow_reorder`] goes on with it.
-    pub(super) fn reorder_grip(&mut self, ui: &mut Ui, list: &'static str, index: usize, at: Rect) {
-        let s = self.s();
+impl Phone {
+    /// The row that is being carried, if one is and its list is still drawn. A row
+    /// whose list was not drawn in the pass before this one (the player was put away
+    /// under the finger, another page took the place of its page) is carried no more:
+    /// let go of out of sight, it would be put down the next time its list shows, by a
+    /// finger that is long gone.
+    pub(super) fn carried(&mut self, ctx: &egui::Context) -> Option<Reorder> {
+        let pass = ctx.cumulative_pass_nr();
+        if self.reorder.is_some_and(|carried| carried.seen + 1 < pass) {
+            self.reorder = None;
+        }
+        self.reorder
+    }
+
+    /// The handle at the right of a row by which it is carried to another place (what
+    /// a screen reader calls it is `label`). Taking hold of it begins that;
+    /// [`Self::follow_reorder`] goes on with it. `key` is the row itself (the entry of
+    /// the queue, the item of the playlist), `index` where it stands in `list` now.
+    pub(super) fn reorder_grip(
+        &mut self,
+        ui: &mut Ui,
+        list: ReorderList,
+        key: u64,
+        index: usize,
+        at: Rect,
+        label: &str,
+    ) {
         let response = ui.interact(at, ui.scope_id().with("grip"), Sense::drag());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.phone_reorder));
-        let carried = self
-            .phone
-            .reorder
-            .is_some_and(|carried| carried.list == list && carried.from == index);
-        let color = if carried {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        let color = if self.is_carried(list, key) {
             theme::accent(ui.visuals().dark_mode)
         } else {
             ui.visuals().weak_text_color()
@@ -516,51 +535,80 @@ impl OneumApp {
             Icon::Grip,
             color,
         );
-        if response.drag_started() && self.phone.reorder.is_none() {
-            self.phone.reorder = Some(Reorder {
+        if response.drag_started() && self.carried(ui.ctx()).is_none() {
+            self.reorder = Some(Reorder {
                 list,
+                key,
                 from: index,
                 to: index,
+                seen: ui.ctx().cumulative_pass_nr(),
             });
         }
     }
 
-    /// Whether row `index` of `list` is the one being carried.
-    pub(super) fn is_carried(&self, list: &'static str, index: usize) -> bool {
-        self.phone
-            .reorder
-            .is_some_and(|carried| carried.list == list && carried.from == index)
+    /// Whether the row `key` of `list` is the one being carried.
+    pub(super) fn is_carried(&self, list: ReorderList, key: u64) -> bool {
+        self.reorder
+            .is_some_and(|carried| carried.list == list && carried.key == key)
     }
 
     /// Goes on with a row of `list` that is being carried: marks the gap it would go
     /// to, moves the list along when the finger is near its upper or lower end, and
-    /// when the finger lets go says where the row was and where it goes in the list with
+    /// when the finger lets go says which row it is and where it goes in the list with
     /// it taken out. `rows` is where the rows are (all of them, also those out of
-    /// view), `height` that of one, `count` how many there are.
+    /// view), `height` that of one, `count` how many there are and `key_at` which row
+    /// stands at a place now. `taken`: the system took the finger in this pass.
+    ///
+    /// The row is found by what it is, in the list as it is now: when the list changed
+    /// under the finger, the row at the place the carried one had is another one. A
+    /// row that is no longer in its list is carried no more.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn follow_reorder(
         &mut self,
         ui: &mut Ui,
-        list: &'static str,
+        list: ReorderList,
         rows: Rect,
         height: f32,
         count: usize,
-    ) -> Option<(usize, usize)> {
-        let carried = self.phone.reorder.filter(|carried| carried.list == list)?;
+        taken: bool,
+        key_at: impl Fn(usize) -> Option<u64>,
+    ) -> Option<(u64, usize)> {
+        let carried = self
+            .carried(ui.ctx())
+            .filter(|carried| carried.list == list)?;
+        // (Nearly always where it stood: the list is gone through only when not.)
+        let stands = |index: usize| key_at(index) == Some(carried.key);
+        let from = if stands(carried.from) {
+            Some(carried.from)
+        } else {
+            (0..count).find(|index| stands(*index))
+        };
+        let Some(from) = from else {
+            self.reorder = None;
+            return None;
+        };
         let (at, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
         if !down {
-            self.phone.reorder = None;
+            self.reorder = None;
             // A finger the system took (a call, the swipe to another app) put nothing
             // down: the row stays where it was.
-            if self.touch_taken {
+            if taken {
                 return None;
             }
-            return drop_place(carried.from, carried.to.min(count));
+            return drop_place(from, carried.to.min(count)).map(|(_, to)| (carried.key, to));
         }
+        let to = at.map_or(carried.to.min(count), |at| {
+            (((at.y - rows.top()) / height) + 0.5)
+                .floor()
+                .clamp(0.0, count as f32) as usize
+        });
+        self.reorder = Some(Reorder {
+            from,
+            to,
+            seen: ui.ctx().cumulative_pass_nr(),
+            ..carried
+        });
         let at = at?;
-        let to = (((at.y - rows.top()) / height) + 0.5)
-            .floor()
-            .clamp(0.0, count as f32) as usize;
-        self.phone.reorder = Some(Reorder { to, ..carried });
         // Near an end of what is in view the list moves along, so that a row can be
         // carried further than the screen shows.
         const ZONE: f32 = 64.0;
@@ -593,7 +641,249 @@ impl OneumApp {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ROW, virtual_rows};
     use super::*;
+    use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    /// A list whose rows are carried by their handles, as the queue draws it, on the
+    /// screen of a phone.
+    struct Carried {
+        ctx: Context,
+        phone: Phone,
+        time: f64,
+        /// Where the rows were drawn in the last pass that drew them.
+        rows: Rect,
+    }
+
+    /// Where the handles are, from the left.
+    const HANDLE_X: f32 = 370.0;
+
+    impl Carried {
+        /// The list of `keys`, drawn once.
+        fn new(keys: &[u64]) -> Self {
+            let mut list = Self {
+                ctx: Context::default(),
+                phone: Phone::new(),
+                time: 0.0,
+                rows: Rect::NOTHING,
+            };
+            list.pass(Vec::new(), Some(keys), false);
+            list
+        }
+
+        /// One pass of the UI. With `keys` the list is drawn: those rows from its top,
+        /// each with its handle, and the row that is carried is followed. Without,
+        /// something else has the screen. What following the row said: the row that
+        /// was let go of, and where it goes.
+        fn pass(
+            &mut self,
+            events: Vec<Event>,
+            keys: Option<&[u64]>,
+            taken: bool,
+        ) -> Option<(u64, usize)> {
+            self.time += 0.05;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let (phone, drawn) = (&mut self.phone, &mut self.rows);
+            let mut moved = None;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                let Some(keys) = keys else {
+                    return;
+                };
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let rows = virtual_rows(ui, "queue", keys.len(), ROW, |ui, index| {
+                    let row = ui.max_rect();
+                    let handle =
+                        Rect::from_min_max(pos2(HANDLE_X - 17.0, row.top()), row.right_bottom());
+                    phone.reorder_grip(
+                        ui,
+                        ReorderList::Queue,
+                        keys[index],
+                        index,
+                        handle,
+                        "Reorder",
+                    );
+                });
+                *drawn = rows;
+                moved = phone.follow_reorder(
+                    ui,
+                    ReorderList::Queue,
+                    rows,
+                    ROW,
+                    keys.len(),
+                    taken,
+                    |index| keys.get(index).copied(),
+                );
+            });
+            // (The font texture is not drawn anywhere here.)
+            output.textures_delta.clear();
+            moved
+        }
+
+        /// The handle of the row at `index`.
+        fn handle(&self, index: usize) -> Pos2 {
+            pos2(HANDLE_X, self.rows.top() + (index as f32 + 0.5) * ROW)
+        }
+
+        /// A place in the gap before the row at `index` (after the last row, for the
+        /// number of rows).
+        fn gap(&self, index: usize) -> Pos2 {
+            pos2(HANDLE_X, self.rows.top() + index as f32 * ROW + 2.0)
+        }
+
+        /// The row that is carried, and where it stands.
+        fn carrying(&self) -> Option<(u64, usize)> {
+            self.phone
+                .reorder
+                .map(|carried| (carried.key, carried.from))
+        }
+    }
+
+    fn finger(at: Pos2, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            },
+        ]
+    }
+
+    fn moved_to(at: Pos2) -> Vec<Event> {
+        vec![Event::PointerMoved(at)]
+    }
+
+    /// A row taken by its handle and let go of in another gap goes there. (What the
+    /// tests below are variations of.)
+    #[test]
+    fn a_row_is_carried_by_its_handle_to_the_gap_it_is_let_go_of_in() {
+        let keys = [10, 11, 12, 13, 14];
+        let mut list = Carried::new(&keys);
+        assert_eq!(
+            list.pass(finger(list.handle(2), true), Some(&keys), false),
+            None
+        );
+        assert_eq!(list.carrying(), Some((12, 2)));
+        assert_eq!(list.pass(moved_to(list.gap(0)), Some(&keys), false), None);
+        assert_eq!(
+            list.pass(finger(list.gap(0), false), Some(&keys), false),
+            Some((12, 0)),
+            "the third row goes to the top"
+        );
+        assert_eq!(list.carrying(), None);
+        // Nothing is carried any more: the next passes move nothing.
+        assert_eq!(list.pass(Vec::new(), Some(&keys), false), None);
+    }
+
+    /// The list changes under the finger (the row before the carried one leaves the
+    /// queue): the row that is put down is the one that was taken, not the one that
+    /// now stands where it stood.
+    #[test]
+    fn a_carried_row_is_the_same_row_when_the_list_changes_under_it() {
+        let keys = [10, 11, 12, 13, 14];
+        let mut list = Carried::new(&keys);
+        list.pass(finger(list.handle(2), true), Some(&keys), false);
+        list.pass(moved_to(list.gap(5)), Some(&keys), false);
+        assert_eq!(list.carrying(), Some((12, 2)));
+        // The first row goes: the carried one is the second now, and 13 the third.
+        let fewer = [11, 12, 13, 14];
+        assert_eq!(list.pass(moved_to(list.gap(4)), Some(&fewer), false), None);
+        assert_eq!(list.carrying(), Some((12, 1)), "found where it stands now");
+        assert_eq!(
+            list.pass(finger(list.gap(4), false), Some(&fewer), false),
+            Some((12, 3)),
+            "the row that was taken goes to the end"
+        );
+    }
+
+    /// The carried row itself leaves the list (its song is taken out of the queue
+    /// from elsewhere): there is nothing to carry, and nothing is moved when the
+    /// finger lets go.
+    #[test]
+    fn a_carried_row_that_is_gone_is_carried_no_more() {
+        let keys = [10, 11, 12, 13, 14];
+        let mut list = Carried::new(&keys);
+        list.pass(finger(list.handle(2), true), Some(&keys), false);
+        list.pass(moved_to(list.gap(0)), Some(&keys), false);
+        let without = [10, 11, 13, 14];
+        assert_eq!(
+            list.pass(moved_to(list.gap(0)), Some(&without), false),
+            None
+        );
+        assert_eq!(list.carrying(), None);
+        assert_eq!(
+            list.pass(finger(list.gap(0), false), Some(&without), false),
+            None,
+            "no other row is moved in its place"
+        );
+    }
+
+    /// The list stops being drawn while a row is carried (the player with the queue
+    /// is put away), and the finger lets go out of sight. When the list shows again
+    /// nothing is put down: nobody is carrying anything.
+    #[test]
+    fn a_row_whose_list_is_no_longer_shown_is_carried_no_more() {
+        let keys = [10, 11, 12, 13, 14];
+        let mut list = Carried::new(&keys);
+        list.pass(finger(list.handle(2), true), Some(&keys), false);
+        list.pass(moved_to(list.gap(0)), Some(&keys), false);
+        assert_eq!(list.carrying(), Some((12, 2)));
+        // Something else has the screen; the finger is lifted there.
+        list.pass(moved_to(list.gap(0)), None, false);
+        list.pass(finger(list.gap(0), false), None, false);
+        list.pass(Vec::new(), None, false);
+        assert_eq!(
+            list.pass(Vec::new(), Some(&keys), false),
+            None,
+            "the list shows again: no row is moved"
+        );
+        assert_eq!(list.carrying(), None);
+        // And a row can be taken hold of again.
+        list.pass(finger(list.handle(3), true), Some(&keys), false);
+        assert_eq!(list.carrying(), Some((13, 3)));
+    }
+
+    /// A finger the system took put nothing down.
+    #[test]
+    fn a_carried_row_stays_when_the_system_takes_the_finger() {
+        let keys = [10, 11, 12, 13, 14];
+        let mut list = Carried::new(&keys);
+        list.pass(finger(list.handle(2), true), Some(&keys), false);
+        list.pass(moved_to(list.gap(0)), Some(&keys), false);
+        assert_eq!(
+            list.pass(finger(list.gap(0), false), Some(&keys), true),
+            None
+        );
+        assert_eq!(list.carrying(), None);
+    }
+
+    /// A row carried in one list is not followed by another list that is drawn (two
+    /// playlists, each on its page).
+    #[test]
+    fn a_row_is_carried_in_its_own_list_only() {
+        let keys = [10, 11, 12];
+        let mut list = Carried::new(&keys);
+        list.pass(finger(list.handle(1), true), Some(&keys), false);
+        assert!(list.phone.is_carried(ReorderList::Queue, 11));
+        assert!(!list.phone.is_carried(ReorderList::Playlist(4), 11));
+        let mut said = Some((0, 0));
+        let rows = list.rows;
+        let phone = &mut list.phone;
+        let _ = list.ctx.run_ui(RawInput::default(), |ui| {
+            said =
+                phone.follow_reorder(ui, ReorderList::Playlist(4), rows, ROW, 3, false, |index| {
+                    keys.get(index).copied()
+                });
+        });
+        assert_eq!(said, None);
+        assert!(phone.is_carried(ReorderList::Queue, 11), "still carried");
+    }
 
     #[test]
     fn a_row_let_go_of_where_it_is_does_not_move() {

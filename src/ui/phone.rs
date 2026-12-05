@@ -285,15 +285,29 @@ impl Shown {
     }
 }
 
+/// A list whose rows can be carried to another place in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReorderList {
+    /// The queue, in the player.
+    Queue,
+    /// The songs of this playlist, on its page.
+    Playlist(i64),
+}
+
 /// A row that is being carried to another place in its list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reorder {
-    /// Which list: its name as given to [`virtual_rows`].
-    list: &'static str,
-    /// Where the row was, and the gap it would go to if it were let go of now (0 is
-    /// before the first row).
+    list: ReorderList,
+    /// The row itself: the entry of the queue, the item of the playlist. Where it
+    /// stands can change under the finger (a song before it is taken out of the queue,
+    /// a scan takes one out of the library); what it is does not.
+    key: u64,
+    /// Where the row stood when its list was last drawn, and the gap it would go to if
+    /// it were let go of now (0 is before the first row).
     from: usize,
     to: usize,
+    /// The pass of the UI in which its list was last drawn (see `Phone::carried`).
+    seen: u64,
 }
 
 /// What the player shows in the place of the cover.
@@ -822,6 +836,9 @@ impl OneumApp {
     pub(super) fn phone_frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.phone_follow_nav();
+        // (A row whose list is no longer drawn is carried no more: forgotten here, so
+        // that nothing takes it for carried in this pass.)
+        self.phone.carried(&ctx);
         // The system's Back (a gesture or a button on Android).
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
             self.phone_back(&ctx);
@@ -2263,7 +2280,8 @@ impl OneumApp {
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &track.title));
             let dark = ui.visuals().dark_mode;
-            if self.is_carried("songs", index) {
+            if playlist.is_some_and(|id| self.phone.is_carried(ReorderList::Playlist(id), row.key))
+            {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
@@ -2329,10 +2347,17 @@ impl OneumApp {
             } else {
                 rect.right() - SIDE - TOUCH
             };
-            if reorderable {
+            if let Some(id) = playlist.filter(|_| reorderable) {
                 let grip =
                     Rect::from_min_max(pos2(right - 34.0, rect.top()), pos2(right, rect.bottom()));
-                self.reorder_grip(ui, "songs", index, grip);
+                self.phone.reorder_grip(
+                    ui,
+                    ReorderList::Playlist(id),
+                    row.key,
+                    index,
+                    grip,
+                    s.phone_reorder,
+                );
                 right = grip.left();
             }
             let text = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
@@ -2372,10 +2397,17 @@ impl OneumApp {
             state.selection = chosen;
         }
         if let Some(id) = playlist
-            && let Some((from, to)) = self.follow_reorder(ui, "songs", all_rows, ROW, rows.len())
-            && let Some(row) = rows.get(from)
+            && let Some((item, to)) = self.phone.follow_reorder(
+                ui,
+                ReorderList::Playlist(id),
+                all_rows,
+                ROW,
+                rows.len(),
+                self.touch_taken,
+                |index| rows.get(index).map(|row| row.key),
+            )
         {
-            actions.push(Action::MovePlaylistItems(id, vec![row.key as i64], to));
+            actions.push(Action::MovePlaylistItems(id, vec![item as i64], to));
         }
     }
 
@@ -4517,7 +4549,7 @@ impl OneumApp {
                             theme::accent(dark).gamma_multiply(if dark { 0.16 } else { 0.10 }),
                         );
                     }
-                } else if self.is_carried("queue", index) {
+                } else if self.phone.is_carried(ReorderList::Queue, item.id) {
                     ui.painter().rect_filled(
                         rect,
                         0.0,
@@ -4549,7 +4581,14 @@ impl OneumApp {
                 let text_right = if selecting {
                     rect.right() - SIDE
                 } else {
-                    self.reorder_grip(ui, "queue", index, grip);
+                    self.phone.reorder_grip(
+                        ui,
+                        ReorderList::Queue,
+                        item.id,
+                        index,
+                        grip,
+                        s.phone_reorder,
+                    );
                     grip.left()
                 };
                 let text = Rect::from_min_max(
@@ -4585,12 +4624,17 @@ impl OneumApp {
                     self.core.player.send(Command::JumpTo(item.id));
                 }
             });
-            if let Some((from, to_index)) =
-                self.follow_reorder(ui, "queue", all_rows, ROW, queue.len())
-                && let Some(item) = queue.get(from)
-            {
+            if let Some((item, to_index)) = self.phone.follow_reorder(
+                ui,
+                ReorderList::Queue,
+                all_rows,
+                ROW,
+                queue.len(),
+                self.touch_taken,
+                |index| queue.get(index).map(|item| item.id),
+            ) {
                 self.core.player.send(Command::MoveItems {
-                    ids: vec![item.id],
+                    ids: vec![item],
                     to_index,
                 });
             }
