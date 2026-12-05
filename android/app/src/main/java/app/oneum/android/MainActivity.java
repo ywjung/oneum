@@ -951,7 +951,9 @@ public final class MainActivity extends NativeActivity {
             } else if (MediaStore.AUTHORITY.equals(authority)) {
                 path = dataOf(uri);
             }
-            if (path != null && new File(path).canRead()) {
+            // (A file: an address that names a folder is not a song to be read where
+            // it lies, and the app would take the folder for a music folder.)
+            if (path != null && new File(path).isFile() && new File(path).canRead()) {
                 return path;
             }
         } catch (RuntimeException error) {
@@ -979,7 +981,7 @@ public final class MainActivity extends NativeActivity {
             String path = android.system.Os.readlink("/proc/self/fd/" + file.getFd());
             boolean shared = path.startsWith("/storage/") && path.indexOf('\n') < 0
                     && path.indexOf('\r') < 0;
-            return shared && new File(path).canRead() ? path : null;
+            return shared && new File(path).isFile() && new File(path).canRead() ? path : null;
         } catch (java.io.IOException | android.system.ErrnoException | RuntimeException error) {
             return null;
         }
@@ -1241,8 +1243,20 @@ public final class MainActivity extends NativeActivity {
         }
         Uri uri = intent.getData();
         if ("file".equals(uri.getScheme()) && uri.getPath() != null) {
-            Native.onOpen(uri.getPath());
-            return;
+            String path = uri.getPath();
+            // Another app says what the path is. A folder is not opened with a music
+            // player: the app would take it for a music folder the listener added.
+            if (new File(path).isDirectory()) {
+                Log.w(TAG, "asked to open a folder: not done");
+                return;
+            }
+            if (path.indexOf('\n') < 0 && path.indexOf('\r') < 0) {
+                Native.onOpen(path);
+                return;
+            }
+            // (A path with a line break in it cannot be told in a list of lines, where
+            // it would be several paths: the file is copied under a name without one,
+            // like any file that is not told by a path.)
         }
         List<Uri> one = new ArrayList<>();
         one.add(uri);
