@@ -384,6 +384,65 @@ fn links_as_kept(links: &[FollowedLink]) -> Option<String> {
     serde_json::to_string(&records).ok()
 }
 
+/// The tracks whose text is still to be read again for the rules of old text (see
+/// `scan::TEXT_RULES`), as the library is opened: those an earlier run left on its
+/// list, and, when the library's text was last gone through by other rules than
+/// today's (or never), every track that the change may concern. Then the list is
+/// written, and after it the word that the library was gone through by these rules:
+/// a list that cannot be written is made again by the next run.
+///
+/// A list that cannot be read is no list: nothing tells which songs were still to be
+/// read, so all that the rules may concern are, once more.
+fn text_owed_at_open(db: &Db, state: &State) -> HashSet<TrackId> {
+    let listed: Option<Vec<TrackId>> = match db.kv_get(scan::TEXT_OWED_KEY) {
+        Ok(Some(list)) => serde_json::from_str(&list).ok(),
+        Ok(None) => Some(Vec::new()),
+        Err(_) => None,
+    };
+    let by_these_rules = matches!(
+        db.kv_get(scan::TEXT_RULES_KEY),
+        Ok(Some(rules)) if rules == scan::TEXT_RULES
+    );
+    let mut owed: HashSet<TrackId> = listed
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| state.tracks.contains_key(id))
+        .collect();
+    if by_these_rules && listed.is_some() {
+        return owed;
+    }
+    owed.extend(
+        state
+            .tracks
+            .values()
+            .map(|entry| &entry.track)
+            .filter(|track| scan::may_have_been_misread(track))
+            .map(|track| track.id),
+    );
+    let mut list: Vec<TrackId> = owed.iter().copied().collect();
+    list.sort_unstable();
+    let written = serde_json::to_string(&list)
+        .map_err(|err| err.to_string())
+        .and_then(|list| {
+            db.kv_set(scan::TEXT_OWED_KEY, &list)
+                .map_err(|err| err.to_string())
+        })
+        .and_then(|()| {
+            db.kv_set(scan::TEXT_RULES_KEY, scan::TEXT_RULES)
+                .map_err(|err| err.to_string())
+        });
+    match written {
+        Ok(()) if !owed.is_empty() => tracing::info!(
+            tracks = owed.len(),
+            "the rules for old text have changed: these songs are read again"
+        ),
+        Ok(()) => {}
+        Err(err) => tracing::warn!(%err, "could not record which songs' text is to be read again"),
+    }
+    owed
+}
+
 /// The followed links kept by an earlier run (`kept`: the `kv` value, if there is
 /// one), as far as they can be trusted now. Nothing of a record that cannot be read.
 /// Of the others, a link counts only if it lies in a music folder of the library,
@@ -626,6 +685,14 @@ pub(crate) struct Inner {
     /// The followed links as they were last written to (or read from) the `kv`
     /// table: they are written again only when they have changed.
     links_saved: Mutex<Option<String>>,
+    /// Tracks whose text an earlier version may have got wrong, still to be read
+    /// again though their files have not changed (see `scan::TEXT_RULES`). A track
+    /// leaves the list when a reading of its file is in the library. Kept in the `kv`
+    /// table (see [`Inner::save_text_owed`]). Never held while another lock is asked
+    /// for.
+    text_owed: Mutex<HashSet<TrackId>>,
+    /// `text_owed` changed since it was last saved.
+    text_owed_dirty: AtomicBool,
     /// There may be files without a print of their sound (see `scan::fill_prints`):
     /// when the library is opened, and whenever files came, changed or are there
     /// again (`commit_scanned`, `revive`), whoever wrote them. The scan thread takes
@@ -1303,6 +1370,20 @@ impl Inner {
                 });
             }
         }
+        // What is in the library as it was read just now is read by the rules of now:
+        // it is owed no other reading for them (see `scan::TEXT_RULES`).
+        if !committed.is_empty() {
+            let mut owed = lock(&self.text_owed);
+            if !owed.is_empty() {
+                let before = owed.len();
+                for (id, _) in &committed {
+                    owed.remove(id);
+                }
+                if owed.len() != before {
+                    self.text_owed_dirty.store(true, Ordering::Release);
+                }
+            }
+        }
         // Files that came or changed have no print of the state they are in, and one
         // that is there again (a folder that was away) may never have had one: the
         // files that are away are passed over when the prints are made.
@@ -1646,6 +1727,37 @@ impl Inner {
         }
     }
 
+    /// Saves the list of the tracks whose text is still to be read again, if it
+    /// changed (see `text_owed`), without those that have left the library.
+    pub(crate) fn save_text_owed(&self) {
+        if !self.text_owed_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let listed: Vec<TrackId> = lock(&self.text_owed).iter().copied().collect();
+        let mut owed: Vec<TrackId> = {
+            let state = lock(&self.state);
+            listed
+                .into_iter()
+                .filter(|id| state.tracks.contains_key(id))
+                .collect()
+        };
+        owed.sort_unstable();
+        lock(&self.text_owed).retain(|id| owed.binary_search(id).is_ok());
+        let saved = serde_json::to_string(&owed)
+            .map_err(|err| err.to_string())
+            .and_then(|list| {
+                lock(&self.db)
+                    .kv_set(scan::TEXT_OWED_KEY, &list)
+                    .map_err(|err| err.to_string())
+            });
+        if let Err(err) = saved {
+            // (The list on record is the longer one: at worst a file is read once
+            // more by a later run.)
+            tracing::warn!(%err, "could not save which songs' text is still to be read again");
+            self.text_owed_dirty.store(true, Ordering::Release);
+        }
+    }
+
     /// Writes the followed links to the `kv` table if they are not the ones written
     /// there (see [`FollowedLink`]). Called whenever a scan or a folder's removal may
     /// have changed them.
@@ -1922,6 +2034,7 @@ impl Library {
         for root_id in stale_offline {
             db.set_root_available(root_id, false)?;
         }
+        let text_owed = text_owed_at_open(&db, &state);
         let links_saved = db.kv_get(FOLLOWED_LINKS_KEY).unwrap_or_else(|err| {
             tracing::warn!(%err, "could not read the record of followed links");
             None
@@ -1984,6 +2097,8 @@ impl Library {
             sheets_read: Mutex::new(sheets_read),
             sheets_dirty: AtomicBool::new(false),
             links_saved: Mutex::new(links_saved),
+            text_owed: Mutex::new(text_owed),
+            text_owed_dirty: AtomicBool::new(false),
             prints_due: AtomicBool::new(true),
             #[cfg(test)]
             panic_in_next_scan: AtomicBool::new(false),
@@ -2678,6 +2793,7 @@ impl Library {
             inner.publish();
         }
         inner.save_sheet_records();
+        inner.save_text_owed();
         results
     }
 

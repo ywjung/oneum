@@ -2576,26 +2576,10 @@ fn text_an_earlier_version_made_korean_by_mistake_is_read_again_once() {
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["CORAÇÃO", "MC몽", "Plain"]);
     drop(library);
-    // The library as the version before left it: the title as that one read it, and
-    // no word of the rules it was read by.
-    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
-    assert_eq!(
-        database
-            .execute(
-                "UPDATE tracks SET title = 'CORA플O' WHERE title = 'CORAÇÃO'",
-                []
-            )
-            .unwrap(),
-        1
+    assert!(
+        as_an_earlier_version_left_it(&env) > 0,
+        "the rules the library was read by are written down"
     );
-    assert_eq!(
-        database
-            .execute("DELETE FROM kv WHERE key LIKE 'text_rules_%'", [])
-            .unwrap(),
-        1,
-        "a whole scan writes down the rules it read by"
-    );
-    drop(database);
 
     let library = env.open();
     rescan(&library);
@@ -2608,6 +2592,162 @@ fn text_an_earlier_version_made_korean_by_mistake_is_read_again_once() {
     rescan(&library);
     assert_eq!(library.debug_tag_reads(), 2, "once");
     assert_eq!(titles(&library), ["CORAÇÃO", "MC몽", "Plain"]);
+    // Nor by the next run.
+    drop(library);
+    let library = env.open();
+    rescan(&library);
+    assert_eq!(library.debug_tag_reads(), 0, "once for all");
+}
+
+/// Makes the library (closed) what the version before left: the title "CORAÇÃO" as
+/// that one read it, and no word of the rules the library's text was read by. Gives
+/// the number of such words that were there.
+fn as_an_earlier_version_left_it(env: &TestEnv) -> usize {
+    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    assert_eq!(
+        database
+            .execute(
+                "UPDATE tracks SET title = 'CORA플O' WHERE title = 'CORAÇÃO'",
+                []
+            )
+            .unwrap(),
+        1
+    );
+    database
+        .execute("DELETE FROM kv WHERE key LIKE 'text_rules%'", [])
+        .unwrap()
+}
+
+/// The same for a file opened by itself: its title is put right by the next check of
+/// such files, once. (Those were read again only when the file changed.)
+#[test]
+fn text_made_korean_by_mistake_is_read_again_in_a_file_opened_by_itself() {
+    let env = TestEnv::new();
+    let downloads = env.dir.path().join("downloads");
+    write_tagged_wav(&downloads.join("a.wav"), 300, "CORAÇÃO", "Artist", "Album");
+    write_tagged_wav(&downloads.join("c.wav"), 300, "Plain", "Artist", "Album");
+    write_tagged_wav(
+        &downloads.join("Live.wav"),
+        4000,
+        "Whole",
+        "Artist",
+        "Album",
+    );
+    fs::write(
+        downloads.join("Live.cue"),
+        "FILE \"Live.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"CORAÇÃO\"\n    INDEX 01 00:00:00\n  \
+         TRACK 02 AUDIO\n    TITLE \"Second\"\n    INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    let library = env.open();
+    let opened = library.import_files(&[
+        downloads.join("a.wav"),
+        downloads.join("c.wav"),
+        downloads.join("Live.cue/01"),
+    ]);
+    assert_eq!(opened.len(), 3);
+    drop(library);
+    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    database
+        .execute(
+            "UPDATE tracks SET title = 'CORA플O' WHERE path LIKE '%Live.cue%'",
+            [],
+        )
+        .unwrap();
+    drop(database);
+    as_an_earlier_version_left_it(&env);
+
+    let library = env.open();
+    rescan(&library);
+    assert_eq!(titles(&library), ["CORAÇÃO", "CORAÇÃO", "Plain"]);
+    let reads = library.debug_tag_reads();
+    assert_eq!(reads, 2, "the file, and the sheet's file");
+    rescan(&library);
+    assert_eq!(library.debug_tag_reads(), reads, "once");
+}
+
+/// A song that could not be looked at when the rules for old text changed (it lies
+/// behind a link whose drive was away) is still read again when it can be, in that
+/// run or a later one. (The folder's first whole scan by the new rules wrote down
+/// that its songs were read by them, and that one never was.)
+#[test]
+fn text_made_korean_by_mistake_is_read_again_when_its_drive_is_back() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("here.wav"), 300, "Here", "Artist", "Album");
+    let external = env.dir.path().join("external");
+    let away = env.dir.path().join("away");
+    write_tagged_wav(&external.join("far.wav"), 320, "CORAÇÃO", "Artist", "Album");
+    symlink(&external, music.join("ext")).unwrap();
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["CORAÇÃO", "Here"]);
+    drop(library);
+    as_an_earlier_version_left_it(&env);
+
+    fs::rename(&external, &away).unwrap();
+    let library = env.open();
+    rescan(&library);
+    rescan(&library);
+    assert_eq!(titles(&library), ["CORA플O", "Here"], "away: as it was");
+    // The app is closed and opened before the drive is back.
+    drop(library);
+    let library = env.open();
+    rescan(&library);
+    fs::rename(&away, &external).unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["CORAÇÃO", "Here"]);
+    assert_eq!(library.debug_tag_reads(), 1);
+    rescan(&library);
+    assert_eq!(library.debug_tag_reads(), 1, "once");
+}
+
+/// Nor is such a song given up when what was read of it could not be written, or
+/// when the list of the songs still to be read cannot be read itself: then all that
+/// may have been misread are read again.
+#[test]
+fn text_made_korean_by_mistake_is_read_again_until_it_is_in_the_library() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 300, "CORAÇÃO", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    drop(library);
+    as_an_earlier_version_left_it(&env);
+
+    // The database refuses to change a track for a while.
+    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON tracks
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let library = env.open();
+    rescan(&library);
+    assert_eq!(titles(&library), ["CORA플O"], "not written");
+    database.execute_batch("DROP TRIGGER refuse").unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["CORAÇÃO"], "read again, and written");
+    let reads = library.debug_tag_reads();
+    rescan(&library);
+    assert_eq!(library.debug_tag_reads(), reads, "and not again");
+    drop(library);
+
+    // A song is still to be read (as if its reading had not been written), and the
+    // list that says so is damaged.
+    database
+        .execute("UPDATE tracks SET title = 'CORA플O'", [])
+        .unwrap();
+    let damaged = database
+        .execute(
+            "UPDATE kv SET value = '[1, ' WHERE key = 'text_rules_owed'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(damaged, 1, "the list is kept");
+    drop(database);
+    let library = env.open();
+    rescan(&library);
+    assert_eq!(titles(&library), ["CORAÇÃO"]);
 }
 
 /// Such an edit made while a scan is under way, after the scan has looked at the

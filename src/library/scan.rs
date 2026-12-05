@@ -584,8 +584,9 @@ struct Known {
     size: u64,
     mtime_ns: i64,
     needs_touch: bool,
-    /// The tags would be read differently today (see `tags::would_read_differently`):
-    /// the file is read again although it has not changed.
+    /// The tags would be read differently today, or an earlier version may have got
+    /// them wrong (see `reads_again`): the file is read again although it has not
+    /// changed.
     reread: bool,
     art_id: Option<String>,
     folder_art: bool,
@@ -910,17 +911,63 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// The rules by which text of old tags is repaired (`legacy`), as a number that goes
-/// up when they change what an earlier reading made of a file. A music folder whose
-/// songs were last read by other rules has those of them read again that the change
-/// may concern, by its next whole scan that is recorded.
+/// up when they change what an earlier reading made of a file.
+///
+/// A library whose text was last gone through by other rules has the songs listed
+/// that the change may concern, when it is opened (`Inner::text_owed`, see
+/// `text_owed_at_open`). Each is read again, though its file has not changed, by
+/// whatever comes to the file first and gets the reading into the library: a scan of
+/// its folder or of a part of it, the check of the files opened by themselves; in
+/// this run or a later one, as the list is kept. So also a song whose file cannot be
+/// looked at for now (it lies behind a link whose drive is away), one that could not
+/// be opened, and one whose reading could not be written.
 ///
 /// 2: Western words in Latin-1 with two accented letters in a row are no longer made
 /// Korean ("CORAÇÃO" was kept as "CORA플O").
-const TEXT_RULES: &str = "2";
+pub(super) const TEXT_RULES: &str = "2";
 
-/// The `kv` key under which the rules a music folder was last read by are kept.
-fn text_rules_key(root_id: i64) -> String {
-    format!("text_rules_{root_id}")
+/// The `kv` keys of the rules the library's text was last gone through by, and of the
+/// list of the tracks still to be read again for them (their ids, as JSON).
+pub(super) const TEXT_RULES_KEY: &str = "text_rules";
+pub(super) const TEXT_OWED_KEY: &str = "text_rules_owed";
+
+/// The texts of a track that the rules for old text are about.
+fn old_texts(track: &Track) -> [&String; 5] {
+    [
+        &track.title,
+        &track.artist,
+        &track.album_artist,
+        &track.album,
+        &track.genre,
+    ]
+}
+
+/// Whether an earlier version may have made text of the track Korean by mistake
+/// (see `tags::may_have_been_misread`).
+pub(super) fn may_have_been_misread(track: &Track) -> bool {
+    old_texts(track)
+        .into_iter()
+        .any(|text| tags::may_have_been_misread(text))
+}
+
+/// Whether the track's file is read again though it has not changed: its text would
+/// be read differently today, or it is on the list of those an earlier version may
+/// have misread (`owed`).
+fn reads_again(track: &Track, owed: &HashSet<TrackId>) -> bool {
+    owed.contains(&track.id)
+        || old_texts(track)
+            .into_iter()
+            .any(|text| tags::would_read_differently(text))
+}
+
+/// The note of a file that was found unusable and has not changed since (see
+/// [`Skipped`]), unless it is time to try it again: such a file is not read again.
+fn found_unusable(inner: &Inner, path: &Path, size: u64, mtime_ns: i64) -> Option<Skipped> {
+    lock(&inner.skipped).get(path).copied().filter(|skipped| {
+        skipped.size == size
+            && skipped.mtime_ns == mtime_ns
+            && !(skipped.temporary && skipped.at.elapsed() >= READ_AGAIN_AFTER)
+    })
 }
 
 fn is_hidden(name: &std::ffi::OsStr) -> bool {
@@ -1674,16 +1721,9 @@ fn scan_root(
     }
     tracing::debug!(root = %root_path.display(), full, dirs = scan_dirs.len(), "scan started");
 
-    // Whether this folder's songs were last read by rules for old text that have
-    // changed since: what those rules may have got wrong is read again by a whole
-    // scan, once (the mark is written when that scan is recorded).
-    let text_rules_old = full
-        && lock(&inner.db)
-            .kv_get(&text_rules_key(root_id))
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(TEXT_RULES);
+    // The songs whose text an earlier version may have got wrong, still to be read
+    // again (see `TEXT_RULES`).
+    let owed: HashSet<TrackId> = lock(&inner.text_owed).clone();
     // Tracks the library already has in the scanned area, including individually
     // registered files that live under this folder (they are adopted by it).
     let scanned: HashSet<&Path> = scan_dirs.iter().map(PathBuf::as_path).collect();
@@ -1709,12 +1749,7 @@ fn scan_root(
                         size: t.file_size,
                         mtime_ns: t.mtime_ns,
                         needs_touch: !t.available || t.root_id != Some(root_id),
-                        reread: [&t.title, &t.artist, &t.album_artist, &t.album, &t.genre]
-                            .into_iter()
-                            .any(|text| {
-                                tags::would_read_differently(text)
-                                    || (text_rules_old && tags::may_have_been_misread(text))
-                            }),
+                        reread: reads_again(t, &owed),
                         art_id: t.art_id.clone(),
                         folder_art: entry.folder_art,
                     },
@@ -1885,6 +1920,7 @@ fn scan_root(
     inner.reload_playlists();
     inner.publish();
     inner.save_sheet_records();
+    inner.save_text_owed();
 }
 
 /// Records the directory links the walk followed, replacing what was known about the
@@ -2131,12 +2167,7 @@ fn walk(
                 continue;
             }
             // A file that was already found unusable and has not changed since.
-            let skipped = lock(&inner.skipped).get(path).copied();
-            if let Some(skipped) = skipped
-                && skipped.size == size
-                && skipped.mtime_ns == mtime
-                && !(skipped.temporary && skipped.at.elapsed() >= READ_AGAIN_AFTER)
-            {
+            if let Some(skipped) = found_unusable(inner, path, size, mtime) {
                 let counter = if skipped.unsupported {
                     &counters.unsupported
                 } else {
@@ -3289,6 +3320,8 @@ fn finish_scan(
     // would be passed over once they can be seen again. Nor is it recorded when
     // something it read could not be written (`all_stored`): the files it read for
     // that time alone would not be read again, with what was read of them lost.
+    // (What is read again for the rules of old text does not go by this record: see
+    // `TEXT_RULES`.)
     let all_seen = walk.closed.is_empty()
         || !(walk.is_closed(root_path) || known.keys().any(|path| walk.is_closed(path)));
     if full && alive && all_seen && all_stored {
@@ -3298,9 +3331,6 @@ fn finish_scan(
         }
         match db.set_root_scanned(root_id, began) {
             Ok(()) => {
-                if let Err(err) = db.kv_set(&text_rules_key(root_id), TEXT_RULES) {
-                    tracing::warn!(%err, "could not record the rules the tags were read by");
-                }
                 if let Some(root) = lock(&inner.state).root_mut(root_id) {
                     root.last_scan_at = Some(began);
                 }
@@ -3321,7 +3351,9 @@ fn lists_something(dir: &Path) -> bool {
 }
 
 /// Checks files that were registered individually: those outside every music folder,
-/// and those inside one that its scan does not visit (hidden directories).
+/// and those inside one that its scan does not visit (hidden directories). Like a
+/// folder's scan it reads again a file that changed, and one that did not when its
+/// text is to be read again (see `reads_again`).
 fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
     let loose: Vec<Arc<Track>> = {
         let state = lock(&inner.state);
@@ -3341,6 +3373,7 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
     if loose.is_empty() {
         return;
     }
+    let owed: HashSet<TrackId> = lock(&inner.text_owed).clone();
     let folder_art: FolderArt = Mutex::new(HashMap::new());
     let mut files = Vec::new();
     let mut back = Vec::new();
@@ -3364,7 +3397,12 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
             Ok(meta) if meta.is_file() => {
                 inner.counters.files_found.fetch_add(1, Ordering::Relaxed);
                 let (size, mtime) = (meta.len(), mtime_ns(&meta));
-                if size != track.file_size || mtime != track.mtime_ns {
+                let changed = size != track.file_size || mtime != track.mtime_ns;
+                // (For its text alone, not a file that could not be read as it is.)
+                let again = !changed
+                    && reads_again(&track, &owed)
+                    && found_unusable(inner, &track.path, size, mtime).is_none();
+                if changed || again {
                     match read_file(inner, &track.path, size, mtime, &folder_art) {
                         Ok(file) => files.push(file),
                         Err(ReadError::Unsupported(_)) => {
@@ -3399,6 +3437,7 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
             inner,
             sheet_path,
             tracks,
+            &owed,
             &folder_art,
             LooseOutcome {
                 files: &mut files,
@@ -3419,6 +3458,7 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
     inner.reload_playlists();
     inner.publish();
     inner.save_sheet_records();
+    inner.save_text_owed();
 }
 
 /// A file opened by itself that is gone from its folder may have been moved into a
@@ -3498,10 +3538,13 @@ struct LooseOutcome<'a> {
 /// when the sheet or its file changed since the sheet was read (by its record, as for
 /// a music folder's sheets), are back when they were unavailable, and are gone when the
 /// sheet, its file or the track in it is. What cannot be examined is left as it is.
+/// They are read again, too, when the text of one of them is to be (`owed`, see
+/// `reads_again`).
 fn check_loose_sheet(
     inner: &Inner,
     sheet_path: &Path,
     tracks: &[Arc<Track>],
+    owed: &HashSet<TrackId>,
     folder_art: &FolderArt,
     out: LooseOutcome<'_>,
 ) {
@@ -3548,7 +3591,17 @@ fn check_loose_sheet(
         .get(&key)
         .filter(|record| record.is_of(sheet_mtime, audio_mtime, size))
         .cloned();
-    if let Some(record) = record {
+    // Read as it is, a sheet is read again only for the text of a track that the
+    // reading gives (one it does not give would be no different for it), and not
+    // while its file could not be read as it is.
+    let for_text = |record: &super::SheetRecord| {
+        tracks.iter().any(|track| {
+            reads_again(track, owed)
+                && super::cue::track_number(&track.path)
+                    .is_some_and(|number| record.tracks.contains(&number))
+        }) && found_unusable(inner, &audio, size, audio_mtime).is_none()
+    };
+    if let Some(record) = record.filter(|record| !for_text(record)) {
         // As it was read: the tracks it gave are there, the others are none.
         for track in tracks {
             let given = super::cue::track_number(&track.path)
