@@ -3499,6 +3499,58 @@ mod tests {
         assert_eq!(library.scan_status().errors, 0);
     }
 
+    /// A scan that fails while it writes what was read (here: the app's own notifier
+    /// panics when the first songs are shown), with far more files still to come than
+    /// the scan keeps waiting to be written: the threads that walk the folder and
+    /// read the files do not wait for ever for a writer that is gone. The scan is
+    /// abandoned like any that fails, and the next one works.
+    #[test]
+    fn a_scan_that_fails_while_writing_does_not_hang_its_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        fs::create_dir_all(&music).unwrap();
+        const FILES: usize = 900;
+        for n in 0..FILES {
+            write_wav(&music.join(format!("{n:04}.wav")));
+        }
+        let (library, _) = Library::open(LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .unwrap();
+        let armed = Arc::new(AtomicBool::new(true));
+        library.set_notifier(Box::new({
+            let armed = Arc::clone(&armed);
+            let library = Arc::downgrade(&library);
+            move || {
+                // On the scan thread (the one that writes), once it has written a batch.
+                let writing = std::thread::current().name() == Some("oneum-scan")
+                    && library
+                        .upgrade()
+                        .is_some_and(|library| library.scan_status().tracks_added > 0);
+                if writing && armed.swap(false, Ordering::Relaxed) {
+                    panic!("simulated failure while a scan writes");
+                }
+            }
+        }));
+        library.add_folder(&music).unwrap();
+        assert!(
+            library.wait_for_scan(Duration::from_secs(30)),
+            "the scan must end after its writer failed"
+        );
+        assert!(!armed.load(Ordering::Relaxed), "the failure happened");
+        let status = library.scan_status();
+        assert!(!status.running);
+        assert_eq!(status.errors, 1);
+        assert!(library.snapshot().len() < FILES, "the scan was abandoned");
+
+        // The scan thread survived and the next scan takes in the rest.
+        library.rescan();
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        assert_eq!(library.snapshot().len(), FILES);
+        assert_eq!(library.scan_status().errors, 0);
+    }
+
     /// The order by track number goes by the disc first: by the tag, or by the folder
     /// of a disc the file lies in. The disc is worked out when a track comes into the
     /// library, and again when its tag or its place changes (what was worked out for

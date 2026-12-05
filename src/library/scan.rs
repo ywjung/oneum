@@ -1252,7 +1252,27 @@ fn scan_root(
         }
         drop(out_tx);
 
-        // This thread is the single database writer.
+        // This thread is the single database writer. Should it fail (a panic while a
+        // batch is written or shown), the walker and the readers must still come to
+        // an end: the scope waits for them before the failure is passed on, and they
+        // wait for this thread to take what they have found. They are told to stop,
+        // and what they still hand in is taken and dropped until all of them are gone.
+        struct WriterGone<'a> {
+            cancel: &'a AtomicBool,
+            outcomes: &'a Receiver<Outcome>,
+        }
+        impl Drop for WriterGone<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    while self.outcomes.recv().is_ok() {}
+                }
+            }
+        }
+        let _writer_gone = WriterGone {
+            cancel,
+            outcomes: &out_rx,
+        };
         let mut batch: Vec<Outcome> = Vec::with_capacity(BATCH_ROWS);
         let mut last_publish = Instant::now();
         loop {
