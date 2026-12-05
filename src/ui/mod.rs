@@ -2517,6 +2517,17 @@ impl OneumApp {
     /// as the player bar, which is all it shows then, and kept above other windows.
     fn toggle_mini(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as Tell;
+        // A window that fills the screen (on a Mac: a space of its own) is not one to
+        // make as small as the player bar and keep above the others: what the window
+        // system makes of a new size for such a window is nothing to count on (at
+        // best the player bar alone, across the whole screen). The mini player is
+        // asked for again once the window is a window. (While the window goes into
+        // full screen or out of it, the window system says "full screen" all the
+        // way: not then either.)
+        if self.mini.is_none() && ctx.input(|i| i.viewport().fullscreen) == Some(true) {
+            self.info_toast(self.s().notice_mini_full_screen);
+            return;
+        }
         if self.mini.is_none() && !self.settings_may_close() {
             return;
         }

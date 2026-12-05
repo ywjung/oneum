@@ -596,6 +596,7 @@ strings! {
     menu_mini_player: "미니 플레이어 / 전체 창", "Mini Player / Full Window";
     mini_enter: "미니 플레이어 (다른 창 위에 뜨는 작은 창)", "Mini player (a small window that stays above others)";
     mini_leave: "전체 창으로", "Back to the full window";
+    notice_mini_full_screen: "전체 화면에서는 미니 플레이어를 쓸 수 없습니다. 먼저 전체 화면을 끝내세요.", "The mini player is not available in full screen. Leave full screen first.";
     eq_on: "켬", "On";
     eq_off: "끔", "Off";
     eq_preset: "프리셋", "Preset";
