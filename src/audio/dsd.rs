@@ -296,9 +296,11 @@ fn read_dsdiff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<DsdInfo,
     let mut ids: Option<Vec<[u8; 4]>> = None;
     let mut data: Option<(u64, u64)> = None;
     let mut tag = None;
-    let mut at = 16;
+    let mut at = 16u64;
     for _ in 0..MAX_CHUNKS {
-        if at + 12 > form_end {
+        // (Where the chunk before named a length beyond the file, `at` is as large
+        // as a number can be: nothing is added to it but what stays one.)
+        if at.saturating_add(12) > form_end {
             break;
         }
         reader.seek(SeekFrom::Start(at)).map_err(io)?;
@@ -315,7 +317,7 @@ fn read_dsdiff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<DsdInfo,
                 }
                 let mut sub = start + 4;
                 for _ in 0..MAX_CHUNKS {
-                    if sub + 12 > end {
+                    if sub.saturating_add(12) > end {
                         break;
                     }
                     reader.seek(SeekFrom::Start(sub)).map_err(io)?;
@@ -1492,6 +1494,47 @@ mod tests {
         long[28 + 36..28 + 44].copy_from_slice(&u64::MAX.to_le_bytes());
         let (info, pcm) = decode_all(long);
         assert!(info.samples <= 2 * 4096 * 8 * 8 && !pcm.is_empty());
+    }
+
+    /// A DSDIFF chunk whose length is as large as a number can be (a file written as
+    /// a stream, its lengths never filled in, or damage) is taken to end where what
+    /// encloses it ends: the sound that is there plays, and nothing is computed past
+    /// the largest number on the way to the chunk after it.
+    #[test]
+    fn a_dsdiff_chunk_of_the_largest_length_there_is_ends_with_the_file() {
+        let bits = sine_bits(DSD64, 1_000.0, 0.5, 80_000);
+        let good = dff(DSD64, &[bits.clone(), bits], None);
+        let (whole, _) = decode_all(good.clone());
+        // Where the chunk `id` of the form begins (the form's own header is 16 bytes).
+        let chunk_at = |file: &[u8], id: &[u8; 4]| {
+            let mut at = 16;
+            while &file[at..at + 4] != id {
+                let len: [u8; 8] = file[at + 4..at + 12].try_into().unwrap();
+                let len = u64::from_be_bytes(len) as usize;
+                at += 12 + len + (len & 1);
+            }
+            at
+        };
+        // The sound itself, the last chunk of the file.
+        let mut endless = good.clone();
+        let at = chunk_at(&endless, b"DSD ");
+        endless[at + 4..at + 12].copy_from_slice(&[0xFF; 8]);
+        let (info, pcm) = decode_all(endless);
+        assert_eq!(info.samples, whole.samples);
+        assert!(!pcm.is_empty());
+        // A chunk inside the properties: the last of them, after the rate and the
+        // channels, which are all that is needed of them.
+        let mut endless = good;
+        let prop = chunk_at(&endless, b"PROP");
+        let at = prop
+            + endless[prop..]
+                .windows(4)
+                .position(|w| w == b"CMPR")
+                .unwrap();
+        endless[at + 4..at + 12].copy_from_slice(&[0xFF; 8]);
+        let (info, pcm) = decode_all(endless);
+        assert_eq!(info.samples, whole.samples);
+        assert!(!pcm.is_empty());
     }
 
     #[test]
