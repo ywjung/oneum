@@ -3704,6 +3704,88 @@ fn upsampling_runs_the_device_at_the_highest_whole_multiple_it_offers() {
     assert_eq!(engine.preferred_rate(Some(44_100)), Some(44_100));
 }
 
+/// An output that does not tell which rates it can run at (an iPhone's: any rate may
+/// be asked for, and what comes of it is seen afterwards) is asked for the whole
+/// multiples of a song's rate from the highest down, and, where it runs at none of
+/// them and the song's own rate is to be followed too, for that. What it would not
+/// run at is remembered and not asked for again; of another output nothing is known.
+/// (Once the highest multiple was all that was ever asked for: an output that did
+/// not have it, which is any that is built into a phone, was left at its own rate,
+/// the song's rate was never asked for, and the refused rate was asked for anew with
+/// every stream that was opened.)
+#[test]
+fn an_output_that_does_not_tell_its_rates_is_asked_down_to_the_songs_own_rate() {
+    let both = OutputSettings {
+        upsample: true,
+        match_sample_rate: true,
+        ..OutputSettings::default()
+    };
+    // What is built into a phone: nothing above 48 kHz.
+    let (mut engine, _renderer) = Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+    engine.set_offline_asked_output(Some(48_000));
+    engine.set_output_settings(both);
+    assert_eq!(
+        engine.preferred_rate(Some(44_100)),
+        Some(352_800),
+        "nothing is known of it yet"
+    );
+    engine.open_output_for(Some(44_100)).expect("opens");
+    assert_eq!(engine.offline_asked(), [352_800, 176_400, 88_200, 44_100]);
+    assert_eq!(
+        engine.preferred_rate(Some(44_100)),
+        Some(44_100),
+        "the song's own rate, which it runs at"
+    );
+    // The next song of that rate: nothing that was refused is asked for again.
+    engine.open_output_for(Some(44_100)).expect("opens");
+    assert_eq!(engine.offline_asked()[4..], [44_100]);
+    // A song of the other family of rates: its multiples have not been asked for yet.
+    engine.open_output_for(Some(48_000)).expect("opens");
+    assert_eq!(
+        engine.offline_asked()[5..],
+        [384_000, 192_000, 96_000, 48_000]
+    );
+    // A song at 96 kHz: every rate that would do for it has been refused. The output
+    // is left as it is, and asked for nothing.
+    assert_eq!(engine.preferred_rate(Some(96_000)), None);
+    engine.open_output_for(Some(96_000)).expect("opens");
+    assert_eq!(engine.offline_asked().len(), 9);
+
+    // Another output (a DAC that runs at up to 192 kHz): asked from the top again,
+    // and run at the highest multiple it has.
+    engine.set_offline_asked_output(Some(192_000));
+    engine.open_output_for(Some(44_100)).expect("opens");
+    assert_eq!(engine.offline_asked(), [352_800, 176_400]);
+    assert_eq!(engine.preferred_rate(Some(44_100)), Some(176_400));
+    assert_eq!(engine.preferred_rate(Some(48_000)), Some(384_000));
+    engine.open_output_for(Some(48_000)).expect("opens");
+    assert_eq!(engine.offline_asked()[2..], [384_000, 192_000]);
+
+    // Upsampling alone: the song's own rate is not asked for when no multiple is had.
+    let (mut engine, _renderer) = Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+    engine.set_offline_asked_output(Some(48_000));
+    engine.set_output_settings(OutputSettings {
+        upsample: true,
+        ..OutputSettings::default()
+    });
+    engine.open_output_for(Some(44_100)).expect("opens");
+    assert_eq!(engine.offline_asked(), [352_800, 176_400, 88_200]);
+    assert_eq!(engine.preferred_rate(Some(44_100)), None);
+    // Following the song's rate alone: that rate, once, also when it is refused (an
+    // output that runs at 48 kHz and nothing else, as a wireless speaker does).
+    let (mut engine, _renderer) = Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+    engine.set_offline_asked_output(Some(48_000));
+    engine.set_output_settings(OutputSettings {
+        match_sample_rate: true,
+        ..OutputSettings::default()
+    });
+    for _ in 0..3 {
+        engine.open_output_for(Some(96_000)).expect("opens");
+    }
+    assert_eq!(engine.offline_asked(), [96_000]);
+    assert_eq!(engine.preferred_rate(Some(96_000)), None);
+}
+
 /// Room correction: everything that plays is filtered with the impulse response,
 /// each channel with its own, nothing comes out late at the response's own rate, and
 /// two songs that are one tone cut in two are still one tone. At another output rate

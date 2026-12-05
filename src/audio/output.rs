@@ -68,15 +68,93 @@ impl OutputSettings {
 /// The highest rate upsampling goes to.
 pub const MAX_UPSAMPLED_RATE: u32 = 384_000;
 
+/// The rates a track of `source` Hz can be upsampled to on a device: eight, four and
+/// two times the track's rate, the highest first, as far as the device offers them
+/// (up to 384 kHz).
+fn raised_rates(source: u32, ranges: &[(u32, u32)]) -> impl Iterator<Item = u32> + '_ {
+    let offered = |rate: u32| ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&rate));
+    [8u32, 4, 2]
+        .into_iter()
+        .filter_map(move |k| source.checked_mul(k))
+        .filter(move |rate| *rate <= MAX_UPSAMPLED_RATE && offered(*rate))
+}
+
 /// The rate to run a device at for a track of `source` Hz that is to be upsampled: the
 /// highest of eight, four and two times the track's rate that the device offers (up
 /// to 384 kHz). `None` when it offers none of them: then the rate is chosen as usual.
 pub fn choose_raised_rate(source: u32, ranges: &[(u32, u32)]) -> Option<u32> {
-    let offered = |rate: u32| ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&rate));
-    [8u32, 4, 2]
-        .iter()
-        .filter_map(|k| source.checked_mul(*k))
-        .find(|rate| *rate <= MAX_UPSAMPLED_RATE && offered(*rate))
+    raised_rates(source, ranges).next()
+}
+
+/// Whether what a device says of its rates is not its own word: an iPhone's output
+/// does not tell which rates it can run at. Any rate may be asked for there, and
+/// what comes of it is seen afterwards (`platform::ios::device`). Such an output is
+/// asked rate by rate ([`ask_for_rate`]), and what it would not run at is remembered
+/// for as long as the sound goes the same way ([`current_route`]).
+pub const RATES_ARE_ASKED_FOR: bool = cfg!(target_os = "ios");
+
+/// What tells the output the sound goes to now from another one, where that is not a
+/// device the app chose (see [`RATES_ARE_ASKED_FOR`]). `None` elsewhere.
+pub fn current_route() -> Option<String> {
+    #[cfg(target_os = "ios")]
+    {
+        Some(crate::platform::device::route())
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
+
+/// The rate a device is to run at for a track of `source` Hz as the settings have it,
+/// or `None` to leave it as it is. With upsampling: a whole multiple of the track's
+/// rate, as high as the device goes. A device that has none is run as for a track
+/// that is not upsampled: at the rate chosen for the track ([`choose_rate`]) where
+/// the track's rate is to be followed, and left alone otherwise.
+///
+/// `refused`: rates the device would not run at when it was asked for them. They are
+/// passed over; and when the rate chosen for the track itself is one of them, the
+/// device is left alone rather than asked for the next best (which, of a device that
+/// does not tell its rates, would be asked for in vain as well).
+pub fn wanted_rate(
+    source: u32,
+    ranges: &[(u32, u32)],
+    settings: &OutputSettings,
+    refused: &[u32],
+) -> Option<u32> {
+    let raised = || raised_rates(source, ranges).find(|rate| !refused.contains(rate));
+    let own = || choose_rate(source, ranges).filter(|rate| !refused.contains(rate));
+    settings
+        .upsample
+        .then(raised)
+        .flatten()
+        .or_else(|| settings.match_sample_rate.then(own).flatten())
+}
+
+/// Asks a device that does not tell its rates ([`RATES_ARE_ASKED_FOR`]) for the rate
+/// a track of `source` Hz is to be played at: the best one first ([`wanted_rate`]),
+/// and where `apply` says the device did not follow, the next best, until it runs at
+/// one or nothing is left to ask for. What it refused is added to `refused`, so that
+/// it is asked for once. Returns the rate the device was brought to (`None`: it is
+/// as it was).
+///
+/// At most four rates are asked for (three multiples and the track's own), each of
+/// them never again.
+pub fn ask_for_rate(
+    source: u32,
+    ranges: &[(u32, u32)],
+    settings: &OutputSettings,
+    refused: &mut Vec<u32>,
+    mut apply: impl FnMut(u32) -> bool,
+) -> Option<u32> {
+    loop {
+        let rate = wanted_rate(source, ranges, settings, refused)?;
+        if apply(rate) {
+            return Some(rate);
+        }
+        tracing::info!(rate, "the output does not run at the rate it was asked for");
+        refused.push(rate);
+    }
 }
 
 /// The rate to run a device at for a track of `source` Hz, given the rates the device
@@ -802,6 +880,57 @@ mod tests {
     fn no_choice_without_a_rate_or_a_device() {
         assert_eq!(choose_rate(0, &discrete(&[44_100])), None);
         assert_eq!(choose_rate(44_100, &[]), None);
+    }
+
+    /// A device that does not tell its rates (any may be asked for) is asked for the
+    /// multiples of the track's rate from the highest down, then for the track's own
+    /// rate where that is to be followed, and for none of them twice. The device
+    /// here runs at nothing above 48 kHz, as what is built into a phone.
+    #[test]
+    fn a_device_that_does_not_tell_its_rates_is_asked_rate_by_rate() {
+        let any = [(8_000, 768_000)];
+        let both = OutputSettings {
+            upsample: true,
+            match_sample_rate: true,
+            ..OutputSettings::default()
+        };
+        let mut asked = Vec::new();
+        let mut refused = Vec::new();
+        let mut ask = |source: u32, settings: &OutputSettings, refused: &mut Vec<u32>| {
+            ask_for_rate(source, &any, settings, refused, |rate| {
+                asked.push(rate);
+                rate <= 48_000
+            })
+        };
+        assert_eq!(ask(44_100, &both, &mut refused), Some(44_100));
+        assert_eq!(refused, [352_800, 176_400, 88_200]);
+        // Again: only what it runs at.
+        assert_eq!(ask(44_100, &both, &mut refused), Some(44_100));
+        // Upsampling alone: nothing is left to ask for.
+        let raise = OutputSettings {
+            upsample: true,
+            ..OutputSettings::default()
+        };
+        assert_eq!(ask(44_100, &raise, &mut refused), None);
+        // A track at 96 kHz: its multiples, then itself, and after that nothing.
+        assert_eq!(ask(96_000, &both, &mut refused), None);
+        assert_eq!(ask(96_000, &both, &mut refused), None);
+        assert_eq!(
+            asked,
+            [
+                352_800, 176_400, 88_200, 44_100, 44_100, 384_000, 192_000, 96_000
+            ]
+        );
+        // What was refused is passed over in what is wanted, and nothing is refused
+        // of a device of which nothing is known.
+        assert_eq!(wanted_rate(48_000, &any, &both, &refused), Some(48_000));
+        assert_eq!(wanted_rate(48_000, &any, &both, &[]), Some(384_000));
+        assert_eq!(wanted_rate(48_000, &any, &raise, &refused), None);
+        // Without either setting the device is left alone.
+        assert_eq!(
+            wanted_rate(48_000, &any, &OutputSettings::default(), &[]),
+            None
+        );
     }
 
     fn format(bits: u32, float: bool, supports_rate: bool) -> FormatTraits {

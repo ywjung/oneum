@@ -5,9 +5,7 @@ use super::decoder::SourceInfo;
 use super::dsp::{ReplayGainSettings, volume_to_gain};
 use super::eq::{EqSettings, EqShared};
 use super::feed::{FeedEvent, FeedHandle, FeedParams, NextSlot, RgShared, TrackRequest};
-use super::output::{
-    self, DeviceHold, OutputError, OutputSettings, OutputSignals, OutputStream, choose_rate,
-};
+use super::output::{self, DeviceHold, OutputError, OutputSettings, OutputSignals, OutputStream};
 use super::peq::{PeqProfile, PeqShared};
 use super::render::{RenderLink, RenderShared, Renderer, refill_frames, render_pair};
 use crate::model::TrackId;
@@ -160,15 +158,31 @@ pub struct Engine {
     opened_use: (bool, bool),
     /// Rate the device would not switch to for the stream that is open now.
     refused_rate: Option<u32>,
+    /// What an output that does not tell its rates would not run at (see
+    /// `output::RATES_ARE_ASKED_FOR`).
+    refused: RefusedRates,
     /// Offline engines only: rates a pretend device offers, so that the rate-matching
     /// decisions can be tested without hardware.
     offline_rates: Vec<(u32, u32)>,
     /// Offline engines only: `Some` pretends the output is one the system routes by
     /// itself (as on Android), and says whether it is still there.
     offline_routed: Option<bool>,
+    /// Offline engines only: `Some` pretends the output does not tell which rates it
+    /// runs at (as an iPhone's): the highest rate it does run at, and the rates it
+    /// has been asked for, in order.
+    offline_asked: Option<(u32, Vec<u32>)>,
     /// The stream would not start (see `wake_stream`), and whether it had run before.
     /// Answered in the next poll.
     start_failed: Option<bool>,
+}
+
+/// The rates an output that does not tell its rates has refused when it was asked
+/// for them, and the route the sound went then (`output::current_route`): they are
+/// not asked for again while it goes that way, and forgotten when it goes another.
+#[derive(Debug, Default)]
+struct RefusedRates {
+    route: Option<String>,
+    rates: Vec<u32>,
 }
 
 /// What the output is doing, for display.
@@ -220,8 +234,10 @@ impl Engine {
             drained_at: None,
             opened_use: (false, false),
             refused_rate: None,
+            refused: RefusedRates::default(),
             offline_rates: Vec::new(),
             offline_routed: None,
+            offline_asked: None,
             start_failed: None,
         }
     }
@@ -267,6 +283,24 @@ impl Engine {
         self.offline_rates = rates.iter().map(|r| (*r, *r)).collect();
     }
 
+    /// Offline engines: pretend the output does not tell which rates it can run at
+    /// (as an iPhone's: any rate may be asked for, and what comes of it is seen
+    /// afterwards) and runs at none above `highest`; `None`: an output that tells, as
+    /// an engine starts. Another output each time it is called: nothing is known of
+    /// it yet. So that the asking can be tested without a phone.
+    pub fn set_offline_asked_output(&mut self, highest: Option<u32>) {
+        self.offline_asked = highest.map(|highest| (highest, Vec::new()));
+        self.refused = RefusedRates::default();
+    }
+
+    /// Offline engines: the rates the pretend output of
+    /// [`Engine::set_offline_asked_output`] has been asked for, in order.
+    pub fn offline_asked(&self) -> &[u32] {
+        self.offline_asked
+            .as_ref()
+            .map_or(&[], |(_, asked)| asked.as_slice())
+    }
+
     /// Offline engines: pretend the output is one the system routes by itself (as on
     /// Android), which is still there (`Some(true)`) or gone (`Some(false)`) when its
     /// stream is reported lost; `None` (as an engine starts): a device of its own, as
@@ -301,25 +335,16 @@ impl Engine {
         }
         let source = source_rate.filter(|r| *r > 0)?;
         let ranges = match &self.sink {
+            Sink::Offline(_) if self.offline_asked.is_some() => vec![(8_000, 768_000)],
             Sink::Offline(_) => self.offline_rates.clone(),
             _ => match &self.hold {
                 Some(hold) => hold.rate_ranges(),
                 None => output::device_rate_ranges(&self.target_device_id()?),
             },
         };
-        // Upsampling: a whole multiple of the track's rate, as high as the device
-        // goes. A device that has none is run as for a track that is not upsampled:
-        // at the track's rate where that is asked for, and left alone otherwise.
-        self.settings
-            .upsample
-            .then(|| output::choose_raised_rate(source, &ranges))
-            .flatten()
-            .or_else(|| {
-                self.settings
-                    .match_sample_rate
-                    .then(|| choose_rate(source, &ranges))
-                    .flatten()
-            })
+        // (What an output that does not tell its rates has refused is not wanted of
+        // it again: see `open_output_for`.)
+        output::wanted_rate(source, &ranges, &self.settings, &self.refused.rates)
     }
 
     pub fn output_status(&self) -> Option<OutputStatus> {
@@ -400,7 +425,34 @@ impl Engine {
     /// (re)opened, because the new one may run at a different sample rate.
     pub fn open_output_for(&mut self, source_rate: Option<u32>) -> Result<(), OutputError> {
         if matches!(self.sink, Sink::Offline(_)) {
+            // (The pretend output that does not tell its rates is asked as a real
+            // one is, below.)
+            if let (Some((highest, asked)), Some(source)) =
+                (self.offline_asked.as_mut(), source_rate.filter(|r| *r > 0))
+            {
+                output::ask_for_rate(
+                    source,
+                    &[(8_000, 768_000)],
+                    &self.settings,
+                    &mut self.refused.rates,
+                    |rate| {
+                        asked.push(rate);
+                        rate <= *highest
+                    },
+                );
+            }
             return Ok(());
+        }
+        if output::RATES_ARE_ASKED_FOR {
+            // What one output would not run at says nothing of another: it is
+            // forgotten when the sound goes another way than it did then.
+            let route = output::current_route();
+            if self.refused.route != route {
+                self.refused = RefusedRates {
+                    route,
+                    rates: Vec::new(),
+                };
+            }
         }
         let target = self.preferred_rate(source_rate);
         let wanted_use = (self.settings.match_sample_rate, self.settings.exclusive);
@@ -429,11 +481,30 @@ impl Engine {
                 None => self.hold = DeviceHold::acquire(&device_id, self.settings.exclusive),
             }
         }
-        if let (Some(hold), Some(rate)) = (&mut self.hold, target)
-            && !hold.apply_rate(rate)
-        {
-            tracing::warn!(rate, "the output device did not switch its sample rate");
-            self.refused_rate = Some(rate);
+        if let (Some(hold), Some(rate)) = (&mut self.hold, target) {
+            if !output::RATES_ARE_ASKED_FOR {
+                if !hold.apply_rate(rate) {
+                    tracing::warn!(rate, "the output device did not switch its sample rate");
+                    self.refused_rate = Some(rate);
+                }
+            } else if let Some(source) = source_rate
+                // (A rate can be asked for, and a refusal believed, only while the
+                // sound is the app's: not while a call has it.)
+                && crate::platform::sound::activate()
+            {
+                // An output that does not tell its rates: the best rate is asked
+                // for, and where the output does not follow, the next best. What it
+                // refused is remembered (and so no longer what `preferred_rate`
+                // gives): asked for once, not with every stream that is opened.
+                let ranges = hold.rate_ranges();
+                output::ask_for_rate(
+                    source,
+                    &ranges,
+                    &self.settings,
+                    &mut self.refused.rates,
+                    |rate| hold.apply_rate(rate),
+                );
+            }
         }
         let signals = OutputSignals::new();
         let stream =

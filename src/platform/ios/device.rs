@@ -14,6 +14,22 @@ use std::time::{Duration, Instant};
 /// not at all; a song must not wait long for a rate the output does not have.
 const FOLLOW_TIMEOUT: Duration = Duration::from_millis(700);
 
+/// Where the sound goes now: the outputs of the session's route (the built-in
+/// speaker, these headphones, that DAC), each by the name the system knows it by.
+/// What one of them would not run at says nothing of another, so what the engine
+/// has learnt by asking is kept for as long as this stays the same.
+pub fn route() -> String {
+    // SAFETY: plain getters of the shared session and of what it returns.
+    unsafe {
+        let outputs = AVAudioSession::sharedInstance().currentRoute().outputs();
+        outputs
+            .iter()
+            .map(|port| format!("{}:{}", port.portType(), port.UID()))
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioDevice;
 
@@ -36,7 +52,9 @@ impl AudioDevice {
         vec![(8_000, 768_000)]
     }
 
-    /// Asks the system to run the output at `rate`. True when it does so now.
+    /// Asks the system to run the output at `rate`. True when it does so now. (False
+    /// says that this output does not run at that rate: the engine remembers it for
+    /// the [`route`] and asks for the next best.)
     pub fn set_nominal_rate(&self, rate: u32, timeout: Duration) -> bool {
         if self.nominal_rate() == Some(rate) {
             return true;
