@@ -7,8 +7,13 @@ package app.oneum.android;
 final class Native {
     private Native() {}
 
-    /** What the system's bars, the camera cut-out and the keyboard cover, in dp. */
-    static native void onInsets(float top, float left, float bottom, float right, float keyboard);
+    /**
+     * What the system's bars, the camera cut-out and the keyboard cover, in dp, and
+     * whether the keyboard is on the screen (1) or not (0): one that floats over the
+     * app is, and covers nothing.
+     */
+    static native void onInsets(float top, float left, float bottom, float right, float keyboard,
+            int keyboardShown);
 
     /** The phone's theme: dark (1) or light (0). */
     static native void onDark(int dark);

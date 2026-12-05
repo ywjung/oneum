@@ -230,18 +230,24 @@ pub mod testing {
 
 pub mod window {
     //! The one activity of the app fills the screen, under the system's bars.
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     /// What the system's bars, the camera cut-out and the keyboard cover, in points
     /// (as `f32` bits): top, left, bottom, right, keyboard.
     static INSETS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+    /// The on-screen keyboard is on the screen, as the system says.
+    static KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
     /// 0: not told yet, 1: light, 2: dark.
     static DARK: AtomicU32 = AtomicU32::new(0);
 
-    pub(in crate::platform::android) fn set_insets(points: [f32; 5]) {
+    pub(in crate::platform::android) fn set_insets(points: [f32; 5], keyboard_shown: bool) {
         // The keyboard went away without the app asking (the system's Back, its own
-        // key for that): the field it typed into is told.
-        if inset(4) > 0.0 && points[4] <= 0.0 {
+        // key for that): the field it typed into is told. Whether it went is not read
+        // off what it covers: a keyboard that floats over the app covers nothing while
+        // it is there (put away, it would never be seen to go), and one that is
+        // changed from lying at the bottom to floating stops covering while it stays
+        // (the field would lose it).
+        if KEYBOARD_SHOWN.swap(keyboard_shown, Ordering::AcqRel) && !keyboard_shown {
             super::text_input::keyboard_went();
         }
         for (slot, value) in INSETS.iter().zip(points) {

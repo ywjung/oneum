@@ -34,6 +34,10 @@ final class InputView extends View {
         this.typing = typing;
     }
 
+    boolean isTyping() {
+        return typing;
+    }
+
     /**
      * Where the letter that ends at `end` begins: one unit before it, or two for a
      * letter that takes two in Java's strings (an emoji, a rare Chinese character).

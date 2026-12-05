@@ -340,8 +340,11 @@ public final class MainActivity extends NativeActivity {
         Insets bars = insets.getInsets(
                 WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
         Insets keyboard = insets.getInsets(WindowInsets.Type.ime());
+        // Whether the keyboard is on the screen is told apart from what it covers: one
+        // that floats over the app covers nothing of it.
+        boolean keyboardShown = insets.isVisible(WindowInsets.Type.ime());
         Native.onInsets(bars.top / density, bars.left / density, bars.bottom / density,
-                bars.right / density, keyboard.bottom / density);
+                bars.right / density, keyboard.bottom / density, keyboardShown ? 1 : 0);
     }
 
     private void tellTheme(Configuration configuration) {
@@ -574,9 +577,25 @@ public final class MainActivity extends NativeActivity {
         runOnUiThread(() -> input.setSecret(secret));
     }
 
-    /** The input method starts from nothing (the field was changed by a touch). */
-    public void resetKeyboard() {
-        runOnUiThread(() -> input.clear());
+    /**
+     * The screen was touched while a field is typed into. The input method starts from
+     * nothing if it `held` something (the touch may have changed the field), and the
+     * keyboard is asked for again, as a text field of the system's asks at every tap:
+     * it may have gone without the app hearing of it, and the field that is tapped
+     * would not get it back (the app asks only when a field begins to be typed into).
+     * Nothing happens if the keyboard is up.
+     */
+    public void touchedWhileTyping(boolean held) {
+        runOnUiThread(() -> {
+            if (held) {
+                input.clear();
+            }
+            InputMethodManager manager = getSystemService(InputMethodManager.class);
+            if (manager != null && input.isTyping()) {
+                input.requestFocus();
+                manager.showSoftInput(input, 0);
+            }
+        });
     }
 
     /**

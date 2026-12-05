@@ -90,9 +90,15 @@ pub fn take_dismissed() -> bool {
     DISMISSED.swap(false, Ordering::AcqRel)
 }
 
-/// The field was changed by something other than the keyboard (a tap moved the caret,
-/// a button emptied it): what the input method holds no longer stands for the end of
-/// the field's text, so it starts from nothing, and so does what it was composing.
+/// The screen was touched while a field has the keyboard's attention. The field may
+/// have been changed by the touch (a tap moved the caret, a button emptied it): what
+/// the input method holds no longer stands for the end of the field's text, so it
+/// starts from nothing, and so does what it was composing.
+///
+/// The keyboard is asked for again as well (nothing happens if it is up). It may have
+/// gone without the app being told ([`keyboard_went`] hears of it only through the
+/// window's margins), and the field still has the attention then: a tap on it changes
+/// nothing the keyboard would be asked for by, and it would stay away.
 pub fn reset() {
     if !ACTIVE.load(Ordering::Acquire) {
         return;
@@ -101,9 +107,7 @@ pub fn reset() {
         let mut state = state();
         !std::mem::take(&mut state.held).is_empty()
     };
-    if had {
-        super::java::reset_keyboard();
-    }
+    super::java::touched_while_typing(had);
 }
 
 /// The input method now holds `now`: what differs from before becomes key presses.

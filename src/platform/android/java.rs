@@ -188,9 +188,11 @@ pub(super) fn secret_keyboard(secret: bool) {
     tell(jni_str!("secretKeyboard"), "secretKeyboard", secret);
 }
 
-/// Has the input method forget what it holds and what it was composing.
-pub(super) fn reset_keyboard() {
-    ask(jni_str!("resetKeyboard"), "resetKeyboard");
+/// The screen was touched while a field is typed into: the input method forgets what
+/// it holds and what it was composing (if it `held` something), and the keyboard is
+/// asked for again in case it had gone.
+pub(super) fn touched_while_typing(held: bool) {
+    tell(jni_str!("touchedWhileTyping"), "touchedWhileTyping", held);
 }
 
 /// Has the app opened again once this process is gone (see `RelaunchActivity`).

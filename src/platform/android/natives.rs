@@ -24,7 +24,8 @@ fn paths(joined: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// What the system's bars, the camera cut-out and the keyboard cover, in points.
+/// What the system's bars, the camera cut-out and the keyboard cover, in points, and
+/// whether the keyboard is on the screen (1) or not (0).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_oneum_android_Native_onInsets<'caller>(
     _env: EnvUnowned<'caller>,
@@ -34,8 +35,9 @@ pub extern "system" fn Java_app_oneum_android_Native_onInsets<'caller>(
     bottom: jfloat,
     right: jfloat,
     keyboard: jfloat,
+    keyboard_shown: jint,
 ) {
-    window::set_insets([top, left, bottom, right, keyboard]);
+    window::set_insets([top, left, bottom, right, keyboard], keyboard_shown != 0);
     app_hooks::wake();
 }
 
