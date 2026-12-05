@@ -230,9 +230,12 @@ fn song_lines(facts: SongFacts) -> Vec<SongLine> {
         lines.push(SongLine::ShowInFolder);
     }
     if facts.playing {
+        // Where it is among all songs (on a desk: a click on its title). A song of a
+        // media server is not among them.
+        if !facts.remote {
+            lines.push(SongLine::ShowInSongs);
+        }
         lines.extend([
-            // Where it is among all songs (on a desk: a click on its title).
-            SongLine::ShowInSongs,
             SongLine::StopAfter,
             // A section of the song to play over and over: where it begins, where it
             // ends, and off again, one step at each choice.
@@ -1053,6 +1056,61 @@ fn artist_line<'a>(track: &'a Track, unknown: &'a str) -> &'a str {
     } else {
         &track.artist
     }
+}
+
+/// Whether the pages of the library have a place for this song: the page of its album,
+/// those of its genres, its row among all songs. Not a song of a media server or of a
+/// network folder: it plays without being in the library, and a page that was opened
+/// for it would be an empty one.
+fn in_library(track: &Track) -> bool {
+    !crate::library::Library::is_remote(track.id)
+}
+
+/// The song that plays, in the player: its title, and below it who it is by and what
+/// it is on. A tap on it leads to its album, where the library has that: true when it
+/// was tapped then. (Of another song nothing says that it leads there, to a screen
+/// reader either.)
+fn player_title(ui: &mut Ui, s: &crate::i18n::Strings, rect: Rect, track: Option<&Track>) -> bool {
+    let (title, below) = match track {
+        Some(track) => {
+            let artist = artist_line(track, s.unknown_artist);
+            let below = if track.album.is_empty() {
+                artist.to_string()
+            } else {
+                format!("{artist} — {}", track.album)
+            };
+            (track.title.clone(), below)
+        }
+        None => (String::new(), String::new()),
+    };
+    let leads_on = track.is_some_and(in_library);
+    let sense = if leads_on {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, ui.scope_id().with("phone-player-text"), sense);
+    // (A screen reader is told what it is: the song, and where a tap on it goes.)
+    if track.is_some() {
+        let (role, said) = if leads_on {
+            (
+                egui::Role::Button,
+                format!("{title}, {below}. {}", s.go_to_album),
+            )
+        } else {
+            (egui::Role::Label, format!("{title}, {below}"))
+        };
+        response.widget_info(|| egui::WidgetInfo::labeled(role, true, &said));
+    }
+    two_lines(
+        ui,
+        rect,
+        RichText::new(title)
+            .font(theme::semibold(20.0))
+            .color(ui.visuals().strong_text_color()),
+        Some(RichText::new(below).font(font(15.0)).color(theme::dim(ui))),
+    );
+    leads_on && response.clicked()
 }
 
 impl OneumApp {
@@ -3975,40 +4033,9 @@ impl OneumApp {
         );
         let heart = more.translate(vec2(-TOUCH, 0.0));
         let text = Rect::from_min_max(line.min, pos2(heart.left() - 6.0, line.bottom()));
-        let (title, below) = match &track {
-            Some(track) => {
-                let artist = artist_line(track, s.unknown_artist);
-                let below = if track.album.is_empty() {
-                    artist.to_string()
-                } else {
-                    format!("{artist} — {}", track.album)
-                };
-                (track.title.clone(), below)
-            }
-            None => (String::new(), String::new()),
-        };
-        let text_response = ui.interact(
-            text,
-            ui.scope_id().with("phone-player-text"),
-            Sense::click(),
-        );
-        // (A screen reader is told what it is: the song, and that a tap goes to its
-        // album.)
-        if track.is_some() {
-            let said = format!("{title}, {below}. {}", s.go_to_album);
-            text_response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &said));
-        }
-        two_lines(
-            ui,
-            text,
-            RichText::new(title)
-                .font(theme::semibold(20.0))
-                .color(ui.visuals().strong_text_color()),
-            Some(RichText::new(below).font(font(15.0)).color(theme::dim(ui))),
-        );
+        let to_album = player_title(ui, s, text, track.as_deref());
         if let Some(track) = &track {
-            if text_response.clicked() {
+            if to_album {
                 actions.push(Action::Go(Nav::Album(track.album_key)));
             }
             let heart_response = ui.interact(
@@ -6036,6 +6063,109 @@ mod tests {
             ..SongFacts::default()
         });
         assert_eq!(queued.last(), Some(&RemoveFromQueue));
+    }
+
+    /// A song of a media server plays without being in the library: its sheet does
+    /// not offer to show it among the library's songs (the page would open on nothing),
+    /// nor its album or its folder. What is about the song that plays is still there.
+    #[test]
+    fn the_sheet_of_a_song_of_a_media_server_leads_to_no_page_of_the_library() {
+        use SongLine::*;
+        let lines = song_lines(SongFacts {
+            remote: true,
+            playing: true,
+            artist: true,
+            in_queue: true,
+            file_manager: true,
+            ..SongFacts::default()
+        });
+        for of_the_library in [ShowInSongs, GoToAlbum, ShowInFolder] {
+            assert!(!lines.contains(&of_the_library), "{of_the_library:?}");
+        }
+        assert_eq!(
+            lines[lines.len() - 4..],
+            [StopAfter, Section, Sleep, RemoveFromQueue]
+        );
+    }
+
+    /// The title of the song that plays, in the player, as a screen reader is told
+    /// of it (what it is, and what it says), and whether a tap on it asks for the
+    /// album.
+    fn title_in_the_player(track: &Track) -> (egui::accesskit::Role, String, bool) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let at = Rect::from_min_size(pos2(20.0, 100.0), vec2(300.0, 52.0));
+        let finger = |pressed| {
+            vec![
+                egui::Event::PointerMoved(at.center()),
+                egui::Event::PointerButton {
+                    pos: at.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        let mut told = None;
+        let mut to_album = false;
+        for (pass, events) in [Vec::new(), finger(true), finger(false)]
+            .into_iter()
+            .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 800.0))),
+                events,
+                time: Some(pass as f64 * 0.05),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                to_album |= player_title(ui, &crate::i18n::EN, at, Some(track));
+            });
+            // (The font texture is not drawn anywhere here.)
+            output.textures_delta.clear();
+            let update = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .expect("an accessibility tree");
+            // (The one node that is as large as the whole title: the two lines of
+            // text in it are told as texts of their own.)
+            told = update.nodes.iter().find_map(|(_, node)| {
+                let bounds = node.bounds()?;
+                ((bounds.y1 - bounds.y0 - 52.0).abs() < 0.5).then(|| {
+                    let words = node.label().or(node.value()).unwrap_or_default();
+                    (node.role(), words.to_string())
+                })
+            });
+        }
+        let (role, words) = told.expect("the title is told to a screen reader");
+        (role, words, to_album)
+    }
+
+    /// The title of the song that plays leads to its album. Not that of a song of a
+    /// media server, which is in no album of the library: it is told as what plays,
+    /// not as a button that goes to an album, and a tap on it opens no page.
+    #[test]
+    fn the_title_of_a_song_of_a_media_server_leads_to_no_album() {
+        let own = crate::model::test_track(3);
+        assert_eq!(
+            title_in_the_player(&own),
+            (
+                egui::accesskit::Role::Button,
+                "Song 3, Artist — Album. Go to Album".to_string(),
+                true
+            )
+        );
+        let server = crate::model::test_track(-3);
+        assert!(!in_library(&server));
+        assert_eq!(
+            title_in_the_player(&server),
+            (
+                egui::accesskit::Role::Label,
+                "Song -3, Artist — Album".to_string(),
+                false
+            )
+        );
     }
 
     /// "Find" shows the search tab and gives its field the keyboard: not behind a

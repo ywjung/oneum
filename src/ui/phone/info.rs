@@ -5,7 +5,8 @@
 use super::super::icons::{self, Icon};
 use super::super::panels::{kilohertz, known_artist, role_label, signal_path_block};
 use super::super::{Action, Nav, OneumApp, lists, theme};
-use super::{SIDE, Sheet, font, held};
+use super::{SIDE, Sheet, font, held, in_library};
+use crate::i18n::Strings;
 use crate::model::Track;
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Ui, pos2, vec2};
 use std::sync::Arc;
@@ -93,6 +94,29 @@ fn info_line(
     response.clicked()
 }
 
+/// The line of the song's album (none where it has no album): the way on to the
+/// album's page, for a song the library has. True when it was tapped. (A song of a
+/// media server is in no album of the library: its album is told, and leads nowhere.)
+fn album_line(ui: &mut Ui, s: &Strings, track: &Track) -> bool {
+    let leads_on = in_library(track);
+    !track.album.is_empty() && info_line(ui, "album", s.col_album, &track.album, leads_on)
+}
+
+/// The lines of the song's genres, each under `name`: every one is a way to the other
+/// songs of its kind, for a song the library has (it is one of them then; with a song
+/// of a media server the library may have none of that kind). The genre that was
+/// tapped.
+fn genre_lines<'a>(ui: &mut Ui, name: &str, genres: &'a str, track: &Track) -> Option<&'a str> {
+    let leads_on = in_library(track);
+    let mut tapped = None;
+    for genre in lists::genres(genres) {
+        if info_line(ui, ("genre", genre), name, genre, leads_on) {
+            tapped = Some(genre);
+        }
+    }
+    tapped
+}
+
 /// What the lines below are about.
 fn info_heading(ui: &mut Ui, text: &str) {
     ui.add_space(16.0);
@@ -136,7 +160,7 @@ impl OneumApp {
                 ui.visuals().warn_fg_color,
             );
         }
-        if !track.album.is_empty() && info_line(ui, "album", s.col_album, &track.album, true) {
+        if album_line(ui, s, track) {
             actions.push(Action::Go(Nav::Album(track.album_key)));
             close = true;
         }
@@ -170,12 +194,9 @@ impl OneumApp {
         let rows = self.info_rows(track, details.as_deref());
         for (index, (name, value)) in rows.into_iter().enumerate() {
             if name == s.info_genre {
-                // Every genre is a way to the other songs of its kind.
-                for genre in lists::genres(&value) {
-                    if info_line(ui, ("genre", genre), name, genre, true) {
-                        actions.push(Action::Go(Nav::Genre(genre.to_string())));
-                        close = true;
-                    }
+                if let Some(genre) = genre_lines(ui, name, &value, track) {
+                    actions.push(Action::Go(Nav::Genre(genre.to_string())));
+                    close = true;
                 }
             } else {
                 info_line(ui, ("row", index), name, &value, false);
@@ -278,5 +299,145 @@ impl OneumApp {
         }
         ui.add_space(8.0);
         close
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::test_track;
+    use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, accesskit};
+
+    /// The lines of a song's album and genres on the screen of a phone.
+    struct Lines {
+        ctx: Context,
+        time: f64,
+    }
+
+    /// What a pass showed and did: the lines as a screen reader is told of them (as
+    /// what leads on, or as what only says something), each with its middle, and what
+    /// was tapped.
+    #[derive(Debug, Default)]
+    struct Pass {
+        lead_on: Vec<(String, Pos2)>,
+        only_say: Vec<(String, Pos2)>,
+        album: bool,
+        genre: Option<String>,
+    }
+
+    impl Pass {
+        fn words(lines: &[(String, Pos2)]) -> Vec<&str> {
+            lines.iter().map(|(words, _)| words.as_str()).collect()
+        }
+    }
+
+    impl Lines {
+        fn new() -> Self {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            Self { ctx, time: 0.0 }
+        }
+
+        fn pass(&mut self, events: Vec<Event>, track: &Track) -> Pass {
+            self.time += 0.05;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0))),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let mut said = Pass::default();
+            let mut output = self.ctx.run_ui(input, |ui| {
+                said.album = album_line(ui, &crate::i18n::EN, track);
+                said.genre = genre_lines(ui, "Genre", &track.genre, track).map(str::to_owned);
+            });
+            // (The font texture is not drawn anywhere here.)
+            output.textures_delta.clear();
+            let update = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .expect("an accessibility tree");
+            for (_, node) in &update.nodes {
+                let Some(bounds) = node.bounds() else {
+                    continue;
+                };
+                let middle = pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                );
+                match node.role() {
+                    accesskit::Role::Button => {
+                        let words = node.label().unwrap_or_default().to_string();
+                        said.lead_on.push((words, middle));
+                    }
+                    accesskit::Role::Label => {
+                        let words = node.value().unwrap_or_default().to_string();
+                        said.only_say.push((words, middle));
+                    }
+                    _ => {}
+                }
+            }
+            // (The tree names its nodes in no order: from the top of the screen.)
+            for lines in [&mut said.lead_on, &mut said.only_say] {
+                lines.sort_by(|(_, a), (_, b)| a.y.total_cmp(&b.y));
+            }
+            said
+        }
+
+        /// A finger goes down at `at` and up again.
+        fn tap(&mut self, at: Pos2, track: &Track) -> Pass {
+            let finger = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::default(),
+                    },
+                ]
+            };
+            self.pass(finger(true), track);
+            let lifted = self.pass(finger(false), track);
+            self.pass(vec![Event::PointerGone], track);
+            lifted
+        }
+    }
+
+    /// The album and the genres of a song lead to their pages in the library. Not
+    /// those of a song of a media server: it is in no album of the library and among
+    /// no genre's songs, the page would be an empty one. They are told as what the
+    /// song is of, and a tap on them does nothing.
+    #[test]
+    fn the_album_and_the_genres_of_a_song_of_a_media_server_lead_nowhere() {
+        let of = |id| {
+            let mut track = test_track(id);
+            track.album = "Kind of Blue".into();
+            track.genre = "Jazz; Modal".into();
+            track
+        };
+        let told = ["Album Kind of Blue", "Genre Jazz", "Genre Modal"];
+        // A song of the library: each line is a way on.
+        let own = of(7);
+        let mut lines = Lines::new();
+        let shown = lines.pass(Vec::new(), &own);
+        assert_eq!(Pass::words(&shown.lead_on), told);
+        assert!(lines.tap(shown.lead_on[0].1, &own).album);
+        assert_eq!(
+            lines.tap(shown.lead_on[2].1, &own).genre.as_deref(),
+            Some("Modal")
+        );
+        // A song of a media server (those have ids below zero).
+        let server = of(-7);
+        assert!(crate::library::Library::is_remote(server.id));
+        let mut lines = Lines::new();
+        let shown = lines.pass(Vec::new(), &server);
+        assert_eq!(Pass::words(&shown.lead_on), [""; 0], "nothing leads on");
+        assert_eq!(Pass::words(&shown.only_say), told);
+        for (words, at) in &shown.only_say {
+            let tapped = lines.tap(*at, &server);
+            assert!(!tapped.album && tapped.genre.is_none(), "{words}");
+        }
     }
 }
