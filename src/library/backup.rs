@@ -41,6 +41,13 @@ const FORMAT: &str = "oneum-library-data";
 pub const VERSION: u32 = 1;
 /// What a playlist is marked with whose name is taken by another list.
 const MARK: &str = "2";
+/// The longest and the deepest name that is looked for under another name (see
+/// `match_elsewhere`): no file's path is longer than 4,096 bytes on any system, and
+/// no library lies this deep. A name beyond either is a damaged file's. Every part of
+/// a name is an end that is looked up, so one of a hundred thousand parts would take
+/// the time and the memory of a library of that many songs.
+const MAX_NAME_BYTES: usize = 4096;
+const MAX_NAME_PARTS: usize = 64;
 
 /// The file as a whole.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +56,11 @@ pub struct LibraryData {
     pub version: u32,
     /// Unix seconds.
     pub written_at: i64,
+    /// Each song says whether its name begins with its music folder's own name (see
+    /// [`Song::without_folder`]). Left out by the builds that did not know of it: of
+    /// their names it cannot be told (see `Library::import_data`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub folders_told: bool,
     pub songs: Vec<Song>,
     /// The plays that are remembered one by one: `(index into songs, unix seconds)`,
     /// oldest first.
@@ -74,8 +86,8 @@ pub struct Song {
     /// The name begins with no music folder's own name: a song of a music folder
     /// without one (the top of a drive), or of no music folder. Left out for every
     /// other song. It tells how much of the name has to be found again where the
-    /// music lies elsewhere (see `match_elsewhere`); a file of a build that did not
-    /// write it reads as if every name began with a folder's.
+    /// music lies elsewhere (see `match_elsewhere`), in a file that says so as a
+    /// whole ([`LibraryData::folders_told`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub without_folder: bool,
     /// For someone who reads the file; the song is not found by it.
@@ -226,37 +238,61 @@ struct Named {
 /// would go to the other for good. That is right for an export whose folders are
 /// another program's; the app's own names say where a song lies in full.
 ///
-/// Both are `(id, name, whether the name begins with a music folder's name)`. A
-/// file of a build that did not say so reads as if every name did, as nearly all do.
+/// Both are `(id, name, whether the name begins with a music folder's name)`. Of
+/// the names of a file that does not say so (an earlier build's) none is taken to:
+/// see `Library::import_data`. A name no path can be (`MAX_NAME_BYTES`,
+/// `MAX_NAME_PARTS`) is not looked for at all.
 fn match_elsewhere(
     theirs: &[(u32, &str, bool)],
     ours: &[(TrackId, &str, bool)],
 ) -> apple::TailMatch<u32, TrackId> {
-    let parts = |name: &str| -> Vec<String> {
-        name.split('/')
-            .filter(|part| !part.is_empty())
-            .map(|part| part.nfc().collect::<String>().to_lowercase())
-            .collect()
-    };
-    // What of a name has to be the end of another: all below its music folder.
-    let below = |parts: &[String], with_folder: bool| -> Option<String> {
-        let below = match parts {
-            [_, below @ ..] if with_folder && below.len() >= 2 => below,
-            whole => whole,
-        };
-        (below.len() >= 2).then(|| below.join("/"))
-    };
-    /// The names by an end of theirs: every end of at least two parts.
-    fn by_end(names: &[Vec<String>]) -> HashMap<String, Vec<usize>> {
-        let mut by_end: HashMap<String, Vec<usize>> = HashMap::new();
-        for (at, parts) in names.iter().enumerate() {
-            for from in 0..parts.len().saturating_sub(1) {
-                by_end.entry(parts[from..].join("/")).or_default().push(at);
+    /// A name as it is compared: its parts composed and in small letters, with `/`
+    /// between them, and where each part begins. An end of the name is then a piece
+    /// of this text, not a text of its own.
+    struct Parts {
+        text: String,
+        starts: Vec<usize>,
+    }
+    impl Parts {
+        fn of(name: &str) -> Self {
+            let none = || Parts {
+                text: String::new(),
+                starts: Vec::new(),
+            };
+            let mut parts = none();
+            if name.len() > MAX_NAME_BYTES {
+                return parts;
+            }
+            for part in name.split('/').filter(|part| !part.is_empty()) {
+                if parts.starts.len() == MAX_NAME_PARTS {
+                    return none();
+                }
+                if !parts.starts.is_empty() {
+                    parts.text.push('/');
+                }
+                parts.starts.push(parts.text.len());
+                parts
+                    .text
+                    .push_str(&part.nfc().collect::<String>().to_lowercase());
+            }
+            parts
+        }
+        /// Every end of the name of at least two parts, the whole of it first.
+        fn ends(&self) -> impl Iterator<Item = &str> {
+            let ends = self.starts.len().saturating_sub(1);
+            self.starts[..ends].iter().map(|start| &self.text[*start..])
+        }
+        /// What of the name has to be the end of another: all below its music
+        /// folder, where that is at least a folder and the file.
+        fn below(&self, with_folder: bool) -> Option<&str> {
+            match self.starts[..] {
+                [_, below, _, ..] if with_folder => Some(&self.text[below..]),
+                [_, _, ..] => Some(&self.text),
+                _ => None,
             }
         }
-        by_end
     }
-    fn by_text(texts: &[Option<String>]) -> HashMap<&str, Vec<usize>> {
+    fn by_text<'a>(texts: &[Option<&'a str>]) -> HashMap<&'a str, Vec<usize>> {
         let mut by_text: HashMap<&str, Vec<usize>> = HashMap::new();
         for (at, text) in texts.iter().enumerate() {
             if let Some(text) = text {
@@ -264,6 +300,27 @@ fn match_elsewhere(
             }
         }
         by_text
+    }
+    /// The names that end with what lies below the folder of a name of the other
+    /// side (`wanted`), by that end: the first two of them, as more than one is all
+    /// that counts. (Not every end of every name: that many texts are many times
+    /// the size of the file they come from.)
+    fn by_end<'a>(
+        names: &[Parts],
+        wanted: &HashMap<&'a str, Vec<usize>>,
+    ) -> HashMap<&'a str, Vec<usize>> {
+        let mut by_end: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, name) in names.iter().enumerate() {
+            for end in name.ends() {
+                if let Some((end, _)) = wanted.get_key_value(end) {
+                    let those = by_end.entry(*end).or_default();
+                    if those.len() < 2 {
+                        those.push(at);
+                    }
+                }
+            }
+        }
+        by_end
     }
     /// The songs of the other side that fit one song: none, one, or more than one
     /// (which ones no longer matters).
@@ -286,50 +343,52 @@ fn match_elsewhere(
     }
     // The songs of `others` that fit each song of `names`: those that end with what
     // lies below its folder, and those of which what lies below theirs is its end.
-    let fits = |names: &[Vec<String>],
-                below_names: &[Option<String>],
-                others_by_end: &HashMap<String, Vec<usize>>,
-                others_by_below: &HashMap<&str, Vec<usize>>|
-     -> Vec<Fits> {
+    fn fits(
+        names: &[Parts],
+        below_names: &[Option<&str>],
+        others_by_end: &HashMap<&str, Vec<usize>>,
+        others_by_below: &HashMap<&str, Vec<usize>>,
+    ) -> Vec<Fits> {
         names
             .iter()
             .zip(below_names)
-            .map(|(parts, below)| {
+            .map(|(name, below)| {
                 let mut fits = Fits::None;
                 if let Some(below) = below {
                     fits.add(others_by_end.get(below));
                 }
-                for from in 0..parts.len().saturating_sub(1) {
-                    fits.add(others_by_below.get(parts[from..].join("/").as_str()));
+                for end in name.ends() {
+                    fits.add(others_by_below.get(end));
                 }
                 fits
             })
             .collect()
-    };
+    }
 
-    let their_parts: Vec<Vec<String>> = theirs.iter().map(|(_, name, _)| parts(name)).collect();
-    let our_parts: Vec<Vec<String>> = ours.iter().map(|(_, name, _)| parts(name)).collect();
-    let their_below: Vec<Option<String>> = their_parts
+    let their_parts: Vec<Parts> = theirs.iter().map(|(_, name, _)| Parts::of(name)).collect();
+    let our_parts: Vec<Parts> = ours.iter().map(|(_, name, _)| Parts::of(name)).collect();
+    let their_below: Vec<Option<&str>> = their_parts
         .iter()
         .zip(theirs)
-        .map(|(parts, (_, _, with_folder))| below(parts, *with_folder))
+        .map(|(parts, (_, _, with_folder))| parts.below(*with_folder))
         .collect();
-    let our_below: Vec<Option<String>> = our_parts
+    let our_below: Vec<Option<&str>> = our_parts
         .iter()
         .zip(ours)
-        .map(|(parts, (_, _, with_folder))| below(parts, *with_folder))
+        .map(|(parts, (_, _, with_folder))| parts.below(*with_folder))
         .collect();
+    let (theirs_by_below, ours_by_below) = (by_text(&their_below), by_text(&our_below));
     let for_theirs = fits(
         &their_parts,
         &their_below,
-        &by_end(&our_parts),
-        &by_text(&our_below),
+        &by_end(&our_parts, &theirs_by_below),
+        &ours_by_below,
     );
     let for_ours = fits(
         &our_parts,
         &our_below,
-        &by_end(&their_parts),
-        &by_text(&their_below),
+        &by_end(&their_parts, &ours_by_below),
+        &theirs_by_below,
     );
     let mut found = HashMap::new();
     let mut doubtful = HashSet::new();
@@ -541,6 +600,7 @@ impl Library {
             format: FORMAT.into(),
             version: VERSION,
             written_at: super::unix_now(),
+            folders_told: true,
             songs,
             plays,
             listened,
@@ -605,12 +665,22 @@ impl Library {
             }
         }
         let taken: HashSet<TrackId> = found.values().copied().collect();
+        // A file of an earlier build does not say which of its names begin with a
+        // music folder's name: nearly all do, but one written where the music folder
+        // was the top of a drive begins with the artist's folder, and without that
+        // part it is any artist's album of that name. So none is taken to begin with
+        // one: such a name is found by the whole of it (below a folder here, or
+        // where what lies below a folder here is its end), which finds a song under
+        // a music folder of another name as well.
         let theirs: Vec<(u32, &str, bool)> = data
             .songs
             .iter()
             .enumerate()
             .filter(|(at, _)| !found.contains_key(&(*at as u32)))
-            .map(|(at, song)| (at as u32, song.file.as_str(), !song.without_folder))
+            .map(|(at, song)| {
+                let with_folder = data.folders_told && !song.without_folder;
+                (at as u32, song.file.as_str(), with_folder)
+            })
             .collect();
         let rest: Vec<(TrackId, &str, bool)> = ours
             .iter()
@@ -918,9 +988,29 @@ mod tests {
         );
     }
 
+    /// A name no file's path can be (deeper or longer than any) is a damaged file's:
+    /// it is not taken apart to be looked for elsewhere, where every part of it is
+    /// an end to look up. A name with a hundred thousand parts is read and nothing
+    /// more; names as deep as a library's are found as before.
+    #[test]
+    fn a_name_no_path_can_be_is_not_looked_for_elsewhere() {
+        let fits = |theirs: &str, ours: &str| {
+            let matched = match_elsewhere(&[(0, theirs, true)], &[(100, ours, true)]);
+            (matched.found.len(), matched.doubtful.len())
+        };
+        let deep = |folder: &str, parts: usize| format!("{folder}/{}01.flac", "d/".repeat(parts));
+        assert_eq!(fits(&deep("Music", 20), &deep("노래", 20)), (1, 0));
+        assert_eq!(fits(&deep("Music", 100), &deep("노래", 100)), (0, 0));
+        let long = |folder: &str| format!("{folder}/{}/01.flac", "x".repeat(5_000));
+        assert_eq!(fits(&long("Music"), &long("노래")), (0, 0));
+        assert_eq!(fits(&deep("Music", 100_000), "노래/d/01.flac"), (0, 0));
+        assert_eq!(fits("Music/d/01.flac", &deep("노래", 100_000)), (0, 0));
+    }
+
     /// A song whose name begins with no music folder's name is written as such, and
-    /// read back as such; a file that does not say it (an earlier build's) reads as
-    /// names that begin with one.
+    /// read back as such, in a file that says of itself that it tells this. A file
+    /// that does not (an earlier build's) is read as one that does not, and both
+    /// are still files of the first version, which an earlier build reads.
     #[test]
     fn a_name_without_a_folders_name_is_told_in_the_file() {
         let mut data = sample();
@@ -931,8 +1021,26 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("without_folder").count(), 1, "{text}");
+        assert!(
+            text.starts_with(
+                r#"{"format":"oneum-library-data","version":1,"written_at":1800000000,"folders_told":true,"#
+            ),
+            "{text}"
+        );
         let read = parse(text.as_bytes()).unwrap();
+        assert!(read.folders_told);
         assert!(read.songs[1].without_folder && !read.songs[0].without_folder);
+        // An earlier build's file: nothing of the kind in it.
+        let earlier = r#"{"format":"oneum-library-data","version":1,"written_at":5,
+            "songs":[{"file":"Artist/Album/1.flac"}]}"#;
+        let read = parse(earlier.as_bytes()).unwrap();
+        assert!(!read.folders_told);
+        data.folders_told = false;
+        assert!(
+            !serde_json::to_string(&data)
+                .unwrap()
+                .contains("folders_told")
+        );
     }
 
     fn sample() -> LibraryData {
@@ -940,6 +1048,7 @@ mod tests {
             format: FORMAT.into(),
             version: VERSION,
             written_at: 1_800_000_000,
+            folders_told: true,
             songs: vec![
                 Song {
                     file: "Music/A/B/1.flac".into(),

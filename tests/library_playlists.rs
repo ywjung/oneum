@@ -1214,6 +1214,67 @@ fn library_data_keeps_a_list_beside_one_named_with_brackets() {
     assert_eq!(last.playlists().len(), 3);
 }
 
+/// A file of an earlier build does not say which of its names begin with a music
+/// folder's own name. One written where the music folder was the top of a drive
+/// begins with the artist's folder ("Queen/Greatest Hits/01.wav"): that is no folder
+/// name to leave out, and another artist's album of the same name is not taken for
+/// it. The song itself is found, below a music folder and where the names are the
+/// same but for the folder's.
+#[test]
+fn library_data_of_an_earlier_build_is_found_by_the_whole_of_its_names() {
+    let written_by_an_earlier_build = |name: &str| {
+        format!(
+            r#"{{"format":"oneum-library-data","version":1,"written_at":1700000000,
+            "songs":[{{"file":"{name}","plays":3,"favorite":true,"rating":5}}]}}"#
+        )
+    };
+    let library_with = |song: &str| {
+        let env = TestEnv::new();
+        let music = env.dir.path().join("Music");
+        write_tagged_wav(&music.join(song), 300, "One", "X", "Greatest Hits");
+        let library = env.open();
+        library.add_folder(&music).unwrap();
+        wait_scan(&library);
+        (env, library)
+    };
+    let taken = |library: &Library, name: &str, env: &TestEnv| {
+        let file = env.dir.path().join("OnEum Library.json");
+        fs::write(&file, written_by_an_earlier_build(name)).unwrap();
+        let result = library.import_data(&file).expect("takes in");
+        let song = library.snapshot().tracks[0].clone();
+        (
+            (result.matched, result.unmatched, result.ambiguous),
+            (song.rating, song.favorite, song.play_count),
+        )
+    };
+
+    // Another artist's album of that name: not the song.
+    let (env, library) = library_with("ABBA/Greatest Hits/01.wav");
+    assert_eq!(
+        taken(&library, "Queen/Greatest Hits/01.wav", &env),
+        ((0, 1, 0), (0, false, 0)),
+        "what was given to Queen's song is not ABBA's"
+    );
+    // The song, below a music folder here.
+    let (env, library) = library_with("Queen/Greatest Hits/01.wav");
+    assert_eq!(
+        taken(&library, "Queen/Greatest Hits/01.wav", &env),
+        ((1, 0, 0), (5, true, 3))
+    );
+    // A name that does begin with its folder's name, as nearly all do: found where
+    // the folder has another name, and where it lies inside the music folder.
+    let (env, library) = library_with("Queen/Greatest Hits/01.wav");
+    assert_eq!(
+        taken(&library, "노래/Queen/Greatest Hits/01.wav", &env),
+        ((1, 0, 0), (5, true, 3))
+    );
+    let (env, library) = library_with("노래/Queen/Greatest Hits/01.wav");
+    assert_eq!(
+        taken(&library, "노래/Queen/Greatest Hits/01.wav", &env),
+        ((1, 0, 0), (5, true, 3))
+    );
+}
+
 /// The listener's stars: kept in the database, found by search and by sorting, left
 /// alone by a rescan, and carried to another device by the library data file.
 #[test]
