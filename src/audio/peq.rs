@@ -157,16 +157,33 @@ fn command_not_carried_out(head: &str, words: &[&str]) -> Option<&'static str> {
         .iter()
         .find(|command| command.eq_ignore_ascii_case(head))?;
     let is = |word: &str, name: &str| word.eq_ignore_ascii_case(name);
+    // (A channel may be named by its number as well: `Channel: 1 2` is both.)
     let everything = match command {
         "Device" => matches!(words, [all] if is(all, "all")),
         "Channel" => match words {
             [all] => is(all, "all"),
-            [a, b] => (is(a, "L") && is(b, "R")) || (is(a, "R") && is(b, "L")),
+            // Both sides, each once, in either order.
+            [a, b] => matches!(
+                (stereo_side(a), stereo_side(b)),
+                (Some(false), Some(true)) | (Some(true), Some(false))
+            ),
             _ => false,
         },
         _ => false,
     };
     (!everything).then_some(command)
+}
+
+/// Which of the two channels the music is played on a word of a `Channel` command
+/// names: the left (`false`) or the right (`true`). Equalizer APO takes a channel by
+/// its position (`L`, `R`) or by its number, counted from one: the first is the left.
+/// `None` for any other channel, which the music is not played on.
+fn stereo_side(word: &str) -> Option<bool> {
+    match word.to_ascii_uppercase().as_str() {
+        "L" | "1" => Some(false),
+        "R" | "2" => Some(true),
+        _ => None,
+    }
 }
 
 impl PeqProfile {
@@ -711,6 +728,16 @@ mod tests {
             ("Channel: C", "Channel"),
             ("Channel: L R C", "Channel"),
             ("Channel:", "Channel"),
+            // One side alone, by its number or named twice over; a channel the
+            // music is not played on; a number that is no channel.
+            ("Channel: 1", "Channel"),
+            ("Channel: 2", "Channel"),
+            ("Channel: 1 1", "Channel"),
+            ("Channel: L 1", "Channel"),
+            ("Channel: 2 R", "Channel"),
+            ("Channel: 1 2 3", "Channel"),
+            ("Channel: 1 3", "Channel"),
+            ("Channel: 0 1", "Channel"),
             ("Device: all Speakers", "Device"),
         ] {
             // Wherever the line stands, and however it is written.
@@ -727,6 +754,13 @@ mod tests {
         let profile = PeqProfile::parse("x", &all).expect("parses");
         assert_eq!((profile.preamp_db, profile.filters.len()), (-3.0, 2));
         assert!(PeqProfile::parse("x", &format!("channel: l r\n{FILTER}")).is_ok());
+        // The two channels by their numbers (the first is the left), or one by its
+        // number and one by its name: both of them all the same.
+        for both in ["1 2", "2 1", "L 2", "1 R", "2 l"] {
+            let text = format!("Channel: {both}\nPreamp: -2 dB\n{FILTER}\n");
+            let profile = PeqProfile::parse("x", &text).unwrap_or_else(|e| panic!("{both}: {e:?}"));
+            assert_eq!((profile.preamp_db, profile.filters.len()), (-2.0, 1));
+        }
         // A command in a comment is a comment, and other lines are still passed over.
         let noted = format!("# Include: other.txt\nNote: Channel: L\n{FILTER}\n");
         let profile = PeqProfile::parse("x", &noted).expect("parses");
