@@ -25,7 +25,7 @@
 //!   removed. (A copy of one of its songs in another music folder shows nothing about
 //!   it.)
 use super::tags::{self, FileTags, ReadError};
-use super::{FollowedLink, Inner, art, lock, unix_now};
+use super::{FollowedLink, Inner, State, art, lock, unix_now};
 use crate::model::{Track, TrackId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -132,9 +132,110 @@ struct QueueState {
 pub(crate) struct ScanQueue {
     state: Mutex<QueueState>,
     changed: Condvar,
+    /// What was read since the folders' last recorded scans (see [`ReadAs`]).
+    read_as: ReadAs,
+}
+
+/// When a file's entry on the disk last changed (its `ctime`): seconds, and the
+/// fraction of that second in nanoseconds.
+type EntryTime = (i64, i64);
+
+/// How many files [`ReadAs`] remembers at most.
+const READ_AS_MEMORY: usize = 20_000;
+
+/// The files the library read in this run whose entry on the disk had changed since
+/// the last recorded scan of their music folder, each with the time its entry bore
+/// when it was read.
+///
+/// A whole scan reads again what changed since the one before (`changed_since`), and
+/// would read these once more for the change they were read for: a file taken in by a
+/// scan of its folder alone (every file the watcher reports) or opened by hand. While
+/// its entry is exactly as it was then, it need not be. Not kept from run to run: the
+/// first whole scan of the next run reads such a file once more.
+#[derive(Default)]
+struct ReadAs {
+    /// What was read and is not in the library yet: a reading counts once it is stored
+    /// (one that could not be stored is made again).
+    pending: Mutex<HashMap<PathBuf, EntryTime>>,
+    stored: Mutex<HashMap<PathBuf, EntryTime>>,
+}
+
+impl ReadAs {
+    /// Notes that `path` was read while its entry was of `at`.
+    fn read(&self, path: &Path, at: Option<EntryTime>) {
+        let Some(at) = at else {
+            return;
+        };
+        // A time without a fraction is that of a disk that keeps whole seconds: a
+        // change later in the same second would bear it too, and could not be told.
+        if at.1 == 0 {
+            return;
+        }
+        let mut pending = lock(&self.pending);
+        // (Full of readings that were never stored: it is only a saving, and starts
+        // anew.)
+        if pending.len() >= READ_AS_MEMORY {
+            pending.clear();
+        }
+        pending.insert(path.to_path_buf(), at);
+    }
+
+    /// What was read of `path` is in the library. `since` is when the last recorded
+    /// scan of its music folder began: only a change after that is asked about.
+    fn stored(&self, path: &Path, since: Option<i64>) {
+        let Some(at) = lock(&self.pending).remove(path) else {
+            return;
+        };
+        if since.is_none_or(|since| at.0 <= since) {
+            return;
+        }
+        let mut stored = lock(&self.stored);
+        // (Full of what nobody asked about again, a folder that left the library, say.)
+        if stored.len() >= READ_AS_MEMORY && !stored.contains_key(path) {
+            stored.clear();
+        }
+        stored.insert(path.to_path_buf(), at);
+    }
+
+    /// Whether `path` was read, and is in the library, as of an entry of `at`.
+    #[cfg(unix)]
+    fn is_as_read(&self, path: &Path, at: EntryTime) -> bool {
+        lock(&self.stored).get(path) == Some(&at)
+    }
+
+    /// Forgets what a scan of the folder at `root`, recorded as of `since`, makes
+    /// needless: what changed up to then is not asked about any more.
+    fn forget_until(&self, root: &Path, since: i64) {
+        lock(&self.stored).retain(|path, at| at.0 > since || !path.starts_with(root));
+    }
+}
+
+/// When the entry of the file at `path` last changed, where the system keeps that.
+fn entry_time(path: &Path) -> Option<EntryTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.ctime(), meta.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 impl ScanQueue {
+    /// Tells that the file at `path`, read a moment ago (`read_file`), is in the
+    /// library as it was read (see [`ReadAs`]).
+    pub(crate) fn note_stored(&self, state: &State, path: &Path) {
+        let since = state
+            .root_containing(path)
+            .and_then(|root| root.last_scan_at);
+        self.read_as.stored(path, since);
+    }
+
     /// Queues a scan of a music folder: of the whole folder when `dirs` is `None`,
     /// otherwise of the given directories. Requests for a folder that is already queued
     /// are merged; a request for the folder being scanned right now runs afterwards.
@@ -681,15 +782,22 @@ pub(crate) fn link_leads_too_far(target: &Path, root: &Path, home: Option<&Path>
 /// Both times are in whole seconds: a change in the very second that scan began
 /// counts as seen by it (as it was, unless it came in what was left of that second
 /// once the scan had looked at the file).
-fn changed_since(meta: &fs::Metadata, since: Option<i64>) -> bool {
+///
+/// Not a change the library has read the file for since, in this run (see
+/// [`ReadAs`]): the file at `path` is as it was read then.
+fn changed_since(inner: &Inner, path: &Path, meta: &fs::Metadata, since: Option<i64>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         since.is_some_and(|since| meta.ctime() > since)
+            && !inner
+                .scan
+                .read_as
+                .is_as_read(path, (meta.ctime(), meta.ctime_nsec()))
     }
     #[cfg(not(unix))]
     {
-        let _ = (meta, since);
+        let _ = (inner, path, meta, since);
         false
     }
 }
@@ -896,6 +1004,9 @@ pub(crate) fn read_file(
     folder_art: &FolderArt,
 ) -> Result<ScannedFile, ReadError> {
     inner.tag_reads.fetch_add(1, Ordering::Relaxed);
+    // (Taken before the file is read: a change that comes while it is read makes
+    // another time of it.)
+    let read_as = entry_time(path);
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut tags = match tags::read_tags(path, true) {
             Ok(tags) => tags,
@@ -930,6 +1041,7 @@ pub(crate) fn read_file(
     match &result {
         Ok(_) => {
             lock(&inner.skipped).remove(path);
+            inner.scan.read_as.read(path, read_as);
         }
         Err(err) => {
             tracing::debug!(path = %path.display(), %err, "file skipped");
@@ -1883,7 +1995,7 @@ fn walk(
                 && known_file.size == size
                 && known_file.mtime_ns == mtime
                 && !known_file.reread
-                && !changed_since(&meta, changed_after)
+                && !changed_since(inner, path, &meta, changed_after)
             {
                 counters.files_done.fetch_add(1, Ordering::Relaxed);
                 if known_file.needs_touch && out_tx.send(Outcome::Touch(known_file.id)).is_err() {
@@ -3028,6 +3140,7 @@ fn finish_scan(
                 if let Some(root) = lock(&inner.state).root_mut(root_id) {
                     root.last_scan_at = Some(began);
                 }
+                inner.scan.read_as.forget_until(root_path, began);
             }
             Err(err) => tracing::warn!(%err, "could not record the scan time"),
         }
@@ -3720,6 +3833,46 @@ mod tests {
         // Stopped before its first file, it says that too.
         other.execute("DELETE FROM prints", []).unwrap();
         assert_eq!(fill_prints(&library.inner, &|| true), PrintsPass::Stopped);
+    }
+
+    /// A reading counts once what was read is stored, for a change that came after
+    /// the folder's last recorded scan began, and for as long as the file's entry is
+    /// exactly as it was read.
+    #[cfg(unix)]
+    #[test]
+    fn a_reading_counts_once_it_is_stored() {
+        let path = Path::new("/m/a/song.flac");
+        let at: EntryTime = (1_000, 5);
+        let read = ReadAs::default();
+        read.read(path, Some(at));
+        assert!(!read.is_as_read(path, at), "not stored yet");
+        read.stored(path, Some(900));
+        assert!(read.is_as_read(path, at));
+        assert!(!read.is_as_read(path, (1_000, 6)), "changed since");
+        assert!(!read.is_as_read(Path::new("/m/a/other.flac"), at));
+        // Stored with nothing read before (a row made otherwise): nothing is known.
+        read.stored(Path::new("/m/a/other.flac"), Some(900));
+        assert!(!read.is_as_read(Path::new("/m/a/other.flac"), at));
+
+        // A change the last recorded scan had before it, a folder never recorded, a
+        // disk that keeps whole seconds: nothing to remember.
+        for (since, at) in [
+            (Some(1_000), (1_000, 5)),
+            (None, (1_000, 5)),
+            (Some(900), (1_000, 0)),
+        ] {
+            let read = ReadAs::default();
+            read.read(path, Some(at));
+            read.stored(path, since);
+            assert!(!read.is_as_read(path, at), "{since:?} {at:?}");
+        }
+
+        // A scan recorded since makes it needless, for its own folder.
+        read.forget_until(Path::new("/elsewhere"), 2_000);
+        read.forget_until(Path::new("/m"), 999);
+        assert!(read.is_as_read(path, at));
+        read.forget_until(Path::new("/m"), 1_000);
+        assert!(!read.is_as_read(path, at));
     }
 
     #[test]

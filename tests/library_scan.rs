@@ -2367,6 +2367,16 @@ fn a_rescan_reads_tags_edited_while_the_scan_before_was_under_way() {
     write_tagged_wav(&music.join("b.wav"), 320, "Song B", "Artist", "Album");
     let reads = library.debug_tag_reads();
     let other = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    // (Not before the scan thread has made the print of the first scan's file, which
+    // it does once that scan is done: held up there, it would not come to this scan.)
+    wait_until("the print of the first file", TIMEOUT, || {
+        other
+            .query_row("SELECT COUNT(*) FROM prints", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+            == 1
+    });
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     library.rescan();
     // It has read the new file, so it has been past the first one.
@@ -2393,6 +2403,53 @@ fn a_rescan_reads_tags_edited_while_the_scan_before_was_under_way() {
 
     rescan(&library);
     assert_eq!(titles(&library), ["Song B", "Song Z"]);
+}
+
+/// A file that changed after the last whole scan and was read since (by a scan of its
+/// folder alone, as the watcher asks for, or opened by hand) is not read once more by
+/// the next whole scan: on the disk it is as the library read it. One that was edited
+/// after that reading, its time kept, is. (All of them were read again, for having
+/// changed since the last whole scan, whenever a second or more lay between: always,
+/// but in a test.)
+#[test]
+fn a_whole_scan_does_not_read_again_what_was_read_since_the_one_before() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 300, "Song A", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    // (The times are compared in whole seconds.)
+    std::thread::sleep(Duration::from_millis(1100));
+
+    // A file changes and another comes: the watcher has their folder scanned alone.
+    write_tagged_wav(&music.join("a.wav"), 400, "Song A2", "Artist", "Album");
+    write_tagged_wav(&music.join("b.wav"), 320, "Song B", "Artist", "Album");
+    library.debug_rescan_dirs(std::slice::from_ref(&music));
+    wait_scan(&library);
+    // A third is opened by hand.
+    write_tagged_wav(&music.join("c.wav"), 340, "Song C", "Artist", "Album");
+    assert_eq!(library.import_files(&[music.join("c.wav")]).len(), 1);
+    assert_eq!(titles(&library), ["Song A2", "Song B", "Song C"]);
+    // And one of them is given other tags after it was read, its time put back.
+    let edited = music.join("b.wav");
+    let modified = fs::metadata(&edited).unwrap().modified().unwrap();
+    write_tagged_wav(&edited, 320, "Song Q", "Artist", "Album");
+    fs::File::options()
+        .write(true)
+        .open(&edited)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+
+    let reads = library.debug_tag_reads();
+    rescan(&library);
+    assert_eq!(titles(&library), ["Song A2", "Song C", "Song Q"]);
+    assert_eq!(
+        library.debug_tag_reads(),
+        reads + 1,
+        "the edited file alone is read again"
+    );
+    rescan(&library);
+    assert_eq!(library.debug_tag_reads(), reads + 1);
 }
 
 #[test]

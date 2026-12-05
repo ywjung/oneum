@@ -1152,6 +1152,7 @@ impl Inner {
                 }
                 None => true,
             };
+            self.scan.note_stored(&state, &track.path);
             state.insert(track, row.art_from_folder);
             committed.push((id, is_new));
         }
