@@ -1077,6 +1077,166 @@ fn a_matroska_file_is_sought_in_before_the_first_entry_of_its_index() {
     assert_eq!(difference, 0.0);
 }
 
+/// A Matroska file of `seconds` of two tones that slide upwards (so that no stretch
+/// of it is like another), at `rate`, kept without loss (FLAC), made by ffmpeg with
+/// `more` said before the output. To the file `path`; or, where `piped`, through a
+/// pipe, which leaves the file without an index and without a length, as a recording
+/// that was never finished is.
+fn matroska_of_tones(path: &std::path::Path, rate: u32, seconds: u32, more: &[&str], piped: bool) {
+    let tones = format!(
+        "aevalsrc=0.4*sin(2*PI*(200+40*t)*t)|0.4*sin(2*PI*(300+30*t)*t):s={rate}:d={seconds}"
+    );
+    let mut ffmpeg = std::process::Command::new("ffmpeg");
+    ffmpeg
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &tones])
+        .args(["-c:a", "flac", "-sample_fmt", "s16"])
+        .args(more)
+        .stdin(std::process::Stdio::null());
+    let output = if piped {
+        ffmpeg.args(["-f", "matroska", "pipe:1"]).output()
+    } else {
+        ffmpeg.arg(path).output()
+    }
+    .expect("run ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg could not write {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if piped {
+        std::fs::write(path, output.stdout).expect("written");
+    }
+}
+
+/// A place anywhere in a Matroska file is found: what comes from it is what comes
+/// there when the file is played through, also where the place lies in a later one
+/// of the file's clusters (the stretches of some seconds its sound is kept in, each
+/// with an entry in the file's index), and in the last one.
+///
+/// (The reader of these files, told to go to a place past the first cluster, stops
+/// at the beginning of the cluster after the one the place is in, and says so; for a
+/// place in the last cluster it finds nothing at all. What it said was not looked
+/// at: the song went on up to five seconds after the place sought, and ended at
+/// once for a place in its last seconds.)
+#[test]
+fn a_place_in_any_cluster_of_a_matroska_file_is_found() {
+    if !have_ffmpeg() {
+        eprintln!("note: skipped, ffmpeg is not installed");
+        return;
+    }
+    const RATE: u32 = 48_000;
+    const SECONDS: u32 = 23;
+    const TOTAL: usize = (RATE * SECONDS) as usize;
+    let dir = tempfile::tempdir().expect("temp dir");
+    // At 48 kHz with packets of 4,800 frames every packet begins at a whole number
+    // of milliseconds, which is what this container writes times in: every place is
+    // known to the frame.
+    let exact = dir.path().join("clusters.mka");
+    matroska_of_tones(&exact, RATE, SECONDS, &["-frame_size", "4800"], false);
+    let bytes = std::fs::read(&exact).expect("written");
+    let clusters = bytes
+        .windows(4)
+        .filter(|w| *w == [0x1F, 0x43, 0xB6, 0x75])
+        .count();
+    assert!(clusters >= 4, "{clusters} clusters");
+    let whole = decode_path(&exact);
+    assert_eq!(whole.len(), TOTAL * 2);
+    let info = TrackDecoder::open(&exact).expect("opens").info().clone();
+    assert_eq!(info.total_frames, Some(TOTAL as u64));
+
+    // A place in every second (so in every cluster, early and late in it), the
+    // first frames and the last ones, and around where a cluster ends.
+    let mut places: Vec<usize> = (0..SECONDS as usize)
+        .map(|second| second * RATE as usize + 1_234)
+        .collect();
+    places.extend([0, 1, 4_799, 4_800, TOTAL - 4_801, TOTAL - 4_800, TOTAL - 1]);
+    for cluster in 1..clusters {
+        let about = cluster * 5 * RATE as usize;
+        places.extend([about - 9_600, about - 1, about, about + 1, about + 9_600]);
+    }
+    places.retain(|frame| *frame < TOTAL);
+    for &frame in &places {
+        let rest = decode_from(&exact, frame as u64).expect("seeks");
+        assert_eq!(rest.len() / 2, TOTAL - frame, "frames from {frame} on");
+        assert!(rest == whole[frame * 2..], "from {frame}");
+    }
+    // Past the end: nothing.
+    for frame in [TOTAL, TOTAL + 5, TOTAL * 2] {
+        assert_eq!(decode_from(&exact, frame as u64), Some(Vec::new()));
+    }
+    // Through the feed: the position the player is told is where the sound is.
+    for start_ms in [4_900u64, 7_000, 12_500, 20_100, 22_950] {
+        let played = play_file_at(&exact, RATE, start_ms);
+        assert!(played.failures().is_empty(), "from {start_ms} ms");
+        assert_eq!(played.underruns, 0);
+        let start = (start_ms * u64::from(RATE) / 1_000) as usize;
+        assert_eq!(played.frames(), TOTAL - start, "from {start_ms} ms");
+        let expected = &whole[start * 2..];
+        let difference = max_abs_diff(&played.pcm[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]);
+        assert_eq!(difference, 0.0, "from {start_ms} ms");
+    }
+
+    // The same file as it comes out of a pipe: no index and no length, and every
+    // place is come to by reading on from the beginning.
+    let unfinished = dir.path().join("unfinished.mka");
+    matroska_of_tones(&unfinished, RATE, SECONDS, &["-frame_size", "4800"], true);
+    assert!(decode_path(&unfinished) == whole);
+    for &frame in &places {
+        let rest = decode_from(&unfinished, frame as u64).expect("seeks");
+        assert!(rest == whole[frame * 2..], "without an index, from {frame}");
+    }
+
+    // An index that is out of order (the entries for five and for ten seconds, each
+    // the element B3 with two bytes of milliseconds, with their times changed over)
+    // sends the reader to the wrong cluster for some places: every place is still
+    // come to, from an entry before it.
+    let cues = bytes
+        .windows(4)
+        .rposition(|w| w == [0x1C, 0x53, 0xBB, 0x6B])
+        .expect("an index");
+    let entry = |millis: u16| {
+        let [high, low] = millis.to_be_bytes();
+        cues + 2
+            + bytes[cues..]
+                .windows(4)
+                .position(|w| w == [0xB3, 0x82, high, low])
+                .expect("an entry at that time")
+    };
+    let (five, ten) = (entry(5_000), entry(10_000));
+    let mut disordered = bytes.clone();
+    disordered[five..five + 2].copy_from_slice(&10_000u16.to_be_bytes());
+    disordered[ten..ten + 2].copy_from_slice(&5_000u16.to_be_bytes());
+    let out_of_order = dir.path().join("out_of_order.mka");
+    std::fs::write(&out_of_order, disordered).expect("written");
+    for &frame in &places {
+        let rest = decode_from(&out_of_order, frame as u64).expect("seeks");
+        assert!(
+            rest == whole[frame * 2..],
+            "index out of order, from {frame}"
+        );
+    }
+
+    // At 44.1 kHz a millisecond is 44.1 frames, and a packet's time says where it
+    // begins to the millisecond only: a place is found to within one, also in the
+    // last frames of the file.
+    const CD: usize = 44_100;
+    const CD_TOTAL: usize = CD * SECONDS as usize;
+    let rounded = dir.path().join("rounded.mka");
+    matroska_of_tones(&rounded, CD as u32, SECONDS, &[], false);
+    let whole = decode_path(&rounded);
+    assert_eq!(whole.len(), CD_TOTAL * 2);
+    let mut places: Vec<usize> = (0..SECONDS as usize)
+        .map(|second| second * CD + 1_234)
+        .collect();
+    places.extend([CD_TOTAL - 4_000, CD_TOTAL - 100]);
+    for frame in places {
+        let rest = decode_from(&rounded, frame as u64).expect("seeks");
+        let found = (frame - 45..=frame + 45).find(|at| rest == whole[at * 2..]);
+        assert!(found.is_some(), "from {frame}: {} frames", rest.len() / 2);
+    }
+}
+
 /// A chained Ogg file (one stream after another in one file: what a recording of an
 /// internet radio is, where every song is a stream of its own) is played through
 /// all of its streams, each as the file it would be alone, one right after the

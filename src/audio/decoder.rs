@@ -11,7 +11,9 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::well_known::FORMAT_ID_OGG;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::formats::{
+    FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo, TrackType,
+};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
@@ -388,6 +390,12 @@ fn length_from(origin: i64, stated: Option<u64>) -> Option<u64> {
 /// one before the first entry of the file's index, which is at its first key frame:
 /// no more than a few seconds in.
 const READ_TO_SECONDS: u64 = 30;
+
+/// The most times a reader is asked for an earlier place after it stopped later
+/// than the place it was asked for (see [`MediaDecoder::ask_earlier`]). Each time is
+/// twice as far back as the one before, from a second on: that is back to the
+/// beginning of any file long before this many.
+const MAX_ASKS: u32 = 40;
 
 fn err(kind: PlaybackErrorKind, detail: impl Into<String>) -> PlaybackError {
     PlaybackError {
@@ -1269,25 +1277,26 @@ impl MediaDecoder {
         // (Not before the stream's first audio, whatever the rounding to the track's
         // units of time makes of the frame: a reader refuses a time before the first
         // it knows.)
-        let time = time_at(self.time_base, rate, from).max(self.first_time);
-        match self.format.seek(
-            SeekMode::Accurate,
-            SeekTo::Timestamp {
-                ts: Timestamp::new(time),
-                track_id: self.track_id,
-            },
-        ) {
+        let floor = time_at(self.time_base, rate, self.origin).max(self.first_time);
+        let time = time_at(self.time_base, rate, from).max(floor);
+        let mut answer = self.ask(time);
+        // A reader that went to the place, or before it, is done: the rest is read up
+        // to the frame below. One that did not is asked for places before it (where
+        // there are any, and the file's length is known: see `ask_earlier`).
+        if time > floor
+            && self.came_late(&answer, time, frame)
+            && let Some(past_end) = self.past_end()
+        {
+            answer = self.ask_earlier(time, floor, past_end, answer);
+        }
+        match answer {
             Ok(sought) => {
                 self.decoder.reset();
                 // The packet read ahead is still the next one where the reader stands
                 // right behind it: a reader that cannot go back (its source does not
                 // seek) reads on from where it is, and the place asked for may lie in
                 // that very packet. Anywhere else the reader gives what comes next.
-                let behind = match &self.ahead {
-                    Some(Ok(Some(packet))) => sought.actual_ts.get() == end_time(packet),
-                    _ => false,
-                };
-                if !behind {
+                if !self.behind_ahead(&sought) {
                     self.ahead = None;
                     self.at_start = false;
                 }
@@ -1329,6 +1338,142 @@ impl MediaDecoder {
                 format!("seek failed: {}", e.kind()),
             )),
             Err(other) => Err(err(PlaybackErrorKind::Corrupt, other.to_string())),
+        }
+    }
+
+    /// Tells the reader to go to `time` of the track: where it went, or why not.
+    fn ask(&mut self, time: i64) -> symphonia::core::errors::Result<SeekedTo> {
+        self.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp {
+                ts: Timestamp::new(time),
+                track_id: self.track_id,
+            },
+        )
+    }
+
+    /// Whether the reader stands right behind the packet read ahead after a seek:
+    /// that packet is then still the next one.
+    fn behind_ahead(&self, sought: &SeekedTo) -> bool {
+        match &self.ahead {
+            Some(Ok(Some(packet))) => sought.actual_ts.get() == end_time(packet),
+            _ => false,
+        }
+    }
+
+    /// Whether the reader, asked for `time` on the way to the place `frame`, did
+    /// not come to it though it is there: it stopped later than it was asked to, and
+    /// says so; or it found nothing, for a place before the end of the file.
+    ///
+    /// The reader of Matroska files does both. Told to go to a time past the file's
+    /// first cluster (the stretches of some seconds the sound is kept in, each with
+    /// an entry in the index), it goes to the right cluster, takes the cluster's time
+    /// for zero, passes over every block of it as lying before the place, and stops
+    /// at the first block of the cluster after it; in the last cluster it comes to
+    /// the end of the file and finds nothing.
+    fn came_late(
+        &self,
+        answer: &symphonia::core::errors::Result<SeekedTo>,
+        time: i64,
+        frame: u64,
+    ) -> bool {
+        match answer {
+            Ok(sought) => sought.actual_ts.get() > time && !self.behind_ahead(sought),
+            Err(SymError::SeekError(SeekErrorKind::OutOfRange)) => {
+                self.info.total_frames.is_some_and(|total| frame < total)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// A time a day past the end of the file, where its length is known (and the
+    /// stream being read is the file's first): no reader finds a place there. See
+    /// `ask_earlier` for what it is asked for.
+    fn past_end(&self) -> Option<i64> {
+        if self.base > 0 {
+            return None;
+        }
+        let rate = self.info.sample_rate;
+        let decoded = (self.info.total_frames?).checked_add(self.trim.map_or(0, |t| t.delay))?;
+        let day = u64::from(rate) * 86_400;
+        let frames = i64::try_from(decoded.checked_add(day)?).ok()?;
+        Some(time_at(
+            self.time_base,
+            rate,
+            self.origin.checked_add(frames)?,
+        ))
+    }
+
+    /// After the reader `came_late` for `time` (`first` is what it answered): asks it
+    /// for earlier and earlier times, down to `floor` (where the stream begins),
+    /// until it stops at `time` or before it. From there the place sought is read
+    /// to, which is exact whatever the reader stopped at. The answer to go on with.
+    ///
+    /// The first step back is as far as the reader stopped after the place, and no
+    /// less than a second; each one after it twice as far, so that the place it
+    /// stops at is not much further back than it has to be, and the asking ends
+    /// after a few times (and, whatever a reader does, after [`MAX_ASKS`]). The last
+    /// time asked for is the beginning of the stream. A reader that found nothing
+    /// (it stopped nowhere, late or not) is asked no further back than
+    /// [`READ_TO_SECONDS`]: one that walks through a file to find a place walks to
+    /// the end of a file cut short every time.
+    ///
+    /// Before it is asked again, a reader that stopped somewhere is asked for
+    /// `past_end`, which it does not find. That is for the reader of Matroska files:
+    /// it holds on to the block it stopped at, and would give that block as its
+    /// answer to any earlier time, and the blocks of the place it was sent to after
+    /// it. Looking for a place past the end, it lets go of what it holds (and is
+    /// put back where it was). Readers that hold nothing say at once that there is
+    /// no such place.
+    ///
+    /// Where no time asked for brings the reader to the place or before it, it is
+    /// left where it stopped last, after the place: what lies between is not to be
+    /// had. Where it never stopped anywhere, its answer stands that it found nothing.
+    fn ask_earlier(
+        &mut self,
+        time: i64,
+        floor: i64,
+        past_end: i64,
+        first: symphonia::core::errors::Result<SeekedTo>,
+    ) -> symphonia::core::errors::Result<SeekedTo> {
+        let rate = self.info.sample_rate;
+        let second = time_at(self.time_base, rate, i64::from(rate)).max(1);
+        let mut back = match &first {
+            Ok(sought) => sought.actual_ts.get().saturating_sub(time).max(second),
+            Err(_) => second,
+        };
+        let mut last = first;
+        // The time the reader was last asked for that it stopped at something for.
+        let mut stopped = last.is_ok().then_some(time);
+        for _ in 0..MAX_ASKS {
+            if last.is_ok() && self.ask(past_end).is_ok() {
+                // A file a day longer than it says: what its reader holds now is not
+                // known, and nothing is read on from it.
+                self.at_start = false;
+                return Err(SymError::SeekError(SeekErrorKind::OutOfRange));
+            }
+            let earlier = time.saturating_sub(back).max(floor);
+            last = self.ask(earlier);
+            match &last {
+                Ok(sought) if sought.actual_ts.get() <= time => return last,
+                Ok(_) => stopped = Some(earlier),
+                Err(SymError::SeekError(SeekErrorKind::OutOfRange)) => {
+                    let far = back >= second.saturating_mul(READ_TO_SECONDS as i64);
+                    if stopped.is_none() && far {
+                        break;
+                    }
+                }
+                Err(_) => return last,
+            }
+            if earlier == floor {
+                break;
+            }
+            back = back.saturating_mul(2);
+        }
+        match (&last, stopped) {
+            // (Its last answer was that it found nothing: back to where it stopped.)
+            (Err(_), Some(late)) => self.ask(late),
+            _ => last,
         }
     }
 
