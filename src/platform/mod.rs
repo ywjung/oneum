@@ -308,6 +308,15 @@ pub fn position_as_told(told_s: f64, playing: bool, rate: f64, elapsed_s: f64, n
     (now_s - expected).abs() < 1.0
 }
 
+/// Whether a language tag as a system writes it ("ko", "ko-KR", "ko_KR", "en-US") names
+/// Korean. Only its first part says the language: Konkani ("kok") and others merely
+/// begin with the same letters. On every system (so that it can be tested anywhere).
+pub fn is_korean(tag: &str) -> bool {
+    tag.split(['-', '_'])
+        .next()
+        .is_some_and(|language| language.eq_ignore_ascii_case("ko"))
+}
+
 /// Rewrites Mac key symbols for the keyboard of this system: on Windows "⌘⇧U" becomes
 /// "Ctrl+Shift+U". On a Mac the text is returned as it is.
 pub fn key_names(text: &str) -> std::borrow::Cow<'_, str> {
@@ -386,6 +395,21 @@ mod tests {
         assert_eq!(pc_key_names("⌘클릭이나 ⇧클릭"), "Ctrl+클릭이나 Shift+클릭");
         assert_eq!(pc_key_names("Space"), "Space");
         assert_eq!(pc_key_names("끝의 ⌘"), "끝의 Ctrl");
+    }
+
+    /// A tag names Korean by its first part alone: other languages have codes that
+    /// begin with the same two letters (Konkani is "kok").
+    #[test]
+    fn only_the_tag_of_korean_is_korean() {
+        for other in [
+            "kok", "kok-IN", "kok_IN", "koi-RU", "kos", "kom", "kon", "en", "en-US", "ja-JP", "",
+            "k", "-ko", "korean", "en-KO",
+        ] {
+            assert!(!super::is_korean(other), "{other:?}");
+        }
+        for korean in ["ko", "ko-KR", "ko_KR", "ko-Kore-KR", "KO", "Ko-kr", "ko-KP"] {
+            assert!(super::is_korean(korean), "{korean:?}");
+        }
     }
     #[test]
     fn a_position_is_told_again_only_when_it_jumps() {

@@ -6,5 +6,5 @@ pub fn prefers_korean() -> bool {
     NSLocale::preferredLanguages()
         .iter()
         .next()
-        .is_some_and(|lang| lang.to_string().starts_with("ko"))
+        .is_some_and(|lang| crate::platform::is_korean(&lang.to_string()))
 }

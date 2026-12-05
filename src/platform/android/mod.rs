@@ -139,7 +139,7 @@ pub mod finder {
 pub mod locale {
     /// Whether the phone is set to Korean.
     pub fn prefers_korean() -> bool {
-        super::java::language().is_some_and(|language| language.starts_with("ko"))
+        super::java::language().is_some_and(|language| crate::platform::is_korean(&language))
     }
 }
 
