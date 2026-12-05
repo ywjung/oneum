@@ -1,13 +1,20 @@
 //! Album artwork cache.
 //!
-//! Covers are stored once per distinct image as `<cache_dir>/art/<2 hex>/<16 hex>.jpg`,
-//! downscaled to at most 600 px. The id is the FNV-1a hash of the embedded image bytes
-//! (or of path + size + mtime for a folder image), so all tracks of an album share one
-//! file. The cache is disposable: a missing file is regenerated from a track on demand.
+//! Covers are stored once per distinct image as `<cache_dir>/art/<2 hex>/<16 hex>-2.jpg`,
+//! downscaled to at most 600 px and turned upright. The id is the FNV-1a hash of the
+//! embedded image bytes (or of path + size + mtime for a folder image), so all tracks of
+//! an album share one file. The cache is disposable: a missing file is regenerated from
+//! a track on demand.
+//!
+//! The `-2` says how the file was made (see [`FORM`]). A file named `<16 hex>.jpg` was
+//! made by a version that left a picture as its pixels are stored, whatever the
+//! picture said about which way is up. Such a cover is made again when its source is
+//! at hand, and shown as it is while nothing can make it again.
 use super::ident::{Fnv1a, fnv1a64};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{ImageFormat, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
@@ -25,6 +32,11 @@ const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 /// Longest edge of cached covers.
 const CACHE_EDGE_PX: u32 = 600;
 const JPEG_QUALITY: u8 = 85;
+/// What the name of a cover's file ends in, before `.jpg`: how the file was made.
+/// Without it, the file was made before pictures were turned upright (see the module).
+/// When covers are made in yet another way, this changes with it, and what
+/// [`ArtCache::ensure`] takes over from before is to be looked at again.
+const FORM: &str = "-2";
 /// The cache is trimmed when it grows beyond this size …
 const CACHE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 /// … down to this size, oldest files first.
@@ -88,6 +100,15 @@ impl ArtCache {
     /// Location of the cached JPEG for `art_id`. Ids that are not plain hex/alphanumeric
     /// map to a path inside the cache that never exists.
     pub(crate) fn path_for(&self, art_id: &str) -> PathBuf {
+        self.file_named(art_id, FORM)
+    }
+
+    /// Where a version that did not turn pictures upright kept the cover of `art_id`.
+    fn path_from_before(&self, art_id: &str) -> PathBuf {
+        self.file_named(art_id, "")
+    }
+
+    fn file_named(&self, art_id: &str, form: &str) -> PathBuf {
         let safe: String = art_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
@@ -97,7 +118,26 @@ impl ArtCache {
         if safe.len() < 2 || safe.len() != art_id.len() {
             return self.dir.join("__").join("invalid.jpg");
         }
-        self.dir.join(shard).join(format!("{safe}.jpg"))
+        self.dir.join(shard).join(format!("{safe}{form}.jpg"))
+    }
+
+    /// Whether all there is of the cover of `art_id` is what a version before
+    /// pictures were turned upright made of it.
+    pub(crate) fn made_before(&self, art_id: &str) -> bool {
+        !self.path_for(art_id).is_file() && self.path_from_before(art_id).is_file()
+    }
+
+    /// The file that holds the cover of `art_id` now: the cover, or, until that has
+    /// been made again, the one made before pictures were turned upright (so that
+    /// what reads the file itself, like the system's display of what is playing, is
+    /// not left without a picture). The cover's own path if there is neither.
+    pub(crate) fn file_for(&self, art_id: &str) -> PathBuf {
+        let path = self.path_for(art_id);
+        if path.is_file() {
+            return path;
+        }
+        let before = self.path_from_before(art_id);
+        if before.is_file() { before } else { path }
     }
 
     /// Caches an embedded picture and returns its id, or `None` if the bytes are not a
@@ -160,17 +200,39 @@ impl ArtCache {
             busy.insert(id.to_string());
         }
         let _guard = BusyGuard { cache: self, id };
-        let Some(jpeg) = source().and_then(|bytes| make_cover_jpeg(&bytes)) else {
+        let Some(bytes) = source() else {
             lock(&self.unusable).insert(id.to_string());
             return false;
         };
-        write_cache_file(&path, &jpeg).is_ok()
+        let before = self.path_from_before(id);
+        // A cover made before pictures were turned is the very cover that would be
+        // made now when its picture needs no turning (nearly all): it only takes the
+        // name, and a library's covers are not all decoded and packed again.
+        if before.is_file()
+            && orientation_of(&bytes) == Orientation::NoTransforms
+            && fs::rename(&before, &path).is_ok()
+        {
+            return true;
+        }
+        let Some(jpeg) = make_cover_jpeg(&bytes) else {
+            lock(&self.unusable).insert(id.to_string());
+            return false;
+        };
+        if write_cache_file(&path, &jpeg).is_err() {
+            return false;
+        }
+        // The one made before has been made again: it is not kept beside the new one.
+        let _ = fs::remove_file(&before);
+        true
     }
 
     /// Decodes the cached cover and scales it down so its longest edge is at most
-    /// `max_px`. Returns `None` if the cache file is missing or unreadable.
+    /// `max_px`. Returns `None` if the cache file is missing or unreadable; a file
+    /// that is there but cannot be decoded is removed, so that the cover can be made
+    /// again. (A cover made before pictures were turned upright is given while there
+    /// is no other: whether it is to be made again first is the caller's to say.)
     pub(crate) fn load_rgba(&self, art_id: &str, max_px: u32) -> Option<ArtImage> {
-        let path = self.path_for(art_id);
+        let path = self.file_for(art_id);
         let bytes = fs::read(&path).ok()?;
         // The file's date is when it was last looked at (once a session is fine
         // enough): when the cache has grown too large, what goes first is what has
@@ -180,7 +242,10 @@ impl ArtCache {
         {
             let _ = file.set_modified(SystemTime::now());
         }
-        let image = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).ok()?;
+        let Ok(image) = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg) else {
+            let _ = fs::remove_file(&path);
+            return None;
+        };
         let max_px = max_px.max(1);
         let image = if image.width().max(image.height()) > max_px {
             image.resize(max_px, max_px, FilterType::Triangle)
@@ -195,6 +260,8 @@ impl ArtCache {
         })
     }
 
+    /// Whether the cover of `art_id` is there, made as covers are made now.
+    #[cfg(test)]
     pub(crate) fn exists(&self, art_id: &str) -> bool {
         self.path_for(art_id).is_file()
     }
@@ -240,7 +307,12 @@ impl ArtCache {
                 }
                 let modified = meta.modified().unwrap_or(now);
                 let is_cover = path.extension().is_some_and(|ext| ext == "jpg");
-                let id = path.file_stem().and_then(|stem| stem.to_str());
+                // (Of either making: one from before pictures were turned upright
+                // stays for as long as a track uses it, and counts like any other.)
+                let id = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(|stem| stem.strip_suffix(FORM).unwrap_or(stem));
                 let in_use = is_cover && id.is_some_and(|id| referenced.contains(id));
                 let old = now
                     .duration_since(modified)
@@ -309,7 +381,20 @@ pub(crate) fn find_folder_image(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-/// Decodes an image with bounded resources and re-encodes it as a cache JPEG.
+/// How a picture is to be turned to stand upright: what a camera or a scanner wrote
+/// beside the pixels (Exif). Nothing to turn when nothing is written, or nothing that
+/// can be read.
+fn orientation_of(bytes: &[u8]) -> Orientation {
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_decoder().ok())
+        .and_then(|mut decoder| decoder.orientation().ok())
+        .unwrap_or(Orientation::NoTransforms)
+}
+
+/// Decodes an image with bounded resources and re-encodes it as a cache JPEG, turned
+/// upright (see [`orientation_of`]): what shows the cover later knows only its pixels.
 fn make_cover_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() as u64 > MAX_INPUT_BYTES {
         return None;
@@ -329,11 +414,13 @@ fn make_cover_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
     let image = reader.decode().ok()?;
-    let image = if width.max(height) > CACHE_EDGE_PX {
+    let mut image = if width.max(height) > CACHE_EDGE_PX {
         image.resize(CACHE_EDGE_PX, CACHE_EDGE_PX, FilterType::CatmullRom)
     } else {
         image
     };
+    // (Once it is small: a quarter turn copies the picture.)
+    image.apply_orientation(orientation_of(bytes));
     let rgb = image.into_rgb8();
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY)
@@ -391,6 +478,68 @@ mod tests {
             .encode_image(&img)
             .unwrap();
         out
+    }
+
+    /// A JPEG whose left half is red and whose right half is blue.
+    fn halves(width: u32, height: u32) -> Vec<u8> {
+        let img = ImageBuffer::from_fn(width, height, |x, _| {
+            if x < width / 2 {
+                Rgb([220u8, 20, 20])
+            } else {
+                Rgb([20u8, 20, 220])
+            }
+        });
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 90)
+            .encode_image(&img)
+            .unwrap();
+        out
+    }
+
+    /// `jpeg` with a note beside its pixels (Exif) that says how the picture is to be
+    /// turned to stand upright: 1 (as it is) to 8, as cameras and scanners write it.
+    fn with_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+        assert_eq!(
+            &jpeg[..2],
+            &[0xFF, 0xD8],
+            "a JPEG begins with its start mark"
+        );
+        let mut exif = b"Exif\0\0".to_vec();
+        // The header of the block (big-endian, the directory follows at once), a
+        // directory of one entry (the orientation: one 16-bit number), no further one.
+        exif.extend_from_slice(b"MM\0\x2a\0\0\0\x08");
+        exif.extend_from_slice(&[0, 1]);
+        exif.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0]);
+        exif.extend_from_slice(&[0, 0, 0, 0]);
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    /// Whether the pixel of `image` at the given place is red rather than blue.
+    fn is_red(image: &ArtImage, x: u32, y: u32) -> bool {
+        let at = ((y * image.width + x) * 4) as usize;
+        image.rgba[at] > 150 && image.rgba[at + 2] < 100
+    }
+
+    /// Where a version that named covers `<id>.jpg` kept the one of `id`: before
+    /// pictures were turned upright.
+    fn path_before(cache: &ArtCache, id: &str) -> PathBuf {
+        cache.dir.join(&id[..2]).join(format!("{id}.jpg"))
+    }
+
+    /// Leaves in the cache what such a version made of `source`: the picture as its
+    /// pixels are stored (`as_stored` is the same picture without the note), under the
+    /// old name. Returns the cover's id.
+    fn made_before(cache: &ArtCache, source: &[u8], as_stored: &[u8]) -> String {
+        let id = format!("{:016x}", fnv1a64(source));
+        let jpeg = make_cover_jpeg(as_stored).unwrap();
+        let before = path_before(cache, &id);
+        fs::create_dir_all(before.parent().unwrap()).unwrap();
+        fs::write(&before, jpeg).unwrap();
+        id
     }
 
     /// A PNG with a header claiming the given size but no pixel data.
@@ -452,7 +601,7 @@ mod tests {
             dir.path()
                 .join("art")
                 .join(&id[..2])
-                .join(format!("{id}.jpg"))
+                .join(format!("{id}-2.jpg"))
         );
         let full = cache.load_rgba(&id, 4096).unwrap();
         assert_eq!((full.width, full.height), (600, 400));
@@ -505,6 +654,148 @@ mod tests {
         let id = cache.store_embedded(&jpeg(120, 80)).unwrap();
         let image = cache.load_rgba(&id, 600).unwrap();
         assert_eq!((image.width, image.height), (120, 80));
+    }
+
+    /// A picture that says how it is to be turned (a photographed or scanned cover) is
+    /// kept turned that way: what shows it later knows only the pixels.
+    #[test]
+    fn a_cover_is_kept_the_way_up_its_picture_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        let stored = halves(300, 200);
+        // (The note, the size the cover then has, and where the red half then is.)
+        for (orientation, size, red_at) in [
+            (1u8, (300, 200), (40, 100)),
+            // Mirrored left to right.
+            (2, (300, 200), (260, 100)),
+            // Upside down.
+            (3, (300, 200), (260, 100)),
+            // Lying on its side: a quarter turn clockwise stands it up.
+            (6, (200, 300), (100, 40)),
+            // On its other side.
+            (8, (200, 300), (100, 260)),
+        ] {
+            let source = with_orientation(&stored, orientation);
+            let id = cache.store_embedded(&source).unwrap();
+            let image = cache.load_rgba(&id, 4096).unwrap();
+            assert_eq!((image.width, image.height), size, "{orientation}");
+            let (x, y) = red_at;
+            assert!(is_red(&image, x, y), "{orientation}: red half");
+            assert!(
+                !is_red(&image, size.0 - 1 - x, size.1 - 1 - y),
+                "{orientation}: blue half"
+            );
+        }
+        // Without a note, and with one that says nothing known: as the pixels are.
+        for source in [stored.clone(), with_orientation(&stored, 0)] {
+            let id = cache.store_embedded(&source).unwrap();
+            let image = cache.load_rgba(&id, 4096).unwrap();
+            assert_eq!((image.width, image.height), (300, 200));
+            assert!(is_red(&image, 40, 100) && !is_red(&image, 260, 100));
+        }
+    }
+
+    /// A large picture is made small before it is turned, and comes out the same.
+    #[test]
+    fn a_large_cover_is_turned_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        let id = cache
+            .store_embedded(&with_orientation(&halves(1500, 1000), 6))
+            .unwrap();
+        let image = cache.load_rgba(&id, 4096).unwrap();
+        assert_eq!((image.width, image.height), (400, 600));
+        assert!(is_red(&image, 200, 80) && !is_red(&image, 200, 520));
+    }
+
+    /// The cover that a version before this one made of such a picture lies on its
+    /// side in the cache. It is made again when its source comes by (a scan, a
+    /// regeneration), not taken for the cover because a file of its id is there.
+    #[test]
+    fn a_cover_made_before_pictures_were_turned_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        let stored = halves(300, 200);
+        let source = with_orientation(&stored, 6);
+        let id = made_before(&cache, &source, &stored);
+        assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+        let image = cache.load_rgba(&id, 4096).unwrap();
+        assert_eq!((image.width, image.height), (200, 300));
+        assert!(is_red(&image, 100, 40) && !is_red(&image, 100, 260));
+        // The one made before is not kept beside it.
+        assert!(cache.exists(&id) && !path_before(&cache, &id).exists());
+        assert!(!cache.made_before(&id));
+    }
+
+    /// Until it has been made again, the cover made before is what there is: it is
+    /// told apart, and it is what is shown and what its file is.
+    #[test]
+    fn a_cover_made_before_is_what_there_is_until_it_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        let stored = halves(300, 200);
+        let source = with_orientation(&stored, 6);
+        let id = made_before(&cache, &source, &stored);
+        assert!(cache.made_before(&id) && !cache.exists(&id));
+        assert_eq!(cache.file_for(&id), path_before(&cache, &id));
+        let image = cache.load_rgba(&id, 4096).unwrap();
+        assert_eq!((image.width, image.height), (300, 200));
+
+        assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+        assert!(!cache.made_before(&id));
+        assert_eq!(cache.file_for(&id), cache.path_for(&id));
+
+        // A cover that is not there at all is not one made before; its file is
+        // where it would be.
+        assert!(!cache.made_before("0123456789abcdef"));
+        assert_eq!(
+            cache.file_for("0123456789abcdef"),
+            cache.path_for("0123456789abcdef")
+        );
+        // Neither is one that has been made again and is found beside a leftover.
+        fs::write(path_before(&cache, &id), b"left over").unwrap();
+        assert!(!cache.made_before(&id));
+        assert_eq!(cache.file_for(&id), cache.path_for(&id));
+    }
+
+    /// A file that is there but is no picture goes when it is asked for, whichever
+    /// way it was made: the cover can then be made again.
+    #[test]
+    fn a_cover_that_cannot_be_decoded_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        let id = cache.store_embedded(&jpeg(50, 50)).unwrap();
+        fs::write(cache.path_for(&id), b"not a picture").unwrap();
+        assert!(cache.load_rgba(&id, 64).is_none());
+        assert!(!cache.exists(&id));
+
+        fs::write(path_before(&cache, &id), b"not a picture").unwrap();
+        assert!(cache.made_before(&id));
+        assert!(cache.load_rgba(&id, 64).is_none());
+        assert!(!path_before(&cache, &id).exists());
+    }
+
+    /// Nearly every cover made before is the cover that would be made now (its
+    /// picture needs no turning). It takes the new name as it is: a library's covers
+    /// are not all decoded and packed again after an update.
+    #[test]
+    fn a_cover_made_before_that_needs_no_turning_only_takes_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        for source in [jpeg(300, 200), with_orientation(&jpeg(300, 200), 1)] {
+            let id = made_before(&cache, &source, &source);
+            // (Its bytes are marked, to see that the same file is there afterwards.)
+            let before = path_before(&cache, &id);
+            let mut marked = fs::read(&before).unwrap();
+            marked.extend_from_slice(b"the same file");
+            fs::write(&before, &marked).unwrap();
+
+            assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+            assert_eq!(fs::read(cache.path_for(&id)).unwrap(), marked);
+            assert!(!before.exists());
+            let image = cache.load_rgba(&id, 4096).unwrap();
+            assert_eq!((image.width, image.height), (300, 200));
+        }
     }
 
     #[test]
@@ -575,6 +866,55 @@ mod tests {
         fs::write(album.join("cover.png"), png(20, 20)).unwrap();
         let found = find_folder_image(&album).unwrap();
         assert_eq!(found.file_name().unwrap(), "cover.png");
+    }
+
+    /// Covers made before pictures were turned upright are covers like the others to
+    /// the cleanup: they stay while a track uses them, go when none does, and count
+    /// towards the size the cache may have.
+    #[test]
+    fn covers_made_before_are_cleaned_up_like_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        // Four covers, each older than the next; the two oldest were made before.
+        let sources: Vec<Vec<u8>> = (0..4u32).map(|n| jpeg(40 + n, 40)).collect();
+        let ids: Vec<String> = sources
+            .iter()
+            .enumerate()
+            .map(|(n, source)| match n < 2 {
+                true => made_before(&cache, source, source),
+                false => cache.store_embedded(source).unwrap(),
+            })
+            .collect();
+        let file_of = |n: usize| match n < 2 {
+            true => path_before(&cache, &ids[n]),
+            false => cache.path_for(&ids[n]),
+        };
+        let age = |n: usize, seconds: u64| {
+            let file = fs::File::options().write(true).open(file_of(n)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
+                .unwrap();
+        };
+        for n in 0..4 {
+            age(n, 3600 * (4 - n as u64));
+        }
+        let there = || -> Vec<bool> { (0..4).map(|n| file_of(n).exists()).collect() };
+
+        // In use: all stay, however old.
+        let all: HashSet<String> = ids.iter().cloned().collect();
+        cache.cleanup(&all, &AtomicBool::new(false));
+        assert_eq!(there(), [true, true, true, true]);
+
+        // Too large: the oldest go first, made before or not, down to the target.
+        let size_of = |n: usize| fs::metadata(file_of(n)).unwrap().len();
+        let total: u64 = (0..4).map(size_of).sum();
+        let without_the_oldest = total - size_of(0);
+        cache.cleanup_to(&all, &AtomicBool::new(false), total - 1, without_the_oldest);
+        assert_eq!(there(), [false, true, true, true]);
+
+        // No track uses the second and the third any more: both go.
+        let used: HashSet<String> = [ids[3].clone()].into_iter().collect();
+        cache.cleanup(&used, &AtomicBool::new(false));
+        assert_eq!(there(), [false, false, false, true]);
     }
 
     #[test]

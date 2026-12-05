@@ -1426,14 +1426,19 @@ impl Inner {
 
     /// Queues the regeneration of a missing artwork cache file. One worker thread
     /// serves the queue, so scrolling through many missing covers cannot start an
-    /// unbounded number of threads; duplicate requests are ignored.
-    fn request_art(&self, art_id: &str) {
+    /// unbounded number of threads; duplicate requests are ignored. True when the
+    /// cover is now waiting to be made or being made; false for one that could not be
+    /// made (see `ArtJobs::failed`) and while the library closes.
+    fn request_art(&self, art_id: &str) -> bool {
         if self.shutdown.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let mut jobs = lock(&self.art_jobs);
-        if jobs.active.contains(art_id) || jobs.failed.contains(art_id) {
-            return;
+        if jobs.failed.contains(art_id) {
+            return false;
+        }
+        if jobs.active.contains(art_id) {
+            return true;
         }
         if jobs.pending.len() >= ART_QUEUE_LIMIT
             && let Some(dropped) = jobs.pending.pop_front()
@@ -1445,6 +1450,7 @@ impl Inner {
         jobs.active.insert(art_id.to_string());
         drop(jobs);
         self.art_wake.notify_one();
+        true
     }
 
     /// Forgets the record of the CUE sheets under a music folder that is no longer one
@@ -1534,13 +1540,18 @@ fn run_art_worker(inner: Arc<Inner>) {
             let mut jobs = lock(&inner.art_jobs);
             jobs.active.remove(&art_id);
             if !regenerated {
-                jobs.failed.insert(art_id);
+                jobs.failed.insert(art_id.clone());
             }
         }
-        if regenerated {
+        // A cover made before pictures were turned upright that could not be made
+        // again (it is a server's, or the disk of its songs is away) is shown as it
+        // is: whoever asked for it is told to ask again, as for one that was made
+        // (see `Library::load_art_rgba`).
+        if regenerated || inner.art.made_before(&art_id) {
             inner.art_generation.fetch_add(1, Ordering::Release);
             inner.notify();
-        } else {
+        }
+        if !regenerated {
             tracing::debug!("artwork could not be regenerated from its track");
         }
     }
@@ -3321,29 +3332,40 @@ impl Library {
 
     // ---- artwork -------------------------------------------------------------------
 
-    /// Path of the cached cover JPEG for an artwork id (it may not exist).
+    /// Path of the cached cover JPEG for an artwork id (it may not exist). While a
+    /// cover made by a version before pictures were turned upright has not been made
+    /// again, this is that cover's file.
     pub fn art_path(&self, art_id: &str) -> PathBuf {
-        self.inner.art.path_for(art_id)
+        self.inner.art.file_for(art_id)
     }
 
     /// Decodes the cached cover and scales it down to at most `max_px` on its longest
     /// edge. Blocking; call from a worker thread. Returns `None` if there is no usable
     /// cache file — if it was evicted it is regenerated in the background; when it is
     /// available again [`Library::art_generation`] increases and the notifier is called.
+    /// (The same for a cover that is to be made again first, see inside.)
     pub fn load_art_rgba(&self, art_id: &str, max_px: u32) -> Option<ArtImage> {
+        // A cover made before pictures were turned upright (see `library::art`) may
+        // lie on its side: it is made again before it is shown, in the same way as
+        // one that is missing. Once that has been tried and could not be done
+        // (nothing is at hand to make it from: it is the cover of a server's track,
+        // or the disk of its songs is away), it is shown as it is rather than not at
+        // all.
+        if self.inner.art.made_before(art_id) && self.inner.request_art(art_id) {
+            return None;
+        }
         if let Some(image) = self.inner.art.load_rgba(art_id, max_px) {
             return Some(image);
         }
-        if self.inner.art.exists(art_id) {
-            // Present but undecodable: discard it so it can be rebuilt.
-            let _ = fs::remove_file(self.inner.art.path_for(art_id));
-        }
+        // (A file that was there but could not be decoded has been discarded by the
+        // attempt, so that it can be rebuilt.)
         self.inner.request_art(art_id);
         None
     }
 
     /// Increases whenever a cover that [`Library::load_art_rgba`] could not deliver has
-    /// been regenerated. A caller that got `None` can retry after this changed.
+    /// been regenerated (or can be given after all, as it was made before). A caller
+    /// that got `None` can retry after this changed.
     pub fn art_generation(&self) -> u64 {
         self.inner.art_generation.load(Ordering::Acquire)
     }

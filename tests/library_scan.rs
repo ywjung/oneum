@@ -3239,6 +3239,139 @@ fn evicted_covers_are_regenerated_through_one_queue() {
     library.shutdown();
 }
 
+/// Writes a JPEG of 300 by 200 pixels that says (in an Exif note, as a camera or a
+/// scanner writes it) that it lies on its side: a quarter turn clockwise stands it up.
+fn write_jpeg_lying_on_its_side(path: &Path) {
+    let picture = image::RgbImage::from_fn(300, 200, |x, _| {
+        image::Rgb(if x < 150 {
+            [220, 20, 20]
+        } else {
+            [20, 20, 220]
+        })
+    });
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+        .encode_image(&picture)
+        .unwrap();
+    // After the start mark: the note's block, a directory of one entry (orientation:
+    // 6), no further directory.
+    let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08".to_vec();
+    exif.extend_from_slice(&[0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+    out.extend_from_slice(&exif);
+    out.extend_from_slice(&jpeg[2..]);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, out).unwrap();
+}
+
+/// A version before this one kept a cover as its picture's pixels are stored, whatever
+/// the picture said about which way is up, in a file named `<id>.jpg`. Such covers are
+/// made again the first time they are shown; one that turns out not to be makeable
+/// here (a server's, or of songs whose disk is away) is shown as it is rather than
+/// lost.
+#[test]
+fn covers_made_before_pictures_were_turned_are_made_again_when_shown() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("Side/track.wav"), 300, "Side", "A", "Side");
+    write_jpeg_lying_on_its_side(&music.join("Side/cover.jpg"));
+    write_tagged_wav(&music.join("Plain/track.wav"), 300, "Plain", "A", "Plain");
+    write_png(&music.join("Plain/cover.png"), 60, 40);
+    let (library, _) = env.open_scanned();
+    let cover_of = |title: &str| by_title(&library, title).art_id.clone().expect("a cover");
+    let (side, plain) = (cover_of("Side"), cover_of("Plain"));
+    let size = |id: &str| {
+        library
+            .load_art_rgba(id, 600)
+            .map(|image| (image.width, image.height))
+    };
+    // As covers are made now: upright.
+    assert_eq!(size(&side), Some((200, 300)));
+    assert_eq!(size(&plain), Some((60, 40)));
+
+    // What the version before left of them, and of the cover of a server's track
+    // (no song of the library has it).
+    let art = env.paths().cache_dir.join("art");
+    let before = |id: &str| art.join(&id[..2]).join(format!("{id}.jpg"));
+    let server = "00000000deadbeef";
+    fs::remove_file(library.art_path(&side)).unwrap();
+    image::RgbImage::from_pixel(300, 200, image::Rgb([200, 30, 30]))
+        .save(before(&side))
+        .unwrap();
+    fs::rename(library.art_path(&plain), before(&plain)).unwrap();
+    fs::create_dir_all(before(server).parent().unwrap()).unwrap();
+    image::RgbImage::from_pixel(80, 50, image::Rgb([30, 200, 30]))
+        .save(before(server))
+        .unwrap();
+    // Until a cover is made again, the file of the one made before is its file (the
+    // system's display of what is playing reads it).
+    assert_eq!(library.art_path(&side), before(&side));
+
+    // Shown: made again first, then given.
+    let generation = library.art_generation();
+    assert_eq!(size(&side), None);
+    assert_eq!(size(&plain), None);
+    wait_until("the covers to be made again", TIMEOUT, || {
+        library.art_generation() >= generation + 2
+    });
+    assert_eq!(size(&side), Some((200, 300)));
+    assert_eq!(size(&plain), Some((60, 40)));
+    assert!(!before(&side).exists() && !before(&plain).exists());
+    assert!(library.art_path(&side).is_file() && library.art_path(&plain).is_file());
+
+    // The server's cover: nothing can make it again. Once that has been tried it is
+    // given as it is, and stays.
+    let generation = library.art_generation();
+    assert_eq!(size(server), None);
+    wait_until("the attempt to make the server's cover", TIMEOUT, || {
+        library.art_generation() > generation
+    });
+    assert_eq!(size(server), Some((80, 50)));
+    assert!(before(server).is_file());
+    assert_eq!(library.art_path(server), before(server));
+    // (Asked for again, it is given at once: nothing is tried and told again.)
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(size(server), Some((80, 50)));
+    assert_eq!(library.art_generation(), generation + 1);
+
+    // A cover's file that is no picture goes when it is asked for, and the cover is
+    // made again.
+    fs::write(library.art_path(&side), b"not a picture").unwrap();
+    let generation = library.art_generation();
+    assert_eq!(size(&side), None);
+    wait_until("the cover to be made again", TIMEOUT, || {
+        library.art_generation() > generation
+    });
+    assert_eq!(size(&side), Some((200, 300)));
+
+    // The same while the disk of a cover's songs is away …
+    fs::rename(library.art_path(&plain), before(&plain)).unwrap();
+    let away = env.dir.path().join("music-unplugged");
+    fs::rename(&music, &away).unwrap();
+    rescan(&library);
+    assert!(!by_title(&library, "Plain").available);
+    let generation = library.art_generation();
+    assert_eq!(size(&plain), None);
+    wait_until("the attempt to make the cover", TIMEOUT, || {
+        library.art_generation() > generation
+    });
+    assert_eq!(size(&plain), Some((60, 40)));
+    assert!(before(&plain).is_file());
+    // … and once it is back, the cover is made again like the others.
+    fs::rename(&away, &music).unwrap();
+    rescan(&library);
+    let generation = library.art_generation();
+    assert_eq!(size(&plain), None);
+    wait_until("the cover to be made again", TIMEOUT, || {
+        library.art_generation() > generation
+    });
+    assert_eq!(size(&plain), Some((60, 40)));
+    assert!(!before(&plain).exists());
+    assert_eq!(library.art_generation(), generation + 1);
+    library.shutdown();
+}
+
 #[test]
 fn concurrent_favourites_and_plays_end_up_published() {
     let env = TestEnv::new();
