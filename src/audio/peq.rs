@@ -16,7 +16,9 @@
 //! `PK` is a peaking filter, `LSC` and `HSC` are low and high shelves around their centre
 //! frequency; all three are the biquads of the Audio EQ Cookbook. Filter types this
 //! module does not implement are refused when the file is read: a correction applied
-//! in part would be a different correction.
+//! in part would be a different correction. So is a file that uses another of
+//! Equalizer APO's commands (filters for one channel only, a file to read as well, a
+//! delay, a convolution): none of them is carried out here.
 //!
 //! With no profile set the stage is out of the path (the samples pass bit for bit).
 //! Changing the profile cross-fades from the old sound to the new.
@@ -73,6 +75,8 @@ pub struct PeqProfile {
 pub enum PeqError {
     /// A filter of a type that is not implemented (its name as written).
     UnsupportedFilter(String),
+    /// A command of Equalizer APO that is not carried out (its name).
+    UnsupportedCommand(String),
     /// A `Filter` line that cannot be understood (the line).
     Malformed(String),
     /// More filters than a profile may have.
@@ -121,9 +125,55 @@ fn number_after(words: &[&str], label: &str) -> Option<f32> {
         .filter(|v| v.is_finite())
 }
 
+/// What Equalizer APO can be told besides a preamp and filters, as it writes the
+/// commands. A file that uses one is made for more than is done here: its filters
+/// are in another file (`Include`) or are for one channel (`Channel`), for some
+/// devices or one stage only (`Device`, `Stage`), or hold under a condition (`If`);
+/// or the sound is changed by other means as well.
+const OTHER_COMMANDS: [&str; 15] = [
+    "Include",
+    "Device",
+    "Channel",
+    "Stage",
+    "Copy",
+    "Delay",
+    "GraphicEQ",
+    "Convolution",
+    "LoudnessCorrection",
+    "VSTPlugin",
+    "If",
+    "ElseIf",
+    "Else",
+    "EndIf",
+    "Eval",
+];
+
+/// The command of [`OTHER_COMMANDS`] a line is, by what stands before its colon
+/// (`head`) and the words after it. `None` for any other line, and for a command
+/// that chooses nothing: every device, and all channels or both of the two the music
+/// is played on.
+fn command_not_carried_out(head: &str, words: &[&str]) -> Option<&'static str> {
+    let command = *OTHER_COMMANDS
+        .iter()
+        .find(|command| command.eq_ignore_ascii_case(head))?;
+    let is = |word: &str, name: &str| word.eq_ignore_ascii_case(name);
+    let everything = match command {
+        "Device" => matches!(words, [all] if is(all, "all")),
+        "Channel" => match words {
+            [all] => is(all, "all"),
+            [a, b] => (is(a, "L") && is(b, "R")) || (is(a, "R") && is(b, "L")),
+            _ => false,
+        },
+        _ => false,
+    };
+    (!everything).then_some(command)
+}
+
 impl PeqProfile {
     /// Reads the text of a profile file. Lines that are neither a preamp nor a filter
-    /// (comments, blank lines) are passed over, and so are filters switched `OFF`.
+    /// (comments, blank lines) are passed over, and so are filters switched `OFF`. A
+    /// line that is another command of Equalizer APO refuses the file (see
+    /// [`OTHER_COMMANDS`]).
     pub fn parse(name: &str, text: &str) -> Result<Self, PeqError> {
         let mut profile = PeqProfile {
             name: name.to_string(),
@@ -177,6 +227,8 @@ impl PeqProfile {
                 }
                 profile.filters.push(filter);
                 said_something = true;
+            } else if let Some(command) = command_not_carried_out(&head, &words) {
+                return Err(PeqError::UnsupportedCommand(command.to_string()));
             }
         }
         if !said_something {
@@ -621,6 +673,66 @@ mod tests {
             .map(|i| format!("Filter {i}: ON PK Fc 100 Hz Gain 1 dB Q 1\n"))
             .collect();
         assert_eq!(PeqProfile::parse("x", &many), Err(PeqError::TooManyFilters));
+    }
+
+    /// A file for Equalizer APO may tell it more than a preamp and filters: to read
+    /// another file, to filter one channel only, to delay, to convolve. None of that
+    /// is carried out here, and the correction read without it would be another
+    /// one: such a file is refused.
+    #[test]
+    fn commands_that_are_not_carried_out_refuse_the_file() {
+        const FILTER: &str = "Filter 1: ON PK Fc 100 Hz Gain 1 dB Q 1";
+        let refused = |text: &str| match PeqProfile::parse("x", text) {
+            Err(PeqError::UnsupportedCommand(command)) => command,
+            other => panic!("{text:?}: {other:?}"),
+        };
+        // The filters are in another file: what would be read is a preamp alone.
+        assert_eq!(refused("Preamp: -6 dB\nInclude: hp.txt\n"), "Include");
+        // Filters for each side: read as one list, both sides would get both.
+        let sides = format!("Channel: L\n{FILTER}\nChannel: R\n{FILTER}\n");
+        assert_eq!(refused(&sides), "Channel");
+        for (line, command) in [
+            ("GraphicEQ: 25 0; 40 -1.5; 63 -3", "GraphicEQ"),
+            ("Copy: L=R R=L", "Copy"),
+            ("Delay: 10 ms", "Delay"),
+            ("Convolution: room.wav", "Convolution"),
+            ("Device: Speakers", "Device"),
+            ("Stage: pre-mix", "Stage"),
+            ("If: `sampleRate == 48000`", "If"),
+            ("ElseIf: `sampleRate == 44100`", "ElseIf"),
+            ("Else:", "Else"),
+            ("EndIf:", "EndIf"),
+            ("Eval: `gain = 3`", "Eval"),
+            (
+                "LoudnessCorrection: State 1 ReferenceLevel 75",
+                "LoudnessCorrection",
+            ),
+            ("VSTPlugin: Library limiter.dll", "VSTPlugin"),
+            ("Channel: C", "Channel"),
+            ("Channel: L R C", "Channel"),
+            ("Channel:", "Channel"),
+            ("Device: all Speakers", "Device"),
+        ] {
+            // Wherever the line stands, and however it is written.
+            let text = format!("Preamp: -3 dB\n{line}\n{FILTER}\n");
+            assert_eq!(refused(&text), command, "{line}");
+            assert_eq!(refused(&line.to_lowercase()), command, "{line}");
+            let text = format!("{FILTER}\r\n  {line}  \r\n");
+            assert_eq!(refused(&text), command, "{line}");
+        }
+        // A command that chooses everything chooses nothing: the file is the
+        // preamp and the filters it holds.
+        let all =
+            format!("Device: all\nChannel: all\nPreamp: -3 dB\n{FILTER}\nChannel: R L\n{FILTER}\n");
+        let profile = PeqProfile::parse("x", &all).expect("parses");
+        assert_eq!((profile.preamp_db, profile.filters.len()), (-3.0, 2));
+        assert!(PeqProfile::parse("x", &format!("channel: l r\n{FILTER}")).is_ok());
+        // A command in a comment is a comment, and other lines are still passed over.
+        let noted = format!("# Include: other.txt\nNote: Channel: L\n{FILTER}\n");
+        let profile = PeqProfile::parse("x", &noted).expect("parses");
+        assert_eq!(profile.filters.len(), 1);
+        // A file of nothing but such a command is told by it, not as an empty one.
+        assert_eq!(refused("GraphicEQ: 20 -0.5; 21 -0.5"), "GraphicEQ");
     }
 
     #[test]

@@ -2228,6 +2228,9 @@ impl OneumApp {
             Err(PeqError::UnsupportedFilter(kind)) => {
                 return self.warn_toast(self.lang.correction_unsupported(&kind));
             }
+            Err(PeqError::UnsupportedCommand(command)) => {
+                return self.warn_toast(self.lang.correction_unsupported_command(&command));
+            }
             Err(PeqError::Malformed(line)) => {
                 return self.warn_toast(self.lang.correction_malformed(&line));
             }

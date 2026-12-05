@@ -1269,6 +1269,19 @@ impl Lang {
         }
     }
 
+    /// A correction file that tells Equalizer APO more than a preamp and filters
+    /// (`command`: "Include", "Channel", "GraphicEQ" and the like).
+    pub fn correction_unsupported_command(self, command: &str) -> String {
+        match self {
+            Lang::Ko => format!(
+                "지원하지 않는 명령({command})이 들어 있어 불러오지 않았습니다. 지원하는 명령: Preamp, Filter."
+            ),
+            Lang::En => format!(
+                "Not imported: the file uses a command that is not supported ({command}). Supported: Preamp, Filter."
+            ),
+        }
+    }
+
     pub fn correction_malformed(self, line: &str) -> String {
         let line: String = line.chars().take(80).collect();
         match self {
@@ -1880,6 +1893,7 @@ mod tests {
             en.correction_imported("HD 800 S"),
             en.correction_summary(10, -6.2, 1.5),
             en.correction_unsupported("LP"),
+            en.correction_unsupported_command("Include"),
             en.correction_malformed("Filter 1: ON"),
             en.selected_count(4),
             en.playlist_exported(5),
