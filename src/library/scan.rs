@@ -641,6 +641,71 @@ pub(crate) fn leads_into_music(target: &Path, music: &[PathBuf]) -> bool {
     music.iter().any(|folder| target.starts_with(folder))
 }
 
+/// What decides whether a scan of a music folder follows a link to a directory (see
+/// [`link_leads_too_far`] and [`leads_into_music`]).
+struct LinkRules {
+    /// The music folder as the library spells it, and where that path really leads.
+    root: PathBuf,
+    canonical_root: PathBuf,
+    home: Option<PathBuf>,
+    /// Where the music folders are: a link into one of them leads to songs that are
+    /// scanned where they are.
+    music: Vec<PathBuf>,
+}
+
+impl LinkRules {
+    fn of(inner: &Inner, root_path: &Path) -> Self {
+        Self {
+            root: root_path.to_path_buf(),
+            canonical_root: super::resolve_dir(root_path),
+            home: home_dir(),
+            music: lock(&inner.state)
+                .roots
+                .iter()
+                .map(|root| root.canonical.clone())
+                .collect(),
+        }
+    }
+
+    /// Whether a link that leads to the directory `target` is followed.
+    fn follows(&self, target: &Path) -> bool {
+        if link_leads_too_far(target, &self.canonical_root, self.home.as_deref()) {
+            tracing::info!(
+                "a link that leads out of the music folder to a parent folder was not followed"
+            );
+            return false;
+        }
+        if leads_into_music(target, &self.music) {
+            tracing::debug!("a link to music that is scanned where it is was not followed");
+            return false;
+        }
+        true
+    }
+
+    /// Whether a scan of the whole music folder comes to `dir`, a directory in it that
+    /// is to be scanned alone (the watcher asks for one when something changed in it,
+    /// and for a link the moment it is made): not when `dir` is, or lies behind, a
+    /// link that the whole scan does not follow. Scanned alone it would be walked all
+    /// the same, and the songs it leads to would be in the library a second time,
+    /// which no later scan undoes (their files are there).
+    fn whole_scan_comes_to(&self, dir: &Path) -> bool {
+        dir.ancestors()
+            .take_while(|step| *step != self.root)
+            .all(|step| {
+                let is_link =
+                    fs::symlink_metadata(step).is_ok_and(|meta| meta.file_type().is_symlink());
+                if !is_link {
+                    return true;
+                }
+                match super::resolved(step) {
+                    Ok(target) if target.is_dir() => self.follows(&target),
+                    // A link to a file, or to nothing: there is nothing to follow.
+                    _ => true,
+                }
+            })
+    }
+}
+
 fn home_dir() -> Option<PathBuf> {
     let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(name)
@@ -1330,17 +1395,30 @@ fn scan_root(
     inner.set_root_online(root_id);
     inner.adopt_respelled(root_id, root_path, cancel);
 
+    let links = LinkRules::of(inner, root_path);
     let scan_dirs: Vec<PathBuf> = if full {
         vec![root_path.to_path_buf()]
     } else {
-        prune_nested(widen_respelled(
+        let asked = prune_nested(widen_respelled(
             inner,
             root_id,
             root_path,
             dirs.into_iter()
                 .filter(|d| d.starts_with(root_path))
                 .collect(),
-        ))
+        ));
+        // What a whole scan passes by is not scanned alone either. (A link that was
+        // followed once and is not any more, its place being a music folder now, is
+        // no longer one to map paths by.)
+        let (reached, passed_by): (Vec<PathBuf>, Vec<PathBuf>) = asked
+            .into_iter()
+            .partition(|dir| links.whole_scan_comes_to(dir));
+        if !passed_by.is_empty() {
+            lock(&inner.state).links.retain(|link| {
+                link.root_id != root_id || !passed_by.iter().any(|dir| link.link.starts_with(dir))
+            });
+        }
+        reached
     };
     if scan_dirs.is_empty() {
         return;
@@ -1408,11 +1486,13 @@ fn scan_root(
             let out_tx = out_tx.clone();
             let known = &known;
             let scan_dirs = &scan_dirs;
+            let links = &links;
             std::thread::Builder::new()
                 .name("oneum-walk".into())
                 .spawn_scoped(scope, move || {
                     walk(
                         inner,
+                        links,
                         scan_dirs,
                         known,
                         changed_after,
@@ -1539,7 +1619,8 @@ fn scan_root(
 }
 
 /// Records the directory links the walk followed, replacing what was known about the
-/// scanned area.
+/// scanned area (a scanned directory that is itself a link included: the walk gives
+/// it again if it still is one).
 fn remember_links(
     inner: &Inner,
     root_id: i64,
@@ -1560,8 +1641,10 @@ fn remember_links(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     inner: &Inner,
+    links: &LinkRules,
     dirs: &[PathBuf],
     known: &HashMap<PathBuf, Known>,
     changed_after: Option<i64>,
@@ -1571,13 +1654,6 @@ fn walk(
 ) -> WalkResult {
     let counters = &inner.counters;
     let mut result = WalkResult::default();
-    // Where the music folders are: a link into one of them leads to songs that are
-    // scanned where they are.
-    let music: Vec<PathBuf> = lock(&inner.state)
-        .roots
-        .iter()
-        .map(|root| root.canonical.clone())
-        .collect();
     for dir in dirs {
         match fs::symlink_metadata(dir) {
             Ok(_) => {}
@@ -1596,8 +1672,9 @@ fn walk(
         // entries were asked for one by one (see `closed_entries_of`).
         let mut trail: Vec<PathBuf> = Vec::new();
         let mut asked: HashSet<PathBuf> = HashSet::new();
-        let home = home_dir();
-        let canonical_root = super::resolved(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // Where the walk starts: a link below that leads there or above it leads in a
+        // circle that the walk, starting here, cannot see as one.
+        let start = super::resolved(dir).unwrap_or_else(|_| dir.to_path_buf());
         // In each folder its CUE sheets come first: the files they cover are then known
         // when the walk comes to them.
         let entries = WalkDir::new(dir)
@@ -1620,18 +1697,7 @@ fn walk(
                 let target = (entry.path_is_symlink() && entry.file_type().is_dir())
                     .then(|| super::resolved(entry.path()).ok())
                     .flatten();
-                let Some(target) = target else {
-                    return true;
-                };
-                if link_leads_too_far(&target, &canonical_root, home.as_deref()) {
-                    tracing::info!("a link that leads out of the music folder to a parent folder was not followed");
-                    return false;
-                }
-                if leads_into_music(&target, &music) {
-                    tracing::debug!("a link to music that is scanned where it is was not followed");
-                    return false;
-                }
-                true
+                target.is_none_or(|target| !start.starts_with(&target) && links.follows(&target))
             });
         for entry in entries {
             if cancel.load(Ordering::Relaxed) {
@@ -1661,7 +1727,10 @@ fn walk(
             if entry.file_type().is_dir() {
                 trail.truncate(entry.depth());
                 trail.push(path.to_path_buf());
-                if entry.depth() > 0
+                // A link that was followed (also one the scan started at: a scan of
+                // it alone would otherwise forget it, see `remember_links`). The music
+                // folder itself may be a link too, which is the folder's own path.
+                if (entry.depth() > 0 || *dir != links.root)
                     && entry.path_is_symlink()
                     && let Ok(target) = super::resolved(path)
                 {

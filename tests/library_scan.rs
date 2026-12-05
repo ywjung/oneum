@@ -2171,6 +2171,89 @@ fn a_link_to_music_that_is_scanned_anyway_adds_nothing_twice() {
     assert_eq!(by_title(&library, "Song B").path, other.join("b.wav"));
 }
 
+/// Such a link is no more followed when it is scanned alone, as the watcher asks for
+/// the moment the link is made (what it reports is the link, which is a folder to
+/// look at): the songs it leads to are scanned where they are. Nor is a link that
+/// leads above the music folder. (Scanned alone, either was followed, and the songs
+/// were in the library twice from then on.)
+#[test]
+fn a_link_that_is_not_followed_is_not_followed_when_scanned_alone() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(
+        &music.join("Artist/Album/a.wav"),
+        300,
+        "Song A",
+        "Artist",
+        "Album",
+    );
+    write_tagged_wav(
+        &music.join("Artist/Album/Disc 2/b.wav"),
+        300,
+        "Song B",
+        "Artist",
+        "Album",
+    );
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["Song A", "Song B"]);
+
+    fs::create_dir_all(music.join("Favourites")).unwrap();
+    symlink(music.join("Artist/Album"), music.join("Favourites/Best")).unwrap();
+    symlink(env.dir.path(), music.join("Favourites/Up")).unwrap();
+    library.debug_rescan_dirs(&[music.join("Favourites/Best"), music.join("Favourites/Up")]);
+    wait_scan(&library);
+    assert_eq!(titles(&library), ["Song A", "Song B"]);
+    // Nor a folder that lies behind such a link.
+    library.debug_rescan_dirs(&[music.join("Favourites/Best/Disc 2")]);
+    wait_scan(&library);
+    assert_eq!(titles(&library), ["Song A", "Song B"]);
+    rescan(&library);
+    assert_eq!(titles(&library), ["Song A", "Song B"]);
+    assert_eq!(
+        by_title(&library, "Song A").path,
+        music.join("Artist/Album/a.wav")
+    );
+}
+
+/// A link in a music folder that leads to another drive is remembered while the
+/// library runs: the place it leads to is watched, and a file opened there is known
+/// as the song under the link. It stays remembered when the link is scanned alone, as
+/// the watcher asks for when something changes at the top of the linked folder. (It
+/// was forgotten then: the place was watched no longer, and a file opened there was
+/// in the library a second time.)
+#[test]
+fn a_followed_link_scanned_alone_is_still_known() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("here.wav"), 300, "Here", "A", "B");
+    let external = env.dir.path().join("external");
+    write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
+    symlink(&external, music.join("ext")).unwrap();
+    let (library, _) = env.open_scanned();
+    let far = by_title(&library, "Far");
+    assert_eq!(far.path, music.join("ext/far.wav"));
+
+    write_tagged_wav(&external.join("new.wav"), 340, "New", "A", "B");
+    library.debug_rescan_dirs(&[music.join("ext")]);
+    wait_scan(&library);
+    assert_eq!(by_title(&library, "New").path, music.join("ext/new.wav"));
+    assert_eq!(library.import_files(&[external.join("far.wav")]), [far.id]);
+    assert_eq!(titles(&library), ["Far", "Here", "New"]);
+
+    // A link that is no link any more (a folder in its place) is forgotten: what is
+    // opened where it led is a file of its own.
+    fs::remove_file(music.join("ext")).unwrap();
+    write_tagged_wav(&music.join("ext/far.wav"), 320, "Far", "A", "B");
+    write_tagged_wav(&music.join("ext/new.wav"), 340, "New", "A", "B");
+    library.debug_rescan_dirs(&[music.join("ext")]);
+    wait_scan(&library);
+    assert_eq!(titles(&library), ["Far", "Here", "New"]);
+    let opened = library.import_files(&[external.join("far.wav")]);
+    assert_eq!(opened.len(), 1);
+    assert_ne!(opened, [far.id]);
+    assert_eq!(titles(&library), ["Far", "Far", "Here", "New"]);
+}
+
 /// A file that could not be read once (no right to read it; a network share that did
 /// not answer) is read again when the library is scanned again: fixing what was wrong
 /// does not change the file's time, and the song stayed out until the app restarted.
