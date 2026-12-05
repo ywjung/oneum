@@ -8,12 +8,14 @@ use super::{PlaybackError, PlaybackErrorKind};
 use std::path::Path;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
-use symphonia::core::errors::Error as SymError;
+use symphonia::core::errors::{Error as SymError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::well_known::FORMAT_ID_OGG;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Time, TimeBase};
+use symphonia::core::packet::Packet;
+use symphonia::core::units::{TimeBase, Timestamp};
 
 /// The codecs a file's audio may be in: those of the decoding library, and Opus from a
 /// crate of its own (the library reads Opus out of Ogg, Matroska and MP4 files but
@@ -169,7 +171,10 @@ pub fn sound_print(path: &Path) -> Option<[u8; 16]> {
             while taken < PRINT_BYTES {
                 let packet = match format.next_packet() {
                     Ok(Some(packet)) => packet,
-                    // The end of the file (some readers tell it as an error).
+                    // The end of the file, or of the first stream of a chained Ogg
+                    // file (which its reader tells as an error): a print is made of
+                    // one stream. (Reading on into the next would change the prints
+                    // of such files: see `PRINT_VERSION`.)
                     Ok(None) | Err(SymError::ResetRequired) => break,
                     Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                         break;
@@ -231,25 +236,158 @@ struct MediaDecoder {
     track_id: u32,
     time_base: Option<TimeBase>,
     info: SourceInfo,
-    /// For AAC in an MP4 file: which frames of the decoded stream are the music (the
-    /// reader does not act on the file's edit list or Apple's gapless note itself).
+    /// Whether the decoder computes the checksum the file carries (see
+    /// [`TrackDecoder::open_verifying`]): kept for the decoder of a chained file's
+    /// next stream.
+    verify: bool,
+    /// Where the stream begins in its own time, as a frame. Zero but in an Ogg file
+    /// that was recorded from a stream already running or cut out of a longer one:
+    /// its pages go on counting from where the stream was. Everything said to the
+    /// outside (positions, the length, the places sought) is counted from here. See
+    /// [`begins_anywhere`].
+    origin: i64,
+    /// The time of the stream's first audio, in the track's own units: a seek asks
+    /// its reader for no time before it (the reader would know none).
+    first_time: i64,
+    /// A chained Ogg file: the frames of music in its streams before the one that is
+    /// being read (see [`MediaDecoder::next_stream`]). Zero in every other file.
+    base: u64,
+    /// How far the music has been decoded: the frame after the last one that came
+    /// of a packet, counted through the file.
+    reached: u64,
+    /// The stream's first packet (or what came of asking for it), where it was read
+    /// ahead to learn `origin`: `next` gives it before it asks the reader again.
+    ahead: Option<symphonia::core::errors::Result<Option<Packet>>>,
+    /// True until a packet has been taken to be decoded or the reader has gone to
+    /// another place: nothing of the file has been played, and the reader is where
+    /// the file begins (behind the packet read ahead, where one was).
+    at_start: bool,
+    /// For AAC in an MP4 file and for Opus in an Ogg file: which frames of the
+    /// decoded stream are the music (the readers do not act on the file's edit list,
+    /// Apple's gapless note or the pre-skip themselves).
     trim: Option<Trim>,
     /// For Opus with channels that are not decoded in the standard order: where in a
     /// decoded frame each channel of the standard order is (see [`opus_channel_order`]).
     reorder: Option<&'static [usize]>,
-    /// After a seek: source frame the output must start at. Decoded audio before it is
-    /// dropped using packet timestamps. `Some(u64::MAX)` means "at end of stream".
+    /// After a seek: the frame of music the output must start at. Decoded audio
+    /// before it is dropped using packet timestamps. `Some(u64::MAX)` means "at end
+    /// of stream".
     drop_until: Option<u64>,
     consecutive_errors: u32,
     /// Corrupt packets skipped so far (reported for diagnostics).
     skipped_packets: u32,
-    /// Where (in source frames, from the packet timestamps) the audio `next` gave last
-    /// starts. Unlike a count of what was given, this stays right when a damaged packet
-    /// is skipped.
+    /// Where (in frames of music, from the packet timestamps) the audio `next` gave
+    /// last starts. Unlike a count of what was given, this stays right when a damaged
+    /// packet is skipped.
     position: u64,
     /// Bytes read since the last packet that decoded (see [`Watched`]).
     since_audio: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// Whether a reader's stream may begin at any time, not only at zero. An Ogg file's
+/// may: its pages name the time of the stream they were taken from, and a file that
+/// was recorded from an internet radio already running, or cut out of a longer one,
+/// begins hours in. Its reader takes that time as it is: the packets carry it, a time
+/// before the first is refused when it is sought, and the track's length is given as
+/// the time its last page ends at.
+///
+/// Where the stream begins is learnt from its first packet, which is read ahead for
+/// it. (The reader names a start too, but for Vorbis that is the start of a first
+/// block the decoder leaves out, and for a stream of a single page it is a guess.)
+///
+/// Not Matroska, though its times may begin late as well (a recording made with the
+/// times of what was recorded). Nothing but its first packet says where they begin,
+/// and a packet read ahead is not without effect on its reader: it keeps the frames
+/// it took from the block that packet was in, and looks at them first when it is
+/// told to go to another place. Such a file is played from its first frame; its
+/// length is taken to be the time it ends at, and a place in it is sought by the
+/// file's own time.
+fn begins_anywhere(format: &dyn FormatReader) -> bool {
+    format.format_info().format == FORMAT_ID_OGG
+}
+
+/// The frame the time `ts` of a track is at.
+fn frame_at(time_base: Option<TimeBase>, rate: u32, ts: i64) -> i64 {
+    match time_base {
+        Some(tb) => {
+            let num = i128::from(ts) * i128::from(tb.numer.get()) * i128::from(rate);
+            (num / i128::from(tb.denom.get())) as i64
+        }
+        None => ts,
+    }
+}
+
+/// The other way round: the last time of a track that is not after `frame`.
+fn time_at(time_base: Option<TimeBase>, rate: u32, frame: i64) -> i64 {
+    match time_base {
+        Some(tb) => {
+            let ticks = i128::from(frame) * i128::from(tb.denom.get());
+            let per_tick = (i128::from(tb.numer.get()) * i128::from(rate)).max(1);
+            ticks
+                .div_euclid(per_tick)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        }
+        None => frame,
+    }
+}
+
+/// The time a packet's audio begins at: what the decoder leaves out of it at the
+/// front (an encoder's lead-in) lies before.
+fn audio_time(packet: &Packet) -> i64 {
+    let trimmed = i64::try_from(packet.trim_start.get()).unwrap_or(0);
+    packet.pts.get().saturating_add(trimmed)
+}
+
+/// The time right after a packet's audio, all of it that is decoded: where the packet
+/// that follows begins.
+fn end_time(packet: &Packet) -> i64 {
+    let length = (packet.trim_start.get())
+        .saturating_add(packet.dur.get())
+        .saturating_add(packet.trim_end.get());
+    let length = i64::try_from(length).unwrap_or(i64::MAX);
+    packet.pts.get().saturating_add(length)
+}
+
+/// The reader's next packet of the track `id`: those of other tracks are passed over.
+fn next_of(
+    format: &mut dyn FormatReader,
+    id: u32,
+) -> symphonia::core::errors::Result<Option<Packet>> {
+    loop {
+        match format.next_packet()? {
+            Some(packet) if packet.track_id != id => {}
+            packet => return Ok(packet),
+        }
+    }
+}
+
+/// Opus in an Ogg file: the reader names the frames in front of the music (the
+/// pre-skip) and counts them in the stream's length, and the decoder gives them as
+/// audio like the rest; so does it the frames after the music in the last packet.
+/// (Matroska's reader names neither: there a few milliseconds stay at both ends.)
+/// `frames`: the length of the stream, the pre-skip with it.
+fn opus_trim(codec: &str, stated_delay: Option<u32>, frames: Option<u64>) -> Option<Trim> {
+    let delay = u64::from(stated_delay.filter(|_| codec == "opus")?);
+    let valid = frames?.checked_sub(delay).filter(|n| *n > 0)?;
+    Some(Trim { delay, valid })
+}
+
+/// The length of a stream that begins at the frame `origin` of its own time, where
+/// its reader says it is `stated` frames long: for a stream that begins later than
+/// at zero that is the time it ends at (see [`begins_anywhere`]). `None` where the
+/// two make no length.
+fn length_from(origin: i64, stated: Option<u64>) -> Option<u64> {
+    match u64::try_from(origin) {
+        Ok(begins) if begins > 0 => stated?.checked_sub(begins).filter(|n| *n > 0),
+        _ => stated,
+    }
+}
+
+/// The most that is read through to come to a place the reader knows no way to
+/// (see [`MediaDecoder::seek`]), in seconds from where the file begins. The place is
+/// one before the first entry of the file's index, which is at its first key frame:
+/// no more than a few seconds in.
+const READ_TO_SECONDS: u64 = 30;
 
 fn err(kind: PlaybackErrorKind, detail: impl Into<String>) -> PlaybackError {
     PlaybackError {
@@ -945,7 +1083,7 @@ impl MediaDecoder {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
-        let format = symphonia::default::get_probe()
+        let mut format = symphonia::default::get_probe()
             .probe(
                 &hint,
                 mss,
@@ -964,7 +1102,7 @@ impl MediaDecoder {
             .ok_or_else(|| err(PlaybackErrorKind::Unsupported, "no audio track"))?;
         let track_id = track.id;
         let time_base = track.time_base;
-        let total_frames = track.num_frames;
+        let stated_frames = track.num_frames;
         let stated_delay = track.delay;
         let has_gapless_info = track.delay.is_some() || track.padding.is_some();
         let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
@@ -997,8 +1135,18 @@ impl MediaDecoder {
             }
             _ => None,
         };
+        // Where the stream begins in its own time: from its first packet, where that
+        // can be another time than zero.
+        let ahead = begins_anywhere(format.as_ref()).then(|| next_of(format.as_mut(), track_id));
+        let first_time = match &ahead {
+            Some(Ok(Some(packet))) => Some(audio_time(packet)),
+            _ => None,
+        };
+        // (A stream that begins before zero is counted from zero, as it always was:
+        // what lies before is played, and is no part of the length.)
+        let origin = first_time.map_or(0, |time| frame_at(time_base, sample_rate, time).max(0));
         // A container that knows only its own length (Matroska): the frames from that.
-        let total_frames = total_frames.or_else(|| {
+        let total_frames = stated_frames.or_else(|| {
             let media = format.media_info();
             let (base, length) = (media.time_base?, media.duration?);
             let frames =
@@ -1006,6 +1154,7 @@ impl MediaDecoder {
                     / i128::from(base.denom.get());
             u64::try_from(frames).ok().filter(|f| *f > 0)
         });
+        let total_frames = length_from(origin, total_frames);
         let codec = decoder.codec_info().short_name.to_string();
         let reorder = (codec == "opus")
             .then(|| opus_channel_order(channels))
@@ -1027,16 +1176,7 @@ impl MediaDecoder {
                     _ => trim,
                 },
             );
-        // Opus in an Ogg file: the reader names the frames in front of the music (the
-        // pre-skip) and counts them in the track's length, and the decoder gives them
-        // as audio like the rest; so does it the frames after the music in the last
-        // packet. (Matroska's reader names neither: there a few milliseconds stay at
-        // both ends.)
-        let trim = trim.or_else(|| {
-            let delay = u64::from(stated_delay.filter(|_| codec == "opus")?);
-            let valid = total_frames?.checked_sub(delay).filter(|n| *n > 0)?;
-            Some(Trim { delay, valid })
-        });
+        let trim = trim.or_else(|| opus_trim(&codec, stated_delay, total_frames));
         let (total_frames, has_gapless_info) = match trim {
             Some(trim) => (Some(trim.valid), true),
             None => (total_frames, has_gapless_info),
@@ -1056,6 +1196,13 @@ impl MediaDecoder {
                 dsd_rate: None,
                 layout,
             },
+            verify,
+            origin,
+            first_time: first_time.unwrap_or(i64::MIN),
+            base: 0,
+            reached: 0,
+            ahead,
+            at_start: true,
             trim,
             reorder,
             drop_until: None,
@@ -1066,20 +1213,8 @@ impl MediaDecoder {
         })
     }
 
-    /// Converts a track timestamp to a source frame index.
-    fn ts_to_frame(&self, ts: i64) -> i64 {
-        match self.time_base {
-            Some(tb) => {
-                let num =
-                    i128::from(ts) * i128::from(tb.numer.get()) * i128::from(self.info.sample_rate);
-                (num / i128::from(tb.denom.get())) as i64
-            }
-            None => ts,
-        }
-    }
-
-    /// Seeks so that the next decoded frame is `frame` (in source frames). Seeking past the
-    /// end leaves the decoder at end of stream.
+    /// Seeks so that the next decoded frame is `frame` (in frames of music). Seeking past
+    /// the end leaves the decoder at end of stream.
     ///
     /// The reader is positioned a little before the target and the surplus is dropped by
     /// timestamp while decoding. This gives codecs that need a warm-up packet after a
@@ -1096,25 +1231,62 @@ impl MediaDecoder {
     }
 
     fn seek_inner(&mut self, frame: u64) -> Result<(), PlaybackError> {
-        // Positions are counted in the music; the decoded stream has the priming in front.
-        let frame = frame.saturating_add(self.trim.map_or(0, |t| t.delay));
-        let preroll = u64::from(self.info.sample_rate) / 8;
-        let secs = frame.saturating_sub(preroll) as f64 / f64::from(self.info.sample_rate);
-        let Some(time) = Time::try_from_secs_f64(secs) else {
-            return Err(err(
-                PlaybackErrorKind::Corrupt,
-                "seek position out of range",
-            ));
+        let rate = self.info.sample_rate;
+        // The place within the stream that is being read. (In a chained file, a place
+        // in a stream before it is out of the reader's reach: see `next_stream`.)
+        let Some(in_stream) = frame.checked_sub(self.base) else {
+            self.end();
+            return Ok(());
         };
+        // Positions are counted in the music; the decoded stream has the priming in
+        // front, and begins where the stream's own time does.
+        let decoded = in_stream.saturating_add(self.trim.map_or(0, |t| t.delay));
+        let preroll = u64::from(rate) / 8;
+        let from = i64::try_from(decoded.saturating_sub(preroll))
+            .ok()
+            .and_then(|from| self.origin.checked_add(from));
+        // (A place further on than a time can be written is past any end.)
+        let Some(from) = from else {
+            self.end();
+            return Ok(());
+        };
+        // (Not before the stream's first audio, whatever the rounding to the track's
+        // units of time makes of the frame: a reader refuses a time before the first
+        // it knows.)
+        let time = time_at(self.time_base, rate, from).max(self.first_time);
         match self.format.seek(
             SeekMode::Accurate,
-            SeekTo::Time {
-                time,
-                track_id: Some(self.track_id),
+            SeekTo::Timestamp {
+                ts: Timestamp::new(time),
+                track_id: self.track_id,
             },
         ) {
-            Ok(_) => {
+            Ok(sought) => {
                 self.decoder.reset();
+                // The packet read ahead is still the next one where the reader stands
+                // right behind it: a reader that cannot go back (its source does not
+                // seek) reads on from where it is, and the place asked for may lie in
+                // that very packet. Anywhere else the reader gives what comes next.
+                let behind = match &self.ahead {
+                    Some(Ok(Some(packet))) => sought.actual_ts.get() == end_time(packet),
+                    _ => false,
+                };
+                if !behind {
+                    self.ahead = None;
+                    self.at_start = false;
+                }
+                self.drop_until = Some(frame);
+                Ok(())
+            }
+            // The reader finds no such place though the file is longer and has not
+            // been read into yet: a place before the first entry of the file's
+            // index (a Matroska file whose index names the key frames of its
+            // pictures begins it at the first of them, which need not be where the
+            // sound begins). There is no way there but from the beginning of the
+            // file, which is where the reader still is: the place is read to.
+            Err(SymError::SeekError(SeekErrorKind::OutOfRange))
+                if self.reads_to(frame, in_stream) =>
+            {
                 self.drop_until = Some(frame);
                 Ok(())
             }
@@ -1122,7 +1294,7 @@ impl MediaDecoder {
             // of the file, the damage after it): played from the end, the track
             // finishes, as a read there would.
             Err(SymError::SeekError(_)) => {
-                self.drop_until = Some(u64::MAX);
+                self.end();
                 Ok(())
             }
             Err(SymError::IoError(e))
@@ -1131,7 +1303,7 @@ impl MediaDecoder {
                     std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
                 ) =>
             {
-                self.drop_until = Some(u64::MAX);
+                self.end();
                 Ok(())
             }
             // The place cannot be read (a server that does not answer, a drive that
@@ -1144,6 +1316,77 @@ impl MediaDecoder {
         }
     }
 
+    /// Whether the place `frame` of the music, `in_stream` frames into the stream
+    /// that is read, is come to by reading on from where the reader is, after it
+    /// refused to go there: with the reader still at the beginning, for a place
+    /// before the end of the file as far as that is known, and not far in (see
+    /// [`READ_TO_SECONDS`]; a reader that was at the end of a file cut short gives
+    /// nothing more, and the track ends).
+    fn reads_to(&self, frame: u64, in_stream: u64) -> bool {
+        self.at_start
+            && self.info.total_frames.is_none_or(|total| frame < total)
+            && in_stream < READ_TO_SECONDS * u64::from(self.info.sample_rate)
+    }
+
+    /// Leaves the decoder at the end of the stream.
+    fn end(&mut self) {
+        self.ahead = None;
+        self.drop_until = Some(u64::MAX);
+    }
+
+    /// A chained Ogg file is one stream after another in one file (a recording of an
+    /// internet radio is one: every song a stream of its own, with its own headers),
+    /// and its reader says so where the next of them begins. That stream is played
+    /// on as the same song, by a decoder of its own, where it has the sample rate
+    /// and the number of channels of the one before. Where it has not, the song ends
+    /// there, as it does where either changes inside a stream: one song is played at
+    /// one rate. `false`: the song ends.
+    ///
+    /// The length such a file is said to have is that of its first stream (its
+    /// reader counts no other), and so is the stretch that can be sought in: a place
+    /// past the first stream is past the end.
+    fn next_stream(&mut self) -> bool {
+        let Some(track) = self.format.default_track(TrackType::Audio) else {
+            return false;
+        };
+        let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
+            return false;
+        };
+        let (track_id, time_base) = (track.id, track.time_base);
+        let (stated_frames, stated_delay) = (track.num_frames, track.delay);
+        let channels = params.channels.as_ref().map(|c| c.count());
+        if params.sample_rate != Some(self.info.sample_rate) || channels != Some(self.info.channels)
+        {
+            return false;
+        }
+        let options = AudioDecoderOptions::default()
+            .gapless(true)
+            .verify(self.verify);
+        let Ok(decoder) = codecs().make_audio_decoder(&params, &options) else {
+            return false;
+        };
+        let codec = decoder.codec_info().short_name;
+        // The stream begins where the one before it ended, whatever time its own
+        // pages count from: its first packet says which.
+        let ahead = next_of(self.format.as_mut(), track_id);
+        let first_time = match &ahead {
+            Ok(Some(packet)) => Some(audio_time(packet)),
+            _ => None,
+        };
+        self.origin = first_time.map_or(0, |time| frame_at(time_base, self.info.sample_rate, time));
+        self.first_time = first_time.unwrap_or(i64::MIN);
+        self.base = self.reached;
+        self.trim = opus_trim(codec, stated_delay, length_from(self.origin, stated_frames));
+        self.reorder = (codec == "opus")
+            .then(|| opus_channel_order(self.info.channels))
+            .flatten();
+        self.decoder = decoder;
+        self.track_id = track_id;
+        self.time_base = time_base;
+        self.ahead = Some(ahead);
+        true
+    }
+
     /// Decodes the next packet into `out` (cleared first) as interleaved f32 at the source
     /// channel count. Returns `Ok(false)` at end of stream. Damaged packets are skipped.
     fn next(&mut self, out: &mut Vec<f32>) -> Result<bool, PlaybackError> {
@@ -1152,7 +1395,12 @@ impl MediaDecoder {
             if self.drop_until == Some(u64::MAX) {
                 return Ok(false);
             }
-            let packet = match self.format.next_packet() {
+            let read = match self.ahead.take() {
+                Some(read) => read,
+                None => self.format.next_packet(),
+            };
+            self.at_start = false;
+            let packet = match read {
                 Ok(Some(p)) => p,
                 Ok(None) => return Ok(false),
                 Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -1163,7 +1411,13 @@ impl MediaDecoder {
                     tracing::debug!("{e}: ending the track");
                     return Ok(false);
                 }
-                Err(SymError::ResetRequired) => return Ok(false),
+                // The next stream of a chained file begins here.
+                Err(SymError::ResetRequired) => {
+                    if self.next_stream() {
+                        continue;
+                    }
+                    return Ok(false);
+                }
                 Err(SymError::IoError(e)) => {
                     return Err(err(
                         PlaybackErrorKind::FileUnreadable,
@@ -1203,9 +1457,11 @@ impl MediaDecoder {
                     // resampler and every gain stage after it.
                     sanitize(out);
                     // First frame of this buffer in the decoded stream (what the decoder
-                    // trimmed of the encoder delay itself included).
-                    let trimmed = i64::try_from(packet.trim_start.get()).unwrap_or(0);
-                    let mut start = self.ts_to_frame(packet.pts.get().saturating_add(trimmed));
+                    // trimmed of the encoder delay itself included), counted from where
+                    // the stream begins.
+                    let time = audio_time(&packet);
+                    let mut start = frame_at(self.time_base, self.info.sample_rate, time)
+                        .saturating_sub(self.origin);
                     if let Some(trim) = self.trim {
                         // Keep what lies inside the music: after the priming, before
                         // the padding.
@@ -1229,9 +1485,17 @@ impl MediaDecoder {
                             start = first;
                         }
                     }
+                    // In the music's frames (the stream has the priming in front),
+                    // counted through the file: after the streams before this one.
+                    let delay = self.trim.map_or(0, |t| i64::try_from(t.delay).unwrap_or(0));
+                    let mut start = i64::try_from(self.base)
+                        .unwrap_or(i64::MAX)
+                        .saturating_add(start.saturating_sub(delay));
+                    let left = (out.len() / channels) as i64;
+                    let end = u64::try_from(start.saturating_add(left)).unwrap_or(0);
+                    self.reached = self.reached.max(end);
                     if let Some(target) = self.drop_until {
                         let target = i64::try_from(target).unwrap_or(i64::MAX);
-                        let left = (out.len() / channels) as i64;
                         if start.saturating_add(left) <= target {
                             out.clear();
                             continue;
@@ -1245,9 +1509,7 @@ impl MediaDecoder {
                     if out.is_empty() {
                         continue;
                     }
-                    // In the music's frames (the stream has the priming in front).
-                    let delay = self.trim.map_or(0, |t| i64::try_from(t.delay).unwrap_or(0));
-                    self.position = u64::try_from(start.saturating_sub(delay)).unwrap_or(0);
+                    self.position = u64::try_from(start).unwrap_or(0);
                     return Ok(true);
                 }
                 Err(SymError::DecodeError(_)) | Err(SymError::IoError(_)) => {
@@ -1269,7 +1531,117 @@ impl MediaDecoder {
 
 #[cfg(test)]
 mod tests {
+    use super::{MediaDecoder, frame_at, length_from, time_at};
     use super::{opus_channel_order, positions_named, reorder_channels, sanitize};
+    use symphonia::core::io::MediaSource;
+    use symphonia::core::units::TimeBase;
+
+    /// A frame is turned into the last time of its track that is not after it, in
+    /// whatever the track counts time in, also before zero; and a stream that begins
+    /// later than at zero is as long as from there to the time it is said to end at.
+    #[test]
+    fn frames_and_a_tracks_times_are_turned_into_each_other() {
+        let frames = TimeBase::try_new(1, 44_100);
+        let halves = TimeBase::try_new(1, 88_200);
+        let millis = TimeBase::try_new(1, 1_000);
+        assert!(frames.is_some() && halves.is_some() && millis.is_some());
+        for frame in [-5, 0, 1, 441, 480_077, i64::from(u32::MAX) * 7] {
+            assert_eq!(time_at(frames, 44_100, frame), frame);
+            assert_eq!(time_at(None, 44_100, frame), frame);
+            assert_eq!(time_at(halves, 44_100, frame), frame * 2);
+            assert_eq!(frame_at(halves, 44_100, frame * 2), frame);
+        }
+        // Milliseconds hold 44.1 frames each.
+        for (frame, time) in [(0, 0), (44, 0), (45, 1), (441, 10), (440, 9), (-1, -1)] {
+            assert_eq!(time_at(millis, 44_100, frame), time, "{frame}");
+        }
+        for frame in 0..2_000 {
+            let time = time_at(millis, 44_100, frame);
+            assert!(frame_at(millis, 44_100, time) <= frame);
+            // (The millisecond after it begins after the frame does.)
+            assert!((time + 1) * 44_100 > frame * 1_000);
+        }
+        // Nothing overflows at the ends of what a number holds.
+        assert_eq!(time_at(halves, 44_100, i64::MAX), i64::MAX);
+        assert_eq!(time_at(halves, 44_100, i64::MIN), i64::MIN);
+
+        assert_eq!(length_from(0, Some(44_160)), Some(44_160));
+        assert_eq!(length_from(0, Some(0)), Some(0));
+        assert_eq!(length_from(0, None), None);
+        assert_eq!(length_from(480_000, Some(524_160)), Some(44_160));
+        assert_eq!(length_from(480_000, None), None);
+        // An end before the beginning is no length.
+        assert_eq!(length_from(480_000, Some(480_000)), None);
+        assert_eq!(length_from(480_000, Some(100)), None);
+        // (Before zero: a later stream of a chained file, taken as it is said.)
+        assert_eq!(length_from(-1_024, Some(44_160)), Some(44_160));
+    }
+
+    /// A file that is read as it comes and cannot be gone back in (a server's that
+    /// takes no requests for a part of a file).
+    struct OneWay(std::fs::File);
+
+    impl std::io::Read for OneWay {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl std::io::Seek for OneWay {
+        fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    impl MediaSource for OneWay {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    /// The first packet of an Ogg file is read when the file is opened (to learn
+    /// when its stream begins). A place sought right after, as playback does, may
+    /// lie in that packet, and a reader that cannot go back reads on from behind
+    /// it: the packet is then played first, not lost. What comes from any place is
+    /// what comes there when the file is played through.
+    #[test]
+    fn a_place_at_the_beginning_is_found_in_an_ogg_file_that_cannot_be_gone_back_in() {
+        let open = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let file = OneWay(std::fs::File::open(&path).expect("fixture"));
+            MediaDecoder::from_source(&path, Box::new(file), None, false, false).expect("opens")
+        };
+        let rest = |mut decoder: MediaDecoder| {
+            let (mut all, mut out) = (Vec::new(), Vec::new());
+            while decoder.next(&mut out).expect("decodes") {
+                all.extend_from_slice(&out);
+            }
+            all
+        };
+        // (Vorbis gives the same samples wherever its decoding began a few packets
+        // earlier; Opus only where it began at the beginning, which is the case
+        // looked at here: a place less than an eighth of a second in, for which
+        // the reader is asked for the very beginning.)
+        let places: [(&str, &[usize]); 2] = [
+            ("gap_a.ogg", &[1, 100, 1_023, 1_024, 3_000, 5_512, 20_000]),
+            ("gap_a.opus", &[1, 100, 959, 960, 1_500, 5_999]),
+        ];
+        for (name, frames) in places {
+            let whole = rest(open(name));
+            assert!(whole.len() > 2 * 44_100, "{name}");
+            for &frame in frames {
+                let mut decoder = open(name);
+                decoder.seek(frame as u64).expect("seeks");
+                assert!(rest(decoder) == whole[frame * 2..], "{name} from {frame}");
+            }
+        }
+    }
 
     /// Positions counted off from the first, as a reader makes them up for a file
     /// that names none, are not passed on as the file's own; positions that can

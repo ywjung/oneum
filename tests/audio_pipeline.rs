@@ -739,6 +739,305 @@ fn seeking_past_the_end_finishes_cleanly() {
     assert!(played.failures().is_empty());
 }
 
+/// A place as far on as a number can name lies past the end of every file, whatever
+/// it is counted in on the way to its reader: nothing comes from there, and that is
+/// no error.
+#[test]
+fn the_furthest_places_there_are_lie_past_the_end_of_every_file() {
+    for name in [
+        "gap_a.wav",
+        "gap_a.aiff",
+        "gap_a.flac",
+        "gap_a.alac.m4a",
+        "gap_a.aac.m4a",
+        "gap_a.mp3",
+        "gap_a.mp2",
+        "gap_a.ogg",
+        "gap_a.opus",
+        "gap_a.wv",
+        "silence.ape",
+    ] {
+        for frame in [
+            u64::from(u32::MAX) + 7,
+            i64::MAX as u64 - 1_000,
+            i64::MAX as u64,
+            i64::MAX as u64 + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                decode_from(&fixture(name), frame),
+                Some(Vec::new()),
+                "{name} from {frame}"
+            );
+        }
+    }
+}
+
+/// The Ogg file `bytes` as it would be had its stream begun `by` frames later: that
+/// much added to the position every page of audio names, and the page's checksum
+/// made anew.
+fn ogg_begun_later(bytes: &[u8], by: u64) -> Vec<u8> {
+    // Ogg's checksum: a CRC-32 with the polynomial 0x04C11DB7, begun at zero, nothing
+    // reflected, over the page with the checksum's own four bytes at zero.
+    fn checksum(page: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for (i, byte) in page.iter().enumerate() {
+            let byte = if (22..26).contains(&i) { 0 } else { *byte };
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                crc = match crc & 0x8000_0000 {
+                    0 => crc << 1,
+                    _ => (crc << 1) ^ 0x04C1_1DB7,
+                };
+            }
+        }
+        crc
+    }
+    let mut out = bytes.to_vec();
+    let mut at = 0;
+    while at + 27 <= out.len() {
+        assert_eq!(&out[at..at + 4], b"OggS", "a page at {at}");
+        let segments = usize::from(out[at + 26]);
+        let body: usize = out[at + 27..at + 27 + segments]
+            .iter()
+            .map(|n| usize::from(*n))
+            .sum();
+        let end = at + 27 + segments + body;
+        let stored: [u8; 4] = out[at + 22..at + 26].try_into().unwrap();
+        assert_eq!(
+            checksum(&out[at..end]).to_le_bytes(),
+            stored,
+            "page at {at}"
+        );
+        let position: [u8; 8] = out[at + 6..at + 14].try_into().unwrap();
+        let position = u64::from_le_bytes(position);
+        // (The pages of the headers name position zero; a page on which no packet
+        // ends names none, which is written as all ones.)
+        if position != 0 && position != u64::MAX {
+            out[at + 6..at + 14].copy_from_slice(&(position + by).to_le_bytes());
+            let sum = checksum(&out[at..end]);
+            out[at + 22..at + 26].copy_from_slice(&sum.to_le_bytes());
+        }
+        at = end;
+    }
+    out
+}
+
+/// What a file gives from `frame` on, sought on a decoder that was just opened (as
+/// playback seeks); `None` if the seek fails.
+fn decode_from(path: &std::path::Path, frame: u64) -> Option<Vec<f32>> {
+    let mut decoder = TrackDecoder::open(path).expect("opens");
+    decoder.seek(frame).ok()?;
+    let (mut rest, mut buf) = (Vec::new(), Vec::new());
+    while decoder.next(&mut buf).expect("decodes") {
+        rest.extend_from_slice(&buf);
+    }
+    Some(rest)
+}
+
+/// An Ogg file need not begin at time zero: one recorded from a stream that was
+/// already running, or cut out of a longer one, carries the stream's own time in its
+/// pages. Such a file is the same music as one that counts from zero, and it is
+/// played, measured and sought in as that one is: its length is its own and not the
+/// stream's time at its end, and a place in it is counted from its first frame. (A
+/// seek ended the song at once: the place asked for lay before the first time the
+/// file knows, which was taken for a place past its end.)
+#[test]
+fn an_ogg_file_that_begins_later_than_at_zero_is_played_and_sought_in_like_any_other() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for name in ["gap_a.ogg", "gap_a.opus"] {
+        let plain = fixture(name);
+        let late = dir.path().join(format!("late_{name}"));
+        let bytes = std::fs::read(&plain).expect("fixture");
+        // Ten seconds, and a little that is no whole number of anything.
+        std::fs::write(&late, ogg_begun_later(&bytes, 480_000 + 77)).expect("written");
+
+        let whole = decode_path(&plain);
+        let info = TrackDecoder::open(&plain).expect("opens").info().clone();
+        let channels = info.channels;
+        let total = info.total_frames.expect("a length");
+        assert_eq!(whole.len() as u64, total * channels as u64, "{name}");
+
+        // From the middle, the place the finding was made at.
+        let rest = decode_from(&late, 22_050).expect("seeks");
+        assert_eq!(
+            rest.len() as u64,
+            (total - 22_050) * channels as u64,
+            "{name}: frames from the middle on"
+        );
+        // Its length and all else that is said of it.
+        let late_info = TrackDecoder::open(&late).expect("opens").info().clone();
+        assert_eq!(late_info, info, "{name}");
+        // Played through: sample for sample the other file.
+        assert_eq!(decode_path(&late), whole, "{name}: played through");
+        // From any place: what the other file gives from there, and nothing past
+        // the end.
+        for frame in [
+            1,
+            100,
+            5_000,
+            22_050,
+            40_000,
+            total - 1,
+            total,
+            total + 9_000,
+        ] {
+            let rest = decode_from(&late, frame).expect("seeks");
+            assert_eq!(
+                Some(&rest),
+                decode_from(&plain, frame).as_ref(),
+                "{name} from {frame}"
+            );
+            let left = total.saturating_sub(frame) * channels as u64;
+            assert_eq!(rest.len() as u64, left, "{name} from {frame}");
+        }
+        // Its sound is told as the same sound (the print is of the packets).
+        assert_eq!(
+            oneum::audio::decoder::sound_print(&late),
+            oneum::audio::decoder::sound_print(&plain),
+            "{name}"
+        );
+        assert!(oneum::audio::decoder::sound_print(&late).is_some());
+        // And through the feed, from the beginning and from half a second in.
+        for start_ms in [0, 500] {
+            let played = play_file_at(&late, info.sample_rate, start_ms);
+            let expected = play_file_at(&plain, info.sample_rate, start_ms);
+            assert!(played.failures().is_empty(), "{name}");
+            assert_eq!(played.underruns, 0);
+            let frames = total - start_ms * u64::from(info.sample_rate) / 1_000;
+            assert_eq!(played.frames() as u64, frames, "{name} from {start_ms} ms");
+            assert_eq!(played.pcm, expected.pcm, "{name} from {start_ms} ms");
+        }
+    }
+}
+
+/// A Matroska file made by ffmpeg from the WAV fixture, its audio kept as it is (so
+/// that what it holds is known); `None` where there is no ffmpeg.
+fn matroska_of_the_fixture(path: &std::path::Path) -> Option<Vec<u8>> {
+    if !have_ffmpeg() {
+        return None;
+    }
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(fixture("gap_a.wav"))
+        .args(["-c:a", "pcm_s16le"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg could not write {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(std::fs::read(path).expect("written"))
+}
+
+/// A Matroska file whose index begins later than its sound (as that of a film does,
+/// which names the key frames of the pictures: the first of them need not be where
+/// the sound begins) is sought in from its first frame all the same. Its reader
+/// knows no way to a place before the first entry of the index; there is none but
+/// from the beginning of the file, which is where a decoder that was just opened
+/// still is. (Such a seek ended the song at once, like one past the end.)
+#[test]
+fn a_matroska_file_is_sought_in_before_the_first_entry_of_its_index() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let plain = dir.path().join("plain.mka");
+    let Some(bytes) = matroska_of_the_fixture(&plain) else {
+        eprintln!("note: skipped, ffmpeg is not installed");
+        return;
+    };
+    let whole = decode_path(&plain);
+    assert_eq!(whole.len(), 44_100 * 2);
+    // An index whose first entry is 40 ms in (it was at the beginning: the entry's
+    // time is the element B3 of one byte, the first after the index's own name).
+    let cues = bytes
+        .windows(4)
+        .rposition(|w| w == [0x1C, 0x53, 0xBB, 0x6B])
+        .expect("an index");
+    let time = cues
+        + bytes[cues..]
+            .windows(3)
+            .position(|w| w == [0xB3, 0x81, 0x00])
+            .expect("a first entry at time zero");
+    let mut indexed_later = bytes.clone();
+    indexed_later[time + 2] = 40;
+    let later = dir.path().join("indexed_later.mka");
+    std::fs::write(&later, indexed_later).expect("written");
+
+    assert_eq!(
+        TrackDecoder::open(&later).expect("opens").info().clone(),
+        TrackDecoder::open(&plain).expect("opens").info().clone()
+    );
+    assert!(decode_path(&later) == whole);
+    // Places before the entry (in the file's first packet, whose time is exact): the
+    // very frames. The place asked of the reader is an eighth of a second before
+    // the one sought, so "before the entry" reaches to 165 ms.
+    for frame in [1usize, 441, 1_763, 1_764, 3_000, 4_000] {
+        let rest = decode_from(&later, frame as u64).expect("seeks");
+        assert!(rest == whole[frame * 2..], "from {frame}");
+    }
+    // Any other place, and one past the end: what the file with its index at the
+    // beginning gives. (A place further in is found to the millisecond, which is
+    // what this container counts time in.)
+    for frame in [7_000, 7_500, 22_050, 40_000, 44_099, 44_100, 50_000] {
+        let rest = decode_from(&later, frame).expect("seeks");
+        assert!(Some(rest) == decode_from(&plain, frame), "from {frame}");
+    }
+    // Through the feed, from 10 ms in.
+    let played = play_file_at(&later, 44_100, 10);
+    assert!(played.failures().is_empty());
+    assert_eq!(played.underruns, 0);
+    assert_eq!(played.frames(), 44_100 - 441);
+    let expected = &whole[441 * 2..];
+    let difference = max_abs_diff(&played.pcm[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]);
+    assert_eq!(difference, 0.0);
+}
+
+/// A chained Ogg file (one stream after another in one file: what a recording of an
+/// internet radio is, where every song is a stream of its own) is played through
+/// all of its streams, each as the file it would be alone, one right after the
+/// other. (It ended with the first.) A stream of another sample rate or number of
+/// channels ends the song where it begins: one song is played at one rate.
+#[test]
+fn a_chained_ogg_file_is_played_through_every_one_of_its_streams() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let read = |name: &str| std::fs::read(fixture(name)).expect("fixture");
+    for (a, b) in [("gap_a.ogg", "gap_b.ogg"), ("gap_a.opus", "gap_b.opus")] {
+        let (first, second) = (decode_path(&fixture(a)), decode_path(&fixture(b)));
+        let chained = dir.path().join(format!("chained_{a}"));
+        std::fs::write(&chained, [read(a), read(b), read(a)].concat()).expect("written");
+        let whole = decode_path(&chained);
+        assert_eq!(whole.len(), 2 * first.len() + second.len(), "{a}");
+        let (one, rest) = whole.split_at(first.len());
+        let (two, three) = rest.split_at(second.len());
+        assert!(one == first && two == second && three == first, "{a}");
+        // A place in the first stream is found as in the file that stream is, and
+        // the others follow it.
+        let from = decode_from(&chained, 22_050).expect("seeks");
+        let alone = decode_from(&fixture(a), 22_050).expect("seeks");
+        assert_eq!(from.len(), alone.len() + second.len() + first.len(), "{a}");
+        assert!(from[..alone.len()] == alone && from[alone.len()..] == whole[first.len()..]);
+        // Through the feed: every frame, in one piece.
+        let info = TrackDecoder::open(&chained).expect("opens").info().clone();
+        let played = play_file(&chained, info.sample_rate);
+        assert!(played.failures().is_empty(), "{a}");
+        assert_eq!(played.underruns, 0, "{a}");
+        assert_eq!(played.frames() * info.channels, whole.len(), "{a}");
+        // And a stream that began later than at zero is one like any other.
+        let late = dir.path().join(format!("chained_late_{a}"));
+        let later = ogg_begun_later(&read(b), 96_000);
+        std::fs::write(&late, [read(a), later, read(a)].concat()).expect("written");
+        assert!(decode_path(&late) == whole, "{a}");
+    }
+    // Vorbis at 44.1 kHz, then Opus at 48 kHz: the song is the first of them.
+    let mixed = dir.path().join("mixed.ogg");
+    std::fs::write(&mixed, [read("gap_a.ogg"), read("gap_a.opus")].concat()).expect("written");
+    assert!(decode_path(&mixed) == decode_path(&fixture("gap_a.ogg")));
+}
+
 #[test]
 fn replaygain_and_volume_scale_the_output() {
     let tags = ReplayGainTags {
@@ -1141,6 +1440,11 @@ fn write_wav(path: &std::path::Path, rate: u32, samples: &[i16]) {
 
 /// Plays one file given by path at `rate`.
 fn play_file(path: &std::path::Path, rate: u32) -> Played {
+    play_file_at(path, rate, 0)
+}
+
+/// Plays one file given by path at `rate`, from `start_ms` on.
+fn play_file_at(path: &std::path::Path, rate: u32, start_ms: u64) -> Played {
     let (mut engine, mut renderer) = Engine::new_offline(rate, 1.0, ReplayGainSettings::default());
     let queue = [TrackRequest {
         item_id: 1,
@@ -1152,7 +1456,7 @@ fn play_file(path: &std::path::Path, rate: u32) -> Played {
     let slot = NextSlot::new();
     slot.set(NextTrack::End);
     engine
-        .start_feed(queue[0].clone(), 0, slot.clone())
+        .start_feed(queue[0].clone(), start_ms, slot.clone())
         .expect("feed starts");
     engine.set_playing(true);
     pump(&mut engine, &mut renderer, &queue, &slot)
