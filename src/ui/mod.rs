@@ -1394,11 +1394,13 @@ impl OneumApp {
                         expires: Some(Instant::now() + Duration::from_secs(8)),
                     });
                     // The rows that went are not selected any more. What was selected
-                    // since they were asked to go stays selected.
+                    // since they were asked to go stays selected. (Each row that
+                    // went is looked up once: a long playlist emptied at a stroke is
+                    // not gone through once for every row that is selected.)
                     if let Some(state) = self.views.get_mut(&Nav::Playlist(id)) {
-                        state
-                            .selection
-                            .retain(|key| !removed.contains(&(*key as i64)));
+                        for item in &removed {
+                            state.selection.remove(&(*item as u64));
+                        }
                     }
                 }
                 AppEvent::PlaylistCreated(id) => {
@@ -4476,10 +4478,13 @@ fn remove_from_playlist(library: &Library, id: i64, items: &[i64]) -> Option<App
     // there is nothing to remove, to undo or to tell. Told again, the notice of the
     // removal that did happen gave way to one whose Undo put back what was there
     // anyway.
+    // (Looked up in a set: every row of a long playlist taken out at a stroke was
+    // otherwise compared with every row of it, on the thread all edits wait for.)
+    let there: HashSet<i64> = before.iter().map(|item| item.item_id).collect();
     let removed: Vec<i64> = items
         .iter()
         .copied()
-        .filter(|item| before.iter().any(|there| there.item_id == *item))
+        .filter(|item| there.contains(item))
         .collect();
     if removed.is_empty() && library.playlists().iter().any(|list| list.id == id) {
         return None;
