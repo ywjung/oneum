@@ -554,7 +554,7 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os(name)
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
-        .and_then(|home| fs::canonicalize(home).ok())
+        .and_then(|home| super::resolved(&home).ok())
 }
 
 fn is_hidden(name: &std::ffi::OsStr) -> bool {
@@ -1181,7 +1181,7 @@ fn widen_respelled(
             // `Spellings`), the listing of the folder above has it. (Asked only of a
             // folder that answers: one that is gone is there under no other spelling,
             // whatever is listed beside where it was.)
-            let on_disk = fs::canonicalize(&dir)
+            let on_disk = super::resolved(&dir)
                 .ok()
                 .map(|real| lock(&inner.state).library_path(&real).0);
             let respelled = on_disk.is_some_and(|now| now != dir || listings.spell_otherwise(&dir));
@@ -1489,7 +1489,7 @@ fn walk(
             }
         }
         let home = home_dir();
-        let canonical_root = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let canonical_root = super::resolved(dir).unwrap_or_else(|_| dir.to_path_buf());
         // In each folder its CUE sheets come first: the files they cover are then known
         // when the walk comes to them.
         let entries = WalkDir::new(dir)
@@ -1510,7 +1510,7 @@ fn walk(
                 }
                 // A link out of the folder is followed, but not just anywhere.
                 let target = (entry.path_is_symlink() && entry.file_type().is_dir())
-                    .then(|| fs::canonicalize(entry.path()).ok())
+                    .then(|| super::resolved(entry.path()).ok())
                     .flatten();
                 let Some(target) = target else {
                     return true;
@@ -1557,7 +1557,7 @@ fn walk(
             if entry.file_type().is_dir() {
                 if entry.depth() > 0
                     && entry.path_is_symlink()
-                    && let Ok(target) = fs::canonicalize(path)
+                    && let Ok(target) = super::resolved(path)
                 {
                     result.links.push((path.to_path_buf(), target));
                 }
@@ -2533,7 +2533,7 @@ fn finish_scan(
     // met of the known files, and what this scan took in.)
     let met = std::cell::OnceCell::new();
     let respelled = |path: &Path| -> bool {
-        let elsewhere = fs::canonicalize(path).is_ok_and(|real| {
+        let elsewhere = super::resolved(path).is_ok_and(|real| {
             let state = lock(&inner.state);
             let (now, _) = state.library_path(&real);
             now != path && state.id_of_path(&now).is_some()

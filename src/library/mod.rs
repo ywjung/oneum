@@ -574,7 +574,97 @@ fn is_marked_name(known: &str, name: &str, mark: &str) -> bool {
 /// `path` with symbolic links resolved and in its on-disk spelling; `path` itself if it
 /// cannot be resolved (e.g. the folder is offline).
 pub(crate) fn resolve_dir(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    resolved(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` as the system resolves it: symbolic links followed, and (on a Mac and on
+/// Windows) in the disk's own spelling. The path of a file that is there.
+///
+/// Windows answers in its "verbatim" form, `\\?\C:\Music\a.flac`. That is another
+/// text for `C:\Music\a.flac`, the form paths have everywhere else in the app (as
+/// they are picked, dropped, met by a scan, written into playlists): compared with
+/// those, or kept in the library, a verbatim path would be a second path for the same
+/// file. So the plain form is given wherever there is one (see [`plain_text`]).
+pub(crate) fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    Ok(plain_path(&real).unwrap_or(real))
+}
+
+/// The plain form of a path that is in Windows' verbatim form and has one.
+fn plain_path(path: &Path) -> Option<PathBuf> {
+    path.to_str().and_then(plain_text).map(PathBuf::from)
+}
+
+/// The plain form of a Windows path given in the verbatim form, as text: a drive's
+/// `\\?\C:\Music\a.flac` is `C:\Music\a.flac`, a share's `\\?\UNC\nas\music\a.flac` is
+/// `\\nas\music\a.flac`. `None` for a path that is not in that form (any path of
+/// another system, which begins otherwise), and for one that only the verbatim form
+/// can name: in a plain path Windows takes dots and spaces off the end of a name,
+/// reads `.` and `..` as steps and `/` as a separator, and takes some names for
+/// devices (`NUL`, `COM1`, also `nul.flac`), none of which it does in a verbatim one.
+/// The length does not matter: files below the 260 characters' limit and beyond it are
+/// opened alike by their plain paths (the standard library sees to that).
+fn plain_text(verbatim: &str) -> Option<String> {
+    /// Names Windows takes for devices in a plain path, whatever follows a dot.
+    const DEVICES: [&str; 30] = [
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM0",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "COM\u{b9}",
+        "COM\u{b2}",
+        "COM\u{b3}",
+        "LPT0",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+        "LPT\u{b9}",
+        "LPT\u{b2}",
+        "LPT\u{b3}",
+    ];
+    let rest = verbatim.strip_prefix(r"\\?\")?;
+    // The plain path, and its names: the folders and the file, for a share also the
+    // server and the share.
+    let (plain, names) = match rest.strip_prefix(r"UNC\") {
+        Some(share) => ((!share.is_empty()).then(|| format!(r"\\{share}"))?, share),
+        None => {
+            let mut letters = rest.chars();
+            let on_a_drive = letters.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && letters.as_str().starts_with(r":\");
+            // (Other verbatim paths, of a volume by its id or of a device, have no
+            // plain form.)
+            (on_a_drive.then(|| rest.to_string())?, &rest[3..])
+        }
+    };
+    let means_the_same = |name: &str| {
+        let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+        // (`.` and `..` end with a dot.)
+        !name.is_empty()
+            && !name.ends_with(['.', ' '])
+            && !name.contains('/')
+            && !DEVICES
+                .iter()
+                .any(|device| stem.eq_ignore_ascii_case(device))
+    };
+    // (A separator at the end, as after a drive's letter, ends no name.)
+    let names = names.strip_suffix('\\').unwrap_or(names);
+    (names.is_empty() || names.split('\\').all(means_the_same)).then_some(plain)
 }
 
 /// Gives every track that names no album artist the album key of the path it has now
@@ -1552,7 +1642,7 @@ impl Library {
         } else {
             Vec::new()
         };
-        let report = OpenReport {
+        let mut report = OpenReport {
             recovered_corrupt_db: opened.recovered_corrupt_db,
             migrated_from: opened.migrated_from,
             album_keys_changed,
@@ -1588,8 +1678,36 @@ impl Library {
             .map(|root| root.id)
             .collect();
         let mut stale_offline: HashSet<i64> = HashSet::new();
+        let mut made_plain = 0;
         for stored in db.load_tracks()? {
             let mut track = stored.track;
+            // A file opened by itself on Windows was kept, up to 0.3.1, under the
+            // verbatim form of its path, as the system resolved it. Every path is in
+            // the plain form now (see `resolved`), and beside those such a row is a
+            // second path for its file: opened again, or met by the scan of a folder
+            // added since, the file would be a new song next to the old one. The row
+            // gets the plain path (unless another row has it), and with it the album
+            // that goes by its folder.
+            if let Some(plain) = plain_path(&track.path) {
+                let key = album_key(
+                    &track.album,
+                    &track.album_artist,
+                    stored.compilation,
+                    &plain,
+                );
+                match db.move_track(track.id, &plain, key) {
+                    Ok(true) => {
+                        if key != track.album_key {
+                            report.album_keys_changed.push((track.album_key, key));
+                        }
+                        track.path = plain;
+                        track.album_key = key;
+                        made_plain += 1;
+                    }
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!(%err, "a track's path could not be made plain"),
+                }
+            }
             if track.available
                 && let Some(root_id) = track.root_id
                 && offline.contains(&root_id)
@@ -1598,6 +1716,14 @@ impl Library {
                 stale_offline.insert(root_id);
             }
             state.insert(track, stored.art_from_folder);
+        }
+        if made_plain > 0 {
+            tracing::info!(
+                tracks = made_plain,
+                "paths kept in the system's verbatim form were made plain"
+            );
+            report.album_keys_changed.sort_unstable();
+            report.album_keys_changed.dedup();
         }
         for root_id in stale_offline {
             db.set_root_available(root_id, false)?;
@@ -2138,7 +2264,7 @@ impl Library {
                 && let (Some(sheet), Some(number)) =
                     (cue::sheet_of(&absolute), cue::track_number(&absolute))
             {
-                let Ok(canonical) = fs::canonicalize(sheet) else {
+                let Ok(canonical) = resolved(sheet) else {
                     continue; // the sheet does not exist
                 };
                 let (sheet_path, root_id) = lock(&inner.state).library_path(&canonical);
@@ -2160,7 +2286,7 @@ impl Library {
                     continue;
                 }
             } else if known.is_none()
-                && let Ok(canonical) = fs::canonicalize(&absolute)
+                && let Ok(canonical) = resolved(&absolute)
             {
                 let (library_path, root_id) = lock(&inner.state).library_path(&canonical);
                 known = lookup(&library_path).or_else(|| {
@@ -3681,6 +3807,153 @@ mod tests {
             map("/Volumes/Disk/Real Music 2/z.flac"),
             (PathBuf::from("/Volumes/Disk/Real Music 2/z.flac"), None)
         );
+    }
+
+    /// What Windows answers when it resolves a path is the verbatim form of it; the
+    /// library keeps and compares the plain one, where the two name the same file.
+    #[test]
+    fn a_verbatim_windows_path_is_given_in_its_plain_form() {
+        let plain = |text: &str| plain_text(text);
+        let same = |text: &str| Some(text.to_string());
+        // A drive, a share.
+        assert_eq!(
+            plain(r"\\?\C:\Users\me\Music\a.flac"),
+            same(r"C:\Users\me\Music\a.flac")
+        );
+        assert_eq!(plain(r"\\?\d:\음악\노래.flac"), same(r"d:\음악\노래.flac"));
+        assert_eq!(plain(r"\\?\C:\"), same(r"C:\"));
+        assert_eq!(plain(r"\\?\C:\Music\"), same(r"C:\Music\"));
+        assert_eq!(
+            plain(r"\\?\UNC\nas\music\Album\a.flac"),
+            same(r"\\nas\music\Album\a.flac")
+        );
+        assert_eq!(plain(r"\\?\UNC\nas\music"), same(r"\\nas\music"));
+        // Names with dots and spaces inside, and ones that only begin like a device.
+        assert_eq!(
+            plain(r"\\?\C:\Music\A.B. C\01. Intro .. live.flac"),
+            same(r"C:\Music\A.B. C\01. Intro .. live.flac")
+        );
+        assert_eq!(
+            plain(r"\\?\C:\Music\Concert\console.flac"),
+            same(r"C:\Music\Concert\console.flac")
+        );
+        // However long: the plain path of a file deep down is still its path.
+        let deep = format!(r"C:\Music\{}\a.flac", ["folder"; 60].join(r"\"));
+        assert_eq!(plain(&format!(r"\\?\{deep}")), Some(deep));
+
+        // Not in the verbatim form: nothing to do (so on every other system).
+        for path in [
+            r"C:\Music\a.flac",
+            r"\\nas\music\a.flac",
+            "/Users/me/Music/a.flac",
+            "/storage/emulated/0/Music/a.flac",
+            r"\\.\C:\Music\a.flac",
+            "",
+        ] {
+            assert_eq!(plain(path), None, "{path}");
+        }
+        // Verbatim paths that have no plain form: a volume by its id, a drive without
+        // a root, a share without a name.
+        for path in [
+            r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\Music\a.flac",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\a.flac",
+            r"\\?\C:",
+            r"\\?\C:Music\a.flac",
+            r"\\?\UNC\",
+            r"\\?\",
+        ] {
+            assert_eq!(plain(path), None, "{path}");
+        }
+        // Names that mean something else in a plain path: they end with a dot or a
+        // space, are a step up or nowhere, hold a slash, are empty, or are a device's.
+        for path in [
+            r"\\?\C:\Music\Album.\a.flac",
+            r"\\?\C:\Music\Album \a.flac",
+            r"\\?\C:\Music\a.flac.",
+            r"\\?\C:\Music\..\a.flac",
+            r"\\?\C:\Music\.\a.flac",
+            r"\\?\C:\Music\AC/DC\a.flac",
+            r"\\?\C:\Music\\a.flac",
+            r"\\?\C:\Music\NUL",
+            r"\\?\C:\Music\nul.flac",
+            r"\\?\C:\Music\Aux\a.flac",
+            r"\\?\C:\Music\COM1 .txt",
+            r"\\?\C:\Music\lpt9.tar.gz",
+            r"\\?\UNC\nas\music\con\a.flac",
+        ] {
+            assert_eq!(plain(path), None, "{path}");
+        }
+        // As a path: only a verbatim one changes.
+        assert_eq!(
+            plain_path(Path::new(r"\\?\C:\Music\a.flac")),
+            Some(PathBuf::from(r"C:\Music\a.flac"))
+        );
+        assert_eq!(plain_path(Path::new("/Users/me/Music/a.flac")), None);
+    }
+
+    /// A file opened by itself on Windows was kept, up to 0.3.1, under the verbatim
+    /// form of its path. Now that every path is plain, such a row would be a second
+    /// path for its file: opened again, or met by the scan of a folder added since,
+    /// the file would be a new song beside the old one. It is given the plain path
+    /// when the library is opened, with all that was done with the song; a path
+    /// that has no plain form is left as it is.
+    #[test]
+    fn a_track_kept_under_a_verbatim_path_gets_the_plain_one_when_the_library_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("song.wav");
+        write_wav(&file);
+        let paths = || LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        };
+        let (library, _) = Library::open(paths()).unwrap();
+        // The rows as that version wrote them (the paths are text here: only the
+        // library's own handling of them is in question).
+        let keep = |path: &str| -> TrackId {
+            let meta = fs::metadata(&file).unwrap();
+            let folder_art: FolderArt = Mutex::new(HashMap::new());
+            let mut read = scan::read_file(
+                &library.inner,
+                &file,
+                meta.len(),
+                scan::mtime_ns(&meta),
+                &folder_art,
+            )
+            .unwrap();
+            read.path = PathBuf::from(path);
+            library.inner.commit_scanned(vec![read], &[], None, None)[0].0
+        };
+        let song = keep(r"\\?\C:\Users\me\Downloads\song.wav");
+        let shared = keep(r"\\?\UNC\nas\music\song.wav");
+        let odd = keep(r"\\?\C:\Users\me\Downloads\nul.wav");
+        library.set_favorite(&[song], true).unwrap();
+        library.record_play(song);
+        library.shutdown();
+        drop(library);
+
+        for _ in 0..2 {
+            let (library, _) = Library::open(paths()).unwrap();
+            let track = library.track(song).expect("the row is the one it was");
+            assert_eq!(track.path, Path::new(r"C:\Users\me\Downloads\song.wav"));
+            assert!(track.favorite);
+            assert_eq!(track.play_count, 1);
+            assert_eq!(
+                track.album_key,
+                album_key(&track.album, &track.album_artist, false, &track.path),
+                "the album is the one of the path it has now"
+            );
+            assert_eq!(
+                library.track(shared).unwrap().path,
+                Path::new(r"\\nas\music\song.wav")
+            );
+            assert_eq!(
+                library.track(odd).unwrap().path,
+                Path::new(r"\\?\C:\Users\me\Downloads\nul.wav")
+            );
+            assert_eq!(library.snapshot().len(), 3);
+            // (Opened once more: the paths were written, not only shown.)
+            library.shutdown();
+        }
     }
 
     #[test]
