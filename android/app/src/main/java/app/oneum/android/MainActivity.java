@@ -67,7 +67,9 @@ public final class MainActivity extends NativeActivity {
     private static final int ASK_MUSIC = 3;
     /**
      * An answer to the question for a right that comes sooner than this was not given
-     * by a person: the system did not ask (see onRequestPermissionsResult).
+     * by a person: the system did not ask (see onRequestPermissionsResult). On a slow
+     * phone the answer of a system that did not ask may come later than this, so the
+     * clock is not all that is gone by (see questionSeen).
      */
     private static final long NOT_ASKED_MS = 300;
     /**
@@ -118,6 +120,15 @@ public final class MainActivity extends NativeActivity {
      */
     private long askedForMusicAt;
     private boolean explainedBefore;
+    /**
+     * Whether the system's question may have been on the screen since the right to
+     * read music was last asked for: the app's window was not the one in front at
+     * some moment since. A question is a window of the system's in front of the
+     * app's, so where this is false there was none, however long the answer took.
+     * (Where it is true there may have been none all the same: the answer's time
+     * says the rest.)
+     */
+    private boolean questionSeen;
     /** 0: the app follows the phone's theme, 1: it is light, 2: it is dark. */
     private int appearance;
 
@@ -383,6 +394,14 @@ public final class MainActivity extends NativeActivity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) {
+            questionSeen = true;
+        }
+    }
+
+    @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         // The right to read music was given: the library reads its folders again, as
@@ -418,12 +437,15 @@ public final class MainActivity extends NativeActivity {
         }
         // Where the system did not ask, the press that asked would do nothing: it
         // leads to the settings. That it did not ask is told by an answer that came
-        // at once, or by an earlier version's mark (which may also stand after a
-        // question that was only put away: then the system has asked now, and the
-        // settings follow as they did with that version). Nothing is kept of this
-        // guess, so that a question put away in a hurry is asked again the next time.
+        // at once, by the app's window having been in front all the time (a question
+        // is a window in front of it: on a slow phone the answer of a system that did
+        // not ask may take longer than "at once"), or by an earlier version's mark
+        // (which may also stand after a question that was only put away: then the
+        // system has asked now, and the settings follow as they did with that
+        // version). Nothing is kept of this guess, so that a question put away in a
+        // hurry is asked again the next time.
         boolean atOnce = SystemClock.elapsedRealtime() - askedForMusicAt < NOT_ASKED_MS;
-        if (unanswered && (atOnce || markedBefore)) {
+        if (unanswered && (atOnce || !questionSeen || markedBefore)) {
             showAppSettings();
         }
     }
@@ -727,6 +749,9 @@ public final class MainActivity extends NativeActivity {
             }
             explainedBefore = explains;
             askedForMusicAt = SystemClock.elapsedRealtime();
+            // (A window that is not in front now is not seen to leave the front
+            // later: then only the answer's time is gone by.)
+            questionSeen = !hasWindowFocus();
             requestPermissions(new String[] {permission}, ASK_MUSIC);
         });
     }
