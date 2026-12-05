@@ -157,7 +157,8 @@ pub(super) struct WavPack {
     next_frame: u64,
     /// Frames of the next block that come before the frame sought.
     skip: u64,
-    /// Blocks already met: (first frame, place in the file), in order.
+    /// Blocks already met: (first frame, place in the file), in the order of both
+    /// (see `remember`).
     met: Vec<(u64, u64)>,
     block: Vec<u8>,
     damaged: u32,
@@ -325,7 +326,10 @@ impl WavPack {
         // …the place is guessed from the position, and the block found there narrows
         // the stretch, until it is short enough to walk.
         for _ in 0..48 {
-            if hi - lo <= WALK_WITHIN || hi_frame == u64::MAX || hi_frame <= lo_frame {
+            // (`hi` lies after `lo`: the blocks met are kept in the order of their
+            // places, and what narrows the stretch below is found inside it.)
+            if hi.saturating_sub(lo) <= WALK_WITHIN || hi_frame == u64::MAX || hi_frame <= lo_frame
+            {
                 break;
             }
             let share = (frame - lo_frame) as f64 / (hi_frame - lo_frame) as f64;
@@ -367,11 +371,17 @@ impl WavPack {
         }
     }
 
+    /// Notes a block that was read, for the searches to come. Only one that lies
+    /// after every block noted so far, by its frame and by its place: `find` takes
+    /// two neighbours of the list for the ends of a stretch of the file. Blocks are
+    /// numbered in the order they lie in, so nothing is left out of a real file; in
+    /// one made with its numbers out of order, a block that counts itself after a
+    /// block it lies before is not noted.
     fn remember(&mut self, first_frame: u64, place: u64) {
         if self
             .met
             .last()
-            .is_none_or(|(first, _)| *first < first_frame)
+            .is_none_or(|(first, at)| *first < first_frame && *at < place)
         {
             self.met.push((first_frame, place));
         }
@@ -456,29 +466,29 @@ impl Blocks for WavPack {
             {
                 Some(Ok(header)) if self.agrees(&header) || header.block_samples == 0 => header,
                 Some(Ok(_)) => return Err(corrupt("WavPack: the format changes within the file")),
-                // The file ends here, or the place is not a block: the next one that is.
-                found => {
-                    let lost = found.is_some();
-                    match self.sync(at + 1, u64::MAX).map_err(|e| unreadable(&e))? {
-                        Some((place, header)) if lost && header.block_index >= self.next_frame => {
-                            let gap = header.block_index - self.next_frame;
-                            if gap > MAX_MISSING_FRAMES {
-                                return Err(corrupt("WavPack: a long stretch is missing"));
-                            }
-                            self.next_block = place;
-                            self.next_frame = header.block_index;
-                            self.silence(gap, out)?;
-                            if out.is_empty() {
-                                continue;
-                            }
-                            return Ok(true);
+                // The file ends here, or the place is not a block (one whose header
+                // is damaged, be it in its very first bytes): the next one that is,
+                // if one follows. What follows the last block of a file is its tags
+                // or nothing, and no block is found there.
+                _ => match self.sync(at + 1, u64::MAX).map_err(|e| unreadable(&e))? {
+                    Some((place, header)) if header.block_index >= self.next_frame => {
+                        let gap = header.block_index - self.next_frame;
+                        if gap > MAX_MISSING_FRAMES {
+                            return Err(corrupt("WavPack: a long stretch is missing"));
                         }
-                        _ => {
-                            self.ended = true;
-                            return Ok(false);
+                        self.next_block = place;
+                        self.next_frame = header.block_index;
+                        self.silence(gap, out)?;
+                        if out.is_empty() {
+                            continue;
                         }
+                        return Ok(true);
                     }
-                }
+                    _ => {
+                        self.ended = true;
+                        return Ok(false);
+                    }
+                },
             };
             self.next_block = at + header.block_len() as u64;
             let frames = u64::from(header.block_samples);
@@ -864,6 +874,22 @@ mod tests {
         let second_at = first.block_len();
         let second = BlockHeader::parse(&short[second_at..]).unwrap();
         short[second_at + 2] ^= 0x5A;
+        // Played through, it is silence as long as the block was, like a block that
+        // is damaged further in. (It ended the song there, without a word: a place
+        // that does not begin as a block was taken for the end of the file.)
+        let mut decoder =
+            WavPack::new(Box::new(std::io::Cursor::new(short.clone())), 0, true).unwrap();
+        let mut through = Vec::new();
+        while decoder.next(&mut out).unwrap() {
+            through.extend_from_slice(&out);
+        }
+        assert_eq!(through.len(), 44_100 * 2, "no frame more or less");
+        assert_eq!(decoder.damaged(), 1);
+        let from = first.block_samples as usize * 2;
+        let to = from + second.block_samples as usize * 2;
+        assert!(through[from..to].iter().all(|s| *s == 0.0));
+        assert_eq!(through[..from], round[..from], "before it");
+        assert_eq!(through[to..], round[to..], "after it");
         let sought = u64::from(first.block_samples) + u64::from(second.block_samples) + 1_000;
         let mut decoder = WavPack::new(Box::new(std::io::Cursor::new(short)), 0, true).unwrap();
         decoder.seek(sought).unwrap();
@@ -887,6 +913,53 @@ mod tests {
             frames += out.len() / 2;
         }
         assert_eq!(frames, first.block_samples as usize);
+    }
+
+    /// A file whose blocks are numbered out of order (made to be so: no program
+    /// writes one) does not upset the search for a place: the blocks remembered on
+    /// the way stay in the order they lie in the file, so that the stretch between
+    /// two of them always has a length. (A block met early in the file with a number
+    /// beyond one met later was remembered behind that one, and the next search
+    /// between the two took the later place from the earlier: a number below
+    /// nothing, which stops a build that checks its sums.)
+    #[test]
+    fn blocks_numbered_out_of_order_do_not_upset_the_search_for_a_place() {
+        let times = 100;
+        let (mut file, round) = long_wavpack(times);
+        assert!(file.len() as u64 > 2 * WALK_WITHIN, "{} bytes", file.len());
+        // Every block: where it is, its first frame, how many frames it holds.
+        let mut blocks = Vec::new();
+        let mut at = 0;
+        while file[at..].starts_with(b"wvpk") {
+            let header = BlockHeader::parse(&file[at..]).unwrap();
+            blocks.push((at, header.block_index, u64::from(header.block_samples)));
+            at += header.block_len();
+        }
+        let (early_at, early_frame, _) = blocks[2];
+        let (_, far_frame, far_frames) = blocks[blocks.len() / 2];
+        let (_, beyond, _) = blocks[blocks.len() * 9 / 10];
+        // The third block of the file says it is one from near the end.
+        file[early_at + 10] = (beyond >> 32) as u8;
+        file[early_at + 16..early_at + 20].copy_from_slice(&(beyond as u32).to_le_bytes());
+
+        let mut decoder = WavPack::new(Box::new(std::io::Cursor::new(file)), 0, true).unwrap();
+        let mut out = Vec::new();
+        // A block in the middle of the file is met…
+        decoder.seek(far_frame + 10).unwrap();
+        assert!(decoder.next(&mut out).unwrap());
+        // …then the misnumbered one, which lies before it and counts itself after…
+        decoder.seek(early_frame + 5).unwrap();
+        assert!(decoder.next(&mut out).unwrap());
+        // …and a place between the two numbers is looked for.
+        let sought = far_frame + far_frames + 10;
+        assert!(sought < beyond);
+        decoder.seek(sought).unwrap();
+        assert!(decoder.next(&mut out).unwrap());
+        // It is found where the file's order has it.
+        let at = (sought % 44_100) as usize * 2;
+        let n = out.len().min(round.len() - at);
+        assert!(n > 0);
+        assert_eq!(out[..n], round[at..at + n]);
     }
 
     /// A file that arrives in pieces (from a server, or while it is loaded into
