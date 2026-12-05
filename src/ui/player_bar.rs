@@ -4,12 +4,68 @@
 //! stay where they are regardless of title length or window width.
 use super::icons::Icon;
 use super::{Nav, OneumApp, next_repeat, theme, widgets};
-use crate::i18n::format_time;
+use crate::i18n::{Strings, format_time};
 use crate::playback::{Command, ItemId, PlayState, RepeatMode};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder};
 use std::time::{Duration, Instant};
 
 const ART_SIZE: f32 = 52.0;
+/// The transport buttons (shuffle, previous, play, next, repeat) and the gap between
+/// two of them: together they are a group of a fixed width.
+const TRANSPORT_BUTTONS: [f32; 5] = [28.0, 30.0, 36.0, 30.0, 28.0];
+const TRANSPORT_GAP: f32 = 10.0;
+/// The buttons at both ends of the volume slider: to the mini player, and mute.
+const MINI_BUTTON: f32 = 18.0;
+const MUTE_BUTTON: f32 = 26.0;
+/// How near the words beside the volume may come to the transport buttons.
+const STATUS_GAP: f32 = 10.0;
+/// The clock in front of the sleep timer's time.
+const STATUS_CLOCK: f32 = 13.0;
+/// The mark that stands for the words that have no room on the bar.
+const STATUS_MORE: &str = "…";
+
+/// How wide the transport buttons are together.
+fn transport_width() -> f32 {
+    TRANSPORT_BUTTONS.iter().sum::<f32>() + (TRANSPORT_BUTTONS.len() - 1) as f32 * TRANSPORT_GAP
+}
+
+/// How wide the volume slider is when `room` is left for it in its zone.
+fn volume_slider_width(room: f32) -> f32 {
+    (room - 44.0).clamp(60.0, 120.0)
+}
+
+/// The three zones of the bar (`full`: the room inside its margins).
+#[derive(Debug, Clone, Copy)]
+struct Zones {
+    left: egui::Rect,
+    centre: egui::Rect,
+    right: egui::Rect,
+}
+
+impl Zones {
+    fn of(full: egui::Rect) -> Self {
+        let side = (full.width() * 0.27).clamp(170.0, 340.0);
+        let left =
+            egui::Rect::from_min_max(full.min, egui::pos2(full.left() + side, full.bottom()));
+        let right = egui::Rect::from_min_max(egui::pos2(full.right() - side, full.top()), full.max);
+        let centre = egui::Rect::from_min_max(
+            egui::pos2(left.right() + 12.0, full.top()),
+            egui::pos2(right.left() - 12.0, full.bottom()),
+        );
+        Self {
+            left,
+            centre,
+            right,
+        }
+    }
+
+    /// Where the transport buttons end: they stand in the middle of the centre zone,
+    /// which is wider than they are, and what is in the right zone may use the room
+    /// beside them.
+    fn transport_right(&self) -> f32 {
+        self.centre.center().x + transport_width() / 2.0
+    }
+}
 
 impl OneumApp {
     pub(super) fn player_bar(&mut self, ui: &mut Ui) {
@@ -21,36 +77,26 @@ impl OneumApp {
             .exact_size(theme::PLAYER_BAR_HEIGHT)
             .show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
-                let side = (full.width() * 0.27).clamp(170.0, 340.0);
-                let left = egui::Rect::from_min_max(
-                    full.min,
-                    egui::pos2(full.left() + side, full.bottom()),
-                );
-                let right =
-                    egui::Rect::from_min_max(egui::pos2(full.right() - side, full.top()), full.max);
-                let centre = egui::Rect::from_min_max(
-                    egui::pos2(left.right() + 12.0, full.top()),
-                    egui::pos2(right.left() - 12.0, full.bottom()),
-                );
+                let zones = Zones::of(full);
                 ui.allocate_rect(full, Sense::hover());
                 let mut left_ui = ui.new_child(
                     UiBuilder::new()
-                        .max_rect(left)
+                        .max_rect(zones.left)
                         .layout(Layout::left_to_right(Align::Center)),
                 );
                 self.now_playing(&mut left_ui);
                 let mut centre_ui = ui.new_child(
                     UiBuilder::new()
-                        .max_rect(centre)
+                        .max_rect(zones.centre)
                         .layout(Layout::top_down(Align::Center)),
                 );
                 self.transport(&mut centre_ui);
                 let mut right_ui = ui.new_child(
                     UiBuilder::new()
-                        .max_rect(right)
+                        .max_rect(zones.right)
                         .layout(Layout::right_to_left(Align::Center)),
                 );
-                self.volume_controls(&mut right_ui);
+                self.volume_controls(&mut right_ui, zones.transport_right() + STATUS_GAP);
             });
     }
 
@@ -124,12 +170,18 @@ impl OneumApp {
         let current = self.player.current;
         ui.spacing_mut().item_spacing.y = 2.0;
         // Buttons, centred as a group.
-        let group_width = 28.0 + 30.0 + 36.0 + 30.0 + 28.0 + 4.0 * 10.0;
+        let [
+            shuffle_size,
+            previous_size,
+            play_size,
+            next_size,
+            repeat_size,
+        ] = TRANSPORT_BUTTONS;
         ui.allocate_ui_with_layout(
-            egui::vec2(group_width, 36.0),
+            egui::vec2(transport_width(), 36.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.x = TRANSPORT_GAP;
                 let shuffle_label = if self.player.shuffle {
                     s.shuffle_on
                 } else {
@@ -139,7 +191,7 @@ impl OneumApp {
                     ui,
                     Icon::Shuffle,
                     &with_keys(shuffle_label, "⌘S"),
-                    28.0,
+                    shuffle_size,
                     self.player.shuffle,
                 )
                 .clicked()
@@ -150,7 +202,7 @@ impl OneumApp {
                     ui,
                     Icon::Previous,
                     &with_keys(s.previous_track, "⌘←"),
-                    30.0,
+                    previous_size,
                     false,
                 )
                 .clicked()
@@ -172,7 +224,7 @@ impl OneumApp {
                 } else {
                     format!("{label} (Space)")
                 };
-                let play = widgets::primary_icon_button(ui, icon, &hint, 36.0);
+                let play = widgets::primary_icon_button(ui, icon, &hint, play_size);
                 if play.clicked() {
                     player.send(Command::TogglePlayPause);
                 }
@@ -226,9 +278,8 @@ impl OneumApp {
                         }
                     });
                 });
-                if widgets::icon_button(ui, Icon::Next, &with_keys(s.next_track, "⌘→"), 30.0, false)
-                    .clicked()
-                {
+                let next = with_keys(s.next_track, "⌘→");
+                if widgets::icon_button(ui, Icon::Next, &next, next_size, false).clicked() {
                     player.send(Command::Next);
                 }
                 let (icon, label) = match self.player.repeat {
@@ -237,8 +288,8 @@ impl OneumApp {
                     RepeatMode::One => (Icon::RepeatOne, s.repeat_one),
                 };
                 let active = self.player.repeat != RepeatMode::Off;
-                if widgets::icon_button(ui, icon, &with_keys(label, "⌘⇧R"), 28.0, active).clicked()
-                {
+                let repeat = with_keys(label, "⌘⇧R");
+                if widgets::icon_button(ui, icon, &repeat, repeat_size, active).clicked() {
                     player.send(Command::SetRepeat(next_repeat(self.player.repeat)));
                 }
             },
@@ -344,17 +395,19 @@ impl OneumApp {
         response
     }
 
-    fn volume_controls(&mut self, ui: &mut Ui) {
+    /// The volume, the way to the mini player, and beside them what is on besides
+    /// plain playing, in words that come no further left than `words_limit`.
+    fn volume_controls(&mut self, ui: &mut Ui, words_limit: f32) {
         let s = self.s();
         let player = self.core.player.clone();
         // At the very right: the way to the mini player, and from it back.
         let mini = self.mini.is_some();
         let label = if mini { s.mini_leave } else { s.mini_enter };
-        if widgets::icon_button(ui, Icon::Window, label, 18.0, mini).clicked() {
+        if widgets::icon_button(ui, Icon::Window, label, MINI_BUTTON, mini).clicked() {
             self.mini_toggle = true;
         }
         let mut volume = self.player.volume;
-        ui.spacing_mut().slider_width = (ui.available_width() - 44.0).clamp(60.0, 120.0);
+        ui.spacing_mut().slider_width = volume_slider_width(ui.available_width());
         let response = ui.add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false));
         response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(volume), s.volume));
         if response.changed() {
@@ -367,72 +420,226 @@ impl OneumApp {
         } else {
             (Icon::Volume, s.mute)
         };
-        if widgets::icon_button(ui, icon, &with_keys(label, "⌘⇧M"), 26.0, false).clicked() {
+        if widgets::icon_button(ui, icon, &with_keys(label, "⌘⇧M"), MUTE_BUTTON, false).clicked()
+        {
             self.toggle_mute();
         }
-        // The sleep timer, while one is running: the time left; a click switches it off.
-        if let Some(at) = self.player.sleep_at {
-            let left = at.saturating_duration_since(Instant::now()).as_secs();
-            let text = RichText::new(format!("{}:{:02}", left / 60, left % 60))
-                .small()
-                .color(theme::accent(ui.visuals().dark_mode));
-            // Right to left: the time first, then the clock in front of it.
-            let label = ui
-                .add(egui::Label::new(text).sense(Sense::click()))
-                .on_hover_text(s.sleep_cancel_hint);
-            let (clock, _) = ui.allocate_exact_size(egui::Vec2::splat(13.0), Sense::hover());
-            super::icons::paint(
-                ui.painter(),
-                clock,
-                Icon::Clock,
-                theme::accent(ui.visuals().dark_mode),
-            );
-            if label.clicked() {
-                player.send(Command::SetSleepTimer(None));
-            }
+        let sleep_left = self
+            .player
+            .sleep_at
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        if sleep_left.is_some() {
             // The seconds count down without any input.
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
-        // The section of the song that is marked for repeating: said in words; a click
-        // gives it up.
-        if let Some(words) = self.section_words() {
-            let text = RichText::new(words)
-                .small()
-                .color(theme::accent(ui.visuals().dark_mode));
-            let label = ui
-                .add(egui::Label::new(text).sense(Sense::click()))
-                .on_hover_text(s.section_cancel_hint);
-            if label.clicked() {
-                player.send(Command::ClearSection);
-            }
-        }
-        // Another speed than the songs' own, while it is set: a click sets it back.
-        if self.player.speed_percent != 100 {
-            let text = RichText::new(crate::i18n::Lang::speed_label(self.player.speed_percent))
-                .small()
-                .color(theme::accent(ui.visuals().dark_mode));
-            let label = ui
-                .add(egui::Label::new(text).sense(Sense::click()))
-                .on_hover_text(s.speed_cancel_hint);
-            if label.clicked() {
+        let words = status_words(
+            s,
+            sleep_left,
+            self.section_words(),
+            self.player.speed_percent,
+            self.player.stop_after_current,
+        );
+        match status_line(ui, words_limit, &words) {
+            None => {}
+            Some(Status::Sleep) => player.send(Command::SetSleepTimer(None)),
+            Some(Status::Section) => player.send(Command::ClearSection),
+            Some(Status::Speed) => {
                 self.settings.speed_percent = 100;
                 player.send(Command::SetSpeed(100));
             }
-        }
-        // "Stop after this song", while it is set: said in words (a mark on the play
-        // button read as a drawing fault); a click takes it back.
-        if self.player.stop_after_current {
-            let text = RichText::new(s.stop_after_short)
-                .small()
-                .color(theme::accent(ui.visuals().dark_mode));
-            let label = ui
-                .add(egui::Label::new(text).sense(Sense::click()))
-                .on_hover_text(s.stop_after_cancel_hint);
-            if label.clicked() {
-                player.send(Command::SetStopAfterCurrent(false));
-            }
+            Some(Status::StopAfter) => player.send(Command::SetStopAfterCurrent(false)),
         }
     }
+}
+
+/// What the player bar tells beside the volume while it is on. A click switches it
+/// off (the sleep timer, "stop after this song") or back (the speed, to the songs'
+/// own; the section, to the whole song).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Sleep,
+    Section,
+    Speed,
+    StopAfter,
+}
+
+struct StatusWord {
+    status: Status,
+    /// As it stands on the bar (the sleep timer's time has a clock in front of it).
+    text: String,
+    /// As it is named where it stands alone: in the menu of those without room.
+    name: String,
+    /// What it is and what a click on it does.
+    hint: &'static str,
+}
+
+/// What is on besides plain playing, as the player bar tells it beside the volume,
+/// from there leftwards: the sleep timer (`sleep_left`: the time it has left), the
+/// section that is repeated (in words), another speed than the songs' own, and "stop
+/// after this song".
+fn status_words(
+    s: &Strings,
+    sleep_left: Option<Duration>,
+    section: Option<String>,
+    speed_percent: u16,
+    stop_after: bool,
+) -> Vec<StatusWord> {
+    let mut words = Vec::new();
+    if let Some(left) = sleep_left {
+        let left = left.as_secs();
+        let text = format!("{}:{:02}", left / 60, left % 60);
+        words.push(StatusWord {
+            status: Status::Sleep,
+            name: format!("{} {text}", s.menu_sleep_timer),
+            text,
+            hint: s.sleep_cancel_hint,
+        });
+    }
+    if let Some(text) = section {
+        words.push(StatusWord {
+            status: Status::Section,
+            name: text.clone(),
+            text,
+            hint: s.section_cancel_hint,
+        });
+    }
+    if speed_percent != 100 {
+        let text = crate::i18n::Lang::speed_label(speed_percent);
+        words.push(StatusWord {
+            status: Status::Speed,
+            name: format!("{} {text}", s.speed),
+            text,
+            hint: s.speed_cancel_hint,
+        });
+    }
+    // (Said in words: a mark on the play button read as a drawing fault.)
+    if stop_after {
+        words.push(StatusWord {
+            status: Status::StopAfter,
+            name: s.stop_after_short.to_string(),
+            text: s.stop_after_short.to_string(),
+            hint: s.stop_after_cancel_hint,
+        });
+    }
+    words
+}
+
+/// How many of the words (as wide as `widths` say, `gap` between two) have `room`,
+/// and whether a mark of `mark` width stands for the rest: all of them when they
+/// fit, else as many as fit beside the mark. Where not even the mark has room,
+/// nothing is drawn.
+fn words_with_room(widths: &[f32], gap: f32, mark: f32, room: f32) -> (usize, bool) {
+    let all: f32 = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+    if all <= room {
+        return (widths.len(), false);
+    }
+    if mark > room {
+        return (0, false);
+    }
+    // Each word that is told takes its width and the gap to what follows it (in
+    // the end the mark).
+    let mut told = 0;
+    let mut used = mark;
+    for width in widths {
+        used += width + gap;
+        if used > room {
+            break;
+        }
+        told += 1;
+    }
+    (told, true)
+}
+
+/// How many of `words` are told on the bar when they are drawn from where `ui` stands
+/// (its layout runs from right to left) and come no further left than `limit`, and
+/// whether a mark stands for the rest.
+fn status_room(ui: &Ui, limit: f32, words: &[StatusWord]) -> (usize, bool) {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let gap = ui.spacing().item_spacing.x;
+    let width = |text: &str| {
+        let galley =
+            ui.painter()
+                .layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE);
+        galley.size().x
+    };
+    let widths: Vec<f32> = words
+        .iter()
+        .map(|word| match word.status {
+            Status::Sleep => width(&word.text) + gap + STATUS_CLOCK,
+            _ => width(&word.text),
+        })
+        .collect();
+    // (The next thing drawn ends where the room left before the layout wraps ends.)
+    let room = ui.available_rect_before_wrap().right() - limit;
+    words_with_room(&widths, gap, width(STATUS_MORE), room)
+}
+
+/// The words of what is on, drawn from where `ui` stands to the left (its layout
+/// runs from right to left), each with what a click on it does as its hint. Returns
+/// what was clicked.
+///
+/// The words stand beside the transport buttons and must not run over them (they
+/// would cover them and take their clicks): none comes further left than `limit`.
+/// Those that have no room there (in the mini player hardly any has) are told
+/// together by one mark, whose hint names them and whose menu switches them off.
+fn status_line(ui: &mut Ui, limit: f32, words: &[StatusWord]) -> Option<Status> {
+    if words.is_empty() {
+        return None;
+    }
+    let accent = theme::accent(ui.visuals().dark_mode);
+    let (told, more) = status_room(ui, limit, words);
+    let mut clicked = None;
+    for word in &words[..told] {
+        let text = RichText::new(&word.text).small().color(accent);
+        let label = ui
+            .add(egui::Label::new(text).sense(Sense::click()))
+            .on_hover_text(word.hint);
+        if word.status == Status::Sleep {
+            // Right to left: the time first, then the clock in front of it.
+            let (clock, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(STATUS_CLOCK), Sense::hover());
+            super::icons::paint(ui.painter(), clock, Icon::Clock, accent);
+        }
+        if label.clicked() {
+            clicked = Some(word.status);
+        }
+    }
+    if more {
+        let rest = &words[told..];
+        let names: Vec<&str> = rest.iter().map(|word| word.name.as_str()).collect();
+        let text = RichText::new(STATUS_MORE).small().color(accent);
+        let mark = ui.add(egui::Label::new(text).sense(Sense::click()));
+        // (A button to a screen reader, named for what it stands for.)
+        let named = names.join(", ");
+        mark.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &named));
+        let mark = mark.on_hover_text(names.join("\n"));
+        egui::Popup::menu(&mark).show(|ui| {
+            let mut lines = |ui: &mut Ui| {
+                for word in rest {
+                    // Each is on: taking the tick away switches it off.
+                    let mut on = true;
+                    let line = ui.checkbox(&mut on, word.name.as_str());
+                    if line.on_hover_text(word.hint).changed() {
+                        clicked = Some(word.status);
+                        ui.close();
+                    }
+                }
+            };
+            // One below the other where the window is high enough for that. The mini
+            // player's is not (it is as high as the bar): there they stand side by
+            // side, in as many rows as they need.
+            let window = ui.ctx().content_rect();
+            let line_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            let margins = 16.0;
+            if rest.len() as f32 * line_height + margins <= window.height() {
+                lines(ui);
+            } else {
+                ui.set_max_width(window.width() - margins);
+                ui.horizontal_wrapped(lines);
+            }
+        });
+    }
+    clicked
 }
 
 /// The thumb of a seek bar while the pointer holds it. The song goes where it is let
@@ -650,6 +857,7 @@ fn with_keys(label: &str, keys: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Lang;
     use eframe::egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
     use eframe::egui::{pos2, vec2};
 
@@ -997,5 +1205,334 @@ mod tests {
         assert_eq!(bar.seeks.len(), 1);
         assert!(bar.seeks[0] > 20.0, "{:?}", bar.seeks);
         assert_eq!(bar.drag, None);
+    }
+
+    /// Everything the bar can tell beside the volume, on at once and at its longest.
+    fn all_words(lang: Lang) -> Vec<StatusWord> {
+        status_words(
+            lang.strings(),
+            Some(Duration::from_secs(90 * 60)),
+            Some(lang.section_repeating("1:02:03", "1:02:33")),
+            125,
+            true,
+        )
+    }
+
+    /// The names of the stand-ins for the transport buttons, in their order.
+    const TRANSPORT_NAMES: [&str; 5] = ["shuffle", "previous", "play", "next", "repeat"];
+
+    /// The player bar of a window: its zones as they are, the words beside the volume
+    /// as they are, and stand-ins of the same sizes for the controls around them
+    /// (the transport buttons, the seek row below them, the volume).
+    struct Window {
+        ctx: Context,
+        time: f64,
+        size: egui::Vec2,
+        words: Vec<StatusWord>,
+        /// Of the last pass: the left edge the words have to keep to.
+        limit: f32,
+        /// How many words were told on the bar, and whether the mark stood for more.
+        told: (usize, bool),
+        /// How far left the right zone's content came.
+        left_most: f32,
+        /// Where the stand-ins were, by name.
+        places: Vec<(&'static str, Rect)>,
+        /// The stand-ins that were clicked, and what the words switched off.
+        pressed: Vec<&'static str>,
+        switched_off: Vec<Status>,
+        /// What a screen reader is told of the last pass: names and where they are.
+        named: Vec<(String, Rect)>,
+    }
+
+    impl Window {
+        /// A window `width` wide with these words on.
+        fn new(width: f32, words: Vec<StatusWord>) -> Self {
+            Self::of_size(vec2(width, 300.0), words)
+        }
+
+        /// The mini player: the bar is all there is.
+        fn mini(words: Vec<StatusWord>) -> Self {
+            Self::of_size(vec2(640.0, theme::PLAYER_BAR_HEIGHT), words)
+        }
+
+        fn of_size(size: egui::Vec2, words: Vec<StatusWord>) -> Self {
+            let ctx = Context::default();
+            theme::install(&ctx, false);
+            ctx.enable_accesskit();
+            let mut window = Self {
+                ctx,
+                time: 0.0,
+                size,
+                words,
+                limit: 0.0,
+                told: (0, false),
+                left_most: 0.0,
+                places: Vec::new(),
+                pressed: Vec::new(),
+                switched_off: Vec::new(),
+                named: Vec::new(),
+            };
+            // (Twice: what is measured in the first pass is laid out in the second.)
+            window.pass(Vec::new());
+            window.pass(Vec::new());
+            window
+        }
+
+        fn pass(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let Self {
+                ctx,
+                words,
+                limit,
+                told,
+                left_most,
+                places,
+                pressed,
+                switched_off,
+                ..
+            } = self;
+            places.clear();
+            let mut output = ctx.run_ui(input, |ui| {
+                let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8));
+                egui::Panel::bottom("player-bar")
+                    .frame(frame)
+                    .exact_size(theme::PLAYER_BAR_HEIGHT)
+                    .show(ui, |ui| {
+                        let full = ui.available_rect_before_wrap();
+                        let zones = Zones::of(full);
+                        ui.allocate_rect(full, Sense::hover());
+                        let mut stand_in = |ui: &mut Ui, name: &'static str, size: egui::Vec2| {
+                            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                            places.push((name, rect));
+                            if response.clicked() {
+                                pressed.push(name);
+                            }
+                        };
+                        // As `transport` lays them out: the buttons, the seek row.
+                        let mut centre_ui = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(zones.centre)
+                                .layout(Layout::top_down(Align::Center)),
+                        );
+                        centre_ui.spacing_mut().item_spacing.y = 2.0;
+                        centre_ui.allocate_ui_with_layout(
+                            vec2(transport_width(), 36.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = TRANSPORT_GAP;
+                                for (name, size) in
+                                    TRANSPORT_NAMES.into_iter().zip(TRANSPORT_BUTTONS)
+                                {
+                                    stand_in(ui, name, egui::Vec2::splat(size));
+                                }
+                            },
+                        );
+                        let row = vec2(centre_ui.available_width(), 24.0);
+                        stand_in(&mut centre_ui, "seek row", row);
+                        // As `volume_controls` lays them out, from the right.
+                        let mut right_ui = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(zones.right)
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        stand_in(&mut right_ui, "mini", egui::Vec2::splat(MINI_BUTTON));
+                        right_ui.spacing_mut().slider_width =
+                            volume_slider_width(right_ui.available_width());
+                        let mut volume = 0.5;
+                        right_ui.add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false));
+                        stand_in(&mut right_ui, "mute", egui::Vec2::splat(MUTE_BUTTON));
+                        *limit = zones.transport_right() + STATUS_GAP;
+                        *told = status_room(&right_ui, *limit, words);
+                        switched_off.extend(status_line(&mut right_ui, *limit, words));
+                        *left_most = right_ui.min_rect().left();
+                    });
+            });
+            output.textures_delta.clear();
+            self.named = output
+                .platform_output
+                .accesskit_update
+                .iter()
+                .flat_map(|update| &update.nodes)
+                .filter_map(|(_, node)| {
+                    let bounds = node.bounds()?;
+                    let rect = Rect::from_min_max(
+                        pos2(bounds.x0 as f32, bounds.y0 as f32),
+                        pos2(bounds.x1 as f32, bounds.y1 as f32),
+                    );
+                    Some((node.label()?.to_string(), rect))
+                })
+                .collect();
+        }
+
+        fn place(&self, name: &str) -> Rect {
+            let found = self.places.iter().find(|(place, _)| *place == name);
+            found
+                .map(|(_, rect)| *rect)
+                .expect("a stand-in of that name")
+        }
+
+        /// A click: down in one pass, up in the next.
+        fn click(&mut self, at: Pos2) {
+            self.pass(vec![Event::PointerMoved(at), button(at, true)]);
+            self.pass(vec![button(at, false)]);
+            self.pass(Vec::new());
+        }
+
+        /// Where a screen reader is told something of this name is.
+        fn named(&self, name: &str) -> Option<Rect> {
+            let found = self.named.iter().find(|(label, _)| label == name);
+            found.map(|(_, rect)| *rect)
+        }
+    }
+
+    /// The words beside the volume (sleep timer, section, speed, "stops after song")
+    /// never reach the transport buttons, whatever is on and however narrow the window
+    /// is (the mini player's 640 points, the window's least width, and wider), in
+    /// Korean and in English: every click on a transport button or on the seek row
+    /// arrives there, and the words switch nothing off by it. What has no room is
+    /// told by the mark, not left out; with room for all there is no mark.
+    #[test]
+    fn the_words_beside_the_volume_keep_clear_of_the_transport_buttons() {
+        for lang in [Lang::Ko, Lang::En] {
+            for width in [640.0, 760.0, 900.0, 1100.0, 1400.0, 1800.0] {
+                let words = all_words(lang);
+                let count = words.len();
+                assert_eq!(count, 4);
+                let mut window = Window::new(width, words);
+                let case = format!("{lang:?} at {width}");
+                let (told, more) = window.told;
+                assert!(
+                    window.left_most >= window.limit - 0.01,
+                    "{case}: the words come to {} and may come to {}",
+                    window.left_most,
+                    window.limit
+                );
+                assert!(
+                    window.limit >= window.place("repeat").right() + STATUS_GAP - 0.01,
+                    "{case}: the limit is right of the buttons"
+                );
+                assert_eq!(more, told < count, "{case}: the rest is told by the mark");
+                let seek = window.place("seek row");
+                let mut probes: Vec<(&str, Pos2)> = Vec::new();
+                for name in TRANSPORT_NAMES {
+                    let rect = window.place(name);
+                    probes.push((name, rect.center()));
+                    probes.push((name, rect.right_center() - vec2(1.0, 0.0)));
+                    probes.push((name, rect.right_top() + vec2(-1.0, 1.0)));
+                    probes.push((name, rect.right_bottom() - vec2(1.0, 1.0)));
+                }
+                for back in [1.0, 20.0, 60.0, 120.0] {
+                    probes.push(("seek row", seek.right_top() + vec2(-back, 1.0)));
+                    probes.push(("seek row", seek.right_center() - vec2(back, 0.0)));
+                }
+                for (name, at) in probes {
+                    window.pressed.clear();
+                    window.click(at);
+                    assert_eq!(window.pressed, [name], "{case}: a click at {at:?}");
+                    assert_eq!(window.switched_off, [], "{case}: a click at {at:?}");
+                    assert!(!egui::Popup::is_any_open(&window.ctx), "{case}: no menu");
+                }
+            }
+            // Where the bar is at its narrowest hardly a word has room; a wide window
+            // has room for all of them.
+            assert!(Window::new(640.0, all_words(lang)).told.0 < 4, "{lang:?}");
+            assert_eq!(Window::new(1800.0, all_words(lang)).told, (4, false));
+        }
+    }
+
+    /// What has no room on the bar is not lost: the mark names it (for the pointer
+    /// that rests on it and for a screen reader), and a click on the mark opens a
+    /// menu in which each of them can be switched off, as a click on its words would.
+    /// In the mini player too, whose window is no higher than the bar: every line of
+    /// the menu is inside the window, also when the names are too long to stand in
+    /// one row there (another font, another language).
+    #[test]
+    fn the_mark_tells_what_has_no_room_and_its_menu_switches_it_off() {
+        let mut long = all_words(Lang::En);
+        for (number, word) in long.iter_mut().enumerate() {
+            word.name = format!("Something long to tell of it ({number})");
+        }
+        // Two of them only: the section that is repeated, and "stops after this song".
+        let two = |lang: Lang| {
+            let section = lang.section_repeating("1:02:03", "1:02:33");
+            status_words(lang.strings(), None, Some(section), 100, true)
+        };
+        let cases = [
+            ("Korean", all_words(Lang::Ko), false),
+            ("Korean, mini player", all_words(Lang::Ko), true),
+            ("English", all_words(Lang::En), false),
+            ("English, mini player", all_words(Lang::En), true),
+            ("long names, mini player", long, true),
+            ("two, Korean, mini player", two(Lang::Ko), true),
+            ("two, English, mini player", two(Lang::En), true),
+        ];
+        for (case, words, mini) in cases {
+            let count = words.len();
+            let names: Vec<String> = words.iter().map(|word| word.name.clone()).collect();
+            let mut window = match mini {
+                true => Window::mini(words),
+                false => Window::new(640.0, words),
+            };
+            assert_eq!(window.told, (0, true), "{case}");
+            let mark = window.named(&names.join(", "));
+            let mark = mark.unwrap_or_else(|| panic!("{case}: the mark names them all"));
+            window.click(mark.center());
+            assert!(egui::Popup::is_any_open(&window.ctx), "{case}: the menu");
+            assert_eq!(window.switched_off, [], "{case}");
+            let screen = Rect::from_min_size(Pos2::ZERO, window.size);
+            let mut rows: Vec<f32> = Vec::new();
+            for name in &names {
+                let line = window.named(name);
+                let line = line.unwrap_or_else(|| panic!("{case}: a line for {name}"));
+                assert!(
+                    screen.contains_rect(line),
+                    "{case}: the line {name} at {line:?} is in the window {screen:?}"
+                );
+                if !rows.contains(&line.top()) {
+                    rows.push(line.top());
+                }
+            }
+            // (How many stand in a row hangs on the font of the system the test runs
+            // on: the long names never all four, the others perhaps. Two have room
+            // one below the other even in the mini player.)
+            match case {
+                "long names, mini player" => assert!(rows.len() >= 2, "{case}: {rows:?}"),
+                _ if mini && count > 2 => assert!(rows.len() <= 2, "{case}: {rows:?}"),
+                _ => assert_eq!(rows.len(), count, "{case}: one below the other"),
+            }
+            // The last of them: "stops after this song".
+            let line = window.named(&names[count - 1]).expect("its line");
+            window.click(line.center());
+            assert_eq!(window.switched_off, [Status::StopAfter], "{case}");
+            assert!(!egui::Popup::is_any_open(&window.ctx), "{case}: put away");
+        }
+    }
+
+    /// As many of the words are told as have room, in their order, and the mark
+    /// stands for the rest; where not even the mark has room, nothing is drawn.
+    #[test]
+    fn as_many_words_are_told_as_have_room() {
+        // (With the gaps between them: 264 wide. The mark: 10.)
+        let widths = [30.0, 100.0, 30.0, 80.0];
+        let told = |room| words_with_room(&widths, 8.0, 10.0, room);
+        assert_eq!(told(264.0), (4, false));
+        assert_eq!(told(263.9), (3, true));
+        assert_eq!(told(194.0), (3, true));
+        assert_eq!(told(193.9), (2, true));
+        assert_eq!(told(156.0), (2, true));
+        assert_eq!(told(155.9), (1, true));
+        assert_eq!(told(48.0), (1, true));
+        assert_eq!(told(47.9), (0, true));
+        assert_eq!(told(10.0), (0, true));
+        assert_eq!(told(9.9), (0, false));
+        assert_eq!(told(-50.0), (0, false));
+        assert_eq!(words_with_room(&[40.0], 8.0, 10.0, 40.0), (1, false));
+        assert_eq!(words_with_room(&[40.0], 8.0, 10.0, 39.9), (0, true));
     }
 }
