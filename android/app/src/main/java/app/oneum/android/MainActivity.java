@@ -1144,12 +1144,24 @@ public final class MainActivity extends NativeActivity {
      * copy that failed is taken away again, where the place lets it be.
      */
     private boolean copyOut(File from, Uri to) {
-        try (InputStream in = new FileInputStream(from);
-                OutputStream out = getContentResolver().openOutputStream(to)) {
+        try (InputStream in = new FileInputStream(from); OutputStream out = openEmptied(to)) {
             if (out == null) {
                 throw new IOException("the place gives no way to write to it");
             }
             copy(in, out);
+            // Where the place took the file without emptying it (see openEmptied):
+            // what the file there held beyond this one is cut off. Only a real file
+            // can be cut; what is written to as a stream holds nothing of before.
+            if (out instanceof FileOutputStream) {
+                try {
+                    java.nio.channels.FileChannel file = ((FileOutputStream) out).getChannel();
+                    file.truncate(file.position());
+                } catch (IOException | RuntimeException notCut) {
+                    // (A pipe has no length to cut. A file that cannot be cut was
+                    // emptied when it was opened, where the place knows how: the
+                    // file that was written is not given up for this.)
+                }
+            }
         } catch (IOException | RuntimeException error) {
             Log.w(TAG, "cannot write the file where it was to be kept", error);
             try {
@@ -1160,6 +1172,24 @@ public final class MainActivity extends NativeActivity {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Opens the place the user chose to write a whole file to it. The user may have
+     * chosen a file that is there already, and since Android 10 a file opened to be
+     * written ("w") is not emptied first: a shorter file written over a longer one
+     * kept the longer one's end. So it is opened to be emptied ("wt"); a place that
+     * does not know that word is opened the old way.
+     */
+    private OutputStream openEmptied(Uri to) throws IOException {
+        ContentResolver resolver = getContentResolver();
+        try {
+            return resolver.openOutputStream(to, "wt");
+        } catch (java.io.FileNotFoundException | IllegalArgumentException
+                | UnsupportedOperationException refused) {
+            Log.w(TAG, "the place does not open to be emptied; opening it to be written", refused);
+            return resolver.openOutputStream(to, "w");
+        }
     }
 
     private static void copy(InputStream in, OutputStream out) throws IOException {
