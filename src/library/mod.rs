@@ -1034,9 +1034,16 @@ impl Inner {
         }
     }
 
-    /// After a folder was scanned in full: files that were removed from the library
-    /// and are not on the disk any more are forgotten (a file that turns up under such
-    /// a name later is a new one). For a CUE sheet's track that is the sheet.
+    /// After a folder was scanned in full and shown to be the one the library knows
+    /// (see `scan::finish_scan`): files that were removed from the library and are
+    /// not on the disk any more are forgotten (a file that turns up under such a name
+    /// later is a new one). For a CUE sheet's track that is the sheet.
+    ///
+    /// Not a file behind a link that leads nowhere just now (part of the collection
+    /// on a drive that is away): like the folder's songs there, it is not gone. Nor
+    /// is any file when nothing shows that the folder is the one known: at a path
+    /// that a drive left empty no file is there, and the songs removed from that
+    /// drive were back as new ones when it returned.
     pub(crate) fn forget_removed_that_are_gone(&self, root: &Path) {
         let under_root: Vec<PathBuf> = lock(&self.removed)
             .iter()
@@ -1046,10 +1053,11 @@ impl Inner {
         let gone: HashSet<PathBuf> = under_root
             .into_iter()
             .filter(|path| {
+                let file = cue::backing_file(path);
                 matches!(
-                    std::fs::metadata(cue::backing_file(path)),
+                    std::fs::metadata(file),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound
-                )
+                ) && !scan::behind_broken_symlink(file, root)
             })
             .collect();
         if !gone.is_empty() {

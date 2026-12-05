@@ -472,6 +472,9 @@ struct WalkResult {
     /// Likewise, the files that such sheets have (also one that is taken in alone, no
     /// track of its sheet lying within it): another sheet for it is not used meanwhile.
     held_for_sheet: HashSet<u64>,
+    /// The walk met a file whose song the user removed from the library (see
+    /// `Inner::removed`): a file the library knew is where it was.
+    removed_met: bool,
     /// The walk ran to its end (it was not cancelled).
     finished: bool,
 }
@@ -904,7 +907,7 @@ fn walk_sheet(
             }
             // Removed from the library by the user: not missing, and not a reason to
             // read the sheet again.
-            None if inner.is_removed(path) => {}
+            None if inner.is_removed(path) => result.removed_met = true,
             None => unchanged = false,
         }
     }
@@ -1411,7 +1414,7 @@ fn scan_root(
     if walk.finished && !cancel.load(Ordering::Relaxed) {
         remember_links(inner, root_id, full, &scan_dirs, &walk);
         if walk.complete() {
-            finish_scan(
+            let shown = finish_scan(
                 inner,
                 root_id,
                 root_path,
@@ -1422,7 +1425,7 @@ fn scan_root(
                 newest_before,
                 cancel,
             );
-            if full {
+            if full && shown {
                 inner.forget_removed_that_are_gone(root_path);
             }
         } else {
@@ -1597,6 +1600,7 @@ fn walk(
                 result.encountered.insert(path.to_path_buf());
             } else if inner.is_removed(path) {
                 // Removed from the library by the user: it is not taken in again.
+                result.removed_met = true;
                 continue;
             }
             counters.files_found.fetch_add(1, Ordering::Relaxed);
@@ -2180,7 +2184,7 @@ fn sound_key(track: &Track) -> Option<SoundKey> {
 /// True if the nearest existing ancestor of `path` (or `path` itself) is a symbolic link
 /// whose target is gone — e.g. a link into an unplugged drive. Such files are treated
 /// like an offline folder rather than as deleted.
-fn behind_broken_symlink(path: &Path, root: &Path) -> bool {
+pub(super) fn behind_broken_symlink(path: &Path, root: &Path) -> bool {
     let mut current = Some(path);
     while let Some(candidate) = current {
         if let Ok(meta) = fs::symlink_metadata(candidate) {
@@ -2444,6 +2448,10 @@ fn other_tracks_exist(
 
 /// Handles tracks whose files were not found, and records the scan time. Only called
 /// after a walk that saw the whole scanned area.
+///
+/// Returns whether the scan showed the folder to be the one the library knows (a
+/// file known from before is there): only then does it mean anything that some other
+/// file of the folder is not there.
 #[allow(clippy::too_many_arguments)]
 fn finish_scan(
     inner: &Inner,
@@ -2455,17 +2463,8 @@ fn finish_scan(
     new_ids: &[TrackId],
     newest_before: TrackId,
     cancel: &AtomicBool,
-) {
+) -> bool {
     refresh_folder_art(inner, known, walk, cancel);
-    // Sheets of this folder that the whole walk did not meet are gone: so is their record.
-    if full {
-        let mut read = lock(&inner.sheets_read);
-        let before = read.len();
-        read.retain(|key, _| !Path::new(key).starts_with(root_path) || walk.sheets.contains(key));
-        if read.len() != before {
-            inner.sheets_dirty.store(true, Ordering::Release);
-        }
-    }
 
     // Which tracks each sheet has, going by the record of its reading, for the sheets
     // whose record is of the sheet and its file as the walk found them. A track of such
@@ -2629,14 +2628,13 @@ fn finish_scan(
                         .is_some_and(|k| sheet_left_traces(path, k, walk))
             })
     };
-    let alive = if missing.is_empty() {
-        true
-    } else {
+    let proof = || {
         root_present
             && (found_here.iter().any(|id| counts(*id))
                 || seen_by_walk(&counts)
                 || other_tracks_exist(inner, root_id, known, newest_before, counts))
     };
+    let alive = missing.is_empty() || proof();
     // A folder in doubt is so about the tracks from before the doubt began. Those added
     // since were found in the folder as it has been since: for them, a file known
     // since then that is still there (or found again in it) shows that it is that
@@ -2662,7 +2660,7 @@ fn finish_scan(
     if let Some(mark) = verdict {
         let db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         match db.set_root_unconfirmed(root_id, mark) {
             Ok(()) => {
@@ -2699,10 +2697,40 @@ fn finish_scan(
         );
     }
 
+    // What is concluded with no track to judge by (a sheet's record, a file whose song
+    // the user removed: see `scan_root`) is concluded from a file's not being there
+    // all the same, and wants the same proof that the folder is the one known. With
+    // nothing missing none was asked for above. A removed song's file that is where it
+    // was is such proof too (not for a folder in doubt: the file may have come since).
+    let by_its_tracks = if missing.is_empty() { proof() } else { alive };
+    let shown =
+        by_its_tracks || (alive && root_present && unconfirmed.is_none() && walk.removed_met);
+    // Sheets of this folder that the whole walk did not meet are gone: so is their
+    // record. (Not that of a sheet behind a link that leads nowhere just now: it is
+    // away with its drive, as its tracks are.)
+    if full && shown {
+        let gone: Vec<String> = lock(&inner.sheets_read)
+            .keys()
+            .filter(|key| Path::new(key).starts_with(root_path) && !walk.sheets.contains(*key))
+            .cloned()
+            .collect();
+        let gone: Vec<String> = gone
+            .into_iter()
+            .filter(|key| !behind_broken_symlink(Path::new(key), root_path))
+            .collect();
+        if !gone.is_empty() {
+            let mut read = lock(&inner.sheets_read);
+            for key in &gone {
+                read.remove(key);
+            }
+            inner.sheets_dirty.store(true, Ordering::Release);
+        }
+    }
+
     if full && alive {
         let db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let now = unix_now();
         match db.set_root_scanned(root_id, now) {
@@ -2714,6 +2742,7 @@ fn finish_scan(
             Err(err) => tracing::warn!(%err, "could not record the scan time"),
         }
     }
+    shown
 }
 
 /// Checks files that were registered individually: those outside every music folder,
