@@ -970,6 +970,113 @@ fn library_data_written_here_is_taken_in_on_another_device() {
     ));
 }
 
+/// Discs of two artists lie in folders of one name with files of one name ("CD1/01").
+/// Library data of a device that has the one artist, taken in on a device that has
+/// only the other, gives that one nothing: the stars, the plays and the place in a
+/// playlist are another song's, and there is no taking them back. The same music
+/// below a music folder of another name, or deeper in one, is still found.
+#[test]
+fn library_data_does_not_take_a_song_for_one_of_another_artist() {
+    let env = TestEnv::new();
+    let music = env.dir.path().join("Music");
+    write_tagged_wav(
+        &music.join("Bach/CD1/01.wav"),
+        300,
+        "Bach One",
+        "Bach",
+        "Works",
+    );
+    write_tagged_wav(
+        &music.join("Bach/CD1/02.wav"),
+        400,
+        "Bach Two",
+        "Bach",
+        "Works",
+    );
+    write_tagged_wav(&music.join("Both/Disc/01.wav"), 500, "Both", "X", "Disc");
+    let library = env.open();
+    library.add_folder(&music).unwrap();
+    wait_scan(&library);
+    let id_in = |library: &Library, title: &str| {
+        let snapshot = library.snapshot();
+        let track = snapshot.tracks.iter().find(|t| t.title == title);
+        track.map(|t| t.id).unwrap()
+    };
+    let (bach, both) = (id_in(&library, "Bach One"), id_in(&library, "Both"));
+    library.set_rating(&[bach], 5).unwrap();
+    library.set_favorite(&[bach], true).unwrap();
+    library.record_play(bach);
+    let list = library.create_playlist("Baroque").unwrap();
+    library.add_to_playlist(list, &[bach, both]).unwrap();
+    let file = env.dir.path().join("OnEum Library.json");
+    library.export_data(&file, &[]).expect("writes");
+
+    // A device with the other artist's disc, under a music folder of another name.
+    let there = TestEnv::new();
+    let music = there.dir.path().join("노래");
+    write_tagged_wav(
+        &music.join("Mozart/CD1/01.wav"),
+        300,
+        "Mozart One",
+        "Mozart",
+        "Works",
+    );
+    write_tagged_wav(&music.join("Both/Disc/01.wav"), 500, "Both", "X", "Disc");
+    let other = there.open();
+    other.add_folder(&music).unwrap();
+    wait_scan(&other);
+    let result = other.import_data(&file).expect("takes in");
+    assert_eq!(
+        (result.matched, result.unmatched, result.ambiguous),
+        (1, 2, 0),
+        "the song both have is found; Bach's are not here"
+    );
+    let mozart = other.track(id_in(&other, "Mozart One")).unwrap();
+    assert_eq!(
+        (mozart.rating, mozart.favorite, mozart.play_count),
+        (0, false, 0),
+        "what was done with Bach's song is not Mozart's"
+    );
+    assert!(other.plays_since(0).is_empty());
+    let baroque = other
+        .playlists()
+        .into_iter()
+        .find(|p| p.name == "Baroque")
+        .expect("the playlist came");
+    assert_eq!(track_ids(&other, baroque.id), [id_in(&other, "Both")]);
+
+    // A device whose music folder lies above the one the data was written from.
+    let deeper = TestEnv::new();
+    let stuff = deeper.dir.path().join("Stuff");
+    write_tagged_wav(
+        &stuff.join("Music/Bach/CD1/01.wav"),
+        300,
+        "Bach One",
+        "Bach",
+        "Works",
+    );
+    write_tagged_wav(
+        &stuff.join("Music/Bach/CD1/02.wav"),
+        400,
+        "Bach Two",
+        "Bach",
+        "Works",
+    );
+    let third = deeper.open();
+    third.add_folder(&stuff).unwrap();
+    wait_scan(&third);
+    let result = third.import_data(&file).expect("takes in");
+    assert_eq!(
+        (result.matched, result.unmatched, result.ambiguous),
+        (2, 1, 0)
+    );
+    let found = third.track(id_in(&third, "Bach One")).unwrap();
+    assert_eq!(
+        (found.rating, found.favorite, found.play_count),
+        (5, true, 1)
+    );
+}
+
 /// Two music folders of the same name give two songs one name in the library data.
 /// Taken in where only one song of that name is, neither is taken for it: what one of
 /// them was given (stars, a favourite) must not go to the other. They are counted

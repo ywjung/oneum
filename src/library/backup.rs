@@ -157,8 +157,17 @@ pub struct DataImport {
 /// How the file names a song: its path below its music folder, the folder's own name
 /// first, with `/` between the parts ("Music/Artist/Album/01 Song.flac"). A song of no
 /// music folder (a file that was opened by itself) is named by its file's name
-/// alone: the folders above it may tell of the person or the device.
+/// alone: the folders above it may tell of the person or the device. A track of a
+/// CUE sheet has the sheet's file name before its number there ("Disc.cue/03"): the
+/// number alone would be the third track of any sheet.
 pub fn song_key(root: Option<&Path>, path: &Path) -> String {
+    song_name(root, path).0
+}
+
+/// [`song_key`], and whether the name begins with the music folder's own name (not
+/// so for a song of no music folder, and for one of a folder without a name of its
+/// own: the top of a drive).
+fn song_name(root: Option<&Path>, path: &Path) -> (String, bool) {
     let parts = |path: &Path| -> Vec<String> {
         path.components()
             .filter_map(|part| match part {
@@ -168,11 +177,164 @@ pub fn song_key(root: Option<&Path>, path: &Path) -> String {
             .collect()
     };
     let all = parts(path);
-    let kept = match root.and_then(|root| Some((root, path.strip_prefix(root).ok()?))) {
-        Some((root, below)) => parts(below).len() + usize::from(root.file_name().is_some()),
-        None => 1,
+    let (kept, with_folder) =
+        match root.and_then(|root| Some((root, path.strip_prefix(root).ok()?))) {
+            Some((root, below)) => {
+                let named = root.file_name().is_some();
+                (parts(below).len() + usize::from(named), named)
+            }
+            None if super::cue::sheet_of(path).is_some() => (2, false),
+            None => (1, false),
+        };
+    (all[all.len().saturating_sub(kept)..].join("/"), with_folder)
+}
+
+/// A song of the library as the file names it.
+struct Named {
+    id: TrackId,
+    /// See [`song_key`].
+    key: String,
+    /// Whether the name begins with its music folder's own name (see `song_name`).
+    with_folder: bool,
+    track: std::sync::Arc<crate::model::Track>,
+}
+
+/// Finds the songs of a file among the songs here that go by other names: the same
+/// music below a music folder of another name, or lying deeper or less deep in one
+/// (a "Music" folder that is the music folder on one device and a folder inside it
+/// on the other).
+///
+/// A name is a music folder's own name and the path below it. So two names are of
+/// the same file where one of them, without that first part, is the end of the
+/// other: everything below the music folder is the same, on the side that has less
+/// above it. Never by the file's name alone (the end is at least a folder and the
+/// file, or the whole of a name that begins with no folder), and only where it holds
+/// for one song of the file and one song here; where more than one fits, none is
+/// taken (they are `doubtful`). Letter case and the way accents and Hangul are
+/// composed do not count.
+///
+/// Not by the last two or three parts alone, as another player's export is matched
+/// (`apple::match_by_tail`): "CD1/01.flac" is the first track of a first disc of any
+/// artist, and what one of them was given (stars, plays, a place in a playlist)
+/// would go to the other for good. That is right for an export whose folders are
+/// another program's; the app's own names say where a song lies in full.
+///
+/// `ours` are `(id, name, whether the name begins with a folder's name)`; the names
+/// of the file are taken to begin with one, as nearly all do (the file does not say).
+fn match_elsewhere(
+    theirs: &[(u32, &str)],
+    ours: &[(TrackId, &str, bool)],
+) -> apple::TailMatch<u32, TrackId> {
+    let parts = |name: &str| -> Vec<String> {
+        name.split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| part.nfc().collect::<String>().to_lowercase())
+            .collect()
     };
-    all[all.len().saturating_sub(kept)..].join("/")
+    // What of a name has to be the end of another: all below its music folder.
+    let below = |parts: &[String], with_folder: bool| -> Option<String> {
+        let below = match parts {
+            [_, below @ ..] if with_folder && below.len() >= 2 => below,
+            whole => whole,
+        };
+        (below.len() >= 2).then(|| below.join("/"))
+    };
+    /// The names by an end of theirs: every end of at least two parts.
+    fn by_end(names: &[Vec<String>]) -> HashMap<String, Vec<usize>> {
+        let mut by_end: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, parts) in names.iter().enumerate() {
+            for from in 0..parts.len().saturating_sub(1) {
+                by_end.entry(parts[from..].join("/")).or_default().push(at);
+            }
+        }
+        by_end
+    }
+    fn by_text(texts: &[Option<String>]) -> HashMap<&str, Vec<usize>> {
+        let mut by_text: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, text) in texts.iter().enumerate() {
+            if let Some(text) = text {
+                by_text.entry(text).or_default().push(at);
+            }
+        }
+        by_text
+    }
+    /// The songs of the other side that fit one song: none, one, or more than one
+    /// (which ones no longer matters).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fits {
+        None,
+        One(usize),
+        Many,
+    }
+    impl Fits {
+        fn add(&mut self, those: Option<&Vec<usize>>) {
+            for &at in those.into_iter().flatten().take(2) {
+                *self = match *self {
+                    Fits::None => Fits::One(at),
+                    Fits::One(known) if known == at => Fits::One(at),
+                    _ => Fits::Many,
+                };
+            }
+        }
+    }
+    // The songs of `others` that fit each song of `names`: those that end with what
+    // lies below its folder, and those of which what lies below theirs is its end.
+    let fits = |names: &[Vec<String>],
+                below_names: &[Option<String>],
+                others_by_end: &HashMap<String, Vec<usize>>,
+                others_by_below: &HashMap<&str, Vec<usize>>|
+     -> Vec<Fits> {
+        names
+            .iter()
+            .zip(below_names)
+            .map(|(parts, below)| {
+                let mut fits = Fits::None;
+                if let Some(below) = below {
+                    fits.add(others_by_end.get(below));
+                }
+                for from in 0..parts.len().saturating_sub(1) {
+                    fits.add(others_by_below.get(parts[from..].join("/").as_str()));
+                }
+                fits
+            })
+            .collect()
+    };
+
+    let their_parts: Vec<Vec<String>> = theirs.iter().map(|(_, name)| parts(name)).collect();
+    let our_parts: Vec<Vec<String>> = ours.iter().map(|(_, name, _)| parts(name)).collect();
+    let their_below: Vec<Option<String>> =
+        their_parts.iter().map(|parts| below(parts, true)).collect();
+    let our_below: Vec<Option<String>> = our_parts
+        .iter()
+        .zip(ours)
+        .map(|(parts, (_, _, with_folder))| below(parts, *with_folder))
+        .collect();
+    let for_theirs = fits(
+        &their_parts,
+        &their_below,
+        &by_end(&our_parts),
+        &by_text(&our_below),
+    );
+    let for_ours = fits(
+        &our_parts,
+        &our_below,
+        &by_end(&their_parts),
+        &by_text(&their_below),
+    );
+    let mut found = HashMap::new();
+    let mut doubtful = HashSet::new();
+    for (at, fits) in for_theirs.iter().enumerate() {
+        match *fits {
+            Fits::None => {}
+            Fits::One(ours_at) if for_ours[ours_at] == Fits::One(at) => {
+                found.insert(theirs[at].0, ours[ours_at].0);
+            }
+            _ => {
+                doubtful.insert(theirs[at].0);
+            }
+        }
+    }
+    apple::TailMatch { found, doubtful }
 }
 
 /// Reads the file. Songs, plays and playlists that point at nothing are left out (a
@@ -281,7 +443,7 @@ fn composed(text: &str) -> String {
 impl Library {
     /// Every song of the library with the name the file gives it ([`song_key`]), in
     /// the order of those names.
-    fn songs_by_key(&self) -> Vec<(TrackId, String, std::sync::Arc<crate::model::Track>)> {
+    fn songs_by_key(&self) -> Vec<Named> {
         let state = lock(&self.inner.state);
         let roots: HashMap<i64, &Path> = state
             .roots
@@ -295,14 +457,16 @@ impl Library {
             .map(|entry| {
                 let track = &entry.track;
                 let root = track.root_id.and_then(|id| roots.get(&id).copied());
-                (
-                    track.id,
-                    song_key(root, &track.path),
-                    std::sync::Arc::clone(track),
-                )
+                let (key, with_folder) = song_name(root, &track.path);
+                Named {
+                    id: track.id,
+                    key,
+                    with_folder,
+                    track: std::sync::Arc::clone(track),
+                }
             })
             .collect();
-        songs.sort_by(|a, b| a.1.cmp(&b.1));
+        songs.sort_by(|a, b| a.key.cmp(&b.key));
         songs
     }
 
@@ -317,11 +481,11 @@ impl Library {
         let index: HashMap<TrackId, u32> = ours
             .iter()
             .enumerate()
-            .map(|(at, (id, _, _))| (*id, at as u32))
+            .map(|(at, song)| (song.id, at as u32))
             .collect();
         let songs: Vec<Song> = ours
             .iter()
-            .map(|(_, key, track)| Song {
+            .map(|Named { key, track, .. }| Song {
                 file: key.clone(),
                 title: track.title.clone(),
                 plays: track.play_count,
@@ -381,11 +545,11 @@ impl Library {
     }
 
     /// Takes in library data that [`Self::export_data`] wrote, here or on another
-    /// device. A song is found by the name the file gives it; failing that by the end
-    /// of that name (the folders it lies in and its file name, see
-    /// [`apple::match_by_tail`]). Either way only where the name, or its end, belongs
-    /// to one song of the file and one here: two music folders of the same name give
-    /// two songs one name, and neither is taken for the other. What the file knows is
+    /// device. A song is found by the name the file gives it; failing that by what
+    /// lies below its music folder, where the folder has another name here or lies
+    /// deeper or less deep (see `match_elsewhere`). Either way only where the name
+    /// belongs to one song of the file and one here: two music folders of the same
+    /// name give two songs one name, and neither is taken for the other. What the file knows is
     /// merged into what the library knows, and the playlists are made (one that was
     /// empty too); songs that are not in the library, and those that cannot be told
     /// apart, are counted, not added. Blocking.
@@ -398,7 +562,7 @@ impl Library {
         let ours = self.songs_by_key();
         // A name that two songs answer to, here or in the file, finds none of them.
         let mut by_key: HashMap<String, Option<TrackId>> = HashMap::new();
-        for (id, key, _) in &ours {
+        for Named { id, key, .. } in &ours {
             by_key
                 .entry(composed(key))
                 .and_modify(|one| *one = None)
@@ -423,23 +587,24 @@ impl Library {
             }
         }
         let taken: HashSet<TrackId> = found.values().copied().collect();
-        let theirs: Vec<(u32, &Path)> = data
+        let theirs: Vec<(u32, &str)> = data
             .songs
             .iter()
             .enumerate()
             .filter(|(at, _)| !found.contains_key(&(*at as u32)))
-            .map(|(at, song)| (at as u32, Path::new(&song.file)))
+            .map(|(at, song)| (at as u32, song.file.as_str()))
             .collect();
-        let rest: Vec<(TrackId, &Path)> = ours
+        let rest: Vec<(TrackId, &str, bool)> = ours
             .iter()
-            .filter(|(id, _, _)| !taken.contains(id))
-            .map(|(id, key, _)| (*id, Path::new(key)))
+            .filter(|song| !taken.contains(&song.id))
+            .map(|song| (song.id, song.key.as_str(), song.with_folder))
             .collect();
-        // (The songs whose name was in doubt go in as well: their ends are as much in
-        // doubt, and no other song of the file is to be taken for theirs.)
-        let tails = apple::tails(&theirs, &rest);
-        found.extend(tails.found);
-        doubtful.extend(tails.doubtful);
+        // (The songs whose name was in doubt go in as well: what lies below their
+        // folders is as much in doubt, and no other song of the file is to be taken
+        // for theirs.)
+        let elsewhere = match_elsewhere(&theirs, &rest);
+        found.extend(elsewhere.found);
+        doubtful.extend(elsewhere.doubtful);
         doubtful.retain(|at| !found.contains_key(at));
 
         let rows: Vec<crate::storage::db::ListeningRow> = data
@@ -539,6 +704,167 @@ mod tests {
         assert_eq!(
             song_key(Some(root), Path::new("/elsewhere/b/a.mp3")),
             "a.mp3"
+        );
+    }
+
+    /// A track of a CUE sheet that was opened by itself is named by its sheet's file
+    /// and its number: by the number alone it was the third track of any sheet, and
+    /// what one disc's was given went to another's on the next device.
+    #[test]
+    fn a_sheets_track_of_no_music_folder_is_named_with_its_sheet() {
+        assert_eq!(
+            song_key(None, Path::new("/Volumes/Stick/x/Live 1975.cue/03")),
+            "Live 1975.cue/03"
+        );
+        assert_eq!(
+            song_key(
+                Some(Path::new("/Users/someone/Music")),
+                Path::new("/elsewhere/Live 1975.CUE/03")
+            ),
+            "Live 1975.CUE/03"
+        );
+        // In a music folder it is named like every song, its sheet a part of it.
+        assert_eq!(
+            song_key(
+                Some(Path::new("/Users/someone/Music")),
+                Path::new("/Users/someone/Music/Band/Live 1975.cue/03")
+            ),
+            "Music/Band/Live 1975.cue/03"
+        );
+        // A file that only looks like a number is a file.
+        assert_eq!(song_key(None, Path::new("/x/Album/03")), "03");
+        assert!(song_name(Some(Path::new("/Music")), Path::new("/Music/a.mp3")).1);
+        assert!(!song_name(Some(Path::new("/")), Path::new("/a/b.mp3")).1);
+        assert!(!song_name(None, Path::new("/x/Live.cue/03")).1);
+    }
+
+    /// The same music under names that are not the same: below a music folder of
+    /// another name, or deeper or less deep in one. What lies below the music folder
+    /// has to be the same, all of it, on the side that has less above it; the last
+    /// folder and the file's name alone do not make two songs one.
+    #[test]
+    fn songs_are_found_by_what_lies_below_their_music_folder() {
+        let fits = |theirs: &[&str], ours: &[(&str, bool)]| {
+            let theirs: Vec<(u32, &str)> = theirs
+                .iter()
+                .copied()
+                .zip(0..)
+                .map(|(n, at)| (at, n))
+                .collect();
+            let ours: Vec<(TrackId, &str, bool)> = ours
+                .iter()
+                .zip(100..)
+                .map(|((name, with_folder), id)| (id, *name, *with_folder))
+                .collect();
+            let matched = match_elsewhere(&theirs, &ours);
+            let mut found: Vec<(u32, TrackId)> = matched.found.into_iter().collect();
+            found.sort();
+            let mut doubtful: Vec<u32> = matched.doubtful.into_iter().collect();
+            doubtful.sort();
+            (found, doubtful)
+        };
+        let none = (Vec::new(), Vec::new());
+        // Another name for the music folder; case and the way Hangul is put together.
+        assert_eq!(
+            fits(
+                &[
+                    "Music/Bach/CD1/01.flac",
+                    "Music/\u{1112}\u{1161}\u{11ab}/a.MP3"
+                ],
+                &[("노래/한/A.mp3", true), ("노래/bach/cd1/01.flac", true)]
+            ),
+            (vec![(0, 101), (1, 100)], vec![])
+        );
+        // The music folder of one is a folder inside the other's, either way round,
+        // and under another name as well.
+        assert_eq!(
+            fits(
+                &["Music/Bach/CD1/01.flac"],
+                &[("Stuff/Music/Bach/CD1/01.flac", true)]
+            ),
+            (vec![(0, 100)], vec![])
+        );
+        assert_eq!(
+            fits(
+                &["Stuff/Music/Bach/CD1/01.flac"],
+                &[("노래/Bach/CD1/01.flac", true)]
+            ),
+            (vec![(0, 100)], vec![])
+        );
+        // Another artist's disc of the same name, another folder above the album:
+        // other songs, whatever their last two or three parts say.
+        assert_eq!(
+            fits(
+                &["Music/Bach/CD1/01.flac", "Music/Bach/Works/CD1/02.flac"],
+                &[
+                    ("Music/Mozart/CD1/01.flac", true),
+                    ("Music/Mozart/Works/CD1/02.flac", true)
+                ]
+            ),
+            none
+        );
+        // An album that lies right below the music folder fits wherever the album
+        // is here; where it is here twice, neither is taken.
+        assert_eq!(
+            fits(
+                &["Music/Album/01.flac"],
+                &[("노래/Artist/Album/01.flac", true)]
+            ),
+            (vec![(0, 100)], vec![])
+        );
+        assert_eq!(
+            fits(
+                &["Music/Album/01.flac"],
+                &[
+                    ("노래/One/Album/01.flac", true),
+                    ("노래/Two/Album/01.flac", true)
+                ]
+            ),
+            (vec![], vec![0])
+        );
+        // Two of the file that fit one song here: neither.
+        assert_eq!(
+            fits(
+                &["Music/Album/01.flac", "Backup/Music/Album/01.flac"],
+                &[("노래/Album/01.flac", true)]
+            ),
+            (vec![], vec![0, 1])
+        );
+        // A file's name alone is never enough, with or without a folder's name.
+        assert_eq!(fits(&["Music/01.flac"], &[("노래/01.flac", true)]), none);
+        assert_eq!(fits(&["01.flac"], &[("Music/Album/01.flac", true)]), none);
+        assert_eq!(fits(&["Music/Album/01.flac"], &[("01.flac", false)]), none);
+        // A name here that begins with no folder's name (the top of a drive, a
+        // sheet's track opened by itself) is the end of theirs whole, or nothing.
+        assert_eq!(
+            fits(
+                &["Music/Artist/Album/01.flac", "Music/Other/Album/01.flac"],
+                &[("Artist/Album/01.flac", false)]
+            ),
+            (vec![(0, 100)], vec![])
+        );
+        assert_eq!(
+            fits(
+                &["Music/Other/Album/01.flac"],
+                &[("Artist/Album/01.flac", false)]
+            ),
+            none
+        );
+        assert_eq!(
+            fits(&["Music/Band/Live.cue/03"], &[("Live.cue/03", false)]),
+            (vec![(0, 100)], vec![])
+        );
+        assert_eq!(
+            fits(
+                &["Other.cue/03"],
+                &[("Live.cue/03", false), ("Music/Other.cue/03", true)]
+            ),
+            (vec![(0, 101)], vec![])
+        );
+        // The same name but for its case, right below the folder.
+        assert_eq!(
+            fits(&["Music/a.MP3"], &[("music/A.mp3", true)]),
+            (vec![(0, 100)], vec![])
         );
     }
 
