@@ -405,10 +405,12 @@ enum AppEvent {
         id: i64,
         count: usize,
     },
-    /// Items were removed from a playlist that held `before`: offer to undo.
+    /// Items (`removed`) were removed from a playlist that held `before`: offer to
+    /// undo.
     RemovedFromPlaylist {
         id: i64,
         before: Vec<TrackId>,
+        removed: Vec<i64>,
     },
     PlaylistCreated(i64),
     /// The settings file was written (or not): the generation handed to the writer.
@@ -1316,7 +1318,11 @@ impl OneumApp {
                         .unwrap_or_default();
                     self.info_toast(self.lang.added_to_playlist(count, &name));
                 }
-                AppEvent::RemovedFromPlaylist { id, before } => {
+                AppEvent::RemovedFromPlaylist {
+                    id,
+                    before,
+                    removed,
+                } => {
                     let s = self.s();
                     self.toast = Some(Toast {
                         text: s.notice_removed_from_playlist.into(),
@@ -1324,8 +1330,12 @@ impl OneumApp {
                         action: Some((s.undo.into(), ToastAction::RestorePlaylist(id, before))),
                         expires: Some(Instant::now() + Duration::from_secs(8)),
                     });
+                    // The rows that went are not selected any more. What was selected
+                    // since they were asked to go stays selected.
                     if let Some(state) = self.views.get_mut(&Nav::Playlist(id)) {
-                        state.selection.clear();
+                        state
+                            .selection
+                            .retain(|key| !removed.contains(&(*key as i64)));
                     }
                 }
                 AppEvent::PlaylistCreated(id) => {
@@ -2876,19 +2886,9 @@ impl OneumApp {
                     moved.chose_info();
                 }
             }
-            Action::RemoveFromPlaylist(id, items) => self.edit(move |library| {
-                // Removing is a single key press, so it must be undoable. What it is
-                // undone to is read here, after the edits made before this one.
-                let before: Vec<TrackId> = library
-                    .playlist_items(id)
-                    .into_iter()
-                    .map(|i| i.track_id)
-                    .collect();
-                Some(match library.remove_playlist_items(id, &items) {
-                    Ok(()) => AppEvent::RemovedFromPlaylist { id, before },
-                    Err(error) => AppEvent::EditFailed(error),
-                })
-            }),
+            Action::RemoveFromPlaylist(id, items) => {
+                self.edit(move |library| remove_from_playlist(library, id, &items))
+            }
             Action::MovePlaylistItems(id, items, to_index) => self.edit(move |library| {
                 library
                     .move_playlist_items(id, &items, to_index)
@@ -4285,6 +4285,37 @@ fn restate_pins(pinned: &mut Vec<Pin>, restate: impl Fn(&Pin) -> Pin) {
     });
 }
 
+/// Takes `items` out of the playlist `id` (on the edit thread), and says what the
+/// window is to be told of it: nothing, when none of them is in the playlist.
+fn remove_from_playlist(library: &Library, id: i64, items: &[i64]) -> Option<AppEvent> {
+    // Removing is a single key press, so it must be undoable. What it is undone to
+    // is read here, after the edits made before this one.
+    let before = library.playlist_items(id);
+    // Those of the items that are there to be taken out. None of them: they were
+    // asked for before (Delete pressed again before the list had its answer), and
+    // there is nothing to remove, to undo or to tell. Told again, the notice of the
+    // removal that did happen gave way to one whose Undo put back what was there
+    // anyway.
+    let removed: Vec<i64> = items
+        .iter()
+        .copied()
+        .filter(|item| before.iter().any(|there| there.item_id == *item))
+        .collect();
+    if removed.is_empty() && library.playlists().iter().any(|list| list.id == id) {
+        return None;
+    }
+    // (A playlist that is no more is told as before: the removal fails.)
+    match library.remove_playlist_items(id, &removed) {
+        Ok(()) if removed.is_empty() => None,
+        Ok(()) => Some(AppEvent::RemovedFromPlaylist {
+            id,
+            before: before.into_iter().map(|item| item.track_id).collect(),
+            removed,
+        }),
+        Err(error) => Some(AppEvent::EditFailed(error)),
+    }
+}
+
 /// Turns a primary click with Control held into a secondary click (see
 /// `raw_input_hook`).
 fn control_click_is_secondary(events: &mut [egui::Event]) {
@@ -4746,6 +4777,92 @@ t8  INFO memory: mappings=3100 this run\n";
             ]
         );
         assert!(bad_exits("x  exit 0\ny  ended by the user\n").is_empty());
+    }
+
+    /// A library in a temporary folder with three songs, and their ids.
+    fn library_of_three() -> (tempfile::TempDir, Arc<Library>, Vec<TrackId>) {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        for name in ["one", "two", "three"] {
+            // A quarter of a second of silence: 16 bits, one channel, 8 kHz.
+            let data = [0u8; 4000];
+            let mut wav = Vec::new();
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&8000u32.to_le_bytes());
+            wav.extend_from_slice(&16000u32.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            wav.extend_from_slice(&data);
+            std::fs::write(music.join(format!("{name}.wav")), wav).unwrap();
+        }
+        let (library, _) = Library::open(crate::library::LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .unwrap();
+        library.add_folder(&music).unwrap();
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        let ids: Vec<TrackId> = library.snapshot().tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 3);
+        (dir, library, ids)
+    }
+
+    /// "Remove from playlist" asked twice of the same rows (Delete pressed again
+    /// before the list had the first answer) removes them once, and says so once:
+    /// the second time nothing is removed, and nothing is told. (It once told of a
+    /// removal again, with an Undo that put back the list as it was after the first:
+    /// the Undo of the first was gone, and so was what had been selected meanwhile.)
+    #[test]
+    fn removing_from_a_playlist_twice_is_told_once() {
+        let (_dir, library, ids) = library_of_three();
+        let playlist = library.create_playlist_with("Drive", &ids).unwrap();
+        let items = library.playlist_items(playlist);
+        let second = items[1].item_id;
+        match remove_from_playlist(&library, playlist, &[second]) {
+            Some(AppEvent::RemovedFromPlaylist {
+                id,
+                before,
+                removed,
+            }) => {
+                assert_eq!(id, playlist);
+                assert_eq!(before, ids, "what Undo puts back: all three");
+                assert_eq!(removed, [second], "the rows that are no longer selected");
+            }
+            _ => panic!("the removal is told, with what to undo it to"),
+        }
+        let left: Vec<TrackId> = library
+            .playlist_items(playlist)
+            .iter()
+            .map(|item| item.track_id)
+            .collect();
+        assert_eq!(left, [ids[0], ids[2]]);
+        // The same again: there is nothing to remove, and nothing to tell.
+        assert!(remove_from_playlist(&library, playlist, &[second]).is_none());
+        // With one that is still there: that one goes, and is the one told of.
+        let first = items[0].item_id;
+        match remove_from_playlist(&library, playlist, &[second, first]) {
+            Some(AppEvent::RemovedFromPlaylist {
+                before, removed, ..
+            }) => {
+                assert_eq!(before, [ids[0], ids[2]]);
+                assert_eq!(removed, [first]);
+            }
+            _ => panic!("the removal is told"),
+        }
+        // A playlist that is no more is still an error that is told.
+        library.delete_playlist(playlist).unwrap();
+        assert!(matches!(
+            remove_from_playlist(&library, playlist, &[items[0].item_id]),
+            Some(AppEvent::EditFailed(LibraryError::NotFound))
+        ));
     }
 
     /// Pins of things that are gone (a deleted playlist) do not hold places: when the
