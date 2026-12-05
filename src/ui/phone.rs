@@ -149,6 +149,142 @@ enum Sheet {
     QueueSelection,
 }
 
+/// A window that lies over these screens and takes the touches and the keys while it
+/// is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    /// A question, or a name that is asked for.
+    Dialog,
+    /// The form of a network folder.
+    FolderForm,
+    /// The conditions of a smart playlist.
+    SmartEditor,
+    /// Where a missing song is linked to a file.
+    Relink,
+}
+
+/// Those windows, in the order they are drawn in: a later one lies over an earlier one,
+/// and it is the one the UI library takes for the topmost (its Escape closes that one).
+/// [`OneumApp::phone_frame`] draws them from this list and the system's Back goes
+/// through it from its end, so that the two cannot come apart: a window that is added
+/// here is drawn, and is what Back closes before anything behind it.
+const WINDOWS: [Window; 4] = [
+    Window::Dialog,
+    Window::FolderForm,
+    Window::SmartEditor,
+    Window::Relink,
+];
+
+/// What is open on these screens, as far as the system's Back and the keys that act
+/// on the pages need to know it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Shown {
+    /// A menu of choices of the UI library is open (the drop-down of a setting).
+    popup: bool,
+    /// Which of [`WINDOWS`] are open, in its order.
+    windows: [bool; WINDOWS.len()],
+    /// A form is open, as `OneumApp::form_open` says it to everything that keeps
+    /// away from what is behind a form. Kept beside `windows` on purpose: a form that
+    /// is added there and not to [`WINDOWS`] is still not passed over.
+    form: bool,
+    sheet: bool,
+    /// A field or a button has the keyboard.
+    focused: bool,
+    player: bool,
+    /// Entries of the queue are being chosen (in the player).
+    queue_selecting: bool,
+    /// Songs of a list are being chosen.
+    selecting: bool,
+    /// The search field of the list that is seen is out.
+    searching: bool,
+    /// A page lies above the first one of the tab.
+    page: bool,
+    first_tab: bool,
+}
+
+/// What the system's Back acts on: the topmost of what is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Back {
+    /// The menu of choices goes.
+    Popup,
+    /// This window is closed.
+    Window(Window),
+    /// A form is open that [`WINDOWS`] does not hold: nothing behind it is touched.
+    Nothing,
+    /// The sheet goes back down.
+    Sheet,
+    /// What is typed into gives up the keyboard.
+    Keyboard,
+    /// The choosing of entries of the queue ends.
+    QueueSelection,
+    /// The player is put away.
+    Player,
+    /// The choosing of songs ends.
+    Selection,
+    /// The list's search field is put away, with what it looked for.
+    ListSearch,
+    /// The page is left (a folder of a media server: for the one above it).
+    Page,
+    /// The first tab is shown.
+    FirstTab,
+    /// The app steps back behind what was there before.
+    Leave,
+}
+
+impl Shown {
+    /// The topmost window that is open.
+    fn window(&self) -> Option<Window> {
+        WINDOWS
+            .into_iter()
+            .zip(self.windows)
+            .rev()
+            .find_map(|(window, open)| open.then_some(window))
+    }
+
+    /// Whether a window or a sheet lies over the pages and the player: the keys and
+    /// the gestures are its own then, and nothing behind it answers them.
+    fn covered(&self) -> bool {
+        self.window().is_some() || self.form || self.sheet
+    }
+
+    /// What the system's Back acts on: what lies topmost goes first. A menu of choices
+    /// lies over whatever it was opened in; then the windows, the one drawn last
+    /// first; then the sheet, the keyboard and the player; then what a list is in the
+    /// middle of (choosing songs, its search); then the page, then the tab. On the
+    /// first page of the first tab the app itself steps back.
+    ///
+    /// (A notice above the bars is in the way of nothing and is not what Back is
+    /// for: it has its own cross, and one that waits for an answer stays until it has
+    /// it.)
+    fn back(&self) -> Back {
+        if self.popup {
+            Back::Popup
+        } else if let Some(window) = self.window() {
+            Back::Window(window)
+        } else if self.form {
+            Back::Nothing
+        } else if self.sheet {
+            Back::Sheet
+        } else if self.focused {
+            Back::Keyboard
+        } else if self.player && self.queue_selecting {
+            Back::QueueSelection
+        } else if self.player {
+            Back::Player
+        } else if self.selecting {
+            Back::Selection
+        } else if self.searching {
+            Back::ListSearch
+        } else if self.page {
+            Back::Page
+        } else if !self.first_tab {
+            Back::FirstTab
+        } else {
+            Back::Leave
+        }
+    }
+}
+
 /// A row that is being carried to another place in its list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reorder {
@@ -798,10 +934,9 @@ impl OneumApp {
         }
         self.phone_toast(&ctx, safe, above_bars);
         self.phone_sheet(&ctx, &mut actions);
-        self.dialogs(&ctx);
-        self.folder_form_window(&ctx);
-        self.smart_editor_window(&ctx);
-        self.relink_window(&ctx);
+        for window in WINDOWS {
+            self.phone_window(&ctx, window);
+        }
         for action in actions {
             match action {
                 Action::Go(nav) => self.phone_open(nav),
@@ -820,8 +955,9 @@ impl OneumApp {
             UiRequest::Settings => self.phone_show_settings(None),
             UiRequest::Equalizer => self.phone_show_settings(Some(SettingsPage::Equalizer)),
             UiRequest::UserGuide => self.phone_show_settings(Some(SettingsPage::Guide)),
-            // (Not behind a question or a sheet that is open: see the desktop's.)
-            UiRequest::Find if self.dialog.is_some() || self.phone.sheet.is_some() => {}
+            // (Not behind a window or a sheet that is open: the keyboard would go to
+            // the search field under it, and what is typed with it. See the desktop's.)
+            UiRequest::Find if self.phone_shown().covered() => {}
             UiRequest::Find => {
                 self.phone.player_open = false;
                 if self.phone.tab != Tab::Search {
@@ -955,54 +1091,112 @@ impl OneumApp {
         self.phone.search_kind = SearchKind::Songs;
     }
 
-    /// The system's Back: what lies topmost goes first (a dialog, a sheet, the keyboard,
-    /// the player), then what a list is in the middle of (choosing songs, its search),
-    /// then the page, then the tab. On the first page of the first tab the app itself
-    /// steps back behind what was there before, and plays on.
+    /// One of the windows that lie over these screens, if it is open.
+    fn phone_window(&mut self, ctx: &egui::Context, window: Window) {
+        match window {
+            Window::Dialog => self.dialogs(ctx),
+            Window::FolderForm => self.folder_form_window(ctx),
+            Window::SmartEditor => self.smart_editor_window(ctx),
+            Window::Relink => self.relink_window(ctx),
+        }
+    }
+
+    fn phone_window_open(&self, window: Window) -> bool {
+        match window {
+            Window::Dialog => self.dialog.is_some(),
+            Window::FolderForm => self.folder_form.is_some(),
+            Window::SmartEditor => self.smart_editor_open(),
+            Window::Relink => self.relink_open(),
+        }
+    }
+
+    /// Puts a window away as its own Cancel or Close does: nothing of it is kept.
+    fn phone_window_close(&mut self, window: Window) {
+        match window {
+            Window::Dialog => self.dialog = None,
+            Window::FolderForm => self.folder_form = None,
+            Window::SmartEditor => self.smart_editor = None,
+            Window::Relink => self.relink = None,
+        }
+    }
+
+    /// What is open now. (Not what only the UI library knows, a menu of choices and
+    /// who has the keyboard: [`Self::phone_back`] asks it for those.)
+    fn phone_shown(&self) -> Shown {
+        // (Only the search of the list that is seen: one of another list is not put
+        // away out of sight.)
+        let searching = match (&self.phone.searching, self.phone.page()) {
+            (Some(nav), Some(Page::List(seen))) => nav == seen,
+            _ => false,
+        };
+        Shown {
+            popup: false,
+            windows: WINDOWS.map(|window| self.phone_window_open(window)),
+            form: self.form_open(),
+            sheet: self.phone.sheet.is_some(),
+            focused: false,
+            player: self.phone.player_open,
+            queue_selecting: self.phone.queue_selecting,
+            selecting: self.phone.selecting.is_some(),
+            searching,
+            page: self.phone.page().is_some(),
+            first_tab: self.phone.tab == Tab::Library,
+        }
+    }
+
+    /// The system's Back: what lies topmost goes first (see [`Shown::back`]). On the
+    /// first page of the first tab the app itself steps back behind what was there
+    /// before, and plays on.
     pub(super) fn phone_back(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() {
-            self.dialog = None;
-        } else if self.folder_form.is_some() {
-            // The form for a network folder is put away, like a dialog.
-            self.folder_form = None;
-        } else if self.smart_editor_open() {
-            self.smart_editor = None;
-        } else if let Some(sheet) = self.phone.sheet.clone() {
-            if self.phone.sheet_leaving.is_none() {
-                self.phone.sheet_leaving = Some((Instant::now(), sheet));
+        let focused = ctx.memory(|memory| memory.focused());
+        let shown = Shown {
+            popup: egui::Popup::is_any_open(ctx),
+            focused: focused.is_some(),
+            ..self.phone_shown()
+        };
+        match shown.back() {
+            // (Escape reaches this too, and the UI library closes its menu at that
+            // key by itself: closed twice is closed.)
+            Back::Popup => egui::Popup::close_all(ctx),
+            Back::Window(window) => self.phone_window_close(window),
+            Back::Nothing => {
+                tracing::warn!("Back: a form is open that the phone screens cannot close");
             }
-        } else if let Some(focused) = ctx.memory(|memory| memory.focused()) {
-            // A field that is typed into gives up the keyboard.
-            ctx.memory_mut(|memory| memory.surrender_focus(focused));
-        } else if self.phone.player_open {
-            if self.phone.queue_selecting {
+            Back::Sheet => {
+                if let Some(sheet) = self.phone.sheet.clone()
+                    && self.phone.sheet_leaving.is_none()
+                {
+                    self.phone.sheet_leaving = Some((Instant::now(), sheet));
+                }
+            }
+            Back::Keyboard => {
+                if let Some(focused) = focused {
+                    ctx.memory_mut(|memory| memory.surrender_focus(focused));
+                }
+            }
+            Back::QueueSelection => {
                 self.phone.queue_selecting = false;
                 self.queue_selection.clear();
-            } else {
-                self.phone.player_open = false;
             }
-        } else if self.phone.selecting.is_some() {
-            self.phone_end_selection();
-        } else if let Some(nav) = {
-            // (Only the search of the list that is seen: one of another is not put
-            // away out of sight.)
-            let seen = self.phone.page().cloned();
-            self.phone
-                .searching
-                .take_if(|nav| matches!(&seen, Some(Page::List(list)) if list == nav))
-        } {
-            if let Some(state) = self.views.get_mut(&nav) {
-                state.query.clear();
+            Back::Player => self.phone.player_open = false,
+            Back::Selection => self.phone_end_selection(),
+            Back::ListSearch => {
+                if let Some(nav) = self.phone.searching.take()
+                    && let Some(state) = self.views.get_mut(&nav)
+                {
+                    state.query.clear();
+                }
             }
-        } else if matches!(self.phone.page(), Some(Page::List(Nav::Network))) && self.network.up() {
-            // Out of the folder that is open on a media server, one at a time; from
-            // the list of servers Back leaves the page like any other.
-        } else if self.phone.page().is_some() {
-            self.phone.pop(0.0);
-        } else if self.phone.tab != Tab::Library {
-            self.phone.show_tab(Tab::Library);
-        } else {
-            crate::platform::window::send_back();
+            Back::Page => {
+                // Out of the folder that is open on a media server, one at a time; from
+                // the list of servers Back leaves the page like any other.
+                let in_server = matches!(self.phone.page(), Some(Page::List(Nav::Network)));
+                if !(in_server && self.network.up()) {
+                    self.phone.pop(0.0);
+                }
+            }
+            Back::FirstTab => self.phone.show_tab(Tab::Library),
+            Back::Leave => crate::platform::window::send_back(),
         }
     }
 
@@ -5220,5 +5414,188 @@ impl OneumApp {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One of the windows is open, and nothing else.
+    fn with_window(window: Window) -> Shown {
+        Shown {
+            windows: WINDOWS.map(|each| each == window),
+            // (The three forms are told to the rest of the app as "a form is open".)
+            form: window != Window::Dialog,
+            first_tab: true,
+            ..Shown::default()
+        }
+    }
+
+    /// The system's Back closes a window that is open, whichever it is, and leaves
+    /// what is behind it alone: the page stays, the player stays up, the app is not
+    /// left. (With the window in which a missing song is linked open, Back went back
+    /// a page behind it, and from the first page left the app.)
+    #[test]
+    fn back_closes_a_window_before_what_is_behind_it() {
+        for window in WINDOWS {
+            let alone = with_window(window);
+            assert_eq!(alone.back(), Back::Window(window), "{window:?} alone");
+            let over_everything = Shown {
+                sheet: true,
+                focused: true,
+                player: true,
+                queue_selecting: true,
+                selecting: true,
+                searching: true,
+                page: true,
+                first_tab: false,
+                ..alone
+            };
+            assert_eq!(
+                over_everything.back(),
+                Back::Window(window),
+                "{window:?} over a sheet, the player and a page"
+            );
+        }
+    }
+
+    /// Of two windows the one drawn last lies on top, and goes first.
+    #[test]
+    fn back_closes_the_window_drawn_last_first() {
+        for (below, &under) in WINDOWS.iter().enumerate() {
+            for &over in &WINDOWS[below + 1..] {
+                let both = Shown {
+                    windows: WINDOWS.map(|each| each == under || each == over),
+                    form: true,
+                    ..Shown::default()
+                };
+                assert_eq!(both.back(), Back::Window(over), "{over:?} over {under:?}");
+            }
+        }
+    }
+
+    /// A menu of choices (the drop-down of a setting) lies over whatever it was
+    /// opened in: Back closes it, and neither the page of the settings behind it nor
+    /// a window it belongs to.
+    #[test]
+    fn back_closes_a_menu_of_choices_before_anything_else() {
+        let on_a_page = Shown {
+            popup: true,
+            page: true,
+            ..Shown::default()
+        };
+        assert_eq!(on_a_page.back(), Back::Popup);
+        for window in WINDOWS {
+            let in_a_window = Shown {
+                popup: true,
+                ..with_window(window)
+            };
+            assert_eq!(in_a_window.back(), Back::Popup, "in {window:?}");
+        }
+    }
+
+    /// A form the rest of the app knows of and the list of windows does not (one that
+    /// is added later, and forgotten here): Back does nothing behind it.
+    #[test]
+    fn back_passes_over_no_form_it_does_not_know() {
+        let unknown = Shown {
+            form: true,
+            page: true,
+            player: true,
+            ..Shown::default()
+        };
+        assert_eq!(unknown.back(), Back::Nothing);
+        assert!(unknown.covered());
+    }
+
+    /// Everything that can be open at once, taken away from the top: each Back acts on
+    /// what is topmost then, down to the first page of the first tab, where the app
+    /// itself steps back.
+    #[test]
+    fn back_goes_down_through_what_is_open() {
+        let mut shown = Shown {
+            popup: true,
+            windows: [true; WINDOWS.len()],
+            form: true,
+            sheet: true,
+            focused: true,
+            player: true,
+            queue_selecting: true,
+            selecting: true,
+            searching: true,
+            page: true,
+            first_tab: false,
+        };
+        let mut steps = Vec::new();
+        loop {
+            let step = shown.back();
+            steps.push(step);
+            match step {
+                Back::Popup => shown.popup = false,
+                Back::Window(window) => {
+                    let at = WINDOWS.iter().position(|each| *each == window).unwrap();
+                    shown.windows[at] = false;
+                    // (What `form_open` says once the last form is closed.)
+                    shown.form = WINDOWS
+                        .iter()
+                        .zip(shown.windows)
+                        .any(|(each, open)| open && *each != Window::Dialog);
+                }
+                Back::Nothing => panic!("a form nobody closes: {shown:?}"),
+                Back::Sheet => shown.sheet = false,
+                Back::Keyboard => shown.focused = false,
+                Back::QueueSelection => shown.queue_selecting = false,
+                Back::Player => shown.player = false,
+                Back::Selection => shown.selecting = false,
+                Back::ListSearch => shown.searching = false,
+                Back::Page => shown.page = false,
+                Back::FirstTab => shown.first_tab = true,
+                Back::Leave => break,
+            }
+            assert!(steps.len() < 32, "Back goes round in circles: {steps:?}");
+        }
+        assert_eq!(
+            steps,
+            [
+                Back::Popup,
+                Back::Window(Window::Relink),
+                Back::Window(Window::SmartEditor),
+                Back::Window(Window::FolderForm),
+                Back::Window(Window::Dialog),
+                Back::Sheet,
+                Back::Keyboard,
+                Back::QueueSelection,
+                Back::Player,
+                Back::Selection,
+                Back::ListSearch,
+                Back::Page,
+                Back::FirstTab,
+                Back::Leave,
+            ]
+        );
+    }
+
+    /// "Find" shows the search tab and gives its field the keyboard: not behind a
+    /// window (a form as little as a question) or a sheet, where what is typed would
+    /// go to a field that is not seen.
+    #[test]
+    fn find_is_not_for_what_lies_behind_a_window_or_a_sheet() {
+        for window in WINDOWS {
+            assert!(with_window(window).covered(), "{window:?}");
+        }
+        let sheet = Shown {
+            sheet: true,
+            ..Shown::default()
+        };
+        assert!(sheet.covered());
+        // The player and a page are what the search tab takes the place of.
+        let free = Shown {
+            player: true,
+            page: true,
+            selecting: true,
+            ..Shown::default()
+        };
+        assert!(!free.covered());
     }
 }
