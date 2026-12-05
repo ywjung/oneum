@@ -1166,95 +1166,102 @@ impl OneumApp {
         // What to do with the track at this place among the playable ones.
         let mut act: Option<(usize, u8)> = None;
         let entries = &self.network.entries;
-        let shown = self.network.shown(self.lang);
-        if shown == Shown::Failure {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                // A network folder says why.
-                let pinned = self
-                    .network
-                    .folder
-                    .as_ref()
-                    .is_some_and(|folder| folder.pinned.is_some());
-                let words = match &self.network.why {
-                    Some(Why::Refused) => s.folder_refused_later,
-                    Some(Why::Untrusted(_)) if pinned => s.folder_changed_certificate,
-                    Some(Why::Untrusted(_)) => s.folder_untrusted_later,
-                    Some(Why::NoPassword) => s.folder_no_password,
-                    Some(Why::NotFound) => s.folder_not_found,
-                    Some(Why::PlainPassword) => s.folder_plain_password_later,
-                    _ => s.network_failed,
-                };
-                ui.label(RichText::new(words).color(theme::dim(ui)));
-            });
-        } else if let Shown::Words(words) = &shown {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(words).color(theme::dim(ui)));
-            });
-        } else {
-            // What is missing of the folder is said in a line under its entries,
-            // which stays in sight however far they are scrolled.
-            let note = match shown {
-                Shown::Entries(note) => note,
-                Shown::Failure | Shown::Words(_) => None,
-            };
-            // Only the rows that are seen are made (a folder may hold thousands).
-            let row_height = if touch { 56.0 } else { 34.0 };
-            // (By the folder, not its depth: a folder beside the one that was left
-            // opens at its own top, not where that one was scrolled to.)
-            let salt = ("network-folder", &self.network.path);
-            rows_with_note(ui, salt, row_height, entries.len(), note, |ui, range| {
-                for index in range {
-                    let Some(entry) = entries.get(index) else {
-                        break;
+        match self.network.shown(self.lang) {
+            Shown::Failure => {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    // A network folder says why.
+                    let pinned = self
+                        .network
+                        .folder
+                        .as_ref()
+                        .is_some_and(|folder| folder.pinned.is_some());
+                    let words = match &self.network.why {
+                        Some(Why::Refused) => s.folder_refused_later,
+                        Some(Why::Untrusted(_)) if pinned => s.folder_changed_certificate,
+                        Some(Why::Untrusted(_)) => s.folder_untrusted_later,
+                        Some(Why::NoPassword) => s.folder_no_password,
+                        Some(Why::NotFound) => s.folder_not_found,
+                        Some(Why::PlainPassword) => s.folder_plain_password_later,
+                        _ => s.network_failed,
                     };
-                    match entry {
-                        upnp::Entry::Folder(folder) => {
-                            let count = folder
-                                .child_count
-                                .map(|n| n.to_string())
-                                .unwrap_or_default();
-                            if row(ui, Icon::Folder, &folder.title, "", &count, false).clicked() {
-                                open = Some((folder.id.clone(), folder.title.clone()));
-                            }
-                        }
-                        upnp::Entry::Item(item) => {
-                            // (Its place among the playable ones, which are in the
-                            // order of the entries.)
-                            let place = playable.binary_search_by_key(&index, |(at, _)| *at).ok();
-                            let detail = match (&item.artist, &item.album) {
-                                (Some(artist), Some(album)) => format!("{artist} — {album}"),
-                                (Some(one), None) | (None, Some(one)) => one.clone(),
-                                (None, None) => String::new(),
-                            };
-                            let time = place
-                                .map(|p| length(playable[p].1.duration_ms))
-                                .unwrap_or_default();
-                            let response =
-                                row(ui, Icon::Note, &item.title, &detail, &time, place.is_none());
-                            let Some(place) = place else {
-                                continue;
-                            };
-                            // A finger plays with a tap; a pointer with two clicks,
-                            // as in the song lists.
-                            if (touch && response.clicked()) || response.double_clicked() {
-                                act = Some((place, 0));
-                            }
-                            response.context_menu(|ui| {
-                                for (what, label) in
-                                    [(0u8, s.play), (1, s.play_next), (2, s.add_to_queue)]
+                    ui.label(RichText::new(words).color(theme::dim(ui)));
+                });
+            }
+            Shown::Words(words) => {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(words).color(theme::dim(ui)));
+                });
+            }
+            // What is missing of the folder is said in a line under its entries, which
+            // stays in sight however far they are scrolled.
+            Shown::Entries(note) => {
+                // Only the rows that are seen are made (a folder may hold thousands).
+                let row_height = if touch { 56.0 } else { 34.0 };
+                // (By the folder, not its depth: a folder beside the one that was left
+                // opens at its own top, not where that one was scrolled to.)
+                let salt = ("network-folder", &self.network.path);
+                rows_with_note(ui, salt, row_height, entries.len(), note, |ui, range| {
+                    for index in range {
+                        let Some(entry) = entries.get(index) else {
+                            break;
+                        };
+                        match entry {
+                            upnp::Entry::Folder(folder) => {
+                                let count = folder
+                                    .child_count
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_default();
+                                if row(ui, Icon::Folder, &folder.title, "", &count, false).clicked()
                                 {
-                                    if ui.button(label).clicked() {
-                                        act = Some((place, what));
-                                        ui.close();
-                                    }
+                                    open = Some((folder.id.clone(), folder.title.clone()));
                                 }
-                            });
+                            }
+                            upnp::Entry::Item(item) => {
+                                // (Its place among the playable ones, which are in the
+                                // order of the entries.)
+                                let place =
+                                    playable.binary_search_by_key(&index, |(at, _)| *at).ok();
+                                let detail = match (&item.artist, &item.album) {
+                                    (Some(artist), Some(album)) => format!("{artist} — {album}"),
+                                    (Some(one), None) | (None, Some(one)) => one.clone(),
+                                    (None, None) => String::new(),
+                                };
+                                let time = place
+                                    .map(|p| length(playable[p].1.duration_ms))
+                                    .unwrap_or_default();
+                                let response = row(
+                                    ui,
+                                    Icon::Note,
+                                    &item.title,
+                                    &detail,
+                                    &time,
+                                    place.is_none(),
+                                );
+                                let Some(place) = place else {
+                                    continue;
+                                };
+                                // A finger plays with a tap; a pointer with two clicks,
+                                // as in the song lists.
+                                if (touch && response.clicked()) || response.double_clicked() {
+                                    act = Some((place, 0));
+                                }
+                                response.context_menu(|ui| {
+                                    for (what, label) in
+                                        [(0u8, s.play), (1, s.play_next), (2, s.add_to_queue)]
+                                    {
+                                        if ui.button(label).clicked() {
+                                            act = Some((place, what));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
         }
         if up {
             self.network.up();
