@@ -323,7 +323,8 @@ pub struct FeedParams {
     /// ahead of time.
     pub memory: bool,
     /// The file of the track that plays, while it is in memory: shared by the feeds
-    /// of one engine (see [`KeptFile`]).
+    /// of one engine (see [`KeptFile`]). A feed changes it only while it is the feed
+    /// the file was handed to ([`KeptFile::hand_to`], by its epoch).
     pub kept: Arc<KeptFile>,
     /// Counts the frames whose gain the peak limiter turned down (all feeds together).
     pub limited: Arc<AtomicU64>,
@@ -506,19 +507,19 @@ impl Worker {
             return match ahead.or_else(kept) {
                 Some(file) => {
                     self.current_load = Some(file.completion());
-                    self.params.kept.set(&file);
+                    self.params.kept.set(self.params.epoch, &file);
                     TrackDecoder::open_in_memory(file)
                 }
                 None => {
                     // (Another track: the room of the one before counts for it.)
-                    self.params.kept.clear();
+                    self.params.kept.clear(self.params.epoch);
                     let file =
                         super::remote::RemoteFile::open(url).map_err(|e| map_file_error(&e))?;
                     let (decoder, kept) =
                         TrackDecoder::open_remote_keeping(file, Budget::global())?;
                     self.current_load = kept.as_ref().map(FileInMemory::completion);
                     if let Some(kept) = &kept {
-                        self.params.kept.set(kept);
+                        self.params.kept.set(self.params.epoch, kept);
                     }
                     Ok(decoder)
                 }
@@ -527,7 +528,7 @@ impl Worker {
         if !self.params.memory {
             // (What was loaded ahead for a server's track that did not get its turn.)
             self.preload = None;
-            self.params.kept.clear();
+            self.params.kept.clear(self.params.epoch);
             return TrackDecoder::open(&req.path);
         }
         // What is decided about the track after the one opened now is decided again.
@@ -557,14 +558,14 @@ impl Worker {
                 // Another file: what is held of the one before is let go of first,
                 // so that its room counts for this one.
                 self.current_file = None;
-                self.params.kept.clear();
+                self.params.kept.clear(self.params.epoch);
                 FileInMemory::start(&real).map_err(|e| map_file_error(&e))?
             }
         };
         match file {
             Some(file) => {
                 self.current_load = Some(file.completion());
-                self.params.kept.set(&file);
+                self.params.kept.set(self.params.epoch, &file);
                 self.current_file = Some((real, file.share()));
                 TrackDecoder::open_in_memory(file)?.within(segment.as_ref())
             }

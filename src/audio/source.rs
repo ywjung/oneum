@@ -298,32 +298,63 @@ impl FileInMemory {
 /// a setting that begins the feed anew) reads, instead of loading the file once more
 /// or asking its server for it from the first byte. One for an engine, handed to
 /// each of its feeds; let go of when the feeds are stopped.
+///
+/// Any feed may read it, but only the feed the engine names ([`KeptFile::hand_to`])
+/// changes it: a feed that was given up goes on for a while (its thread is not waited
+/// for, and may be in the middle of opening a file that takes seconds to answer), and
+/// what it opens then is of a song that no longer plays.
 #[derive(Default)]
-pub struct KeptFile(Mutex<Option<FileInMemory>>);
+pub struct KeptFile(Mutex<Kept>);
+
+#[derive(Default)]
+struct Kept {
+    file: Option<FileInMemory>,
+    /// The feed (its epoch) whose file is kept here; `None` while no feed plays.
+    feed: Option<u16>,
+}
 
 impl KeptFile {
-    fn slot(&self) -> MutexGuard<'_, Option<FileInMemory>> {
+    fn slot(&self) -> MutexGuard<'_, Kept> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// From now on the file kept here is feed `feed`'s to change, and no other
+    /// feed's. What is kept stays: it may be the file of the very track the new feed
+    /// plays.
+    pub fn hand_to(&self, feed: u16) {
+        self.slot().feed = Some(feed);
     }
 
     /// A handle to the kept file, if it is the one at `path`.
     pub fn get(&self, path: &Path) -> Option<FileInMemory> {
         self.slot()
+            .file
             .as_ref()
             .filter(|file| file.path() == path)
             .map(FileInMemory::share)
     }
 
-    /// Keeps `file` in the place of what was kept.
-    pub fn set(&self, file: &FileInMemory) {
+    /// Keeps `file` in the place of what was kept, if feed `feed` is the one whose
+    /// file is kept.
+    pub fn set(&self, feed: u16, file: &FileInMemory) {
         let mut slot = self.slot();
-        if !slot.as_ref().is_some_and(|kept| kept.is(file)) {
-            *slot = Some(file.share());
+        if slot.feed == Some(feed) && !slot.file.as_ref().is_some_and(|kept| kept.is(file)) {
+            slot.file = Some(file.share());
         }
     }
 
-    pub fn clear(&self) {
-        *self.slot() = None;
+    /// Lets go of what is kept, if feed `feed` is the one whose file is kept.
+    pub fn clear(&self, feed: u16) {
+        let mut slot = self.slot();
+        if slot.feed == Some(feed) {
+            slot.file = None;
+        }
+    }
+
+    /// Nothing plays any more: what is kept is let go of, and no feed keeps a file
+    /// here until the next one is named.
+    pub fn close(&self) {
+        *self.slot() = Kept::default();
     }
 }
 
@@ -640,8 +671,9 @@ mod tests {
             .expect("fits");
         let kept = KeptFile::default();
         assert!(kept.get(&path).is_none());
-        kept.set(&file);
-        kept.set(&file);
+        kept.hand_to(1);
+        kept.set(1, &file);
+        kept.set(1, &file);
         let again = kept.get(&path).expect("kept");
         assert!(again.is(&file));
         assert!(kept.get(&fixture("gap_b.flac")).is_none());
@@ -650,7 +682,7 @@ mod tests {
         drop((file, again));
         assert_eq!(budget.used(), len);
         assert!(kept.get(&path).is_some());
-        kept.clear();
+        kept.clear(1);
         assert!(kept.get(&path).is_none());
         // (The thread that loaded the file lets go of it a moment after its last
         // byte.)
@@ -659,5 +691,43 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(budget.used(), 0);
+    }
+
+    /// Only the feed that plays changes the kept file. A feed that was given up
+    /// while it opened a file (its thread goes on until the file answers) neither
+    /// puts that file in the place of the one that plays nor lets go of that one,
+    /// and once nothing plays no feed keeps a file at all.
+    #[test]
+    fn a_feed_that_was_given_up_does_not_change_the_kept_file() {
+        let (a, b) = (fixture("gap_a.flac"), fixture("gap_b.flac"));
+        let budget = Arc::new(Budget::new(1 << 30));
+        let open = |path: &Path| {
+            FileInMemory::start_within(path, &budget)
+                .unwrap()
+                .expect("fits")
+        };
+        let (file_a, file_b) = (open(&a), open(&b));
+        let kept = KeptFile::default();
+        // No feed has been named yet: nothing is kept.
+        kept.set(1, &file_a);
+        assert!(kept.get(&a).is_none());
+        kept.hand_to(1);
+        kept.set(1, &file_a);
+        // The next feed begins (a seek, another song): what is kept stays for it to
+        // read, and is its own to change from here on.
+        kept.hand_to(2);
+        assert!(kept.get(&a).is_some_and(|file| file.is(&file_a)));
+        kept.set(1, &file_b);
+        assert!(kept.get(&b).is_none(), "the feed before it keeps nothing");
+        kept.clear(1);
+        assert!(kept.get(&a).is_some(), "nor lets go of what is kept");
+        kept.set(2, &file_b);
+        assert!(kept.get(&b).is_some_and(|file| file.is(&file_b)));
+        assert!(kept.get(&a).is_none());
+        // Stopped: nothing is kept, and what a feed still opens is not either.
+        kept.close();
+        assert!(kept.get(&b).is_none());
+        kept.set(2, &file_b);
+        assert!(kept.get(&b).is_none());
     }
 }

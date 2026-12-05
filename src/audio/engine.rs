@@ -535,6 +535,9 @@ impl Engine {
             spatial: self.spatial,
             kept: self.kept.clone(),
         };
+        // The file that is kept in memory is this feed's from here on: a feed before
+        // it that is still opening a file does not put that one in its place.
+        self.kept.hand_to(epoch);
         let handle = FeedHandle::spawn(params)
             .ok_or_else(|| OutputError::Backend("cannot spawn decode thread".into()))?;
         self.drained_at = None;
@@ -551,8 +554,9 @@ impl Engine {
     pub fn stop_feeds(&mut self) {
         self.loading = None;
         self.active = None;
-        // (Nothing plays: the file that was kept in memory for it is let go of.)
-        self.kept.clear();
+        // (Nothing plays: the file that was kept in memory for it is let go of, and
+        // a decode thread that has not noticed yet keeps none.)
+        self.kept.close();
     }
 
     pub fn active_epoch(&self) -> Option<u16> {

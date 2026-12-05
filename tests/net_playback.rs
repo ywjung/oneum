@@ -301,6 +301,110 @@ fn a_servers_track_that_is_fed_anew_is_not_fetched_again() {
     assert_eq!(server.media_requests(), asked + 1);
 }
 
+/// A song that is stopped while its server has not answered yet keeps no file: the
+/// answer comes to a decode thread nobody listens to any more, and what that thread
+/// then takes into memory is not kept for the song that plays (nothing plays). Played
+/// again, the song is asked of the server again, as after any stop. (Once the late
+/// thread put its file in the place of the kept one: it stayed in memory with nothing
+/// playing, and when another song had been started meanwhile, in the place of that
+/// song's file.)
+#[test]
+fn a_song_stopped_before_its_server_answered_keeps_no_file() {
+    use net_support::{HttpServer, Reply, response};
+    use oneum::audio::feed::{NextSlot, NextTrack, TrackRequest};
+    use oneum::audio::{Engine, EngineEvent, ReplayGainSettings};
+    use oneum::model::ReplayGainTags;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let body = std::fs::read(fixture("gap_a.flac")).expect("fixture");
+    let (asked, answered) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let server = {
+        let (asked, answered) = (asked.clone(), answered.clone());
+        HttpServer::start(move |request| {
+            let from: usize = request
+                .header("range")
+                .and_then(|range| range.strip_prefix("bytes="))
+                .and_then(|range| range.trim_end_matches('-').parse().ok())
+                .unwrap_or(0);
+            // The first request for the file is answered late.
+            if from == 0 && asked.fetch_add(1, Ordering::AcqRel) == 0 {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let range = format!("bytes {from}-{}/{}", body.len() - 1, body.len());
+            let answer = response(
+                206,
+                "Partial Content",
+                &[
+                    ("Content-Type", "audio/flac"),
+                    ("Accept-Ranges", "bytes"),
+                    ("Content-Range", &range),
+                ],
+                &body[from.min(body.len())..],
+            );
+            if from == 0 {
+                answered.fetch_add(1, Ordering::AcqRel);
+            }
+            Reply::Bytes(answer)
+        })
+    };
+    let (mut engine, mut renderer) =
+        Engine::new_offline(44_100, 1.0, ReplayGainSettings::default());
+    let request = TrackRequest {
+        item_id: 1,
+        track_id: -1,
+        path: PathBuf::from(server.url("/song.flac")),
+        replaygain: ReplayGainTags::default(),
+        crossfade_ms: 0,
+    };
+    let slot = NextSlot::new();
+    slot.set(NextTrack::End);
+    engine
+        .start_feed(request.clone(), 0, slot.clone())
+        .expect("feed starts");
+    // Stopped while the decode thread waits for the server's answer…
+    let started = Instant::now();
+    while asked.load(Ordering::Acquire) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "never asked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    engine.stop_feeds();
+    // …which comes, and is read by that thread, afterwards.
+    while answered.load(Ordering::Acquire) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "never answered"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // Played again: the file is not there, and the server is asked for it.
+    engine.start_feed(request, 0, slot).expect("feed starts");
+    engine.set_playing(true);
+    let mut out = vec![0f32; 1024];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "the song did not play");
+        let mut events = Vec::new();
+        engine.poll(&mut events);
+        if events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::Drained { .. }))
+        {
+            break;
+        }
+        match engine.active_buffered() {
+            Some((buffered, finished)) if buffered >= 512 || finished => {
+                renderer.render(&mut out, 2);
+            }
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    assert_eq!(
+        answered.load(Ordering::Acquire),
+        2,
+        "the song was asked of the server again"
+    );
+}
+
 /// A seek whose part of the file cannot be had from the server (it fails asked for
 /// a place in the file) is a song that could not be read, not a song at its end:
 /// played on as if it were, it would be passed over without a word.
