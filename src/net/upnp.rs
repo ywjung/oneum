@@ -195,6 +195,10 @@ pub struct Page {
     pub entries: Vec<Entry>,
     /// How many the folder holds in all (0 when the server does not say).
     pub total: u32,
+    /// How many of the folder's entries the page stands for, from where it was asked
+    /// for: those in `entries` and those that were left out of them (an entry
+    /// without an id). The page after this one begins that many further on.
+    pub returned: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -245,7 +249,7 @@ pub struct Resource {
 /// The children of folder `id` ("0" is the root), `count` of them from `start`.
 ///
 /// At most 200 are asked for at once, and never 0 (which a server reads as "all of
-/// them"): a folder is read page by page until `total` entries are there.
+/// them"): a folder is read page by page (see [`browse_all`]).
 pub fn browse(server: &Server, id: &str, start: u32, count: u32) -> Result<Page, NetError> {
     let base = Url::parse(&server.control_url)?;
     let count = count.clamp(1, MAX_PAGE);
@@ -289,10 +293,69 @@ pub fn browse(server: &Server, id: &str, start: u32, count: u32) -> Result<Page,
     let didl = answer
         .result
         .ok_or(NetError::BadResponse("the answer holds no Result"))?;
+    let list = read_didl(&didl, &base);
+    let returned = match list.ended {
+        // Not one entry could be read, and the list held one: where the page after
+        // it begins cannot be told, and nothing says that this is all.
+        Ended::InAnEntry if list.read == 0 => {
+            return Err(NetError::BadResponse("the list of a folder cannot be read"));
+        }
+        // What was not read of the list is asked for again, from there: the entry a
+        // server cut its list off in comes whole with the next page.
+        Ended::InAnEntry | Ended::Full => list.read,
+        // A list read to its end holds what the server sent. Where the server says
+        // it sent more (of what was asked for), it counts entries it did not write,
+        // and counts on from there.
+        Ended::Whole => match answer.returned {
+            Some(said) if said > list.read && said <= count => said,
+            _ => list.read,
+        },
+    };
     Ok(Page {
-        entries: parse_didl(&didl, &base),
+        entries: list.entries,
         total: answer.total.unwrap_or(0),
+        returned,
     })
+}
+
+/// Reads folder `id` from its start, page by page, and hands each page to `take`
+/// with whether more of the folder follows; `take` says whether to go on (the
+/// listener may have gone elsewhere). A page that could not be read is handed over
+/// as its error, and is the last: a folder that was not read whole is not taken for
+/// one that was.
+///
+/// The page after one begins where that one ended on the server (`Page::returned`),
+/// not as many entries further as were kept of it: one that was left out would be
+/// asked for again, and with it the entry after it a second time. The folder is read
+/// until its server sends nothing more, or has sent as many entries as it says there
+/// are; a server that sends fewer at once than it was asked for, or does not say how
+/// many there are, is so read to the end too. No further than `most` entries into
+/// the folder are asked for, which is also what ends the reading of a server that
+/// never sends nothing.
+pub fn browse_all(
+    server: &Server,
+    id: &str,
+    most: usize,
+    mut take: impl FnMut(Result<Page, NetError>, bool) -> bool,
+) {
+    let mut start = 0u32;
+    loop {
+        let result = browse(server, id, start, MAX_PAGE);
+        let more = match &result {
+            Ok(page) => {
+                start = start.saturating_add(page.returned);
+                // (A server that has sent more than it says there are is not gone
+                // by: it is asked until it sends nothing.)
+                page.returned > 0
+                    && (start as usize) < most
+                    && (page.total == 0 || start != page.total)
+            }
+            Err(_) => false,
+        };
+        if !take(result, more) || !more {
+            return;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -300,6 +363,8 @@ struct Answer {
     /// The DIDL-Lite document, unescaped.
     result: Option<String>,
     total: Option<u32>,
+    /// How many entries the server says it sent.
+    returned: Option<u32>,
     /// What the server says went wrong, when the answer is a SOAP fault.
     error: Option<String>,
 }
@@ -336,6 +401,9 @@ fn parse_answer(text: &str) -> Answer {
                         }
                     }
                     Some("totalmatches") => answer.total = answer.total.or(text.parse().ok()),
+                    Some("numberreturned") => {
+                        answer.returned = answer.returned.or(text.parse().ok());
+                    }
                     Some("errorcode") => {
                         code.get_or_insert_with(short);
                     }
@@ -369,15 +437,48 @@ fn parse_answer(text: &str) -> Answer {
 /// everything after the 1000th entry and after the place where the document stops
 /// being XML.
 pub fn parse_didl(didl: &str, base: &Url) -> Vec<Entry> {
+    read_didl(didl, base).entries
+}
+
+/// What was taken from a DIDL-Lite document.
+struct Didl {
+    entries: Vec<Entry>,
+    /// How many entries of the document were read to their end: those kept, and
+    /// those left out for having no id.
+    read: u32,
+    ended: Ended,
+}
+
+/// Where the reading of a DIDL-Lite document ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ended {
+    /// At the document's end, or where it stopped being XML between two entries
+    /// (a list that is not closed as it should be): all its entries were read.
+    Whole,
+    /// With as many entries kept as are taken from one document: it may hold more.
+    Full,
+    /// Inside an entry, where the document stopped being XML: that entry, and what
+    /// came after it, was not read.
+    InAnEntry,
+}
+
+fn read_didl(didl: &str, base: &Url) -> Didl {
     let mut reader = Reader::new(didl);
     let mut entries = Vec::new();
+    let mut read = 0u32;
     let mut draft: Option<Draft> = None;
     // How far inside the entry being read the reader is: 1 in one of its fields.
     let mut depth = 0usize;
     let mut field: Option<Field> = None;
-    while entries.len() < MAX_ENTRIES
-        && let Some(Ok(event)) = reader.next_event()
-    {
+    let ended = loop {
+        if entries.len() >= MAX_ENTRIES {
+            break Ended::Full;
+        }
+        let event = match reader.next_event() {
+            Some(Ok(event)) => event,
+            Some(Err(_)) if draft.is_some() => break Ended::InAnEntry,
+            Some(Err(_)) | None => break Ended::Whole,
+        };
         match event {
             Event::Start { name, attrs } => {
                 if draft.is_none() {
@@ -414,13 +515,18 @@ pub fn parse_didl(didl: &str, base: &Url) -> Vec<Entry> {
                         draft.take(&field, base);
                     }
                     depth -= 1;
-                } else if let Some(entry) = draft.take().and_then(Draft::finish) {
-                    entries.push(entry);
+                } else if let Some(draft) = draft.take() {
+                    read += 1;
+                    entries.extend(draft.finish());
                 }
             }
         }
+    };
+    Didl {
+        entries,
+        read,
+        ended,
     }
-    entries
 }
 
 /// One element inside an entry (`<dc:title>`, `<res …>`).
@@ -901,11 +1007,13 @@ mod tests {
         );
         assert_eq!(answer.result.as_deref(), Some("<DIDL-Lite/>"));
         assert_eq!(answer.total, Some(12));
+        assert_eq!(answer.returned, Some(0));
         assert_eq!(answer.error, None);
 
         let empty = parse_answer("<a><Result></Result><TotalMatches>x</TotalMatches></a>");
         assert_eq!(empty.result.as_deref(), Some(""));
         assert_eq!(empty.total, None);
+        assert_eq!(empty.returned, None);
 
         let fault = |detail: &str| {
             parse_answer(&format!(
@@ -933,6 +1041,44 @@ mod tests {
                 .error
                 .as_deref(),
             Some("the command failed")
+        );
+    }
+
+    /// A list tells how far it was read: how many of its entries to their end,
+    /// those that were left out too, and whether it ended inside one. The page
+    /// after it is asked for by that.
+    #[test]
+    fn a_list_tells_how_far_it_was_read() {
+        let read = |list: &str| {
+            let list = read_didl(list, &base());
+            (list.entries.len(), list.read, list.ended)
+        };
+        // An entry without an id is left out, and was read all the same.
+        assert_eq!(
+            read("<DIDL-Lite><item id=\"1\"/><item/><container id=\"3\"/></DIDL-Lite>"),
+            (2, 3, Ended::Whole)
+        );
+        // A list that is not closed, and none at all: nothing of them is missing.
+        assert_eq!(read("<DIDL-Lite><item id=\"1\"/>"), (1, 1, Ended::Whole));
+        assert_eq!(read("<DIDL-Lite>"), (0, 0, Ended::Whole));
+        assert_eq!(read(""), (0, 0, Ended::Whole));
+        // One that ends in an entry, or whose entry is not XML.
+        assert_eq!(
+            read("<DIDL-Lite><item id=\"1\"/><item id=\"2\"><dc:ti"),
+            (1, 1, Ended::InAnEntry)
+        );
+        assert_eq!(
+            read("<DIDL-Lite><item id=\"1\"><dc:title>One</dc:creator></item></DIDL-Lite>"),
+            (0, 0, Ended::InAnEntry)
+        );
+        // More entries than are taken from one list.
+        let long = format!(
+            "<DIDL-Lite>{}</DIDL-Lite>",
+            "<item/><item id=\"1\"/>".repeat(MAX_ENTRIES + 1)
+        );
+        assert_eq!(
+            read(&long),
+            (MAX_ENTRIES, 2 * MAX_ENTRIES as u32, Ended::Full)
         );
     }
 

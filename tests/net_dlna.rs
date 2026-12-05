@@ -1555,6 +1555,308 @@ fn answers_come_in_more_than_one_shape() {
 }
 
 // ---------------------------------------------------------------------------------
+// A long folder, read page by page
+
+/// What a server says of a number it is to give with a page.
+#[derive(Clone, Copy)]
+enum Says {
+    /// What is true.
+    Truly,
+    /// Nothing: the answer does not hold the number.
+    Nothing,
+    /// This, whatever is true.
+    Always(u32),
+}
+
+/// A ContentDirectory whose one folder holds `len` songs ("s0", "s1", …), and how it
+/// keeps to what it is asked.
+#[derive(Clone)]
+struct LongFolder {
+    len: usize,
+    /// How many songs it sends at once, whatever is asked for (`None`: as many as
+    /// it is asked for).
+    at_once: Option<usize>,
+    /// How many it says it sent (`NumberReturned`)…
+    returned: Says,
+    /// …and how many it says there are (`TotalMatches`).
+    total: Says,
+    /// The songs it writes without an id: entries the reader leaves out.
+    without_id: Vec<usize>,
+    /// The songs it writes with a closing tag that does not match.
+    damaged: Vec<usize>,
+    /// A list of more songs than this ends after them, in the middle of the next.
+    cut_after: Option<usize>,
+}
+
+impl LongFolder {
+    /// One that answers as it should.
+    fn of(len: usize) -> LongFolder {
+        LongFolder {
+            len,
+            at_once: None,
+            returned: Says::Truly,
+            total: Says::Truly,
+            without_id: Vec::new(),
+            damaged: Vec::new(),
+            cut_after: None,
+        }
+    }
+
+    fn answer(&self, request: &Request) -> Reply {
+        let command = String::from_utf8_lossy(&request.body);
+        let argument = |name: &str| -> usize {
+            let from = command.find(&format!("<{name}>")).unwrap() + name.len() + 2;
+            let to = command[from..].find('<').unwrap();
+            command[from..from + to].parse().unwrap()
+        };
+        let start = argument("StartingIndex");
+        let count = self.at_once.unwrap_or(argument("RequestedCount"));
+        let end = start.saturating_add(count).min(self.len);
+        let mut list = String::from("<DIDL-Lite>");
+        let mut whole = true;
+        for (written, n) in (start..end).enumerate() {
+            if self.cut_after == Some(written) {
+                list.push_str(&format!("<item id=\"s{n}\"><dc:ti"));
+                whole = false;
+                break;
+            }
+            let id = if self.without_id.contains(&n) {
+                String::new()
+            } else {
+                format!(" id=\"s{n}\"")
+            };
+            let closed = if self.damaged.contains(&n) {
+                "dc:creator"
+            } else {
+                "dc:title"
+            };
+            list.push_str(&format!(
+                "<item{id}><dc:title>Song {n}</{closed}>\
+                 <upnp:class>object.item.audioItem.musicTrack</upnp:class></item>"
+            ));
+        }
+        if whole {
+            list.push_str("</DIDL-Lite>");
+        }
+        let said = |says: Says, name: &str, truly: usize| match says {
+            Says::Truly => format!("<{name}>{truly}</{name}>"),
+            Says::Nothing => String::new(),
+            Says::Always(number) => format!("<{name}>{number}</{name}>"),
+        };
+        let answer = envelope(&format!(
+            "<u:BrowseResponse><Result>{}</Result>{}{}</u:BrowseResponse>",
+            xml::escape(&list),
+            said(self.returned, "NumberReturned", end.saturating_sub(start)),
+            said(self.total, "TotalMatches", self.len),
+        ));
+        Reply::Bytes(response(200, "OK", &[], answer.as_bytes()))
+    }
+}
+
+/// The ids of the songs `range` of a [`LongFolder`], without those of `left_out`.
+fn songs(range: std::ops::Range<usize>, left_out: &[usize]) -> Vec<String> {
+    range
+        .filter(|n| !left_out.contains(n))
+        .map(|n| format!("s{n}"))
+        .collect()
+}
+
+/// Reads the folder the way the network view does, no further than `most` entries:
+/// the ids that came, in their order; what the reading failed with, if it did; and
+/// how many pages the server was asked for.
+fn read_whole(folder: LongFolder, most: usize) -> (Vec<String>, Option<NetError>, usize) {
+    let (server, seen) = recording(move |request| folder.answer(request));
+    let described = Server {
+        name: "Test".into(),
+        udn: "uuid:test".into(),
+        location: server.url("/desc.xml"),
+        control_url: server.url("/ctl/cd"),
+    };
+    let mut ids = Vec::new();
+    let mut failed = None;
+    let (mut pages, mut follows) = (0, true);
+    upnp::browse_all(&described, "0", most, |page, more| {
+        pages += 1;
+        follows = more;
+        match page {
+            Ok(page) => ids.extend(page.entries.iter().map(|entry| match entry {
+                Entry::Item(item) => item.id.clone(),
+                Entry::Folder(folder) => folder.id.clone(),
+            })),
+            Err(error) => failed = Some(error),
+        }
+        // (A reading that does not end fails the test; it does not keep it running.)
+        pages < 100
+    });
+    assert!(pages < 100, "the reading does not end");
+    assert!(!follows, "the last page says that more follows");
+    let asked = seen.lock().unwrap().len();
+    assert_eq!(asked, pages, "a page was asked for and not handed over");
+    (ids, failed, asked)
+}
+
+/// A folder is read whole and each of its entries once, however its server counts.
+/// The page after one begins where the server's ended: an entry that was left out
+/// (it has no id) is one the server sent all the same. A server that sends fewer at
+/// once than it is asked for, does not say how many it sent or how many there are,
+/// or says a number that is not true, is asked until it sends nothing; one that
+/// sends all there is at once is read in portions.
+#[test]
+fn a_long_folder_is_read_whole_and_each_entry_once() {
+    let left_out = [5, 199, 200];
+    let folder = LongFolder {
+        without_id: left_out.to_vec(),
+        ..LongFolder::of(450)
+    };
+    let (ids, failed, asked) = read_whole(folder.clone(), 5000);
+    assert_eq!(ids, songs(0..450, &left_out));
+    assert_is!(failed, None);
+    assert_eq!(asked, 3);
+    // The same from a server that does not say how many it sent.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            returned: Says::Nothing,
+            ..folder
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..450, &left_out));
+    assert_is!(failed, None);
+    assert_eq!(asked, 3);
+
+    // Fifty at once, and no word of how many there are.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            at_once: Some(50),
+            total: Says::Always(0),
+            ..LongFolder::of(230)
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..230, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 6, "five pages, and one that brings nothing");
+
+    // No numbers at all, and an entry left out of a whole page.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            returned: Says::Nothing,
+            total: Says::Nothing,
+            without_id: vec![7],
+            ..LongFolder::of(450)
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..450, &[7]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 4);
+
+    // Fewer than there are, by the server's word: it has sent more than that, so
+    // its word is not gone by.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            total: Says::Always(100),
+            ..LongFolder::of(450)
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..450, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 4);
+    // More than there are: the page that brings nothing is the end.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            total: Says::Always(1000),
+            ..LongFolder::of(250)
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..250, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 3);
+
+    // All there is at once, whatever is asked for: as much of a list as is taken
+    // from one, and the rest with the next.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            at_once: Some(usize::MAX),
+            ..LongFolder::of(1500)
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..1500, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 2);
+}
+
+/// The reading of a folder ends whatever its server does: a folder without end is
+/// read as far as was said, and a server that says it sent a page and sends none is
+/// not asked for ever.
+#[test]
+fn the_reading_of_a_folder_ends() {
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            total: Says::Always(0),
+            ..LongFolder::of(usize::MAX)
+        },
+        500,
+    );
+    assert_eq!(ids, songs(0..600, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 3);
+
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            returned: Says::Always(200),
+            total: Says::Always(0),
+            ..LongFolder::of(0)
+        },
+        1000,
+    );
+    assert!(ids.is_empty());
+    assert_is!(failed, None);
+    assert!(asked <= 5, "{asked} pages were asked for");
+}
+
+/// A list that ends in the middle of an entry is asked for again from that entry:
+/// the folder is read whole all the same. An entry that cannot be read at all ends
+/// the reading with an error: what came before it is not taken for the folder.
+#[test]
+fn a_damaged_list_is_asked_for_again_and_is_not_taken_for_the_folder() {
+    let cut = LongFolder {
+        cut_after: Some(150),
+        ..LongFolder::of(400)
+    };
+    let (ids, failed, asked) = read_whole(cut.clone(), 5000);
+    assert_eq!(ids, songs(0..400, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 3);
+    // Also from a server that gives no numbers.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            returned: Says::Nothing,
+            total: Says::Nothing,
+            ..cut
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..400, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 4);
+
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            damaged: vec![210],
+            ..LongFolder::of(300)
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..210, &[]));
+    assert_is!(failed, Some(NetError::BadResponse(_)));
+    assert_eq!(asked, 3);
+}
+
+// ---------------------------------------------------------------------------------
 // DIDL-Lite
 
 fn base() -> Url {

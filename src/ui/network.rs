@@ -27,9 +27,8 @@ const SEARCH_WAIT: Duration = Duration::from_secs(3);
 const DESCRIBE_WAIT: Duration = Duration::from_secs(6);
 /// How long one address is given to answer.
 const ADDRESS_WAIT: Duration = Duration::from_secs(2);
-/// A folder is read this many entries at a time…
-const PAGE: u32 = 200;
-/// …and no further than this (a server's "all songs" can be very long).
+/// A server's folder is read page by page (see `upnp::browse_all`), and no further
+/// than this many entries (a server's "all songs" can be very long).
 const MAX_ENTRIES: usize = 5000;
 
 /// Why a network folder could not be read or added.
@@ -121,7 +120,11 @@ fn folder_page(entries: Vec<dav::Entry>) -> upnp::Page {
         })
         .collect();
     let total = entries.len() as u32;
-    upnp::Page { entries, total }
+    upnp::Page {
+        entries,
+        total,
+        returned: total,
+    }
 }
 
 enum Event {
@@ -526,39 +529,17 @@ impl Browser {
             .to_owned();
         let current = Arc::clone(&self.ticket);
         self.loading = self.run("oneum-net-browse", move |tx| {
-            let mut start = 0u32;
-            loop {
-                if current.load(Ordering::Acquire) != ticket {
-                    return;
-                }
-                let result = upnp::browse(&server, &id, start, PAGE);
-                let (got, total) = result
-                    .as_ref()
-                    .map_or((0, 0), |page| (page.entries.len() as u32, page.total));
-                start += got;
-                // A server that does not say how many there are is asked until it
-                // gives less than a whole page.
-                let more = result.is_ok()
-                    && got > 0
-                    && (start as usize) < MAX_ENTRIES
-                    && if total > 0 {
-                        start < total
-                    } else {
-                        got == PAGE
-                    };
-                let result = result.map_err(|e| e.to_string());
-                if tx
-                    .send(Event::Page {
-                        ticket,
-                        result,
-                        more,
-                    })
-                    .is_err()
-                    || !more
-                {
-                    return;
-                }
-            }
+            upnp::browse_all(&server, &id, MAX_ENTRIES, |result, more| {
+                // (The listener has gone elsewhere: the rest is not asked for.)
+                current.load(Ordering::Acquire) == ticket
+                    && tx
+                        .send(Event::Page {
+                            ticket,
+                            result: result.map_err(|e| e.to_string()),
+                            more,
+                        })
+                        .is_ok()
+            });
         });
     }
 
