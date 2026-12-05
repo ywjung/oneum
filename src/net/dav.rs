@@ -50,18 +50,21 @@ pub struct Listing {
     pub entries: Vec<Entry>,
     /// The address of the folder itself. It is the one that was asked, unless the
     /// server sent the request on to another of its addresses: what is in the folder
-    /// lies under this one.
+    /// lies under this one. Never a folder that holds the one that was asked for,
+    /// and never one the server only names in its answer (see [`read_listing`]):
+    /// whoever keeps the folder by this address gives its name and password to
+    /// what lies under it.
     pub place: String,
 }
 
 /// [`list`], with the folder's own address.
 pub fn listing(url: &str, access: &Access<'_>) -> Result<Listing, NetError> {
-    let base = Url::parse_web(url)?;
+    let asked = Url::parse_web(url)?;
     let headers = [
         ("Depth", "1"),
         ("Content-Type", "application/xml; charset=utf-8"),
     ];
-    let (status, body) = http::send(
+    let (status, body, answered) = http::send(
         "PROPFIND",
         url,
         &headers,
@@ -72,6 +75,7 @@ pub fn listing(url: &str, access: &Access<'_>) -> Result<Listing, NetError> {
     if status != 207 {
         return Err(NetError::Status(status));
     }
+    let base = answered_folder(asked, answered)?;
     let mut listing = read_listing(&String::from_utf8_lossy(&body), &base)?;
     listing.entries.sort_by(|a, b| {
         b.folder
@@ -79,6 +83,28 @@ pub fn listing(url: &str, access: &Access<'_>) -> Result<Listing, NetError> {
             .then_with(|| natural_key(&a.name).cmp(&natural_key(&b.name)))
     });
     Ok(listing)
+}
+
+/// The folder an answer is the listing of: the address that was asked, or the one
+/// its server sent the request on to (`answered`).
+///
+/// Only another address of the same server counts: name, password and a trusted
+/// certificate stay with the server that was asked, and what another server
+/// answered is read as if that one had. And no folder that holds the one that was
+/// asked for (the folder above it, the server's root): taken for the folder, it
+/// would be kept in its place, and name and password would go with all that lies in
+/// it. A server that sends a folder there is not followed.
+fn answered_folder(asked: Url, answered: Url) -> Result<Url, NetError> {
+    if answered.origin() != asked.origin() {
+        return Ok(asked);
+    }
+    // (As places, each ending where a folder ends: `/mus/` does not hold `/music/`.)
+    let folder = |url: &Url| format!("{}/", url.place().trim_end_matches('/'));
+    let (wanted, given) = (folder(&asked), folder(&answered));
+    if wanted != given && wanted.starts_with(&given) {
+        return Err(NetError::BadAddress);
+    }
+    Ok(answered)
 }
 
 /// A name as it is ordered: lower case, with every run of digits as its number.
@@ -141,9 +167,16 @@ fn trimmed(path: &str) -> &str {
     path.strip_suffix('/').unwrap_or(path)
 }
 
-/// The entries of a `multistatus` answer to a listing of `base`, as the server orders
-/// them. The folder itself (which the answer names too) is left out, and so is
-/// everything that is not directly in it or not on the same server.
+/// The entries of a `multistatus` answer to a listing of `base` (the address that
+/// gave the answer), as the server orders them. The folder itself (which the answer
+/// names too) is left out, and so is everything that is not directly in it or not on
+/// the same server.
+///
+/// A server may name the folder by another path than the one it answered at: it
+/// stands behind another server, which hands it the requests under `/webdav/`, say,
+/// without that beginning. Such a name is no address of the folder (at that path
+/// the server in front has something else, or nothing). The folder stays `base`,
+/// and what it holds is asked for in it, by the last step of its name.
 fn read_listing(text: &str, base: &Url) -> Result<Listing, NetError> {
     #[derive(Default)]
     struct Response {
@@ -229,11 +262,8 @@ fn read_listing(text: &str, base: &Url) -> Result<Listing, NetError> {
     if !seen_multistatus {
         return Err(NetError::BadResponse(NOT_A_LISTING));
     }
-    // The folder itself is among what is listed. A server that was asked at one
-    // address and answered for another (it sent the request on) names the folder as
-    // it knows it, and what is in the folder is told by that name: the folder whose
-    // path all the others begin with. (Letters may come in another case than they
-    // were typed in, from a server whose disk does not tell them apart.)
+    // The folder itself is among what is listed. (Letters may come in another case
+    // than they were typed in, from a server whose disk does not tell them apart.)
     let begins = |path: &str, with: &str| {
         path.len() >= with.len()
             && path.is_char_boundary(with.len())
@@ -245,6 +275,9 @@ fn read_listing(text: &str, base: &Url) -> Result<Listing, NetError> {
     let is_asked = found.iter().any(|(_, path, ..)| {
         begins(path, &asked) && matches!(path.as_bytes().get(asked.len()), None | Some(b'/'))
     });
+    // A server that names the folder otherwise: what is in the folder is told by
+    // that name, the folder whose path all the others begin with.
+    let named_otherwise = !is_asked;
     let own = if is_asked {
         asked
     } else {
@@ -257,11 +290,15 @@ fn read_listing(text: &str, base: &Url) -> Result<Listing, NetError> {
             .cloned()
             .unwrap_or(asked)
     };
+    let in_base = format!("{}/", trimmed(&base.path));
     let mut place = base.clone();
     let mut entries = Vec::new();
     for (url, path, folder, size) in found {
         if path.eq_ignore_ascii_case(&own) {
-            place = url;
+            // (The folder as its server writes it; its other name is no address.)
+            if !named_otherwise {
+                place = url;
+            }
             continue;
         }
         // Directly in this folder.
@@ -275,6 +312,17 @@ fn read_listing(text: &str, base: &Url) -> Result<Listing, NetError> {
         if name.starts_with('.') || name.chars().any(char::is_control) {
             continue;
         }
+        let url = if named_otherwise {
+            // In the folder that answered, by the last step of the entry's name as
+            // the server writes it (and nowhere but on that server).
+            let step = trimmed(&url.path).rsplit('/').next().unwrap_or_default();
+            match base.join(&format!("{in_base}{step}")) {
+                Ok(url) if url.origin() == base.origin() => url,
+                _ => continue,
+            }
+        } else {
+            url
+        };
         let mut address = url.to_string();
         if folder && !trimmed_ends_with_slash(&address) {
             address.push('/');
@@ -442,7 +490,11 @@ mod tests {
             ]
             .concat(),
         );
-        let found = read_listing(&text, &base()).unwrap();
+        // (Sent on: the answer comes from the address the server named, and is read
+        // as that folder's.)
+        let sent_on = Url::parse_web("https://nas.local:5006/remote/dav/files/me/").unwrap();
+        let answered = answered_folder(base(), sent_on).unwrap();
+        let found = read_listing(&text, &answered).unwrap();
         assert_eq!(found.place, "https://nas.local:5006/remote/dav/files/me/");
         let names: Vec<&str> = found.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Albums", "a.flac"]);
@@ -474,6 +526,104 @@ mod tests {
         let found = read_listing(&apart, &base()).unwrap();
         assert_eq!(found.place, "https://nas.local:5006/music/My%20Albums/");
         assert!(found.entries.is_empty());
+    }
+
+    /// A server that stands behind another one, which hands it the requests under
+    /// `/webdav/` without that beginning, names what it lists as it knows it itself:
+    /// from its own root. That is not where the folder is. The folder stays the one
+    /// that was asked for (name and password go with what lies in the folder that is
+    /// kept, and the root of the server in front is another matter), and what is in
+    /// it is asked for there, by its name.
+    #[test]
+    fn a_folder_named_otherwise_without_being_sent_on_stays_the_one_asked_for() {
+        let asked = Url::parse_web("https://nas.local:5006/webdav/").unwrap();
+        let text = listing(
+            &[
+                response("/", true, None),
+                response("/Albums/", true, None),
+                response("/a%20b.flac", false, Some(3)),
+                response("/Albums/deeper.flac", false, Some(1)),
+                response("/.hidden", false, Some(1)),
+            ]
+            .concat(),
+        );
+        let found = read_listing(&text, &asked).unwrap();
+        assert_eq!(found.place, "https://nas.local:5006/webdav/");
+        assert_eq!(
+            found.entries,
+            vec![
+                Entry {
+                    name: "Albums".into(),
+                    url: "https://nas.local:5006/webdav/Albums/".into(),
+                    folder: true,
+                    size: None,
+                },
+                Entry {
+                    name: "a b.flac".into(),
+                    url: "https://nas.local:5006/webdav/a%20b.flac".into(),
+                    folder: false,
+                    size: Some(3),
+                },
+            ]
+        );
+        // The same one folder down, where the server's name for the folder is not
+        // its root: no address leaves the folder that was asked for.
+        let asked = Url::parse_web("https://nas.local:5006/webdav/Albums/").unwrap();
+        let text = listing(
+            &[
+                response("/Albums/", true, None),
+                response("/Albums/One/", true, None),
+                response("/Albums/01.flac", false, Some(2)),
+            ]
+            .concat(),
+        );
+        let found = read_listing(&text, &asked).unwrap();
+        assert_eq!(found.place, "https://nas.local:5006/webdav/Albums/");
+        let addresses: Vec<&str> = found.entries.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            addresses,
+            [
+                "https://nas.local:5006/webdav/Albums/One/",
+                "https://nas.local:5006/webdav/Albums/01.flac"
+            ]
+        );
+    }
+
+    /// Where a server sends a folder on to is the folder only on that same server,
+    /// and never a folder that holds the one that was asked for: name and password
+    /// are for the folder that was typed, not for what lies around it.
+    #[test]
+    fn a_folder_is_not_sent_on_to_one_that_holds_it_nor_to_another_server() {
+        let at = |address: &str| {
+            answered_folder(base(), Url::parse_web(address).unwrap()).map(|url| url.to_string())
+        };
+        let same = |address: &str| assert_eq!(at(address).unwrap(), address);
+        same("https://nas.local:5006/music/My%20Albums/");
+        same("https://nas.local:5006/remote/dav/files/me/");
+        // The same folder written otherwise, a folder in it, one beside it.
+        same("https://nas.local:5006/MUSIC/my%20albums");
+        same("https://nas.local:5006/music/My%20Albums/One/");
+        same("https://nas.local:5006/mus/");
+        // The folder above, and the server's root.
+        for wider in [
+            "https://nas.local:5006/music/",
+            "https://nas.local:5006/Music",
+            "https://nas.local:5006/",
+        ] {
+            assert!(
+                matches!(at(wider), Err(NetError::BadAddress)),
+                "{wider}: {:?}",
+                at(wider)
+            );
+        }
+        // Another server (another port is one): the answer is read as the listing
+        // of the folder that was asked.
+        for elsewhere in [
+            "https://elsewhere.example/music/",
+            "https://nas.local/music/My%20Albums/",
+        ] {
+            assert_eq!(at(elsewhere).unwrap(), base().to_string());
+        }
     }
 
     /// Other servers write the same answer with other prefixes, or with none.

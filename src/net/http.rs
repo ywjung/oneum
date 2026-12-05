@@ -434,11 +434,14 @@ pub fn post(
         limits,
         &Access::default(),
     )
+    .map(|(status, bytes, _)| (status, bytes))
 }
 
 /// A request with a method of its own and a body (WebDAV's `PROPFIND`), to an
 /// `http://` or `https://` address; returns the status and the body whatever the
-/// status is. Redirects are followed as [`post`] follows them.
+/// status is, and the address that gave the answer: the one that was asked, or the
+/// one the server sent the request on to. Redirects are followed as [`post`] follows
+/// them.
 pub fn send(
     method: &str,
     url: &str,
@@ -446,7 +449,7 @@ pub fn send(
     body: &[u8],
     limits: &Limits,
     access: &Access<'_>,
-) -> Result<(u16, Vec<u8>), NetError> {
+) -> Result<(u16, Vec<u8>, Url), NetError> {
     send_to(Url::parse_web(url)?, method, headers, body, limits, access)
 }
 
@@ -457,7 +460,7 @@ fn send_to(
     body: &[u8],
     limits: &Limits,
     access: &Access<'_>,
-) -> Result<(u16, Vec<u8>), NetError> {
+) -> Result<(u16, Vec<u8>, Url), NetError> {
     let plain_method = !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase());
     if !plain_method || !headers.iter().all(|(name, value)| is_header(name, value)) {
         // The caller's mistake, not the network's; it must still not reach the wire,
@@ -472,10 +475,10 @@ fn send_to(
         headers,
         body,
     };
-    let (head, mut answer) = fetch(url, &request, limits, access)?;
+    let (head, mut answer, answered) = fetch_followed(url, &request, limits, access)?;
     answer.give_time(limits.read);
     let bytes = read_whole(&mut answer, head.length(), limits.max_body)?;
-    Ok((head.status, bytes))
+    Ok((head.status, bytes, answered))
 }
 
 /// Opens a resource for reading from byte `from`.
@@ -668,11 +671,22 @@ fn is_header(name: &str, value: &str) -> bool {
 
 /// Sends the request, following redirects, and reads the head of the answer.
 fn fetch(
-    mut url: Url,
+    url: Url,
     request: &Request<'_>,
     limits: &Limits,
     access: &Access<'_>,
 ) -> Result<(Head, Body<Socket>), NetError> {
+    fetch_followed(url, request, limits, access).map(|(head, body, _)| (head, body))
+}
+
+/// [`fetch`], and the address that gave the answer: the one asked, or the last one
+/// the request was sent on to.
+fn fetch_followed(
+    mut url: Url,
+    request: &Request<'_>,
+    limits: &Limits,
+    access: &Access<'_>,
+) -> Result<(Head, Body<Socket>, Url), NetError> {
     // Name, password and a trusted certificate are for the server the request is
     // made to: an address that server sends on to gets none of them.
     let first = url.clone();
@@ -764,7 +778,7 @@ fn fetch(
             }
         }
         if !request.follows(head.status) {
-            return Ok((head, body));
+            return Ok((head, body, url));
         }
         if redirects >= limits.redirects {
             return Err(NetError::BadResponse("too many redirects"));

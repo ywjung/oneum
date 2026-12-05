@@ -514,6 +514,95 @@ fn name_and_password_do_not_follow_to_another_server() {
     );
 }
 
+/// A folder its server sends on to another of its addresses is known by that
+/// address: what is in it lies there. Sent on to a folder that holds the one that
+/// was asked for (here from a folder of the share to the share itself), it is not
+/// followed there: name and password are for the folder that was asked, and that
+/// one would be kept as all of the share.
+#[test]
+fn a_folder_is_known_by_where_it_is_sent_on_to_unless_that_holds_it() {
+    let server = HttpServer::start(move |request| {
+        let to = match request.path.as_str() {
+            "/old/" | "/dav/gone/" => Some("/dav/"),
+            _ => None,
+        };
+        Reply::Bytes(match to {
+            Some(to) => response(307, "Temporary Redirect", &[("Location", to)], b""),
+            None => share(request, Asks::Nobody),
+        })
+    });
+    let listing = dav::listing(&server.url("/old/"), &Access::default())
+        .expect("the folder is listed where it was sent on to");
+    assert_eq!(listing.place, server.url("/dav/"));
+    assert_eq!(listing.entries.len(), 3);
+    assert!(
+        listing
+            .entries
+            .iter()
+            .all(|entry| entry.url.starts_with(&server.url("/dav/")))
+    );
+    assert!(matches!(
+        dav::listing(&server.url("/dav/gone/"), &Access::default()),
+        Err(NetError::BadAddress)
+    ));
+}
+
+/// A share behind another server, which hands it what is asked under `/webdav/`
+/// without that beginning: the share names what it lists by its own paths, which
+/// are not where it is reached. The folder stays the one that was asked for, what
+/// is in it is listed and fetched in it, and the paths the share names (the front
+/// server's own, to the app) are never asked: name and password do not go there.
+#[test]
+fn a_share_reached_under_another_path_than_it_names_stays_in_the_folder_asked_for() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let server = {
+        let seen = seen.clone();
+        HttpServer::start(move |request| {
+            seen.lock().unwrap().push(request.path.clone());
+            let Some(inside) = request.path.strip_prefix("/webdav") else {
+                // What the server in front has at the share's own names.
+                return Reply::Bytes(response(200, "OK", &[], b"<html>another page</html>"));
+            };
+            if !allowed(request, Asks::Digest) {
+                return Reply::Bytes(refusal(Asks::Digest));
+            }
+            // Handed on to the share, which knows itself as `/dav/…`.
+            let mut handed = request.clone();
+            handed.path = format!("/dav{inside}");
+            Reply::Bytes(share(&handed, Asks::Nobody))
+        })
+    };
+    let top = server.url("/webdav/");
+    let listing = dav::listing(&top, &account()).expect("the share is listed");
+    assert_eq!(listing.place, top);
+    assert_eq!(
+        names(&listing.entries),
+        [
+            ("Album 하나", true),
+            ("song 2.flac", false),
+            ("song 10.flac", false)
+        ]
+    );
+    assert_eq!(
+        listing.entries[1].url,
+        server.url("/webdav/song%202.flac"),
+        "a song is asked for in the folder that was asked"
+    );
+    // One folder down, and a song from there.
+    let inner = dav::list(&listing.entries[0].url, &account()).expect("the folder inside");
+    assert_eq!(names(&inner), [("01 one.wv", false)]);
+    let mut stream = http::open_web(&inner[0].url, 0, &Limits::new(u64::MAX), &account())
+        .expect("the song opens");
+    let mut file = Vec::new();
+    stream.read_to_end(&mut file).unwrap();
+    assert_eq!(file, fixture("gap_a.wv"));
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().all(|path| path.starts_with("/webdav/")),
+        "asked outside the folder: {seen:?}"
+    );
+}
+
 // --- TLS ---------------------------------------------------------------------------
 
 /// A server that speaks TLS with a certificate made for the test, and answers like
