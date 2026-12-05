@@ -3410,11 +3410,21 @@ impl Library {
 
     // ---- artwork -------------------------------------------------------------------
 
-    /// Path of the cached cover JPEG for an artwork id (it may not exist). While a
-    /// cover made by a version before pictures were turned upright has not been made
-    /// again, this is that cover's file.
+    /// Path of the cached cover JPEG for an artwork id (it may not exist), for what
+    /// reads the file by itself: the system's display of what is playing, a widget.
+    /// While a cover made by a version before pictures were turned upright has not
+    /// been made again, this is that cover's file; it then stays where it is when
+    /// the cover is made again, until [`Library::art_told`] has seen the player
+    /// tell other covers.
     pub fn art_path(&self, art_id: &str) -> PathBuf {
-        self.inner.art.file_for(art_id)
+        self.inner.art.file_to_read(art_id)
+    }
+
+    /// The player has told the system what it plays, with the cover file `path`
+    /// (from [`Library::art_path`]; `None`: without a cover). Cover files that were
+    /// handed out before and that nothing reads any more are let go.
+    pub fn art_told(&self, path: Option<&Path>) {
+        self.inner.art.told(path);
     }
 
     /// Decodes the cached cover and scales it down to at most `max_px` on its longest

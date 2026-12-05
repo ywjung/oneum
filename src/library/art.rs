@@ -10,6 +10,13 @@
 //! made by a version that left a picture as its pixels are stored, whatever the
 //! picture said about which way is up. Such a cover is made again when its source is
 //! at hand, and shown as it is while nothing can make it again.
+//!
+//! A cover's file is also read from outside, by its path: the system's display of
+//! what is playing and a phone's widget are told it ([`ArtCache::file_to_read`]) and
+//! read it when they please, a widget still after the app has gone. A file from
+//! before that was handed out so is not taken away when its cover is made again: it
+//! stays beside the new one until the player has told other covers
+//! ([`ArtCache::told`]).
 use super::ident::{Fnv1a, fnv1a64};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -70,6 +77,25 @@ pub(crate) struct ArtCache {
     unusable: Mutex<HashSet<String>>,
     /// Ids whose file was marked as used in this session (see `load_rgba`).
     used: Mutex<HashSet<String>>,
+    /// The files from before that may be read from outside (see the module). Held
+    /// whenever such a file is handed out, taken away or let go, so that none is
+    /// taken away just as it is handed out.
+    handed_out: Mutex<HandedOut>,
+}
+
+/// See [`ArtCache::handed_out`].
+#[derive(Default)]
+struct HandedOut {
+    /// Ids of covers whose file from before was handed out to be read by its path
+    /// and may still be read so (or was found beside its cover at start-up: an
+    /// earlier run left it there for a reader, who may still have its path).
+    held: HashSet<String>,
+    /// The cover files the player told, last and the time before (`None`: no
+    /// cover). What was told is taken up on another thread, so that the one before
+    /// may still be read for a moment after the last was told.
+    told: [Option<PathBuf>; 2],
+    /// How often the player has told another cover than before, in this run.
+    tellings: u64,
 }
 
 /// Marks an id as "being written" for as long as it lives; waiters are woken when it is
@@ -94,6 +120,7 @@ impl ArtCache {
             idle: Condvar::new(),
             unusable: Mutex::new(HashSet::new()),
             used: Mutex::new(HashSet::new()),
+            handed_out: Mutex::new(HandedOut::default()),
         }
     }
 
@@ -138,6 +165,52 @@ impl ArtCache {
         }
         let before = self.path_from_before(art_id);
         if before.is_file() { before } else { path }
+    }
+
+    /// [`ArtCache::file_for`], for something that reads the file by itself, when it
+    /// pleases (the system's display of what is playing, a widget). A file from
+    /// before that is handed out here stays where it is when its cover is made
+    /// again, until [`ArtCache::told`] has seen the player move on from it.
+    pub(crate) fn file_to_read(&self, art_id: &str) -> PathBuf {
+        let mut handed = lock(&self.handed_out);
+        let path = self.file_for(art_id);
+        if path != self.path_for(art_id) {
+            handed.held.insert(art_id.to_string());
+        }
+        path
+    }
+
+    /// The player has told what it plays, with the cover file `path` (`None`:
+    /// without a cover). The files from before that were handed out and are neither
+    /// this one nor the one told before it are read by nobody any more: where the
+    /// cover has been made again meanwhile, the old file goes; where not, it simply
+    /// is the cover, as it was.
+    ///
+    /// Nothing goes before the player has told twice in this run: what an earlier
+    /// run told last may be kept by a reader that outlives the app (a widget), and
+    /// the first telling of this run is taken up on another thread.
+    pub(crate) fn told(&self, path: Option<&Path>) {
+        let mut handed = lock(&self.handed_out);
+        if handed.told[0].as_deref() == path {
+            return;
+        }
+        handed.told.swap(0, 1);
+        handed.told[0] = path.map(Path::to_path_buf);
+        handed.tellings += 1;
+        if handed.tellings < 2 || handed.held.is_empty() {
+            return;
+        }
+        let told = handed.told.clone();
+        handed.held.retain(|id| {
+            let before = self.path_from_before(id);
+            if told.iter().flatten().any(|told| *told == before) {
+                return true;
+            }
+            if self.path_for(id).is_file() {
+                let _ = fs::remove_file(&before);
+            }
+            false
+        });
     }
 
     /// Caches an embedded picture and returns its id, or `None` if the bytes are not a
@@ -210,7 +283,7 @@ impl ArtCache {
         // name, and a library's covers are not all decoded and packed again.
         if before.is_file()
             && orientation_of(&bytes) == Orientation::NoTransforms
-            && fs::rename(&before, &path).is_ok()
+            && self.take_the_name(id, &before, &path)
         {
             return true;
         }
@@ -221,9 +294,29 @@ impl ArtCache {
         if write_cache_file(&path, &jpeg).is_err() {
             return false;
         }
-        // The one made before has been made again: it is not kept beside the new one.
-        let _ = fs::remove_file(&before);
+        // The one made before has been made again: it is not kept beside the new
+        // one, unless it was handed out and may still be read by its path.
+        let handed = lock(&self.handed_out);
+        if !handed.held.contains(id) {
+            let _ = fs::remove_file(&before);
+        }
         true
+    }
+
+    /// The cover in `before`, made before pictures were turned, becomes the cover in
+    /// `path` as it is. Its file is renamed; one that was handed out to be read by
+    /// its path stays where it is and gets a second name (a copy, where the file
+    /// system gives no second name: a phone's does not let an app make one). False
+    /// if that could not be done.
+    fn take_the_name(&self, id: &str, before: &Path, path: &Path) -> bool {
+        let handed = lock(&self.handed_out);
+        if !handed.held.contains(id) {
+            return fs::rename(before, path).is_ok();
+        }
+        fs::hard_link(before, path).is_ok()
+            || fs::read(before)
+                .and_then(|bytes| write_cache_file(path, &bytes))
+                .is_ok()
     }
 
     /// Decodes the cached cover and scales it down so its longest edge is at most
@@ -244,6 +337,13 @@ impl ArtCache {
         }
         let Ok(image) = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg) else {
             let _ = fs::remove_file(&path);
+            // A file from before that is kept beside the cover for a reader outside
+            // is this very file under its old name where the cover only took the
+            // new one: as little a picture, and it would be taken over again.
+            let before = self.path_from_before(art_id);
+            if before != path && fs::read(&before).is_ok_and(|kept| kept == bytes) {
+                let _ = fs::remove_file(&before);
+            }
             return None;
         };
         let max_px = max_px.max(1);
@@ -309,14 +409,27 @@ impl ArtCache {
                 let is_cover = path.extension().is_some_and(|ext| ext == "jpg");
                 // (Of either making: one from before pictures were turned upright
                 // stays for as long as a track uses it, and counts like any other.)
-                let id = path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .map(|stem| stem.strip_suffix(FORM).unwrap_or(stem));
+                let stem = path.file_stem().and_then(|stem| stem.to_str());
+                let id = stem.map(|stem| stem.strip_suffix(FORM).unwrap_or(stem));
                 let in_use = is_cover && id.is_some_and(|id| referenced.contains(id));
                 let old = now
                     .duration_since(modified)
                     .is_ok_and(|age| age > CLEANUP_GRACE);
+                // A file from before that may be read from outside by its path is
+                // left to the player (see `told`): one that was handed out in this
+                // run, and one that an earlier run left beside its cover, whose path
+                // a reader may have kept. It is the cover's picture under a second
+                // name, and counts for nothing.
+                if is_cover && let Some(id) = stem.filter(|stem| !stem.ends_with(FORM)) {
+                    let mut handed = lock(&self.handed_out);
+                    if handed.held.contains(id) {
+                        continue;
+                    }
+                    if (in_use || !old) && self.path_for(id).is_file() {
+                        handed.held.insert(id.to_string());
+                        continue;
+                    }
+                }
                 if !in_use && old {
                     if fs::remove_file(&path).is_ok() {
                         removed += 1;
@@ -915,6 +1028,163 @@ mod tests {
         let used: HashSet<String> = [ids[3].clone()].into_iter().collect();
         cache.cleanup(&used, &AtomicBool::new(false));
         assert_eq!(there(), [false, false, false, true]);
+    }
+
+    /// What reads a cover's file by itself (the system's display of what is playing,
+    /// a widget) was told the path of the cover made before. Making the cover again
+    /// must not take that file away from under it: the file stays as it is until the
+    /// player has told other covers, and goes then.
+    #[test]
+    fn a_cover_file_that_was_handed_out_stays_until_the_player_has_told_others() {
+        for turned in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = ArtCache::new(dir.path());
+            let stored = halves(300, 200);
+            let source = match turned {
+                true => with_orientation(&stored, 6),
+                false => stored.clone(),
+            };
+            let id = made_before(&cache, &source, &stored);
+            let before = path_before(&cache, &id);
+            let handed = cache.file_to_read(&id);
+            assert_eq!(handed, before);
+            cache.told(Some(&handed));
+            let kept = fs::read(&before).unwrap();
+
+            // Made again: the cover is the one made now, and the file that was
+            // handed out is there as it was.
+            assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+            assert!(cache.exists(&id) && !cache.made_before(&id));
+            assert_eq!(fs::read(&handed).unwrap(), kept, "turned: {turned}");
+            let image = cache.load_rgba(&id, 4096).unwrap();
+            let upright = if turned { (200, 300) } else { (300, 200) };
+            assert_eq!((image.width, image.height), upright);
+
+            // The player tells the cover's file as it is now. What it told before
+            // may still be read for a moment (it is told on another thread).
+            let now = cache.file_to_read(&id);
+            assert_eq!(now, cache.path_for(&id));
+            cache.told(Some(&now));
+            cache.told(Some(&now));
+            assert!(before.is_file(), "turned: {turned}");
+            // Another cover, or none: nothing reads the old file any more.
+            cache.told(None);
+            assert!(!before.exists() && cache.exists(&id), "turned: {turned}");
+        }
+    }
+
+    /// A cover made before whose file was handed out and that is never made again
+    /// (nothing to make it from) simply stays the cover: nothing of it goes when
+    /// the player moves on.
+    #[test]
+    fn a_handed_out_cover_that_is_not_made_again_stays_the_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        let source = jpeg(300, 200);
+        let id = made_before(&cache, &source, &source);
+        let before = path_before(&cache, &id);
+        let handed = cache.file_to_read(&id);
+        cache.told(Some(&handed));
+        cache.told(None);
+        cache.told(Some(Path::new("/another/cover.jpg")));
+        assert!(before.is_file() && cache.made_before(&id));
+        // No longer held for anyone, it takes the new name when its source comes by.
+        assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+        assert!(!before.exists() && cache.exists(&id));
+    }
+
+    /// The cleanup leaves a cover file that was handed out to the player: it is
+    /// not removed, not trimmed, and not counted towards the size the cache may
+    /// have (it is the same picture under a second name, for a while). One that an
+    /// earlier run left beside its cover is not taken away at start-up either (a
+    /// widget may have kept its path): it goes when the player has told other
+    /// covers in this run.
+    #[test]
+    fn the_cleanup_leaves_a_handed_out_cover_file_to_the_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        let source = jpeg(300, 200);
+        let id = made_before(&cache, &source, &source);
+        let before = path_before(&cache, &id);
+        cache.file_to_read(&id);
+        assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+        let other = cache.store_embedded(&jpeg(310, 200)).unwrap();
+        let age = |path: &Path, seconds: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
+                .unwrap();
+        };
+        // (Each file by itself, where the old name is not a second name for the
+        // same file: the old one is the oldest.)
+        age(&cache.path_for(&other), 3600);
+        age(&cache.path_for(&id), 7200);
+        age(&before, 3 * 3600);
+        let size = |path: &Path| fs::metadata(path).unwrap().len();
+        let covers = size(&cache.path_for(&id)) + size(&cache.path_for(&other));
+
+        // The cache is exactly as large as it may be without the file that is
+        // left to the player: nothing is trimmed.
+        let all: HashSet<String> = [id.clone(), other.clone()].into_iter().collect();
+        cache.cleanup_to(&all, &AtomicBool::new(false), covers, 0);
+        assert!(before.is_file() && cache.exists(&id) && cache.exists(&other));
+        // And no track using the cover any more does not take it from the player.
+        let none = HashSet::new();
+        cache.cleanup_to(&none, &AtomicBool::new(false), covers, 0);
+        assert!(before.is_file());
+        assert!(!cache.exists(&id) && !cache.exists(&other));
+
+        // The next run finds the old file beside the cover (made again here).
+        assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+        age(&cache.path_for(&id), 7200);
+        let cache = ArtCache::new(dir.path());
+        let all: HashSet<String> = [id.clone()].into_iter().collect();
+        cache.cleanup(&all, &AtomicBool::new(false));
+        assert!(before.is_file() && cache.exists(&id));
+        // The player tells this run's first cover, then another: the old file goes.
+        cache.told(Some(&cache.path_for(&id)));
+        assert!(before.is_file());
+        cache.told(None);
+        assert!(!before.exists() && cache.exists(&id));
+
+        // One that no track uses and that nobody was handed is removed with its
+        // cover, like any other file of the cache.
+        fs::write(&before, fs::read(cache.path_for(&id)).unwrap()).unwrap();
+        age(&before, 3 * 3600);
+        age(&cache.path_for(&id), 7200);
+        let cache = ArtCache::new(dir.path());
+        cache.cleanup(&HashSet::new(), &AtomicBool::new(false));
+        assert!(!before.exists() && !cache.exists(&id));
+    }
+
+    /// A cover that is no picture goes when it is asked for, and with it the file
+    /// kept beside it for a reader outside where that is the same file: it would
+    /// only be taken over again, and asked for again, without end.
+    #[test]
+    fn a_broken_cover_is_not_taken_over_again_from_the_file_kept_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path());
+        let source = jpeg(300, 200);
+        let id = made_before(&cache, &source, &source);
+        let before = path_before(&cache, &id);
+        fs::write(&before, b"not a picture").unwrap();
+        cache.file_to_read(&id);
+        assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+        assert!(before.is_file() && cache.exists(&id));
+        assert!(cache.load_rgba(&id, 64).is_none());
+        assert!(!before.exists() && !cache.exists(&id));
+        // Made from its source the next time, it is a picture.
+        assert_eq!(cache.store_embedded(&source).as_deref(), Some(&*id));
+        assert!(cache.load_rgba(&id, 64).is_some());
+
+        // A good picture kept beside a cover that broke by itself is left alone.
+        let turned = with_orientation(&halves(300, 200), 6);
+        let id = made_before(&cache, &turned, &halves(300, 200));
+        let before = path_before(&cache, &id);
+        cache.file_to_read(&id);
+        assert_eq!(cache.store_embedded(&turned).as_deref(), Some(&*id));
+        fs::write(cache.path_for(&id), b"not a picture").unwrap();
+        assert!(cache.load_rgba(&id, 64).is_none());
+        assert!(before.is_file() && !cache.exists(&id));
     }
 
     #[test]

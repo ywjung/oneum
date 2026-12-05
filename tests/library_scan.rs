@@ -3827,7 +3827,17 @@ fn covers_made_before_pictures_were_turned_are_made_again_when_shown() {
     });
     assert_eq!(size(&side), Some((200, 300)));
     assert_eq!(size(&plain), Some((60, 40)));
-    assert!(!before(&side).exists() && !before(&plain).exists());
+    assert!(!before(&plain).exists());
+    // The file of the one that was handed out above (to the system's display, which
+    // reads it when it pleases) is not taken away from under it: it stays until the
+    // player has told other covers.
+    assert!(before(&side).is_file());
+    let now = library.art_path(&side);
+    assert_ne!(now, before(&side));
+    library.art_told(Some(&now));
+    assert!(before(&side).is_file());
+    library.art_told(None);
+    assert!(!before(&side).exists());
     assert!(library.art_path(&side).is_file() && library.art_path(&plain).is_file());
 
     // The server's cover: nothing can make it again. Once that has been tried it is

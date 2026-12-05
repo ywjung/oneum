@@ -201,7 +201,11 @@ fn refresh_now_playing(core: &Arc<Core>) {
     // told by the Java side, where its media session is).
     #[cfg(target_os = "ios")]
     platform::ios::widget::update(info.as_ref());
+    let cover = info.as_ref().and_then(|info| info.art_path.clone());
     update_media(info);
+    // What was told reads the cover's file by itself, when it pleases: the library
+    // keeps a file it handed out until it hears here that the player has moved on.
+    core.library.art_told(cover.as_deref());
 }
 
 /// Registers media keys / Control Center commands. Main thread, after launch.
