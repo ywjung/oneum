@@ -66,10 +66,16 @@ static NOT_KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// forgotten; `None` where the system did not give it: nothing to give back.)
 static REACHED: Mutex<Vec<(String, Option<Retained<NSURL>>)>> = Mutex::new(Vec::new());
 
+/// The links whose bookmark was made in this run, as they are spelled in the links
+/// file: the right they keep is there now (it is what the bookmark was made from).
+static MADE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Held while the list of links is read, changed and written again: that is done from
 /// the window's thread (something is handed over) and from the threads that add and
 /// remove folders, and a change made between another's reading and writing would be
-/// lost.
+/// lost. Nothing is looked up on a disk while it is held that can be looked up
+/// before or after (a drive that is slow to answer would hold the window's thread
+/// behind the thread that waits for it).
 static CHANGING: Mutex<()> = Mutex::new(());
 
 /// Locks a mutex whether or not a thread panicked while holding it: what these hold
@@ -136,14 +142,36 @@ fn resolved(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Whether the link's place is `path`, which resolves to `path_resolved`. Spelled alike
-/// or, for what bears the same name, alike once resolved: the links are many, so the
-/// system is only asked where the name already fits.
+/// Whether the link's place is `path`, which resolves to `path_resolved` (see
+/// [`is_same`]).
 fn is_at(link: &Link, path: &Path, path_resolved: &Path) -> bool {
-    let there = Path::new(&link.path);
-    there == path
-        || there == path_resolved
-        || (there.file_name() == path.file_name() && resolved(there) == path_resolved)
+    is_same(Path::new(&link.path), path, path_resolved)
+}
+
+/// Whether the right a link keeps is there in this run, and will be on the next: the
+/// link was reached with the right given, or its bookmark was made in this run. A link
+/// that could not be reached (its bookmark no longer leads anywhere, or its drive is
+/// away) keeps nothing that could stand for what is handed over now.
+fn lives(link: &Link) -> bool {
+    let reached = lock(&REACHED)
+        .iter()
+        .any(|(path, url)| *path == link.path && url.is_some());
+    reached || lock(&MADE).contains(&link.path)
+}
+
+/// Whether the right to read `path`, which resolves to `at`, is kept already: by a
+/// link to that very file, or by a link to a folder it lies in. Only a link that
+/// `lives` counts: beside one that does not, what is handed over now is all the right
+/// there is, and it is kept anew (choosing a folder again is how its link is mended).
+fn covered(links: &[Link], lives: impl Fn(&Link) -> bool, path: &Path, at: &Path) -> bool {
+    links.iter().any(|link| {
+        let stands = if link.file {
+            is_at(link, path, at)
+        } else {
+            lies_in(path, at, Path::new(&link.path))
+        };
+        stands && lives(link)
+    })
 }
 
 /// Whether `inner` lies in `folder` (or is it), as spelled or as `inner` resolves.
@@ -188,8 +216,17 @@ fn put_link(links: &mut Vec<Link>, path: &Path) -> bool {
         bookmark,
         file: !path.is_dir(),
     };
+    note_made(&link.path);
     place_link(links, link, &resolved(path));
     true
+}
+
+/// A bookmark was made in this run for the link spelled `path` (see [`MADE`]).
+fn note_made(path: &str) {
+    let mut made = lock(&MADE);
+    if !made.iter().any(|earlier| earlier == path) {
+        made.push(path.to_string());
+    }
 }
 
 /// The list's part of [`put_link`]: `link`, whose place resolves to `at`, goes into
@@ -217,14 +254,46 @@ fn drop_links_at(links: &mut Vec<Link>, folder: &Path, at: &Path) -> bool {
     links.len() != before
 }
 
-/// The list's part of [`folder_added`]: the links to what lies in `folder`, which
-/// resolves to `at`, go out of `links`, where the folder's own link is there to stand
-/// for them. Says whether there were any.
-fn drop_links_inside(links: &mut Vec<Link>, folder: &Path, at: &Path) -> bool {
-    let stands = links
+/// The list's part of [`folder_added`]: `folder`, which resolves to `at`, is one of
+/// the library's from here on. A folder that has no link of its own gets one, with
+/// the bookmark `bookmark` makes now (`None`: none can be made): the right to read
+/// it may have come by a link to a folder it lies in, which is forgotten when that
+/// folder is chosen and not taken, and the library's folder would be left without.
+/// Then the links to what lies in it go (see [`drop_links_inside`]). Says whether
+/// the list changed.
+fn take_folder(
+    links: &mut Vec<Link>,
+    folder: &Path,
+    at: &Path,
+    bookmark: impl FnOnce() -> Option<String>,
+) -> bool {
+    let mut changed = false;
+    if !has_own_link(links, folder, at)
+        && let Some(bookmark) = bookmark()
+    {
+        let link = Link {
+            path: folder.to_string_lossy().into_owned(),
+            bookmark,
+            file: false,
+        };
+        place_link(links, link, at);
+        changed = true;
+    }
+    drop_links_inside(links, folder, at) || changed
+}
+
+/// Whether a link to `folder` itself, which resolves to `at`, is in `links`.
+fn has_own_link(links: &[Link], folder: &Path, at: &Path) -> bool {
+    links
         .iter()
-        .any(|link| !link.file && is_same(Path::new(&link.path), folder, at));
-    if !stands {
+        .any(|link| !link.file && is_same(Path::new(&link.path), folder, at))
+}
+
+/// The links to what lies in `folder`, which resolves to `at`, go out of `links`,
+/// where the folder's own link is there to stand for them. Says whether there were
+/// any.
+fn drop_links_inside(links: &mut Vec<Link>, folder: &Path, at: &Path) -> bool {
+    if !has_own_link(links, folder, at) {
         return false;
     }
     let before = links.len();
@@ -235,38 +304,59 @@ fn drop_links_inside(links: &mut Vec<Link>, folder: &Path, at: &Path) -> bool {
     links.len() != before
 }
 
-/// Whether `path` is `folder`, which resolves to `at`: spelled alike, or alike once
-/// resolved.
+/// Whether `path` is `folder`, which resolves to `at`: spelled alike or, for what
+/// bears the same name, alike once resolved.
 fn is_same(path: &Path, folder: &Path, at: &Path) -> bool {
-    path == folder || path == at || resolved(path) == at
+    is_same_by(path, folder, at, resolved)
+}
+
+/// [`is_same`], with `resolve` asking the system where a path leads. The links are
+/// many (a thousand songs that were opened one by one, some on drives that answer
+/// slowly or not at all), and this is asked of each of them while the list is held:
+/// the system is only asked where the name already fits.
+fn is_same_by(
+    path: &Path,
+    folder: &Path,
+    at: &Path,
+    resolve: impl FnOnce(&Path) -> PathBuf,
+) -> bool {
+    if path == folder || path == at {
+        return true;
+    }
+    let name = path.file_name();
+    (name == folder.file_name() || name == at.file_name()) && resolve(path) == at
+}
+
+/// Whether `path` lies in the app's own container (its home, in the sandbox), where
+/// it reads without having been handed anything.
+fn in_own_container(path: &Path) -> bool {
+    std::env::var_os("HOME").is_some_and(|home| is_inside(path, Path::new(&home)))
 }
 
 /// Keeps the right to read what the user just handed to the app (chosen in the open
 /// panel, dropped on the window, opened from Finder) for later runs. Nothing to do
-/// outside the sandbox, for what lies in the app's own container, and for what lies in
-/// a folder that is kept already. What cannot be kept is read in this run only (see
-/// [`links_not_kept`]).
+/// outside the sandbox, for what lies in the app's own container, and for what a link
+/// that lives stands for already (see [`covered`]). What cannot be kept is read in
+/// this run only (see [`links_not_kept`]).
 pub fn keep_access(paths: &[PathBuf]) {
     if !in_sandbox() || paths.is_empty() {
         return;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // (Where each lies is asked of the system before the list is held.)
+    let outside: Vec<(&PathBuf, PathBuf)> = paths
+        .iter()
+        .filter(|path| !in_own_container(path))
+        .map(|path| (path, resolved(path)))
+        .collect();
+    if outside.is_empty() {
+        return;
+    }
     let _one = lock(&CHANGING);
     let mut links = load_links();
     let mut changed = false;
-    for path in paths {
-        if home.as_deref().is_some_and(|home| is_inside(path, home)) {
-            continue;
-        }
-        let at = resolved(path);
-        let covered = links.iter().any(|link| {
-            if link.file {
-                is_at(link, path, &at)
-            } else {
-                lies_in(path, &at, Path::new(&link.path))
-            }
-        });
-        if covered {
+    for (path, at) in &outside {
+        let path = *path;
+        if covered(&links, lives, path, at) {
             continue;
         }
         if put_link(&mut links, path) {
@@ -427,14 +517,28 @@ pub fn reach_linked_folders() -> bool {
 /// before: a folder that is chosen and then not taken (it holds a folder that is in
 /// the library already) is forgotten again, and the links to what lies in it are then
 /// all the right there is to read that on later runs.
+///
+/// A folder of the library has a link of its own. Where it was not given one as it
+/// was chosen (a link to a folder it lies in stood for it then), it is given one
+/// now, while the app may read it: that outer link belongs to a folder that may be
+/// forgotten again.
 pub fn folder_added(folder: &Path) {
-    if !in_sandbox() {
+    if !in_sandbox() || in_own_container(folder) {
         return;
     }
     let at = resolved(folder);
     let _one = lock(&CHANGING);
     let mut links = load_links();
-    if drop_links_inside(&mut links, folder, &at) {
+    let made = std::cell::Cell::new(false);
+    let changed = take_folder(&mut links, folder, &at, || {
+        let bookmark = bookmark_of(folder);
+        made.set(bookmark.is_some());
+        bookmark
+    });
+    if made.get() {
+        note_made(&folder.to_string_lossy());
+    }
+    if changed {
         let _ = save_links(&links);
     }
 }
@@ -447,12 +551,16 @@ pub fn forget_linked_folder(folder: &Path) {
     }
     let at = resolved(folder);
     let same = |path: &Path| is_same(path, folder, &at);
-    let _one = lock(&CHANGING);
-    let mut links = load_links();
-    if drop_links_at(&mut links, folder, &at) {
-        let _ = save_links(&links);
+    {
+        let _one = lock(&CHANGING);
+        let mut links = load_links();
+        if drop_links_at(&mut links, folder, &at) {
+            let _ = save_links(&links);
+        }
     }
+    // (What this run knows of the link, once the list is no longer held.)
     lock(&NOT_KEPT).retain(|path| !same(path));
+    lock(&MADE).retain(|path| !same(Path::new(path)));
     lock(&REACHED).retain(|(path, url)| {
         let goes = same(Path::new(path));
         if goes && let Some(url) = url {
@@ -562,6 +670,148 @@ mod tests {
         assert_eq!(links.len(), 1 + MOST_FILES);
         assert_eq!(links[0].path, "/Volumes/x", "a folder is never let go");
         assert_eq!(links[1].path, "/Volumes/y/2.flac", "the oldest went");
+    }
+
+    /// A link that leads nowhere any more (its bookmark no longer resolves, its drive
+    /// was away at start-up) stands for nothing: what is handed over beside it is
+    /// kept anew. Choosing a folder again is how its link is mended, and a folder
+    /// chosen inside one whose link is dead is not left to that dead link.
+    #[test]
+    fn a_link_that_leads_nowhere_stands_for_nothing_that_is_handed_over() {
+        let mut links = vec![
+            link_to("/Volumes/x/music", false),
+            link_to("/Volumes/x/loose/song.flac", true),
+        ];
+        let (dead, live) = (|_: &Link| false, |_: &Link| true);
+        let music = Path::new("/Volumes/x/music");
+        let album = Path::new("/Volumes/x/music/album");
+        let song = Path::new("/Volumes/x/loose/song.flac");
+        for path in [music, album, song] {
+            assert!(!covered(&links, dead, path, path), "{}", path.display());
+            assert!(covered(&links, live, path, path), "{}", path.display());
+        }
+        // What nothing stands for is not covered, dead or alive.
+        let other = Path::new("/Volumes/x/other");
+        assert!(!covered(&links, live, other, other));
+        // A song's link stands for that song, not for what lies beside it.
+        let beside = Path::new("/Volumes/x/loose/other.flac");
+        assert!(!covered(&links, live, beside, beside));
+
+        // The folder that is chosen again takes the place of its dead link.
+        let mut again = link_to("/Volumes/x/music", false);
+        again.bookmark = "11".to_string();
+        place_link(&mut links, again, music);
+        assert_eq!(
+            places(&links),
+            ["/Volumes/x/loose/song.flac", "/Volumes/x/music"]
+        );
+        assert_eq!(links[1].bookmark, "11");
+        // Of two links, the one that lives is what counts.
+        let only_new = |link: &Link| link.bookmark == "11";
+        assert!(covered(&links, only_new, album, album));
+        assert!(!covered(&links, only_new, song, song));
+    }
+
+    /// A link lives when it was reached with the right given, or when its bookmark
+    /// was made in this run; one that is only written in the list does not.
+    #[test]
+    fn a_link_lives_once_it_was_reached_or_made_in_this_run() {
+        let link = link_to("/Volumes/never seen/in this run", false);
+        assert!(!lives(&link));
+        note_made(&link.path);
+        assert!(lives(&link));
+        lock(&MADE).retain(|path| *path != link.path);
+        assert!(!lives(&link));
+        // Reached, but the system did not give the right: nothing to stand on.
+        lock(&REACHED).push((link.path.clone(), None));
+        let lived = lives(&link);
+        lock(&REACHED).retain(|(path, _)| *path != link.path);
+        assert!(!lived);
+    }
+
+    /// A folder that is taken into the library while a link to a folder it lies in
+    /// stood for it gets a link of its own: the outer folder may be chosen later and
+    /// not taken, its link is then forgotten, and the library's folder must not be
+    /// left without the right to be read on the next run.
+    #[test]
+    fn a_folder_of_the_library_gets_a_link_of_its_own() {
+        let (outer, music) = (Path::new("/Volumes/x"), Path::new("/Volumes/x/music"));
+        let mut links = vec![
+            link_to("/Volumes/x", false),
+            link_to("/Volumes/x/music/a.flac", true),
+        ];
+        assert!(take_folder(&mut links, music, music, || Some(
+            "11".to_string()
+        )));
+        assert_eq!(places(&links), ["/Volumes/x", "/Volumes/x/music"]);
+        assert!(!links[1].file);
+        assert_eq!(links[1].bookmark, "11");
+        // The outer folder is chosen and not taken: only its link goes.
+        assert!(drop_links_at(&mut links, outer, outer));
+        assert_eq!(places(&links), ["/Volumes/x/music"]);
+
+        // A folder that has its link keeps it: none is made, nothing changes.
+        assert!(!take_folder(&mut links, music, music, || panic!(
+            "the folder has a link of its own"
+        )));
+        assert_eq!(links[0].bookmark, "11");
+
+        // Where no bookmark can be made, the list stays as it is: the links to what
+        // lies in the folder are all there is.
+        let mut links = vec![
+            link_to("/Volumes/x", false),
+            link_to("/Volumes/x/music/a.flac", true),
+        ];
+        assert!(!take_folder(&mut links, music, music, || None));
+        assert_eq!(places(&links), ["/Volumes/x", "/Volumes/x/music/a.flac"]);
+    }
+
+    /// The list is gone through while it is held, and its links are many (a thousand
+    /// songs that were opened one by one, on drives that may answer slowly): the
+    /// system is asked where a link leads only where its name already fits.
+    #[test]
+    fn a_link_of_another_name_is_not_looked_up_on_the_disk() {
+        use std::cell::Cell;
+        let folder = Path::new("/Volumes/x/music");
+        let asked = Cell::new(0);
+        let resolve = |path: &Path| {
+            asked.set(asked.get() + 1);
+            path.to_path_buf()
+        };
+        for n in 0..1000 {
+            let song = format!("/Volumes/y/{n}.flac");
+            assert!(!is_same_by(Path::new(&song), folder, folder, resolve));
+        }
+        assert_eq!(asked.get(), 0);
+        // Spelled alike: it is the folder, and nothing is asked.
+        assert!(is_same_by(folder, folder, folder, resolve));
+        // (As the folder resolves, too.)
+        let spelled = Path::new("/var/x/music");
+        let at = Path::new("/private/var/x/music");
+        assert!(is_same_by(at, spelled, at, resolve));
+        assert_eq!(asked.get(), 0);
+        // The same name elsewhere: the system says whether it is the same place.
+        assert!(!is_same_by(
+            Path::new("/Volumes/z/music"),
+            folder,
+            folder,
+            resolve
+        ));
+        assert_eq!(asked.get(), 1);
+        assert!(is_same_by(
+            Path::new("/Volumes/link/music"),
+            folder,
+            folder,
+            |_| folder.to_path_buf()
+        ));
+        // A whole list gone through for one folder: one question at most per link
+        // that bears its name.
+        let mut links: Vec<Link> = (0..1000)
+            .map(|n| link_to(&format!("/Volumes/y/{n}.flac"), true))
+            .collect();
+        links.push(link_to("/Volumes/x/music", false));
+        assert!(drop_links_at(&mut links, folder, folder));
+        assert_eq!(links.len(), 1000);
     }
 
     fn link_to(path: &str, file: bool) -> Link {
