@@ -2,15 +2,16 @@
 //! instead of typed (`library::smart` reads a search into the conditions shown here
 //! and writes them back). The same window on a desk and on a phone; on a phone it
 //! stands in the upper part of the screen and scrolls above the keyboard.
-use super::{Nav, OneumApp, theme};
+use super::{ListState, Nav, OneumApp, theme};
 use crate::app::settings::{
-    MAX_SMART_NAME_CHARS, MAX_SMART_PLAYLISTS, MAX_SMART_QUERY_CHARS, Pin, SmartPlaylist,
+    MAX_SMART_NAME_CHARS, MAX_SMART_PLAYLISTS, MAX_SMART_QUERY_CHARS, Pin, Settings, SmartPlaylist,
     kept_search, tidy_text,
 };
 use crate::i18n::Lang;
 use crate::library::SortKey;
 use crate::library::smart::{ORDERS, Plays, Rules, Stars};
 use eframe::egui::{self, RichText};
+use std::collections::HashMap;
 
 /// How many of the library's genres are offered to be chosen with a tap.
 const GENRES_OFFERED: usize = 8;
@@ -204,6 +205,27 @@ fn choices<T: PartialEq + Clone>(
     changed
 }
 
+/// Takes the smart playlist `name` out of what the window keeps: the playlist itself,
+/// its pin, the state of its list, and its place among the views Back leads to. (The
+/// Back button is there while there is something to go back to: a playlist deleted
+/// while an album reached from it was open stayed among those, and the button was
+/// shown for it and did nothing. A deleted playlist is taken out the same way when
+/// the library tells of it.)
+fn forget_smart(
+    name: &str,
+    settings: &mut Settings,
+    views: &mut HashMap<Nav, ListState>,
+    history: &mut Vec<Nav>,
+) {
+    let gone = Nav::Smart(name.to_string());
+    settings
+        .pinned
+        .retain(|pin| *pin != Pin::Smart(name.to_string()));
+    settings.smart_playlists.retain(|smart| smart.name != name);
+    views.remove(&gone);
+    history.retain(|nav| *nav != gone);
+}
+
 impl OneumApp {
     /// Opens the editor: for the smart playlist of that name, or for a new one.
     pub(super) fn open_smart_editor(&mut self, original: Option<&str>) {
@@ -280,13 +302,12 @@ impl OneumApp {
     /// Deletes the smart playlist of that name (asked first: see `Dialog::DeleteSmart`),
     /// its pin with it; a page that shows it goes back to all songs.
     pub(super) fn delete_smart(&mut self, name: String) {
-        self.settings
-            .pinned
-            .retain(|pin| *pin != Pin::Smart(name.clone()));
-        self.settings
-            .smart_playlists
-            .retain(|smart| smart.name != name);
-        self.views.remove(&Nav::Smart(name.clone()));
+        forget_smart(
+            &name,
+            &mut self.settings,
+            &mut self.views,
+            &mut self.history,
+        );
         if self.nav == Nav::Smart(name) {
             self.go(Nav::Songs);
         }
@@ -760,6 +781,40 @@ impl OneumApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A smart playlist that is deleted is gone from everything the window keeps of
+    /// it: the list of them, the pins, and the views Back leads to. (Deleted from the
+    /// sidebar while an album reached from it was open, it stayed among those: the
+    /// Back button was shown for it, and did nothing when it was pressed.) The other
+    /// views to go back to stay, in their order.
+    #[test]
+    fn a_deleted_smart_playlist_is_not_one_to_go_back_to() {
+        let smart = |name: &str| SmartPlaylist {
+            name: name.into(),
+            query: "rating:5".into(),
+        };
+        let mut settings = Settings {
+            smart_playlists: vec![smart("Loved"), smart("Drive")],
+            pinned: vec![Pin::Smart("Drive".into()), Pin::Smart("Loved".into())],
+            ..Settings::default()
+        };
+        let mut views: HashMap<Nav, ListState> = HashMap::new();
+        views.insert(Nav::Smart("Drive".into()), ListState::default());
+        views.insert(Nav::Smart("Loved".into()), ListState::default());
+        // Drive, then an artist reached from it, then one of the artist's albums.
+        let mut history = vec![Nav::Smart("Drive".into()), Nav::Artist("Someone".into())];
+        forget_smart("Drive", &mut settings, &mut views, &mut history);
+        assert_eq!(settings.smart_playlists, [smart("Loved")]);
+        assert_eq!(settings.pinned, [Pin::Smart("Loved".into())]);
+        assert!(!views.contains_key(&Nav::Smart("Drive".into())));
+        assert!(views.contains_key(&Nav::Smart("Loved".into())));
+        assert_eq!(history, [Nav::Artist("Someone".into())]);
+        // The only view to go back to: nothing is left, and the button goes.
+        let mut history = vec![Nav::Smart("Loved".into())];
+        forget_smart("Loved", &mut settings, &mut views, &mut history);
+        assert!(history.is_empty());
+        assert!(settings.smart_playlists.is_empty() && settings.pinned.is_empty());
+    }
 
     /// A search is too long one character past what can be kept, and the editor says
     /// how long that is in both languages.
