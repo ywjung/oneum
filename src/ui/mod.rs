@@ -1647,6 +1647,13 @@ impl OneumApp {
             UiRequest::Find => {
                 if !self.sheet_open() {
                     self.focus_search = true;
+                    // The mini player has no search field: the whole window comes
+                    // back for it, as for everything else that needs it. (Left to
+                    // wait, the search field took the keyboard whenever the whole
+                    // window was next shown.)
+                    if self.mini.is_some() {
+                        self.mini_toggle = true;
+                    }
                 }
             }
             UiRequest::GoToCurrent => self.go_to_current(),
@@ -2531,8 +2538,11 @@ impl OneumApp {
                 // open unseen, it kept Space and Escape from the player.)
                 self.relink = None;
                 // The search field is not there to have the keyboard: Escape does
-                // not empty the search of a list that is not shown.
+                // not empty the search of a list that is not shown, and a "Find"
+                // that has not reached the field yet does not wait for the whole
+                // window to come back, whenever that is.
                 self.search_had_focus = false;
+                self.focus_search = false;
                 let size = egui::vec2(MINI_WIDTH, theme::PLAYER_BAR_HEIGHT);
                 ctx.send_viewport_cmd(Tell::MinInnerSize(size));
                 ctx.send_viewport_cmd(Tell::InnerSize(size));
