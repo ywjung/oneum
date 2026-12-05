@@ -2009,7 +2009,11 @@ impl Library {
             return;
         }
         self.inner.scan.stop();
+        // The runs that read whole files stop in the middle of the file they are at
+        // (their own flags are what the decoding looks at; the shutdown flag only
+        // keeps them from beginning another file).
         self.inner.loudness.cancel();
+        self.inner.checks.cancel();
         if let Some(tx) = lock(&self.inner.watch_tx).take() {
             let _ = tx.send(WatchMsg::Stop);
         }

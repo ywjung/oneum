@@ -490,6 +490,38 @@ fn readings_agree_with_an_independent_scanner() {
     }
 }
 
+/// Quitting while a file is being checked: the check stops in the middle of that file
+/// (it is not read to its end first, which for a long file is longer than quitting
+/// waits), the run is over when the library has shut down, and nothing is kept of a
+/// file that was not read whole.
+#[test]
+fn quitting_stops_a_file_check_in_the_middle_of_a_file() {
+    let env = TestEnv::new();
+    // Long enough that the check is still in it when the library shuts down (checking
+    // it takes a few seconds as the tests are built).
+    write_wav(&env.music().join("long.wav"), 400_000, &[("INAM", "Long")]);
+    let (library, _) = env.open_scanned();
+    assert!(library.check_files());
+    wait_until("the check to have its file", TIMEOUT, || {
+        library.check_status().total == 1
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let began = std::time::Instant::now();
+    library.shutdown();
+    let waited = began.elapsed();
+    let status = library.check_status();
+    assert!(
+        !status.running,
+        "the run ended with the library: {status:?}"
+    );
+    assert_eq!(status.done, 0, "the file was not read to its end");
+    assert!(by_title(&library, "Long").check.is_none());
+    assert!(
+        waited < std::time::Duration::from_secs(2),
+        "quitting waited {waited:?}"
+    );
+}
+
 /// The file check over a real library: results per file, kept across a restart, and
 /// dropped when a file changes.
 #[test]
