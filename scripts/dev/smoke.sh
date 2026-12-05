@@ -295,14 +295,6 @@ ui 'dclick 400 93' 'wait 1200' 'rclick 400 93' 'wait 400' 'menukey 124 cmd' 'wai
    'menu song_info' 'wait 500' 'key Escape' 'wait 600' 'dump im2.json' 'menu toggle_info' 'wait 300'
 check im1.json 'd["current"] == d["first_rows"][1] and d["selected_titles"] == [d["first_rows"][0]]' "a song's menu is open when the next song comes: the selection waits"
 check im2.json 'd["info_title"] == d["first_rows"][0] and d["selected_titles"] == [d["first_rows"][1]]' "…Song Info asked for meanwhile shows that song, and the selection moves on once the menu is shut"
-# The window closed while a song plays: when the next one comes, a command of the Song
-# menu (Favorite) is for the song that plays, as nothing else is shown; and the
-# selection is on that song when the window is back.
-ui 'dclick 400 93' 'wait 1200' 'hide' 'wait 600' 'menukey 124 cmd' 'wait 1200' 'menu song_toggle_favorite' 'wait 600' \
-   'dump ih1.json' 'activate' 'wait 900' 'dump ih2.json' 'menu song_toggle_favorite' 'wait 600' 'dump ih3.json'
-check ih1.json 'd["current"] == d["first_rows"][1] and d["current_favorite"] is True' "the window closed, the next song comes: Song ▸ Favorite gives the song that plays its heart"
-check ih2.json 'd["selected_titles"] == [d["current"]]' "…and with the window back, the selection is on it"
-check ih3.json 'd["current_favorite"] is False' "…(and its heart is taken away again)"
 
 echo "== find behind a dialog"
 # Edit ▸ Find while the new playlist's name is being typed: the keyboard stays in
@@ -583,6 +575,16 @@ if not ok:
     print("       no frame was drawn after the window came back: is the screen locked or asleep?")
     sys.exit(1)
 PY
+# The window closed while a song of the song list plays: when the next one comes, a
+# command of the Song menu (Favorite) is for the song that plays, as nothing else is
+# shown; and the selection is on that song when the window is back. (Here, with the
+# window's coming back: it needs an unlocked screen too.) The tone plays again after.
+ui 'click 60 99' 'wait 400' 'dclick 400 93' 'wait 1200' 'hide' 'wait 600' 'menukey 124 cmd' 'wait 1200' \
+   'menu song_toggle_favorite' 'wait 600' 'dump ih1.json' 'activate' 'wait 900' 'dump ih2.json' \
+   'menu song_toggle_favorite' 'wait 600' 'dump ih3.json' "open $MUSIC/tone_48k.flac" 'wait 1500'
+check ih1.json 'd["current"] == d["first_rows"][1] and d["current_favorite"] is True' "the window closed, the next song comes: Song ▸ Favorite gives the song that plays its heart"
+check ih2.json 'd["selected_titles"] == [d["current"]]' "…and with the window back, the selection is on it"
+check ih3.json 'd["current_favorite"] is False' "…(and its heart is taken away again)"
 
 echo "== VU meter"
 # tone_48k.flac is a sine peaking at -15 dBFS (ffmpeg's mono-to-stereo up-mix takes 3 dB off
