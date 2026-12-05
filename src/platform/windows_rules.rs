@@ -32,11 +32,13 @@ pub(super) enum Start {
 /// `hand_over` offers the files to an OnEum whose window answers, and says whether one
 /// took them; `patience_over` says whether this start has waited as long as it will.
 ///
-/// Whether another OnEum lives is told by the mark alone, never by whether a window
-/// answers: an app that is still opening its library has no window that answers yet,
-/// and two starts at the same moment find no window at all. A start that did not get
-/// the mark waits for the one that did, to take the files or to be gone, and does not
-/// run beside it however long that takes.
+/// Whether another OnEum lives is told by the mark, not by whether a window answers:
+/// an app that is still opening its library has no window that answers yet, and two
+/// starts at the same moment find no window at all. A start that did not get the mark
+/// waits for the one that did, to take the files or to be gone, and does not run
+/// beside it however long that takes. Only an OnEum from before there was a mark (an
+/// older version that is still open) is told by its window alone: the start that got
+/// the mark offers its files once, and leaves if a window took them.
 pub(super) fn settle(
     mut holder: impl FnMut() -> Holder,
     mut hand_over: impl FnMut() -> bool,
@@ -44,8 +46,19 @@ pub(super) fn settle(
 ) -> Start {
     loop {
         match holder() {
-            // No other OnEum lives, or the one that did is gone.
-            Holder::This => return Start::Run,
+            // No OnEum that keeps the mark lives, or the one that did is gone. One
+            // that knows no mark may still be open (a version from before there was
+            // one): its window takes the files as it always did, and then this start
+            // does not run beside it. An OnEum that keeps the mark holds it for as
+            // long as it has a window, so a window that answers here is of one that
+            // keeps none.
+            Holder::This => {
+                return if hand_over() {
+                    Start::Leave
+                } else {
+                    Start::Run
+                };
+            }
             // One lives. It takes the files once its window answers; one that never
             // does (it hangs) is not waited for without end, and not joined either.
             Holder::Another => {
@@ -104,16 +117,32 @@ mod tests {
         }
     }
 
-    /// The first start is the app at once: there is nobody to offer files to.
+    /// The first start is the app at once: it has the mark, no window takes its
+    /// files (they are offered once, for an app from before there was a mark), and
+    /// nothing is waited for.
     #[test]
-    fn the_first_start_runs_without_looking_for_another() {
-        let asked = Cell::new(0);
+    fn the_first_start_runs_without_waiting_for_another() {
+        let (asked, offered) = (Cell::new(0), Cell::new(0));
         let start = settle(
             looks(&[Holder::This], &asked),
-            || panic!("no other OnEum lives: nothing is handed over"),
+            || {
+                offered.set(offered.get() + 1);
+                false
+            },
             || panic!("nothing is waited for"),
         );
         assert_eq!(start, Start::Run);
+        assert_eq!((asked.get(), offered.get()), (1, 1));
+    }
+
+    /// An OnEum from before there was a mark (an older version that is still open)
+    /// holds none: the mark is this start's at once. Its window answers all the same,
+    /// and the start gives it the files and leaves, as starts did before the mark.
+    #[test]
+    fn a_start_beside_an_app_from_before_the_mark_hands_its_files_over_and_leaves() {
+        let asked = Cell::new(0);
+        let start = settle(looks(&[Holder::This], &asked), || true, || false);
+        assert_eq!(start, Start::Leave);
         assert_eq!(asked.get(), 1);
     }
 
@@ -163,7 +192,8 @@ mod tests {
     }
 
     /// The app that ran is gone while this start waited (it was closed just then, or
-    /// it failed): the mark is this start's, and it runs.
+    /// it failed): the mark is this start's, and it runs. (Its files were offered
+    /// each time it looked, and once more with the mark in hand.)
     #[test]
     fn a_start_runs_once_the_app_before_it_is_gone() {
         let (asked, offered) = (Cell::new(0), Cell::new(0));
@@ -176,7 +206,7 @@ mod tests {
             || false,
         );
         assert_eq!(start, Start::Run);
-        assert_eq!((asked.get(), offered.get()), (3, 2));
+        assert_eq!((asked.get(), offered.get()), (3, 3));
     }
 
     /// Where the system gives no mark and says nothing of one, a start does what

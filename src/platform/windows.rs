@@ -24,7 +24,7 @@ pub fn run_on_main(f: impl FnOnce() + Send + 'static) {
 /// thread, and it is how a second start of the app reaches the first one: the second
 /// sends its files there (`WM_COPYDATA`) and ends once the first has acknowledged them.
 /// Whether there is a first one is told by a mark of the system's, not by the window
-/// (see [`holder`]).
+/// (see [`holder`]); only a version from before there was a mark is told by its window.
 mod hidden {
     use crate::platform::windows_rules::Holder;
     use std::path::PathBuf;
