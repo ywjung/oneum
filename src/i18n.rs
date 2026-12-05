@@ -547,6 +547,7 @@ strings! {
     correction_values_hint: "프로필에 적힌 값 그대로입니다. 곡선은 프리앰프와 밴드를 모두 합친 응답이고, 고치려면 \"편집\"을 누릅니다.", "The values as the profile has them. The curve is the response of the preamp and all bands together; press \"Edit\" to change them.";
     correction_new_name: "내 보정", "My Correction";
     correction_copy_mark: "내 값", "mine";
+    correction_full: "불러오거나 직접 만든 보정 프로필은 30개까지 둘 수 있습니다. 쓰지 않는 것을 삭제한 뒤 다시 해 보세요.", "Up to 30 correction profiles of your own can be kept. Delete one you no longer use, then try again.";
     correction_edit_hint: "바꾸는 대로 소리에 적용됩니다. 저장하면 \"불러온 프로필\" 묶음에 들어가고, 취소하면 전에 고른 프로필로 돌아갑니다. 밴드를 올려 소리가 원래보다 12dB 넘게 커지면 프리앰프가 그만큼 스스로 내려갑니다(곡선에 그대로 보입니다). 밴드는 32개까지입니다.", "What you change is heard at once. Saving puts the profile among the imported ones; cancelling goes back to the profile that was selected before. Where bands would make the sound more than 12 dB louder than it was, the preamp gives way by as much (the curve shows it). Up to 32 bands.";
     correction_group_imported: "불러온 프로필", "Imported";
     correction_group_builtin: "기본 프로필 (AutoEq)", "Built in (AutoEq)";

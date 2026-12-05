@@ -2214,12 +2214,10 @@ impl OneumApp {
             }
         };
         // Imported again under the same name: the new values replace the old.
-        let list = &mut self.settings.corrections;
-        list.retain(|p| p.name != profile.name);
-        if list.len() >= crate::app::settings::MAX_CORRECTIONS {
-            list.remove(0);
+        // (One more than are kept is not imported: no other is dropped for it.)
+        if !keep_correction(&mut self.settings.corrections, profile.clone(), None) {
+            return self.warn_toast(s.correction_full);
         }
-        list.push(profile.clone());
         self.settings.correction = Some(profile.name.clone());
         self.info_toast(self.lang.correction_imported(&profile.name));
         self.core.player.send(Command::SetCorrection(Some(profile)));
@@ -2323,6 +2321,15 @@ impl OneumApp {
                 },
             ),
         };
+        // A profile that could not be kept is not begun: that is said now, not after
+        // its bands were set (while one is edited, none can be deleted to make room).
+        if !correction_fits(
+            &self.settings.corrections,
+            &profile.name,
+            original.as_deref(),
+        ) {
+            return self.warn_toast(s.correction_full);
+        }
         self.peq_edit = Some(PeqEdit {
             original,
             profile,
@@ -2346,21 +2353,28 @@ impl OneumApp {
 
     /// Keeps the profile that was edited among the user's own, and selects it. One
     /// that was changed is replaced, and so is another of the name it is saved under
-    /// (as a profile that is imported again replaces the one of its name).
+    /// (as a profile that is imported again replaces the one of its name). One more
+    /// than are kept is not saved: the editor stays as it is, and the listener is told.
     pub(super) fn peq_edit_save(&mut self) {
         let Some(edit) = self.peq_edit.take() else {
             return;
         };
-        let mut profile = edit.profile.sanitized();
+        let mut profile = edit.profile.clone().sanitized();
         if profile.name.is_empty() {
             profile.name = self.s().correction_new_name.to_string();
         }
-        let list = &mut self.settings.corrections;
-        list.retain(|p| p.name != profile.name && Some(&p.name) != edit.original.as_ref());
-        if list.len() >= app::settings::MAX_CORRECTIONS {
-            list.remove(0);
+        let kept = keep_correction(
+            &mut self.settings.corrections,
+            profile.clone(),
+            edit.original.as_deref(),
+        );
+        if !kept {
+            // (Its bands are in no file: they stay in the editor, to be saved under
+            // the name of a profile that is there, or given up by the listener.)
+            self.peq_edit = Some(edit);
+            self.warn_toast(self.s().correction_full);
+            return;
         }
-        list.push(profile.clone());
         self.settings.correction = Some(profile.name.clone());
         self.info_toast(self.lang.correction_saved(&profile.name));
         self.core.player.send(Command::SetCorrection(Some(profile)));
@@ -4282,6 +4296,35 @@ fn restate_pins(pinned: &mut Vec<Pin>, restate: impl Fn(&Pin) -> Pin) {
     });
 }
 
+/// Whether a correction profile named `name` can be kept among the listener's own
+/// (`list`), where it takes the place of the one of its name and of `changed` (the
+/// one it was made of by editing, if any): in the place of another always, as one
+/// more only while there are fewer than [`app::settings::MAX_CORRECTIONS`].
+fn correction_fits(list: &[crate::audio::PeqProfile], name: &str, changed: Option<&str>) -> bool {
+    let others = list
+        .iter()
+        .filter(|p| p.name != name && Some(p.name.as_str()) != changed)
+        .count();
+    others < app::settings::MAX_CORRECTIONS
+}
+
+/// Keeps `profile` among the listener's own correction profiles (`list`), in the
+/// place of the one of its name and of `changed` (see [`correction_fits`]). False
+/// when there is no room for it: nothing is kept then, and nothing given up (the
+/// listener is told, as for an equalizer preset or a smart playlist too many).
+fn keep_correction(
+    list: &mut Vec<crate::audio::PeqProfile>,
+    profile: crate::audio::PeqProfile,
+    changed: Option<&str>,
+) -> bool {
+    if !correction_fits(list, &profile.name, changed) {
+        return false;
+    }
+    list.retain(|p| p.name != profile.name && Some(p.name.as_str()) != changed);
+    list.push(profile);
+    true
+}
+
 /// Whether the view `nav` is still there to go back to: a playlist while the library
 /// has it, a smart playlist while there is one of its name.
 fn still_there(
@@ -4805,6 +4848,63 @@ t8  INFO memory: mappings=3100 this run\n";
             ]
         );
         assert!(bad_exits("x  exit 0\ny  ended by the user\n").is_empty());
+    }
+
+    /// The listener's own correction profiles are so many and no more: one more is
+    /// refused, and none of those that are there is given up for it. (The oldest was
+    /// once dropped for the thirty-first, without a word: bands set by hand that are
+    /// in no file.) A profile that takes the place of another always fits.
+    #[test]
+    fn a_correction_profile_too_many_is_refused() {
+        use crate::audio::PeqProfile;
+        let most = app::settings::MAX_CORRECTIONS;
+        let profile = |name: &str, preamp_db: f32| PeqProfile {
+            name: name.into(),
+            preamp_db,
+            filters: Vec::new(),
+        };
+        let names =
+            |list: &[PeqProfile]| -> Vec<String> { list.iter().map(|p| p.name.clone()).collect() };
+        let mut list: Vec<PeqProfile> = Vec::new();
+        for n in 0..most {
+            assert!(keep_correction(
+                &mut list,
+                profile(&format!("p{n}"), 0.0),
+                None
+            ));
+        }
+        let full = names(&list);
+        assert_eq!(full.len(), most);
+        // One more: refused, and all that were there are there.
+        assert!(!correction_fits(&list, "one more", None));
+        assert!(!keep_correction(&mut list, profile("one more", 0.0), None));
+        assert_eq!(names(&list), full);
+        // Under the name of one that is there (imported again, saved under it): its
+        // values are the new ones.
+        assert!(keep_correction(&mut list, profile("p3", -4.0), None));
+        assert_eq!(list.len(), most);
+        assert_eq!(
+            list.iter().find(|p| p.name == "p3").map(|p| p.preamp_db),
+            Some(-4.0)
+        );
+        assert!(names(&list).contains(&"p0".to_string()));
+        // One that was changed, kept under another name: it takes its own place.
+        assert!(correction_fits(&list, "p5 again", Some("p5")));
+        assert!(keep_correction(
+            &mut list,
+            profile("p5 again", 0.0),
+            Some("p5")
+        ));
+        assert_eq!(list.len(), most);
+        assert!(!names(&list).contains(&"p5".to_string()));
+        // With room for one, one more fits.
+        list.pop();
+        assert!(keep_correction(&mut list, profile("the last", 0.0), None));
+        assert_eq!(list.len(), most);
+        // What the listener is told names the number.
+        for s in [&crate::i18n::KO, &crate::i18n::EN] {
+            assert!(s.correction_full.contains(&most.to_string()));
+        }
     }
 
     /// Back passes over what is no longer there: a playlist that was deleted while
