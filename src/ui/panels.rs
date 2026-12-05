@@ -2550,13 +2550,16 @@ impl OneumApp {
 
     /// The song the info panel shows: the one asked for (Song Info), else the selected
     /// song of the list, else what is playing. (When the song that plays changes, the
-    /// first two move on with it if they were it: see `follow_playback`.)
+    /// first two move on with it if they were it: see `follow_playback`. The third
+    /// moves on with them, not before: while the move waits for a menu to close or
+    /// for a press to be let go, the panel shows the song that played, so that stars
+    /// pressed on it are given to it and not to the next song.)
     pub(super) fn info_song(&mut self) -> Option<TrackId> {
         // (The selected song by the list's rows as they are now, not as the list was
         // last drawn: the panel is laid out before the list. See `selected_songs`.)
         self.info_track
             .or_else(|| self.selected_song())
-            .or(self.player.current.map(|c| c.track_id))
+            .or_else(|| self.song_without_selection())
     }
 
     fn info_panel(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {

@@ -60,6 +60,16 @@ use std::time::{Duration, Instant};
 /// `settle_playback_move`).
 const MENU_LOOK_AGAIN: Duration = Duration::from_millis(100);
 
+/// Something acts on what is on screen: a menu is open (an egui one, or the menu bar
+/// of a Mac), or a press on a control goes on (the pointer is down on it and can still
+/// click or drag it). What is chosen in the menu, and what the press does when it is
+/// let go, was asked of what was on screen when it began.
+fn acted_on(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx)
+        || crate::platform::menu::is_tracking()
+        || ctx.egui_is_using_pointer()
+}
+
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "mp2", "mp1", "flac", "wav", "aif", "aiff", "m4a", "mp4", "m4b", "ogg", "oga", "opus",
     "wv", "ape", "dsf", "dff", "mka", "webm",
@@ -1672,13 +1682,15 @@ impl OneumApp {
     /// Moves what showed the song that played on to the one that plays now, once
     /// nothing acts on it any more. Called at the end of a pass, after its keys and
     /// clicks were handled; it waits while a menu is open (an egui one, or the menu bar
-    /// of a Mac), and what the menus and shortcuts asked for is done first: all of that
+    /// of a Mac) and while a press on a control goes on (the stars of Song Info, of a
+    /// phone's info sheet: let go, it rates the song it was pressed on, not the next
+    /// one), and what the menus and shortcuts asked for is done first: all of that
     /// was asked of what was on screen, the song that played.
     fn settle_playback_move(&mut self, ctx: &egui::Context) {
         if self.playback_moved.is_none() {
             return;
         }
-        if egui::Popup::is_any_open(ctx) || crate::platform::menu::is_tracking() {
+        if acted_on(ctx) {
             // (A menu that closes wakes nothing: it is looked at again shortly.)
             ctx.request_repaint_after(MENU_LOOK_AGAIN);
             return;
@@ -5150,6 +5162,54 @@ t8  INFO memory: mappings=3100 this run\n";
             |_| true,
         );
         assert_eq!(pinned, [Pin::Playlist(1)]);
+    }
+
+    /// A press that goes on acts on what is on screen as an open menu does: while the
+    /// pointer is down on a control (the stars of Song Info, say), what shows the song
+    /// that played is not moved on to the next one under it, and the click is given to
+    /// the song it was made on. Once the press is over, and when it was made on nothing
+    /// that can be pressed, nothing waits.
+    #[test]
+    fn a_press_on_a_control_is_acted_on_until_it_is_let_go() {
+        let ctx = egui::Context::default();
+        let at = std::cell::Cell::new(egui::Pos2::ZERO);
+        let clicks = std::cell::Cell::new(0);
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let button = ui.button("stars");
+                at.set(button.rect.center());
+                clicks.set(clicks.get() + usize::from(button.clicked()));
+            });
+            output.textures_delta.clear();
+            acted_on(&ctx)
+        };
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(!frame(Vec::new()));
+        let on = at.get();
+        assert!(
+            !frame(vec![egui::Event::PointerMoved(on)]),
+            "only pointed at"
+        );
+        assert!(frame(vec![button(on, true)]), "pressed");
+        assert!(frame(Vec::new()), "held");
+        assert!(!frame(vec![button(on, false)]), "let go: the click is made");
+        assert_eq!(clicks.get(), 1);
+        // A press beside every control holds nothing.
+        let beside = on + egui::vec2(0.0, 200.0);
+        assert!(!frame(vec![
+            egui::Event::PointerMoved(beside),
+            button(beside, true)
+        ]));
+        assert!(!frame(vec![button(beside, false)]));
     }
 
     /// What showed the song that played when it changed is what moves on with it, and
