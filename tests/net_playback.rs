@@ -323,6 +323,162 @@ fn answers_that_keep_ending_early_are_an_error_not_the_end() {
     }
 }
 
+/// A server that answers a request for the file from byte `from` on with the part
+/// from there, as a server that gives parts does: `held` bytes of what is asked for
+/// from the start at once and the rest only when `open` is set, everything else at
+/// once. `ranged` says whether a request for a part that begins later is answered
+/// with that part (or with the whole file, as by a server that gives none). The
+/// requests for a later part are counted in `later`.
+fn held_server(
+    body: Vec<u8>,
+    held: usize,
+    open: Arc<std::sync::atomic::AtomicBool>,
+    ranged: bool,
+    later: Arc<std::sync::atomic::AtomicUsize>,
+) -> net_support::HttpServer {
+    use net_support::{HttpServer, Reply, response};
+    use std::sync::atomic::Ordering;
+    HttpServer::start(move |request| {
+        let from: usize = request
+            .header("range")
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.trim_end_matches('-').parse().ok())
+            .unwrap_or(0);
+        if from > 0 {
+            later.fetch_add(1, Ordering::AcqRel);
+            if !ranged {
+                return Reply::Bytes(response(200, "OK", &[], &body));
+            }
+            let range = format!("bytes {from}-{}/{}", body.len() - 1, body.len());
+            return Reply::Bytes(response(
+                206,
+                "Partial Content",
+                &[("Accept-Ranges", "bytes"), ("Content-Range", &range)],
+                &body[from.min(body.len())..],
+            ));
+        }
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n\
+             Content-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len() - 1,
+            body.len(),
+            body.len()
+        );
+        let mut first = head.into_bytes();
+        first.extend_from_slice(&body[..held]);
+        Reply::Held {
+            first,
+            rest: body[held..].to_vec(),
+            open: open.clone(),
+        }
+    })
+}
+
+/// Opens the file at `url` (taken into memory) on a thread of its own and gives the
+/// decoder, or `None` if it has not opened within ten seconds.
+fn opened_within_ten_seconds(
+    url: String,
+) -> Option<(TrackDecoder, oneum::audio::source::LoadCompletion)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let file = RemoteFile::open(&url).expect("the server answers");
+        let opened = TrackDecoder::open_remote_within(file, &budget(true)).expect("opens");
+        let _ = tx.send(opened);
+    });
+    let (decoder, load) = rx.recv_timeout(Duration::from_secs(10)).ok()?;
+    Some((decoder, load.expect("taken into memory")))
+}
+
+/// A decoder that looks at the end of a file when it opens it (an MP4 file keeps its
+/// tables there) does not wait for the whole file to come from a slow server: after
+/// a moment it asks the server for the end itself. (It waited for every file of up
+/// to four megabytes: the song did not open until all of it had arrived, and from
+/// a slow server it was passed over as one that gives no sound.) Once the rest has
+/// come, the song is the file's, to the sample.
+#[test]
+fn a_file_that_comes_slowly_is_opened_before_all_of_it_is_there() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    for name in ["gap_a.aac.m4a", "gap_a.alac.m4a"] {
+        // The fixture with a quarter of a megabyte of nothing (a `free` box) between
+        // its audio and its tables, which are at its end: as far apart as they are in
+        // a song of some length. (A reader walks through less than that to come to
+        // the tables, and what it walks through is what the loader brings next.)
+        let file = std::fs::read(fixture(name)).expect("fixture");
+        let tables = file
+            .windows(4)
+            .rposition(|name| name == b"moov")
+            .expect("the tables")
+            - 4;
+        const ROOM: u32 = 256 << 10;
+        let mut body = file[..tables].to_vec();
+        body.extend_from_slice(&ROOM.to_be_bytes());
+        body.extend_from_slice(b"free");
+        body.resize(tables + ROOM as usize, 0);
+        body.extend_from_slice(&file[tables..]);
+        let (open, later) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        // The audio comes, and the beginning of what follows it; the rest is held
+        // back until the song has opened.
+        let server = held_server(body, tables + 16, open.clone(), true, Arc::clone(&later));
+        let opened = opened_within_ten_seconds(server.url("/song.m4a"));
+        // Opened with most of the file still to come, and its beginning plays.
+        let first = opened.map(|(mut decoder, load)| {
+            let mut block = Vec::new();
+            let played = decoder.next(&mut block).expect("decodes");
+            (decoder, load.is_complete(), played, block)
+        });
+        // (Let go of before anything is asserted: the threads of the server and of
+        // the loader end with it.)
+        open.store(true, Ordering::Release);
+        let (decoder, complete, played, mut heard) =
+            first.unwrap_or_else(|| panic!("{name}: not opened while the file was held back"));
+        assert!(played && !complete, "{name}");
+        let later: &AtomicUsize = &later;
+        assert!(later.load(Ordering::Acquire) >= 1, "{name}");
+        heard.extend(rest_of(decoder));
+        assert!(heard == from_file(name, None), "{name}");
+    }
+}
+
+/// A server that answered the first request as one that gives parts of a file, and
+/// answers a request for a later part with the whole file: the reader that asked
+/// goes back to waiting for the bytes to come in order, and the song plays. (Waiting
+/// is all it did before; asked for and refused, the read must not be the song's
+/// end.)
+#[test]
+fn a_server_that_gives_no_parts_after_all_is_waited_for() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let name = "gap_a.aac.m4a";
+    let body = std::fs::read(fixture(name)).expect("fixture");
+    let (open, later) = (Arc::new(AtomicBool::new(false)), Arc::default());
+    let server = held_server(body, 1 << 10, open.clone(), false, Arc::clone(&later));
+    let url = server.url("/song.m4a");
+    // The rest of the file comes once the server has been asked for a later part
+    // (and has refused): nothing but the loader can bring the end of the file now.
+    let release = {
+        let (open, later): (_, Arc<AtomicUsize>) = (open.clone(), Arc::clone(&later));
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            while later.load(Ordering::Acquire) == 0 && started.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let asked = later.load(Ordering::Acquire);
+            open.store(true, Ordering::Release);
+            asked
+        })
+    };
+    let opened = opened_within_ten_seconds(url);
+    open.store(true, Ordering::Release);
+    assert_eq!(release.join().expect("joins"), 1, "asked for a later part");
+    let (decoder, _) = opened.expect("opens once the file has come");
+    assert!(rest_of(decoder) == from_file(name, None));
+    assert_eq!(
+        later.load(Ordering::Acquire),
+        1,
+        "not asked again for what the server does not give"
+    );
+}
+
 /// A track of a server that is fed anew (a seek, the next round of a repeated section,
 /// a setting that begins the feed again) is read on from where it is in memory: the
 /// server is not asked for the file a second time.
@@ -373,7 +529,12 @@ fn a_servers_track_that_is_fed_anew_is_not_fetched_again() {
         .expect("feed starts");
     engine.set_playing(true);
     assert!(!play(&mut engine, 8_000), "still playing");
-    let asked = server.media_requests();
+    // How often the file has been asked for from its first byte. (Not counted: a
+    // part further in, which a decoder that looks at the end of a file asks for
+    // itself when the bytes take more than a moment to come, as they may on a
+    // machine that is busy.)
+    let fetched = || server.media_requests() - server.offset_requests();
+    let asked = fetched();
     assert!(asked >= 1);
     for start_ms in [500, 100, 900] {
         engine
@@ -382,16 +543,12 @@ fn a_servers_track_that_is_fed_anew_is_not_fetched_again() {
         assert!(!play(&mut engine, 2_000), "plays on from {start_ms} ms");
     }
     assert!(play(&mut engine, u64::MAX), "plays to its end");
-    assert_eq!(
-        server.media_requests(),
-        asked,
-        "nothing more was asked of the server"
-    );
+    assert_eq!(fetched(), asked, "the file was not asked for again");
     // Stopped, the file is let go of: played again, it is asked for again.
     engine.stop_feeds();
     engine.start_feed(request, 0, slot).expect("feed starts");
     assert!(play(&mut engine, u64::MAX));
-    assert_eq!(server.media_requests(), asked + 1);
+    assert_eq!(fetched(), asked + 1);
 }
 
 /// A song that is stopped while its server has not answered yet keeps no file: the

@@ -9,7 +9,7 @@
 //! Such a track is loaded into memory while it plays whenever it fits (see
 //! `source.rs`), whatever the memory playback setting says: once it is there, the
 //! network dropping out for a moment cannot interrupt it.
-use super::source::{Budget, FileInMemory, Origin};
+use super::source::{Ahead, Budget, FileInMemory, Origin};
 use crate::net::folders::{self, Credentials};
 use crate::net::http::{self, Limits, Stream};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -22,7 +22,8 @@ use symphonia::core::io::MediaSource;
 const CURSORS: usize = 2;
 /// A gap up to this is read through rather than asked for anew.
 const SKIP_BYTES: u64 = 256 << 10;
-/// A reader this far ahead of the loader, or nearer, waits for it.
+/// A reader this far ahead of the loader, or nearer, waits a moment for it before it
+/// asks for its place itself; one further ahead asks at once.
 const NEAR_BYTES: u64 = 4 << 20;
 
 fn limits() -> Limits {
@@ -216,8 +217,16 @@ impl Origin for HttpOrigin {
         Ok(n)
     }
 
-    fn wait_for_loader(&self, ahead: u64) -> bool {
-        ahead <= NEAR_BYTES || !self.ranges.load(Ordering::Acquire)
+    fn ahead_of_loader(&self, ahead: u64) -> Ahead {
+        if ahead == 0 || !self.ranges.load(Ordering::Acquire) {
+            // The loader's connection is bringing these very bytes next; or it is
+            // the only way to them (a server that gives a file only whole).
+            Ahead::Wait
+        } else if ahead <= NEAR_BYTES {
+            Ahead::WaitAMoment
+        } else {
+            Ahead::Read
+        }
     }
 }
 

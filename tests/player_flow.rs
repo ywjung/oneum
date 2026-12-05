@@ -3017,7 +3017,14 @@ fn a_queue_of_a_media_servers_tracks_plays_gaplessly() {
         max_abs_diff(&audio[0].1[FADE_GUARD * 2..], &expected[FADE_GUARD * 2..]),
         0.0
     );
-    assert_eq!(server.media_requests(), 2, "each file is fetched once");
+    // (From its first byte: a part further in, which a decoder that looks at the
+    // end of a file asks for itself when the bytes take more than a moment to come,
+    // is not the file fetched again.)
+    assert_eq!(
+        server.media_requests() - server.offset_requests(),
+        2,
+        "each file is fetched once"
+    );
 }
 
 /// A server that does not answer any more is like a file that is not there: its track

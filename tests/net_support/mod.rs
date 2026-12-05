@@ -61,6 +61,14 @@ pub enum Reply {
     /// These bytes, and then silence: the connection stays open until the client
     /// leaves or the server stops.
     Partial(Vec<u8>),
+    /// `first` at once, and `rest` when `open` has been set (by the test, when it has
+    /// seen what it wanted to see of a client that has only the first part); then
+    /// the connection is closed. A slow connection, without a clock.
+    Held {
+        first: Vec<u8>,
+        rest: Vec<u8>,
+        open: Arc<AtomicBool>,
+    },
     /// Nothing at all, on a connection that stays open the same way.
     Stall,
 }
@@ -190,6 +198,21 @@ fn serve(mut stream: TcpStream, server: SocketAddr, handler: &Handler, stop: &At
         }
         Reply::Partial(bytes) => {
             send(&mut stream, &bytes, stop);
+        }
+        Reply::Held { first, rest, open } => {
+            if !send(&mut stream, &first, stop) {
+                return;
+            }
+            while !open.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !send(&mut stream, &rest, stop) {
+                return;
+            }
+            let _ = stream.shutdown(Shutdown::Write);
         }
         Reply::Stall => {}
     }

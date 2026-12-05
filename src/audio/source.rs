@@ -9,8 +9,9 @@
 //! way ahead of time (see `feed.rs`).
 //!
 //! The same serves a track of a media server on the network (`remote.rs`): there the
-//! bytes come over one connection in order, and a reader that is ahead of them waits
-//! for them rather than asking the server again.
+//! bytes come over one connection in order, and a reader that is a little ahead of
+//! them waits a moment for them before it asks the server for its place itself (see
+//! [`Ahead`]).
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -29,8 +30,13 @@ const MAX_TOTAL_BYTES: u64 = 3 << 29; // 1.5 GiB
 /// …and on a phone never more than this.
 const PHONE_MAX_TOTAL_BYTES: u64 = 256 << 20;
 /// How long a reader sleeps between looks at what the loader has brought (see
-/// [`Origin::wait_for_loader`]).
+/// [`Origin::ahead_of_loader`]).
 const LOADER_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+/// How long a reader that has jumped ahead of the loader waits for it before it reads
+/// at its place itself ([`Ahead::WaitAMoment`]). On a quick network the loader has
+/// brought a few megabytes by then, and nothing more is asked of the server; on a
+/// slow one the reader is not held up for the time the rest of the file takes.
+const LOADER_PATIENCE: std::time::Duration = std::time::Duration::from_millis(300);
 /// The budget when the installed memory cannot be found out.
 const FALLBACK_TOTAL_BYTES: u64 = 1 << 29; // 512 MiB
 
@@ -92,18 +98,40 @@ impl Budget {
     }
 }
 
+/// What a reader does that wants bytes the loader has not brought yet (see
+/// [`Origin::ahead_of_loader`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ahead {
+    /// It reads at its place itself: what is there is had at once.
+    Read,
+    /// It waits for the loader for [`LOADER_PATIENCE`], and reads at its place
+    /// itself if the loader has not come by then (and from then on wherever it is
+    /// ahead: see `MemorySource::alone`).
+    ///
+    /// For a reader that has jumped ahead on a network address (a decoder that looks
+    /// at the end of a file when it opens it, a seek). Reading there costs a request
+    /// of its own, which is saved where the loader is about to bring the bytes. Where
+    /// it is not, the reader must not wait for all that lies between: a decoder
+    /// waited for the whole of a small file before it had so much as opened it, and
+    /// from a slow server that took longer than a song that gives no sound is given.
+    WaitAMoment,
+    /// It waits for the loader, however long that takes: the bytes are the very
+    /// next the loader brings, or they are not to be had in another way.
+    Wait,
+}
+
 /// Where the bytes are before they are in memory: a file on disk, or an address on the
 /// network.
 pub(crate) trait Origin: Send + Sync {
     /// Reads at `offset`: as much as is there, up to `buf.len()` (0 at the end).
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
 
-    /// Whether a reader that is `ahead` bytes ahead of the loader should wait for the
-    /// loader rather than read there itself. A file is read anywhere at once; reading
-    /// a network address out of order costs a request of its own (and some servers
+    /// What a reader does that is `ahead` bytes ahead of the loader (0: it wants the
+    /// next byte the loader brings). A file is read anywhere at once; reading a
+    /// network address out of order costs a request of its own (and some servers
     /// cannot do it at all).
-    fn wait_for_loader(&self, _ahead: u64) -> bool {
-        false
+    fn ahead_of_loader(&self, _ahead: u64) -> Ahead {
+        Ahead::Read
     }
 }
 
@@ -289,7 +317,12 @@ impl FileInMemory {
     }
 
     pub fn into_source(self) -> MemorySource {
-        MemorySource { file: self, pos: 0 }
+        MemorySource {
+            file: self,
+            pos: 0,
+            ahead_since: None,
+            alone: false,
+        }
     }
 }
 
@@ -410,6 +443,32 @@ fn load(origin: &dyn Origin, shared: &Shared, len: u64) {
 pub struct MemorySource {
     file: FileInMemory,
     pos: u64,
+    /// Since when this reader has been ahead of the loader and waiting for it (see
+    /// [`Ahead::WaitAMoment`]). Not begun anew by a seek: a reader that looks at
+    /// several places ahead waits one moment for all of them.
+    ahead_since: Option<std::time::Instant>,
+    /// The loader did not come in that time. It is not quick, then: from here on this
+    /// reader reads at its place itself wherever it has jumped ahead, without waiting
+    /// another moment each time. (A decoder that opens a file looks at its end, then
+    /// at its tables, then at them once more: three moments would be a second.)
+    alone: bool,
+}
+
+impl MemorySource {
+    /// Whether the loader is waited for by a reader that is `ahead` bytes ahead of
+    /// it and reads from `origin`.
+    fn waits_for_loader(&mut self, origin: &dyn Origin, ahead: u64) -> bool {
+        match origin.ahead_of_loader(ahead) {
+            Ahead::Read => false,
+            Ahead::Wait => true,
+            Ahead::WaitAMoment if self.alone => false,
+            Ahead::WaitAMoment => {
+                let since = *self.ahead_since.get_or_insert_with(std::time::Instant::now);
+                self.alone = since.elapsed() >= LOADER_PATIENCE;
+                !self.alone
+            }
+        }
+    }
 }
 
 impl Read for MemorySource {
@@ -419,29 +478,45 @@ impl Read for MemorySource {
             return Ok(0);
         }
         let want = buf.len().min((len - self.pos) as usize);
-        let shared = &self.file.shared;
+        let shared = self.file.shared.clone();
         let n = loop {
             let loaded = shared.loaded.load(Ordering::Acquire);
             if self.pos < loaded {
                 let n = want.min((loaded - self.pos) as usize);
                 let start = self.pos as usize;
                 buf[..n].copy_from_slice(&shared.data()[start..start + n]);
+                // The loader is ahead (again): whatever was waited for has come.
+                self.ahead_since = None;
                 break n;
             }
-            match shared.origin() {
-                // The bytes are on their way (a network address): they are waited
-                // for, unless the loader has ended without them.
-                Some(origin)
-                    if origin.wait_for_loader(self.pos - loaded)
-                        && !shared.stopped.load(Ordering::Acquire) =>
-                {
-                    std::thread::sleep(LOADER_WAIT);
-                }
-                Some(origin) => break origin.read_at(&mut buf[..want], self.pos)?,
+            let Some(origin) = shared.origin() else {
                 // Let go of because everything has come into memory meanwhile: read
                 // it there. (Otherwise the loader gave up and so does this.)
-                None if shared.complete.load(Ordering::Acquire) => {}
-                None => break 0,
+                if shared.complete.load(Ordering::Acquire) {
+                    continue;
+                }
+                break 0;
+            };
+            // The bytes are on their way (a network address): they are waited for,
+            // unless the loader has ended without them.
+            let ahead = self.pos - loaded;
+            let loading = !shared.stopped.load(Ordering::Acquire);
+            if loading && self.waits_for_loader(&*origin, ahead) {
+                std::thread::sleep(LOADER_WAIT);
+                continue;
+            }
+            match origin.read_at(&mut buf[..want], self.pos) {
+                // A server that said it gives parts of a file and now does not (the
+                // origin knows from here on, and says that the loader is to be
+                // waited for): the bytes come with the loader after all.
+                Err(error)
+                    if error.kind() == io::ErrorKind::Unsupported
+                        && loading
+                        && origin.ahead_of_loader(ahead) == Ahead::Wait =>
+                {
+                    tracing::debug!(%error, "read ahead of the loader refused: waiting for it");
+                }
+                read => break read?,
             }
         };
         self.pos += n as u64;
