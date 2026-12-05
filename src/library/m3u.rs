@@ -117,11 +117,15 @@ fn is_remote(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
+        // Local is what begins with a drive letter and nothing else. Every other way
+        // to begin a path reaches the system's devices, and the network is one of
+        // them under more names than can be listed
+        // (`\\?\GLOBALROOT\Device\Mup\host\share\…` is `\\host\share\…`).
         matches!(
             path.components().next(),
-            Some(Component::Prefix(prefix)) if matches!(
+            Some(Component::Prefix(prefix)) if !matches!(
                 prefix.kind(),
-                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_)
             )
         )
     }
@@ -431,10 +435,18 @@ mod tests {
                 "file:////evil.example/share/a.mp3",
                 r"\\?\UNC\evil.example\share\a.mp3",
                 r"\\.\pipe\x",
+                // The same share by the names the system itself knows it under.
+                r"\\?\GLOBALROOT\Device\Mup\evil.example\share\a.mp3",
+                r"\\?\GLOBALROOT\Device\LanmanRedirector\evil.example\share\a.mp3",
             ] {
                 assert_eq!(path_of(line), None, "{line}");
             }
             assert!(!is_remote(Path::new(r"C:\Music\a.mp3")));
+            // A drive letter written the long way is still that drive.
+            assert_eq!(
+                path_of(r"\\?\C:\Music\a.mp3"),
+                Some(PathBuf::from(r"\\?\C:\Music\a.mp3"))
+            );
         }
         // The entry is still listed (it is reported as not found), just never looked at.
         assert_eq!(parse("file://evil.example/share/a.mp3", base).len(), 1);
