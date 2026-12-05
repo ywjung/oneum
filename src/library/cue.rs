@@ -177,6 +177,21 @@ fn folded(name: &str) -> String {
 /// several files, or whose file is not there; `Err` when the folder or a file that may
 /// be it cannot be examined just now, which says nothing about whether it is there.
 pub fn audio_of_checked(sheet_path: &Path, sheet: &Sheet) -> std::io::Result<Option<PathBuf>> {
+    audio_spelled_by(sheet_path, sheet, SYSTEM_GIVES_DISK_SPELLING)
+}
+
+/// Whether the system, asked what a path really is, gives it in the spelling the disk
+/// has for it (a Mac and Windows do) and not as it was asked for (Linux and Android,
+/// whose shared storage opens a file under names in any letter case).
+const SYSTEM_GIVES_DISK_SPELLING: bool = cfg!(any(target_os = "macos", windows));
+
+/// [`audio_of_checked`], for a system that gives the disk's spelling of a path or one
+/// that does not (`system_spells`).
+fn audio_spelled_by(
+    sheet_path: &Path,
+    sheet: &Sheet,
+    system_spells: bool,
+) -> std::io::Result<Option<PathBuf>> {
     let Some(first) = sheet.files.first() else {
         return Ok(None);
     };
@@ -195,9 +210,12 @@ pub fn audio_of_checked(sheet_path: &Path, sheet: &Sheet) -> std::io::Result<Opt
     // Usually the file is there under the name written: then the system gives its
     // spelling in the folder (a volume that ignores letter case or Unicode form opens
     // it under the sheet's), without the folder being listed. Not for a link, whose
-    // resolved name would be its target's.
+    // resolved name would be its target's. And only where the system does give the
+    // disk's spelling: one that gives the path back as it was asked for would have
+    // the file named as the sheet writes it, and the listing below has its name.
     let named = dir.join(name);
-    if super::tags::has_audio_extension(&named)
+    if system_spells
+        && super::tags::has_audio_extension(&named)
         && std::fs::symlink_metadata(&named).is_ok_and(|meta| meta.is_file())
         && let Some(spelled) = std::fs::canonicalize(&named)
             .ok()
@@ -566,6 +584,42 @@ FILE \"Abbey Road.wav\" WAVE\r
             assert_eq!(audio_of(&sheet_path, &written("abbey.flac")), Some(lower));
             assert_eq!(audio_of(&sheet_path, &written("ABBEY.flac")), Some(upper));
         }
+    }
+
+    /// Where the system does not give the disk's spelling of a path (Linux, and
+    /// Android, whose shared storage opens a file under names in any letter case), a
+    /// file that answers to the name a sheet writes is still named as its folder
+    /// lists it: the scan meets it under that name, and under any other it would not
+    /// know it for the sheet's file, and take it in a second time, alone beside the
+    /// sheet's tracks. (There the name was taken as the sheet writes it.)
+    #[test]
+    fn the_image_is_named_as_the_folder_lists_it_where_the_system_does_not_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet_path = dir.path().join("Album.cue");
+        let on_disk = dir.path().join("Abbey Road.WAV");
+        std::fs::write(&on_disk, b"x").unwrap();
+        let sheet = Sheet {
+            files: vec!["abbey road.wav".to_string()],
+            ..Sheet::default()
+        };
+        // (On a disk that tells the cases apart the file does not answer to the
+        // sheet's name, and is found by the listing either way.)
+        for system_spells in [false, true] {
+            assert_eq!(
+                audio_spelled_by(&sheet_path, &sheet, system_spells).unwrap(),
+                Some(on_disk.clone()),
+                "system gives the disk's spelling: {system_spells}"
+            );
+        }
+        // The name as written, where that is the disk's.
+        let exact = Sheet {
+            files: vec!["Abbey Road.WAV".to_string()],
+            ..Sheet::default()
+        };
+        assert_eq!(
+            audio_spelled_by(&sheet_path, &exact, false).unwrap(),
+            Some(on_disk)
+        );
     }
 
     /// A sheet written in the Western code page of Windows (an old rip) is read, and
