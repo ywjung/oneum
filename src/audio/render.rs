@@ -286,6 +286,9 @@ pub struct Renderer {
     starved: bool,
     /// `REFILL_SECONDS` in frames.
     refill_frames: usize,
+    /// Frames of silence given to the scope in a row (at most [`SCOPE_LEN`]: then it
+    /// holds nothing else, and more would change nothing).
+    scope_silence: usize,
     block: [f32; BLOCK * 2],
 }
 
@@ -309,6 +312,7 @@ pub fn render_pair(shared: Arc<RenderShared>, sample_rate: u32) -> (Renderer, Re
         noise: 0x9E37_79B9,
         starved: false,
         refill_frames: refill_frames(sample_rate),
+        scope_silence: 0,
         block: [0.0; BLOCK * 2],
     };
     (
@@ -443,6 +447,7 @@ impl Renderer {
             self.block[a.len()..a.len() + b.len()].copy_from_slice(b);
             chunk.commit_all();
             self.consumed += n as u64;
+            self.scope_silence = 0;
 
             for k in 0..n {
                 if fading_out {
@@ -495,6 +500,15 @@ impl Renderer {
         for s in &mut out[done * channels..] {
             *s = 0.0;
         }
+        // The scope holds what is played, and that is silence here (paused, the ring
+        // dry, the feed at its end): left with the last sound, the spectrum would
+        // stand still and lit until something plays again, and show that old sound
+        // for a moment when it does. Once the scope is all silence it is left alone.
+        let silent = (frames - done).min(SCOPE_LEN - self.scope_silence);
+        for _ in 0..silent {
+            self.shared.scope.push(0.0);
+        }
+        self.scope_silence += silent;
         if underrun {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -904,6 +918,65 @@ mod tests {
         scope.reset();
         scope.latest(&mut four);
         assert_eq!(four, [0.0; 4]);
+    }
+
+    /// The scope holds what is played, and where there is nothing to play, silence
+    /// is: while the ring is dry, while paused, after the end of a feed. (Given only
+    /// the frames that came out of the ring, it kept the last sound for as long as
+    /// nothing came: the spectrum stood still and lit through a stall, and showed the
+    /// sound from before a pause for a moment when playing went on.)
+    #[test]
+    fn the_scope_is_given_the_silence_that_is_played() {
+        let (shared, mut r, mut link) = setup(48_000);
+        let (a, mut tx, _) = feed(1, &[0.5; 4_000], false);
+        link.incoming.push(a).expect("push");
+        shared.set_playing(true);
+        // 3,000 frames are asked for and 2,000 are there: the ring runs dry.
+        let mut out = vec![0.0; 6_000];
+        r.render(&mut out, 2);
+        assert_eq!(shared.underruns(), 1);
+        let mut latest = [9f32; 1_500];
+        shared.scope().latest(&mut latest);
+        assert!(latest[..500].iter().all(|s| *s == 0.5), "the sound");
+        assert!(
+            latest[500..].iter().all(|s| *s == 0.0),
+            "and then the silence that was played"
+        );
+        // Dry for longer than the scope is: it holds silence and nothing else, and
+        // is not written to again for as long as the silence lasts.
+        for _ in 0..4 {
+            r.render(&mut out, 2);
+        }
+        let mut all = vec![9f32; SCOPE_LEN];
+        shared.scope().latest(&mut all);
+        assert!(all.iter().all(|s| *s == 0.0));
+        let written = shared.scope().written.load(Ordering::Relaxed);
+        assert_eq!(written, 2_000 + SCOPE_LEN);
+        r.render(&mut out, 2);
+        assert_eq!(shared.scope().written.load(Ordering::Relaxed), written);
+        // Sound again (enough to go on with): it stands behind the silence, and the
+        // silence that follows it behind the sound.
+        for _ in 0..4_000 {
+            tx.push(0.25).expect("room");
+        }
+        r.render(&mut out, 2);
+        shared.scope().latest(&mut latest);
+        assert!(latest[..500].iter().all(|s| *s == 0.25), "the sound");
+        assert!(latest[500..].iter().all(|s| *s == 0.0), "and silence");
+        // Paused in the middle of sound: the fade-out, and then silence.
+        for _ in 0..4_000 {
+            tx.push(0.25).expect("room");
+        }
+        r.render(&mut out[..2_000], 2);
+        shared.scope().latest(&mut latest);
+        assert_eq!(latest[1_499], 0.25);
+        shared.set_playing(false);
+        r.render(&mut out, 2);
+        shared.scope().latest(&mut latest);
+        assert!(
+            latest[500..].iter().all(|s| *s == 0.0),
+            "silent while paused"
+        );
     }
 
     #[test]
