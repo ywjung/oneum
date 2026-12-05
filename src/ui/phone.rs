@@ -330,6 +330,52 @@ fn song_sheet_lines(
     tapped
 }
 
+/// The lines of the sleep timer's sheet: the times it can be set to, and the way
+/// to switch off one that is `running`. What was tapped: the minutes after which
+/// playing stops, or `None` for no timer.
+///
+/// "Off" is a line of the sheet whether a timer runs or not: with none it is dimmed
+/// and answers nothing. A timer can run out while the sheet is up, and a sheet stands
+/// on the bottom of the screen: a line that went then moved every line above it down
+/// by one, another time to where "Off" had been (see [`song_lines`] for the same in
+/// the sheet of a song).
+fn sleep_sheet_lines(ui: &mut Ui, s: &crate::i18n::Strings, running: bool) -> Option<Option<u64>> {
+    let mut tapped = None;
+    for (minutes, label) in [
+        (15, s.sleep_15),
+        (30, s.sleep_30),
+        (45, s.sleep_45),
+        (60, s.sleep_60),
+        (90, s.sleep_90),
+    ] {
+        if sheet_line(ui, Icon::Clock, label, Look::Plain, true) {
+            tapped = Some(Some(minutes));
+        }
+    }
+    if sheet_line(ui, Icon::Close, s.sleep_off, Look::Warning, running) {
+        tapped = Some(None);
+    }
+    tapped
+}
+
+/// The stars of the rating sheet, of which `current` are given, and under them the
+/// way to take them all away: a line of the sheet whether there are stars to take or
+/// not (dimmed, and answering nothing, when there are none), so that the stars do not
+/// move when the song's stars change under the sheet. The number of stars that was
+/// chosen.
+fn rating_sheet_lines(ui: &mut Ui, s: &crate::i18n::Strings, current: u8) -> Option<u8> {
+    let mut chosen = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space(6.0);
+        chosen = widgets::stars(ui, current, 38.0, Some(s.col_rating));
+        ui.add_space(16.0);
+    });
+    if sheet_line(ui, Icon::Close, s.rating_none, Look::Warning, current > 0) {
+        chosen = Some(0);
+    }
+    chosen
+}
+
 /// How a line of a sheet looks, and what it is to a screen reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Look {
@@ -5625,29 +5671,13 @@ impl OneumApp {
             }
             Sheet::Sleep => {
                 Self::sheet_heading(ui, s.menu_sleep_timer, "");
-                for (minutes, label) in [
-                    (15, s.sleep_15),
-                    (30, s.sleep_30),
-                    (45, s.sleep_45),
-                    (60, s.sleep_60),
-                    (90, s.sleep_90),
-                ] {
-                    if Self::sheet_item(ui, Icon::Clock, label, false) {
-                        self.core
-                            .player
-                            .send(Command::SetSleepTimer(Some(Duration::from_secs(
-                                minutes * 60,
-                            ))));
-                        return true;
-                    }
-                }
-                if self.player.sleep_at.is_some()
-                    && Self::sheet_item(ui, Icon::Close, s.sleep_off, true)
-                {
-                    self.core.player.send(Command::SetSleepTimer(None));
-                    return true;
-                }
-                false
+                let running = self.player.sleep_at.is_some();
+                let Some(timer) = sleep_sheet_lines(ui, s, running) else {
+                    return false;
+                };
+                let after = timer.map(|minutes| Duration::from_secs(minutes * 60));
+                self.core.player.send(Command::SetSleepTimer(after));
+                true
             }
             Sheet::Rating(tracks) => {
                 Self::sheet_heading(ui, s.col_rating, "");
@@ -5656,16 +5686,7 @@ impl OneumApp {
                     .first()
                     .and_then(|id| self.snapshot.get(*id))
                     .map_or(0, |track| track.rating);
-                let mut chosen = None;
-                ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    chosen = widgets::stars(ui, current, 38.0, Some(s.col_rating));
-                    ui.add_space(16.0);
-                });
-                if current > 0 && Self::sheet_item(ui, Icon::Close, s.rating_none, true) {
-                    chosen = Some(0);
-                }
-                match chosen {
+                match rating_sheet_lines(ui, s, current) {
                     Some(stars) => {
                         actions.push(Action::SetRating(tracks.clone(), stars));
                         true
@@ -6049,6 +6070,102 @@ mod tests {
             let index = lines.iter().position(|each| *each == line).unwrap();
             pos2(200.0, self.top + 52.0 * (index as f32 + 0.5))
         }
+    }
+
+    /// What a sheet drawn by `draw` is like on the screen of a phone: how tall its
+    /// lines are together, and what a tap at `at` (counted from the top of the first
+    /// line) is answered with.
+    fn sheet_tapped<T>(at: f32, mut draw: impl FnMut(&mut Ui) -> Option<T>) -> (f32, Option<T>) {
+        let ctx = egui::Context::default();
+        let mut height = 0.0;
+        let mut pass = |events: Vec<egui::Event>, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1000.0))),
+                events,
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut tapped = None;
+            let mut top = 0.0;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                top = ui.cursor().top();
+                tapped = draw(ui);
+                height = ui.cursor().top() - top;
+            });
+            // (The font texture is not drawn anywhere here.)
+            output.textures_delta.clear();
+            (top, tapped)
+        };
+        let (top, _) = pass(Vec::new(), 0.0);
+        let finger = |pressed| {
+            let at = pos2(200.0, top + at);
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        let (_, down) = pass(finger(true), 0.05);
+        let (_, up) = pass(finger(false), 0.10);
+        (height, down.or(up))
+    }
+
+    /// The sleep timer's sheet is up when the timer runs out (or is set from
+    /// elsewhere): its lines stay where they are. The way to switch the timer off is
+    /// a line of the sheet whether a timer runs or not, dimmed and answering nothing
+    /// when none does. (It came and went: the sheet stands on the bottom of the
+    /// screen, so every time above it moved by a line, "In 90 Minutes" to where "Off"
+    /// had been under a finger that came to switch the timer off as it ran out.)
+    #[test]
+    fn the_lines_of_the_sleep_sheet_stay_put_when_the_timer_ends() {
+        let s = &crate::i18n::EN;
+        let sleep =
+            |running: bool, at: f32| sheet_tapped(at, |ui| sleep_sheet_lines(ui, s, running));
+        // Six lines of 52 points: five times and "Off", the last.
+        let ninety = 52.0 * 4.5;
+        let off = 52.0 * 5.5;
+        assert_eq!(sleep(true, off), (52.0 * 6.0, Some(None)));
+        assert_eq!(
+            sleep(false, off),
+            (52.0 * 6.0, None),
+            "no timer to switch off"
+        );
+        for running in [true, false] {
+            assert_eq!(
+                sleep(running, ninety).1,
+                Some(Some(90)),
+                "running: {running}"
+            );
+            assert_eq!(
+                sleep(running, 52.0 * 0.5).1,
+                Some(Some(15)),
+                "running: {running}"
+            );
+        }
+    }
+
+    /// The same of the rating sheet: the way to take the stars away is a line of it
+    /// whether the song has stars or not (it answers nothing when it has none), so
+    /// the stars above it do not move when the song's stars change under the sheet.
+    #[test]
+    fn the_lines_of_the_rating_sheet_stay_put_when_the_stars_change() {
+        let s = &crate::i18n::EN;
+        let rating =
+            |current: u8, at: f32| sheet_tapped(at, |ui| rating_sheet_lines(ui, s, current));
+        let (with_stars, _) = rating(3, 0.0);
+        let (without, _) = rating(0, 0.0);
+        assert_eq!(with_stars, without, "as tall with stars as without");
+        // The last line takes the stars away from a song that has some.
+        let none = with_stars - 26.0;
+        assert_eq!(rating(3, none).1, Some(0));
+        assert_eq!(rating(0, none).1, None);
+        // (The stars themselves, in the middle of the sheet's width: the third.)
+        assert_eq!(rating(0, 6.0 + 19.0).1, Some(3));
     }
 
     fn song_now() -> SongNow {
