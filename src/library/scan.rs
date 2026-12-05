@@ -664,6 +664,18 @@ fn is_denied(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::PermissionDenied
 }
 
+/// Whether the system says that nothing is at a path: no entry of that name ("not
+/// found"), or a file on the way where a folder would have to be ("not a directory":
+/// a link whose target was a folder once). Either way it is positively not there, as
+/// [`file_is_gone`] takes it; an error that keeps a place from being looked at
+/// (see [`is_denied`], an I/O error) says no such thing.
+fn is_absent(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 /// Notes what the walk of `dir` could not see for `err` (not a file that vanished,
 /// nor a link that leads in a circle): a place it is not let into, or part of a folder
 /// that cannot be read at all (see `WalkResult::closed` and `unreadable`). `trail` is
@@ -978,10 +990,7 @@ pub(super) fn file_is_gone(path: &Path) -> bool {
     // its audio file is gone).
     if let Some(sheet_path) = super::cue::sheet_of(path) {
         return match super::cue::read_checked(sheet_path) {
-            Err(err) => matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ),
+            Err(err) => is_absent(&err),
             // There, but not a usable sheet any more.
             Ok(None) => true,
             Ok(Some(sheet)) => {
@@ -1001,10 +1010,7 @@ pub(super) fn file_is_gone(path: &Path) -> bool {
     }
     match fs::metadata(path) {
         Ok(meta) => !meta.is_file(),
-        Err(err) => matches!(
-            err.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-        ),
+        Err(err) => is_absent(&err),
     }
 }
 
@@ -1876,11 +1882,15 @@ fn walk(
 ) -> WalkResult {
     let counters = &inner.counters;
     let mut result = WalkResult::default();
+    // Directories that count as ones that cannot be read (tests only, see
+    // `Library::debug_fail_reading`), and how many of them this walk came to.
+    let failing: HashSet<PathBuf> = lock(&inner.fail_reading).clone();
+    let failed = std::cell::Cell::new(0usize);
     for dir in dirs {
         match fs::symlink_metadata(dir) {
             Ok(_) => {}
             // The directory is gone: whatever was known below it is missing.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if is_absent(&err) => continue,
             Err(err) if is_denied(&err) => {
                 result.closed.push(dir.clone());
                 continue;
@@ -1889,6 +1899,10 @@ fn walk(
                 result.unreadable += 1;
                 continue;
             }
+        }
+        if failing.contains(dir) {
+            result.unreadable += 1;
+            continue;
         }
         // The directory being listed at each depth of the walk, and those whose
         // entries were asked for one by one (see `closed_entries_of`).
@@ -1915,6 +1929,10 @@ fn walk(
                 if is_hidden(entry.file_name()) {
                     return false;
                 }
+                if !failing.is_empty() && failing.contains(entry.path()) {
+                    failed.set(failed.get() + 1);
+                    return false;
+                }
                 // (Asked only where there are such folders: elsewhere it would cost a
                 // look at every entry for nothing.)
                 if cfg!(windows) && entry.metadata().is_ok_and(|meta| is_system_folder(&meta)) {
@@ -1933,9 +1951,9 @@ fn walk(
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
-                    let vanished = err
-                        .io_error()
-                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
+                    // Gone since its folder was listed, or a link that leads nowhere
+                    // (to nothing, or through a file): there is nothing there to see.
+                    let vanished = err.io_error().is_some_and(is_absent);
                     // A link that points (directly or in a circle) at itself resolves to
                     // nothing, just like a dangling one.
                     let link_loop = err.loop_ancestor().is_some()
@@ -2059,6 +2077,7 @@ fn walk(
                 return result;
             }
         }
+        result.unreadable += failed.take();
     }
     result.finished = true;
     result
@@ -3370,14 +3389,7 @@ fn check_loose_sheet(
         Ok((meta, Some(sheet))) => (meta, sheet),
         // Not a sheet any more.
         Ok((_, None)) => return all_gone(false),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return all_gone(!folder_exists);
-        }
+        Err(err) if is_absent(&err) => return all_gone(!folder_exists),
         Err(_) => return,
     };
     let audio = match super::cue::audio_of_checked(sheet_path, &sheet) {

@@ -521,6 +521,9 @@ pub(crate) struct Inner {
     /// Makes the next folder scan panic (tests of the scan thread's containment).
     #[cfg(test)]
     panic_in_next_scan: AtomicBool,
+    /// Directories a scan takes for ones that cannot be read (tests only, see
+    /// [`Library::debug_fail_reading`]); empty in the app.
+    fail_reading: Mutex<HashSet<PathBuf>>,
     /// Minimum time between snapshot rebuilds during a scan, in milliseconds.
     publish_interval_ms: AtomicU64,
     tag_reads: AtomicU64,
@@ -1826,6 +1829,7 @@ impl Library {
             prints_due: AtomicBool::new(true),
             #[cfg(test)]
             panic_in_next_scan: AtomicBool::new(false),
+            fail_reading: Mutex::new(HashSet::new()),
             publish_interval_ms: AtomicU64::new(scan::PUBLISH_INTERVAL.as_millis() as u64),
             tag_reads: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
@@ -3494,6 +3498,20 @@ impl Library {
             self.inner
                 .scan
                 .request_root(&self.inner.counters, root_id, Some(dirs));
+        }
+    }
+
+    /// Makes scans take the directory `dir` for one that cannot be read (as with an
+    /// I/O error: a disk or a share in trouble, which makes a scan that concludes
+    /// nothing from what it did not see), or for what it is again. Lets tests have
+    /// such a scan, which no disk gives on demand.
+    #[doc(hidden)]
+    pub fn debug_fail_reading(&self, dir: &Path, fail: bool) {
+        let mut failing = lock(&self.inner.fail_reading);
+        if fail {
+            failing.insert(dir.to_path_buf());
+        } else {
+            failing.remove(dir);
         }
     }
 
