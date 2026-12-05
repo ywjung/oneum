@@ -16,9 +16,11 @@
 //!   scan incomplete, and an incomplete scan removes and marks nothing);
 //! - the file itself is confirmed absent ("not found", not "permission denied");
 //! - the folder is demonstrably the folder we know: at least one known file is still
-//!   there, or was found again under a new name. A folder path that exists but holds
-//!   none of the known files (a stale mount point, a recreated directory) is treated
-//!   like an offline folder: its tracks become unavailable and none is removed.
+//!   there, or was found again in it under a new name. A folder path that exists but
+//!   holds none of the known files (a stale mount point, a recreated directory) is
+//!   treated like an offline folder: its tracks become unavailable and none is
+//!   removed. (A copy of one of its songs in another music folder shows nothing about
+//!   it.)
 use super::tags::{self, FileTags, ReadError};
 use super::{FollowedLink, Inner, art, lock, unix_now};
 use crate::model::{Track, TrackId};
@@ -2261,20 +2263,32 @@ fn refresh_folder_art(
     }
 }
 
+/// What [`relink_moved`] reconnected.
+#[derive(Default)]
+struct Relinked {
+    /// Every track that has its file again: as its own row, or handed over to the row
+    /// of a file the library had already.
+    done: HashSet<TrackId>,
+    /// Of the scan's own missing tracks, those whose file the scan itself found (in
+    /// the folder it scans, that is). Only these show that the folder is the one that
+    /// was scanned before: a file that came into another music folder, or one that has
+    /// been there for long, is as much there while this folder's drive is away.
+    found_here: Vec<TrackId>,
+}
+
 /// Reconnects tracks whose files are gone with files that have just been found.
 ///
 /// "Gone" are this scan's missing tracks and every track in the library that is
 /// currently unavailable; "found" are the tracks this scan added and those other scans
 /// added in the last couple of minutes. That covers a file moved to another music folder
 /// (whichever folder is scanned first) and a move the watcher reported in two parts.
-/// Returns the ids that were reconnected.
 fn relink_moved(
     inner: &Inner,
     missing: &[TrackId],
     new_ids: &[TrackId],
     cancel: &AtomicBool,
-) -> HashSet<TrackId> {
-    let mut relinked = HashSet::new();
+) -> Relinked {
+    let mut relinked = Relinked::default();
     if missing.is_empty() && new_ids.is_empty() && lock(&inner.recently_added).is_empty() {
         return relinked; // nothing was found that a missing track could have moved to
     }
@@ -2327,6 +2341,7 @@ fn relink_moved(
         return relinked;
     }
     let confirmed: HashSet<TrackId> = missing.iter().copied().collect();
+    let came: HashSet<TrackId> = new_ids.iter().copied().collect();
     let paths: HashMap<TrackId, &Path> = gone.iter().map(|t| (t.id, t.path.as_path())).collect();
     // Tracks from elsewhere in the library are only taken if their file is really gone
     // (the "unavailable" flag may be stale); this scan's own were checked already.
@@ -2363,7 +2378,10 @@ fn relink_moved(
                     let mut state = lock(&inner.state);
                     state.remove(take);
                     state.insert(row.track, row.art_from_folder);
-                    relinked.insert(keep);
+                    relinked.done.insert(keep);
+                    if confirmed.contains(&keep) && came.contains(&take) {
+                        relinked.found_here.push(keep);
+                    }
                     moved.push((keep, take));
                 }
                 Ok(None) => {}
@@ -2383,7 +2401,7 @@ fn relink_moved(
                     let mut state = lock(&inner.state);
                     state.remove(gone);
                     state.insert(row.track, row.art_from_folder);
-                    relinked.insert(gone);
+                    relinked.done.insert(gone);
                 }
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "could not hand a gone track's marks over"),
@@ -2570,23 +2588,27 @@ fn finish_scan(
 
     let root_present = root_path.is_dir();
     let mut relinked = 0;
+    let mut found_here: Vec<TrackId> = Vec::new();
     let mut held = SoundsHeld::default();
     if root_present {
         let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
-        let done = relink_moved(inner, &ids, new_ids, cancel);
-        relinked = done.len();
-        missing.retain(|(_, id)| !done.contains(id));
+        let again = relink_moved(inner, &ids, new_ids, cancel);
+        relinked = again.done.len();
+        missing.retain(|(_, id)| !again.done.contains(id));
+        found_here = again.found_here;
         let left: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
         held = sounds_held(inner, &left, new_ids, cancel);
     }
 
     // Is this the folder we know? Evidence is a file that was already known and is still
-    // there, or one found again under a new name. Without any, the path is treated like
-    // an offline folder — and stays in doubt (`unconfirmed_after`) until a track from
-    // before that moment is seen again: files that have appeared at the path since are
-    // known too by then, but they prove nothing about the old ones. (One found again
-    // under new tags and a new name, by its sound, lets its own song go, not the others:
-    // see `sounds_held`.)
+    // there, or one that this scan found again in the folder under a new name. Without
+    // any, the path is treated like an offline folder — and stays in doubt
+    // (`unconfirmed_after`) until a track from before that moment is seen again: files
+    // that have appeared at the path since are known too by then, but they prove nothing
+    // about the old ones. (One found again under new tags and a new name, by its sound,
+    // lets its own song go, not the others: see `sounds_held`. Nor does a song of which
+    // another music folder has a copy show anything: the copy takes over what was done
+    // with it, see `relink_moved`, and is there whether this folder's drive is or not.)
     let unconfirmed = lock(&inner.state)
         .root(root_id)
         .and_then(|root| root.unconfirmed_after);
@@ -2611,16 +2633,19 @@ fn finish_scan(
         true
     } else {
         root_present
-            && (relinked > 0
+            && (found_here.iter().any(|id| counts(*id))
                 || seen_by_walk(&counts)
                 || other_tracks_exist(inner, root_id, known, newest_before, counts))
     };
     // A folder in doubt is so about the tracks from before the doubt began. Those added
     // since were found in the folder as it has been since: for them, a file known
-    // since then that is still there shows that it is that folder, and one of them
-    // that has gone is gone (not kept as unavailable for ever).
-    let alive_since =
-        root_present && unconfirmed.is_some_and(|limit| seen_by_walk(&|id: TrackId| id > limit));
+    // since then that is still there (or found again in it) shows that it is that
+    // folder, and one of them that has gone is gone (not kept as unavailable for ever).
+    let alive_since = root_present
+        && unconfirmed.is_some_and(|limit| {
+            let since = |id: TrackId| id > limit;
+            found_here.iter().any(|id| since(*id)) || seen_by_walk(&since)
+        });
     // (A song whose sound came in this scan under other tags is not in doubt: its file
     // is plainly not lost with a drive, though the folder is not known by it.)
     let in_doubt = |id: TrackId| {

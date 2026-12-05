@@ -866,6 +866,133 @@ fn emptied_mount_point_does_not_wipe_the_library() {
     assert!(by_title(&library, "One").available);
 }
 
+/// A music folder that is merely away (its path is there, none of its files are),
+/// with one of its songs also in another music folder as a plain copy: the copy takes
+/// over what was done with that song, and that is all it shows. The other songs of
+/// the folder are kept as those of any folder that is away, and are there again when
+/// it is back. (The copy was taken for proof that the folder was the one known, and
+/// every other song of it that nothing was done with left the library.)
+#[test]
+fn a_copy_elsewhere_does_not_let_the_songs_of_a_folder_that_is_away_go() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let other = env.dir.path().join("other music");
+    write_tagged_wav(&music.join("a/one.wav"), 300, "One", "Artist", "Album");
+    write_tagged_wav(&music.join("a/two.wav"), 400, "Two", "Artist", "Album");
+    write_tagged_wav(&music.join("a/three.wav"), 500, "Three", "Artist", "Album");
+    fs::create_dir_all(&other).unwrap();
+    fs::copy(music.join("a/one.wav"), other.join("one.wav")).unwrap();
+    let (library, _) = env.open_scanned();
+    library.add_folder(&other).unwrap();
+    wait_scan(&library);
+    assert_eq!(library.snapshot().len(), 4);
+    // The copy has been in the library for long (not within the minutes a move takes).
+    library.debug_forget_recently_added();
+    let two = by_title(&library, "Two");
+    let three = by_title(&library, "Three");
+    library.record_play(three.id);
+
+    let away = env.dir.path().join("elsewhere");
+    fs::rename(music.join("a"), &away).unwrap();
+    assert_eq!(fs::read_dir(&music).unwrap().count(), 0);
+    rescan(&library);
+    for (id, title) in [(two.id, "Two"), (three.id, "Three")] {
+        let kept = library
+            .track(id)
+            .unwrap_or_else(|| panic!("{title} is kept: its folder is away"));
+        assert!(!kept.available, "{title}");
+    }
+    // And at the scans after that one.
+    rescan(&library);
+    assert!(library.track(two.id).is_some());
+
+    fs::rename(&away, music.join("a")).unwrap();
+    rescan(&library);
+    assert!(library.track(two.id).unwrap().available);
+    let back = library.track(three.id).unwrap();
+    assert!(back.available);
+    assert_eq!(back.play_count, 1);
+}
+
+/// The same with a copy that has only just come into the library (a collection that
+/// is being brought to another music folder while the drive of the first is away):
+/// the song found there is the one that went, and the others of the folder are kept.
+#[test]
+fn a_song_found_in_another_folder_does_not_let_the_others_of_its_folder_go() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let other = env.dir.path().join("other music");
+    write_tagged_wav(&music.join("a/one.wav"), 300, "One", "Artist", "Album");
+    write_tagged_wav(&music.join("a/two.wav"), 400, "Two", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    let one = by_title(&library, "One");
+    let two = by_title(&library, "Two");
+    library.record_play(one.id);
+
+    // The drive goes (its mount point stays), and a copy of one song is put into
+    // another music folder, which is scanned first.
+    let away = env.dir.path().join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    fs::copy(music.join("a/one.wav"), other.join("one.wav")).unwrap();
+    fs::rename(music.join("a"), &away).unwrap();
+    let other_root = library.add_folder(&other).unwrap();
+    wait_scan(&library);
+    rescan(&library);
+
+    let found = library.track(one.id).expect("the song that was found");
+    assert_eq!(found.path, other.join("one.wav"));
+    assert_eq!(found.root_id, Some(other_root));
+    assert_eq!(found.play_count, 1);
+    let kept = library
+        .track(two.id)
+        .expect("not found: kept, its folder is away");
+    assert!(!kept.available);
+
+    fs::rename(&away, music.join("a")).unwrap();
+    rescan(&library);
+    assert!(library.track(two.id).unwrap().available);
+}
+
+/// A folder in doubt (none of the files known before were found: another drive at
+/// its path?) with files that came since: one of those found again under a new name
+/// shows nothing about the songs from before, which stay in doubt. (It ended the
+/// doubt, and the songs from before left the library.)
+#[test]
+fn a_newer_file_renamed_in_a_folder_in_doubt_does_not_end_the_doubt() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("old.wav"), 1000, "Old", "Band", "Then");
+    let (library, _) = env.open_scanned();
+    let old = by_title(&library, "Old");
+    let real = env.dir.path().join("the drive");
+    fs::create_dir_all(&real).unwrap();
+    fs::rename(music.join("old.wav"), real.join("old.wav")).unwrap();
+    write_tagged_wav(&music.join("new1.wav"), 1100, "New One", "Band", "Now");
+    write_tagged_wav(&music.join("new2.wav"), 1200, "New Two", "Band", "Now");
+    rescan(&library);
+    assert!(!library.track(old.id).unwrap().available, "kept, in doubt");
+    let new1 = by_title(&library, "New One");
+    let new2 = by_title(&library, "New Two");
+    library.debug_forget_recently_added();
+
+    fs::rename(music.join("new1.wav"), music.join("renamed.wav")).unwrap();
+    fs::remove_file(music.join("new2.wav")).unwrap();
+    rescan(&library);
+    let renamed = library.track(new1.id).expect("the renamed file's row");
+    assert_eq!(renamed.path, music.join("renamed.wav"));
+    assert!(
+        library.track(new2.id).is_none(),
+        "a file that came since and went goes"
+    );
+    let kept = library.track(old.id).expect("still kept, in doubt");
+    assert!(!kept.available);
+
+    // The drive is back: the song from before is there as it was.
+    fs::rename(real.join("old.wav"), music.join("old.wav")).unwrap();
+    rescan(&library);
+    assert!(library.track(old.id).unwrap().available);
+}
+
 #[test]
 fn moved_file_is_relinked() {
     let env = TestEnv::new();
