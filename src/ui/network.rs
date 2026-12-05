@@ -15,6 +15,7 @@ use crate::net::folders::{self, Credentials, Folder};
 use crate::net::{NetError, dav, ssdp, upnp};
 use crate::platform::secrets::Secret;
 use eframe::egui::{self, Align2, RichText, Sense, Ui};
+use std::collections::VecDeque;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -151,7 +152,12 @@ enum Event {
         /// Whether more of the folder follows.
         more: bool,
     },
-    Added(Option<upnp::Server>),
+    /// A media server was looked for at an address the listener gave.
+    Added {
+        /// The listing that was awaited when the address was given.
+        ticket: u64,
+        server: Option<upnp::Server>,
+    },
 }
 
 pub(super) struct Browser {
@@ -177,10 +183,12 @@ pub(super) struct Browser {
     /// Which listing is awaited. An answer to an earlier one is dropped, and the
     /// thread that reads a long folder stops when it sees another number here.
     ticket: Arc<AtomicU64>,
-    adding: bool,
+    /// How many addresses the listener gave are being asked, each on a thread of its
+    /// own.
+    adding: usize,
     add_failed: bool,
-    /// A server added by its address, for the app to keep in the settings.
-    added: Option<upnp::Server>,
+    /// Servers added by their addresses, for the app to keep in the settings.
+    added: VecDeque<upnp::Server>,
     /// The network folder that is open (`server` then stands for it by its name).
     folder: Option<Folder>,
     /// Why the open folder could not be read.
@@ -212,9 +220,9 @@ impl Browser {
             loading: false,
             failed: false,
             ticket: Arc::new(AtomicU64::new(0)),
-            adding: false,
+            adding: 0,
             add_failed: false,
-            added: None,
+            added: VecDeque::new(),
             folder: None,
             why: None,
             tried: None,
@@ -301,21 +309,28 @@ impl Browser {
                     password,
                     result,
                 } => self.tried = Some((folder, password, result)),
-                Event::Added(server) => {
-                    self.adding = false;
-                    self.add_failed = server.is_none();
-                    if let Some(server) = &server {
+                Event::Added { ticket, server } => {
+                    self.adding = self.adding.saturating_sub(1);
+                    let Some(server) = server else {
+                        self.add_failed = true;
+                        continue;
+                    };
+                    // The answer comes when it comes. It opens the server for a
+                    // listener who is still where they gave the address; one who has
+                    // opened something else by then goes on looking at that. The
+                    // server is kept either way.
+                    if ticket == self.ticket.load(Ordering::Acquire) {
                         self.open(server.clone());
                     }
-                    self.added = server;
+                    self.added.push_back(server);
                 }
             }
         }
     }
 
-    /// The server added by address since the last call, to be kept.
+    /// A server added by its address that has not been handed out yet, to be kept.
     pub(super) fn take_added(&mut self) -> Option<upnp::Server> {
-        self.added.take()
+        self.added.pop_front()
     }
 
     /// Asks whether a folder the listener wants to add is there, as who they say.
@@ -408,15 +423,30 @@ impl Browser {
     /// Looks for a media server at what the listener typed: the address of a device
     /// description (`http://…`), or a host (name or number, with or without a port)
     /// that is then asked directly, without the network-wide question.
+    ///
+    /// An address given while another is still being asked is asked too, each on a
+    /// thread of its own: none is dropped.
     pub(super) fn add_by_address(&mut self, text: &str) {
         let text = text.trim().to_owned();
-        if text.is_empty() || self.adding {
+        if text.is_empty() {
             return;
         }
         self.add_failed = false;
-        self.adding = self.run("oneum-net-add", move |tx| {
-            let _ = tx.send(Event::Added(server_at(&text)));
+        // What the listener looks at now: the answer opens the server only if that
+        // is still so when it comes (see `poll`).
+        let ticket = self.ticket.load(Ordering::Acquire);
+        let asked = self.run("oneum-net-add", move |tx| {
+            let _ = tx.send(Event::Added {
+                ticket,
+                server: server_at(&text),
+            });
         });
+        if asked {
+            self.adding += 1;
+        } else {
+            // The address could not even be asked: said, not passed over.
+            self.add_failed = true;
+        }
     }
 
     fn next_ticket(&mut self) -> u64 {
@@ -746,7 +776,7 @@ impl OneumApp {
     pub(super) fn sync_network(&mut self) {
         self.network.poll();
         self.take_tried_folder();
-        if let Some(server) = self.network.take_added() {
+        while let Some(server) = self.network.take_added() {
             let known = self
                 .settings
                 .network_servers
@@ -813,7 +843,7 @@ impl OneumApp {
             if ui.add(button(s.folder_add)).clicked() {
                 self.folder_form = Some(super::network_folders::FolderForm::new());
             }
-            if self.network.searching || self.network.adding {
+            if self.network.searching || self.network.adding > 0 {
                 widgets::working(ui, 18.0);
                 ui.label(RichText::new(s.network_searching).color(theme::dim(ui)));
             }
@@ -1185,7 +1215,7 @@ impl OneumApp {
             "failed": network.failed,
             "searching": network.searching,
             "found": network.found.len(),
-            "adding": network.adding,
+            "adding": network.adding > 0,
             "add_failed": network.add_failed,
             "saved": self
                 .settings
@@ -1309,6 +1339,147 @@ mod tests {
     fn a_length_the_server_does_not_tell_is_left_empty() {
         assert_eq!(length(0), "");
         assert_eq!(length(61_000), "1:01");
+    }
+}
+
+#[cfg(test)]
+mod add_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+
+    /// A media server on this device that describes itself by a name to whoever asks
+    /// it anything (so its folders cannot be read: a description is no list).
+    struct Described {
+        address: SocketAddr,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Described {
+        fn start(name: &'static str) -> Described {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a port on this device");
+            let address = listener.local_addr().expect("the port's number");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // The head of the request, byte by byte to its empty line.
+                    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+                    while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                        head.push(byte[0]);
+                    }
+                    let body = format!(
+                        "<root><device><friendlyName>{name}</friendlyName>\
+                         <UDN>uuid:{name}</UDN><serviceList><service>\
+                         <serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>\
+                         <controlURL>/ctl</controlURL></service></serviceList></device></root>"
+                    );
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Described { address, stop }
+        }
+
+        fn location(&self) -> String {
+            format!("http://{}/desc.xml", self.address)
+        }
+    }
+
+    impl Drop for Described {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            // (The thread waits for a connection: this one lets it see the word.)
+            let _ = TcpStream::connect(self.address);
+        }
+    }
+
+    /// Takes what the threads bring until `done` says so; a few seconds at most.
+    fn poll_until(browser: &mut Browser, mut done: impl FnMut(&mut Browser) -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            browser.poll();
+            if done(browser) {
+                return;
+            }
+            assert!(Instant::now() < until, "the answer did not come");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open_name(browser: &Browser) -> Option<&str> {
+        browser.server.as_ref().map(|server| server.name.as_str())
+    }
+
+    /// A server found at the address the listener gave is opened, and handed out to
+    /// be kept.
+    #[test]
+    fn a_server_added_by_its_address_is_opened_and_kept() {
+        let one = Described::start("One");
+        let mut browser = Browser::new(egui::Context::default());
+        browser.add_by_address(&one.location());
+        let mut kept = Vec::new();
+        poll_until(&mut browser, |browser| {
+            kept.extend(browser.take_added());
+            !kept.is_empty()
+        });
+        assert_eq!(kept[0].name, "One");
+        assert_eq!(open_name(&browser), Some("One"));
+    }
+
+    /// The answer to an address comes when it comes. A listener who has opened
+    /// something else by then goes on looking at that: the server that was found is
+    /// kept, and does not take the place of what is open.
+    #[test]
+    fn a_server_added_by_its_address_does_not_take_the_place_of_what_was_opened_since() {
+        let one = Described::start("One");
+        let mut browser = Browser::new(egui::Context::default());
+        browser.add_by_address(&one.location());
+        // (A server whose address is none: it is asked nothing over the network.)
+        browser.open(upnp::Server {
+            name: "Other".into(),
+            udn: "uuid:other".into(),
+            location: "other".into(),
+            control_url: "other".into(),
+        });
+        let mut kept = Vec::new();
+        poll_until(&mut browser, |browser| {
+            kept.extend(browser.take_added());
+            !kept.is_empty()
+        });
+        assert_eq!(kept[0].name, "One");
+        assert_eq!(open_name(&browser), Some("Other"));
+    }
+
+    /// An address given while another is still being asked is asked too: neither of
+    /// the two servers is lost. One where no server is says so.
+    #[test]
+    fn an_address_given_while_another_is_asked_is_not_dropped() {
+        let (one, two) = (Described::start("One"), Described::start("Two"));
+        let mut browser = Browser::new(egui::Context::default());
+        browser.add_by_address(&one.location());
+        browser.add_by_address(&two.location());
+        let mut kept: Vec<String> = Vec::new();
+        poll_until(&mut browser, |browser| {
+            kept.extend(browser.take_added().map(|server| server.name));
+            kept.len() == 2
+        });
+        kept.sort();
+        assert_eq!(kept, ["One", "Two"]);
+        assert!(!browser.add_failed);
+        // (An address that is none: nothing is asked over the network.)
+        browser.add_by_address("http://no address");
+        poll_until(&mut browser, |browser| browser.add_failed);
+        assert!(browser.take_added().is_none());
     }
 }
 
