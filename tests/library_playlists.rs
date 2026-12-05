@@ -1294,6 +1294,35 @@ fn library_data_that_fails_halfway_is_taken_in_whole_at_the_next_try() {
     whole(&other);
 }
 
+/// Library data taken in while a song plays leaves the play that is going on where it
+/// is: how long it is listened to is still written to it afterwards, not lost with a
+/// history that was written anew around it.
+#[test]
+fn library_data_taken_in_while_a_song_plays_leaves_its_play_in_place() {
+    let env = TestEnv::new();
+    let (library, ids) = library_with_tracks(&env);
+    // The data of another device: a play of long ago.
+    library.record_play(ids[1]);
+    let file = env.dir.path().join("data.json");
+    library.export_data(&file, &[]).expect("writes");
+    let mut data: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    data["plays"][0][1] = serde_json::json!(1_000_000_000);
+    fs::write(&file, data.to_string()).unwrap();
+
+    library.record_play(ids[0]);
+    library.record_listened(ids[0], 1_000);
+    library.import_data(&file).expect("takes in");
+    library.record_listened(ids[0], 9_000);
+    let plays = library.plays_since(0);
+    assert_eq!(plays.len(), 3, "the play of long ago came in: {plays:?}");
+    assert_eq!(plays[0], (ids[1], 1_000_000_000, None));
+    let going_on = plays.iter().find(|play| play.0 == ids[0]).expect("counted");
+    assert_eq!(going_on.2, Some(9_000), "written to the play that goes on");
+    // And what was heard last is still told by the time, not by what came in last.
+    assert_eq!(library.recent_plays(10), [ids[0], ids[1]]);
+}
+
 /// How long a play was listened to: noted for the play that was counted last, counted
 /// by the statistics in place of the song's length, written with the library data and
 /// taken in on another device, where a play that is there already gets it if it had

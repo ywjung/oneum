@@ -1520,10 +1520,7 @@ impl Db {
             params![id, unix_secs],
         )?;
         let row = tx.last_insert_rowid();
-        tx.execute(
-            "DELETE FROM history WHERE id <= (SELECT MAX(id) FROM history) - ?1",
-            params![HISTORY_KEEP_ROWS],
-        )?;
+        drop_oldest_plays(&tx)?;
         tx.commit()?;
         Ok(Some(row))
     }
@@ -1541,11 +1538,12 @@ impl Db {
     /// Adds plays that another record knew of (the app's own library data from another
     /// device) to the history, each only if it is not there yet (the same track at the
     /// same second); of one that is there, how long it was listened to is taken where
-    /// that is not known here. The rows are then in the order of time again: what was
-    /// played last is told by the order of the rows ([`Self::recent_plays`]), and a
-    /// play of last year that came in today must not count as the latest. The oldest
-    /// rows beyond what the history keeps are dropped, as [`Self::record_play`] drops
-    /// them. Returns how many plays were added.
+    /// that is not known here. The rows that are here stay as they are, under their
+    /// ids: what was played last is told by the time of the plays
+    /// ([`Self::recent_plays`]), so a play of last year that came in today does not
+    /// count as the latest. The oldest plays beyond what the history keeps are
+    /// dropped, as [`Self::record_play`] drops them. Returns how many plays were
+    /// added.
     pub fn merge_plays(&mut self, plays: &[Play]) -> SqlResult<usize> {
         let tx = self.conn.transaction()?;
         let added = merge_plays_in(&tx, plays)?;
@@ -1606,31 +1604,46 @@ impl Db {
     pub fn plays_since(&self, since: i64) -> SqlResult<Vec<Play>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT track_id, played_at, listened_ms FROM history \
-             WHERE played_at >= ?1 ORDER BY id",
+             WHERE played_at >= ?1 ORDER BY played_at, id",
         )?;
         let rows = stmt.query_map(params![since], play_of_row)?;
         rows.collect()
     }
 
-    /// Notes how long the play that was counted last for a track has been listened to
-    /// (see `model::Play`). Returns whether there was such a play.
+    /// Notes how long the latest play of a track (in time) has been listened to (see
+    /// `model::Play`). Returns whether there was such a play.
     pub fn set_listened(&self, id: TrackId, listened_ms: u64) -> SqlResult<bool> {
         let changed = self.conn.execute(
             "UPDATE history SET listened_ms = ?2 \
-             WHERE id = (SELECT MAX(id) FROM history WHERE track_id = ?1)",
+             WHERE id = (SELECT id FROM history WHERE track_id = ?1 \
+                         ORDER BY played_at DESC, id DESC LIMIT 1)",
             params![id, to_i64(listened_ms)],
         )?;
         Ok(changed > 0)
     }
 
-    /// Distinct recently played tracks, most recent first.
+    /// Distinct recently played tracks, most recent first (by the time of their
+    /// plays: see `merge_plays_in`).
     pub fn recent_plays(&self, limit: usize) -> SqlResult<Vec<TrackId>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT track_id FROM history GROUP BY track_id \
-             ORDER BY MAX(id) DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![to_i64(limit as u64)], |r| r.get(0))?;
-        rows.collect()
+        // The history from its latest play back, each track where it comes first:
+        // of two plays of one second, the one whose row was written last is the
+        // later one, whatever other rows their tracks have.
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT track_id FROM history ORDER BY played_at DESC, id DESC")?;
+        let mut rows = stmt.query([])?;
+        let mut seen = std::collections::HashSet::new();
+        let mut recent: Vec<TrackId> = Vec::new();
+        while recent.len() < limit {
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            let track: TrackId = row.get(0)?;
+            if seen.insert(track) {
+                recent.push(track);
+            }
+        }
+        Ok(recent)
     }
 
     // ---- playlists -----------------------------------------------------------------
@@ -1755,20 +1768,17 @@ impl Db {
                     }
                 })
                 .collect();
-            tx.execute(
-                "DELETE FROM playlist_items WHERE playlist_id = ?1",
-                params![playlist],
-            )?;
-            append_items(&tx, playlist, &handed)?;
+            set_items(&tx, playlist, &handed)?;
         }
         tx.execute("DELETE FROM tracks WHERE id = ?1", params![old])?;
         tx.commit()?;
         Ok((favorite, rating))
     }
 
-    /// Replaces everything in a playlist with `tracks` in one transaction: if anything
-    /// fails, the playlist keeps what it had. Ids of tracks that do not exist are
-    /// skipped. Returns false (and changes nothing) if the playlist does not exist.
+    /// Gives a playlist exactly `tracks` in one transaction: if anything fails, the
+    /// playlist keeps what it had. Ids of tracks that do not exist are skipped, and a
+    /// song that stays keeps its row (see `set_items`). Returns false (and changes
+    /// nothing) if the playlist does not exist.
     pub fn replace_playlist_items(&mut self, id: i64, tracks: &[TrackId]) -> SqlResult<bool> {
         let tx = self.conn.transaction()?;
         let exists = tx
@@ -1780,11 +1790,7 @@ impl Db {
         if !exists {
             return Ok(false);
         }
-        tx.execute(
-            "DELETE FROM playlist_items WHERE playlist_id = ?1",
-            params![id],
-        )?;
-        append_items(&tx, id, tracks)?;
+        set_items(&tx, id, tracks)?;
         tx.commit()?;
         Ok(true)
     }
@@ -2196,55 +2202,116 @@ fn play_of_row(row: &Row<'_>) -> SqlResult<Play> {
     ))
 }
 
+/// Drops the oldest plays beyond what the history keeps. The history is read in the
+/// order of time (see [`merge_plays_in`]), so the oldest are the oldest in time,
+/// whenever their rows were written.
+fn drop_oldest_plays(conn: &Connection) -> SqlResult<()> {
+    let rows: i64 = conn.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
+    if rows > HISTORY_KEEP_ROWS {
+        conn.execute(
+            "DELETE FROM history WHERE id IN ( \
+                 SELECT id FROM history ORDER BY played_at DESC, id DESC LIMIT -1 OFFSET ?1)",
+            params![HISTORY_KEEP_ROWS],
+        )?;
+    }
+    Ok(())
+}
+
 /// See `Db::merge_plays`.
+///
+/// The rows that are here are not written anew to put those that come in between
+/// them: a row is known by its id outside the database (the play that is going on,
+/// whose time listened is still being written; the plays a link made by hand is taken
+/// back with), and written anew it would be another row. That is why the history is
+/// read in the order of time (`played_at`, and of the plays of one second the order
+/// their rows were written in), not in that of its rows alone.
 fn merge_plays_in(tx: &rusqlite::Transaction<'_>, plays: &[Play]) -> SqlResult<usize> {
-    let mut all: Vec<Play> = {
+    // The plays that are here: the row of each, and whether its time listened is known.
+    let mut known: std::collections::HashMap<(TrackId, i64), (i64, bool)> = {
         let mut stmt =
-            tx.prepare("SELECT track_id, played_at, listened_ms FROM history ORDER BY id")?;
-        let rows = stmt.query_map([], play_of_row)?;
+            tx.prepare("SELECT id, track_id, played_at, listened_ms FROM history ORDER BY id")?;
+        let rows = stmt.query_map([], |row| {
+            let listened: Option<i64> = row.get(3)?;
+            Ok((
+                (row.get(1)?, row.get(2)?),
+                (row.get(0)?, listened.is_some_and(|ms| ms >= 0)),
+            ))
+        })?;
         rows.collect::<SqlResult<_>>()?
     };
-    let mut known: std::collections::HashMap<(TrackId, i64), usize> = all
-        .iter()
-        .enumerate()
-        .map(|(at, &(track, when, _))| ((track, when), at))
-        .collect();
-    let (mut added, mut filled) = (0usize, 0usize);
+    // (A song that was taken out of the library since the plays were matched has no
+    // plays any more: a scan may run beside this.)
+    let mut add = tx.prepare(
+        "INSERT INTO history (track_id, played_at, listened_ms) \
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?1)",
+    )?;
+    let mut fill = tx.prepare("UPDATE history SET listened_ms = ?2 WHERE id = ?1")?;
+    let mut added = 0usize;
     for &(track, when, listened) in plays {
-        match known.get(&(track, when)) {
-            Some(&at) => {
-                if all[at].2.is_none() && listened.is_some() {
-                    all[at].2 = listened;
-                    filled += 1;
+        match known.get_mut(&(track, when)) {
+            Some((row, timed)) => {
+                if let (false, Some(ms)) = (*timed, listened) {
+                    fill.execute(params![*row, to_i64(ms)])?;
+                    *timed = true;
                 }
             }
             None => {
-                known.insert((track, when), all.len());
-                all.push((track, when, listened));
-                added += 1;
+                if add.execute(params![track, when, listened.map(to_i64)])? > 0 {
+                    known.insert((track, when), (tx.last_insert_rowid(), listened.is_some()));
+                    added += 1;
+                }
             }
         }
     }
-    if added == 0 && filled == 0 {
-        return Ok(0);
-    }
-    // (Stable: plays of the same second stay in the order they were in.)
-    all.sort_by_key(|&(_, at, _)| at);
-    let keep = usize::try_from(HISTORY_KEEP_ROWS).unwrap_or(usize::MAX);
-    let dropped = all.len().saturating_sub(keep);
-    tx.execute("DELETE FROM history", [])?;
-    {
-        // (A song that was taken out of the library since the plays were matched
-        // has no plays any more: a scan may run beside this.)
-        let mut stmt = tx.prepare(
-            "INSERT INTO history (track_id, played_at, listened_ms)
-             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?1)",
-        )?;
-        for (id, at, listened) in &all[dropped..] {
-            stmt.execute(params![id, at, listened.map(to_i64)])?;
-        }
+    if added > 0 {
+        drop_oldest_plays(tx)?;
     }
     Ok(added)
+}
+
+/// Gives a playlist exactly `tracks`, in that order (ids of tracks that do not exist
+/// are skipped), leaving in their rows the songs that stay: each time a track comes
+/// it keeps the next of the rows it has in the list, in the order of their places,
+/// a row is added where it has no more, and the rows that are left over go.
+///
+/// Not "delete all, add all": a row is known by its id outside the database (what is
+/// selected in the window, the places a link made by hand is taken back with), and
+/// added anew it would be another row.
+fn set_items(tx: &rusqlite::Transaction<'_>, id: i64, tracks: &[TrackId]) -> SqlResult<()> {
+    let mut rows_of: std::collections::HashMap<TrackId, std::collections::VecDeque<i64>> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id, track_id FROM playlist_items WHERE playlist_id = ?1 \
+             ORDER BY position, id",
+        )?;
+        let rows = stmt.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))?;
+        for row in rows {
+            let (item, track): (i64, TrackId) = row?;
+            rows_of.entry(track).or_default().push_back(item);
+        }
+    }
+    let mut place = tx.prepare_cached("UPDATE playlist_items SET position = ?1 WHERE id = ?2")?;
+    let mut add = tx.prepare_cached(
+        "INSERT INTO playlist_items (playlist_id, track_id, position) \
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?2)",
+    )?;
+    let mut position: i64 = 0;
+    for track in tracks {
+        let kept = rows_of.get_mut(track).and_then(|rows| rows.pop_front());
+        let there = match kept {
+            Some(item) => place.execute(params![position, item])? > 0,
+            None => add.execute(params![id, track, position])? > 0,
+        };
+        if there {
+            position += 1;
+        }
+    }
+    let mut leave = tx.prepare_cached("DELETE FROM playlist_items WHERE id = ?1")?;
+    for item in rows_of.values().flatten() {
+        leave.execute(params![item])?;
+    }
+    Ok(())
 }
 
 fn append_items(tx: &rusqlite::Transaction<'_>, id: i64, tracks: &[TrackId]) -> SqlResult<usize> {
@@ -3774,6 +3841,195 @@ mod tests {
         assert_eq!(db.plays_since(0).unwrap().len(), 4);
     }
 
+    /// A row of the history is known by its id outside the database (the play that
+    /// is going on, whose time listened is still being written): plays that come in
+    /// from another record leave every row that is here under its id, and the
+    /// history still reads in the order of time, whatever order it was written in.
+    #[test]
+    fn plays_that_come_in_leave_the_rows_that_are_here_under_their_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let ids = db
+            .upsert_tracks(&[
+                sample_track("/m/a.flac", None),
+                sample_track("/m/b.flac", None),
+                sample_track("/m/c.flac", None),
+            ])
+            .unwrap();
+        let earlier = db.record_play_row(ids[2], 250).unwrap().unwrap();
+        let going_on = db.record_play_row(ids[0], 300).unwrap().unwrap();
+        // A play from long before, one of the same second as one here, a later one.
+        let added = db
+            .merge_plays(&[
+                (ids[1], 100, Some(7_000)),
+                (ids[1], 250, None),
+                (ids[1], 400, None),
+                (9_999, 120, None),
+            ])
+            .unwrap();
+        assert_eq!(added, 3, "a play of a track that is not here is not one");
+        assert!(
+            db.set_listened_row(going_on, 5_000).unwrap(),
+            "the play that goes on is where it was"
+        );
+        assert!(db.set_listened_row(earlier, 1_000).unwrap());
+        assert_eq!(
+            db.plays_since(0).unwrap(),
+            [
+                (ids[1], 100, Some(7_000)),
+                (ids[2], 250, Some(1_000)),
+                (ids[1], 250, None),
+                (ids[0], 300, Some(5_000)),
+                (ids[1], 400, None),
+            ],
+            "in the order of time; of one second, in the order they came"
+        );
+        assert_eq!(db.plays_since(300).unwrap().len(), 2);
+        // What was played last is told by the time, not by which row came last.
+        let again = db.merge_plays(&[(ids[2], 50, None)]).unwrap();
+        assert_eq!(again, 1);
+        assert_eq!(db.recent_plays(10).unwrap(), [ids[1], ids[0], ids[2]]);
+        assert!(db.set_listened(ids[2], 2_000).unwrap());
+        assert_eq!(
+            db.plays_since(0).unwrap()[..3],
+            [
+                (ids[2], 50, None),
+                (ids[1], 100, Some(7_000)),
+                (ids[2], 250, Some(2_000)),
+            ],
+            "the play of the track that was counted last is its latest in time"
+        );
+    }
+
+    /// The history keeps so many plays: beyond that the oldest in time go, whether
+    /// they were here or have just come in, and the rest stay under their ids.
+    #[test]
+    fn the_oldest_plays_go_when_the_history_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let id = db
+            .upsert_tracks(&[sample_track("/m/a.flac", None)])
+            .unwrap()[0];
+        // A full history, written in one statement: plays at 1001 to 21000.
+        db.conn
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2) \
+                 INSERT INTO history (track_id, played_at) SELECT ?1, 1000 + i FROM n",
+                params![id, HISTORY_KEEP_ROWS],
+            )
+            .unwrap();
+        let row_of = |db: &Db, at: i64| -> Option<i64> {
+            db.conn
+                .query_row(
+                    "SELECT id FROM history WHERE played_at = ?1",
+                    params![at],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        let (second, last) = (row_of(&db, 1002).unwrap(), row_of(&db, 21_000).unwrap());
+        // One from before all of them and one after: the two oldest go.
+        assert_eq!(
+            db.merge_plays(&[(id, 500, None), (id, 50_000, None)])
+                .unwrap(),
+            2
+        );
+        let count = |db: &Db| -> i64 {
+            db.conn
+                .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&db), HISTORY_KEEP_ROWS);
+        assert_eq!(row_of(&db, 500), None);
+        assert_eq!(row_of(&db, 1001), None);
+        assert_eq!(row_of(&db, 1002), Some(second));
+        assert_eq!(row_of(&db, 21_000), Some(last));
+        assert!(row_of(&db, 50_000).is_some());
+        // A play counted now: the oldest in time goes, not the one that came in last.
+        let now = db.record_play_row(id, 60_000).unwrap().unwrap();
+        assert_eq!(count(&db), HISTORY_KEEP_ROWS);
+        assert_eq!(row_of(&db, 1002), None);
+        assert!(row_of(&db, 50_000).is_some());
+        assert_eq!(row_of(&db, 60_000), Some(now));
+    }
+
+    /// A link made by hand is taken back by the rows that named the song (its plays,
+    /// its places in playlists). Those rows are still the song's when plays have come
+    /// in from another record meanwhile, when another song of the playlist was
+    /// replaced by a sheet's tracks, and when the playlist was given its songs anew.
+    #[test]
+    fn a_link_is_taken_back_after_the_history_and_a_playlist_were_written_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let ids = db
+            .upsert_tracks(&[
+                sample_track("/m/missing.flac", None),
+                sample_track("/m/found.flac", None),
+                sample_track("/m/other.flac", None),
+                sample_track("/m/image.flac", None),
+                sample_track("/m/image.cue/01", None),
+                sample_track("/m/image.cue/02", None),
+            ])
+            .unwrap();
+        let (gone, keep, other, image) = (ids[0], ids[1], ids[2], ids[3]);
+        let heirs = [ids[4], ids[5]];
+        let (playlist, _) = db
+            .create_playlist_with_items("목록", 5, &[gone, other, image, keep])
+            .unwrap();
+        db.record_play(gone, 100).unwrap();
+        db.record_play(keep, 200).unwrap();
+        let items = |db: &Db| -> Vec<(i64, TrackId)> {
+            db.all_playlist_items()
+                .unwrap()
+                .into_iter()
+                .map(|(_, item, track)| (item, track))
+                .collect()
+        };
+        let before = items(&db);
+
+        let (_, undo) = db.absorb_track_undoable(keep, gone).unwrap().unwrap();
+        // Plays come in, another song of the list is replaced by a sheet's tracks,
+        // and the list is given its songs again (the undo of a removal).
+        assert_eq!(db.merge_plays(&[(other, 50, None)]).unwrap(), 1);
+        db.hand_over_track(image, &heirs).unwrap();
+        let handed = items(&db);
+        assert_eq!(
+            handed.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+            [keep, other, heirs[0], heirs[1], keep]
+        );
+        for at in [0, 1] {
+            assert_eq!(handed[at].0, before[at].0, "the rows that stay are kept");
+        }
+        assert_eq!(handed[4].0, before[3].0);
+        assert!(
+            db.replace_playlist_items(playlist, &[other, keep, heirs[0], keep, 9_999])
+                .unwrap()
+        );
+        let replaced = items(&db);
+        assert_eq!(
+            replaced,
+            [
+                (before[1].0, other),
+                (before[0].0, keep),
+                (handed[2].0, heirs[0]),
+                (before[3].0, keep),
+            ],
+            "each song keeps a row it had, in the order of its places"
+        );
+
+        db.undo_absorb(&undo).unwrap().unwrap();
+        assert_eq!(
+            items(&db).iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+            [other, gone, heirs[0], keep],
+            "the place that was the song's is the song's again"
+        );
+        assert_eq!(
+            db.plays_since(0).unwrap(),
+            [(other, 50, None), (gone, 100, None), (keep, 200, None)]
+        );
+    }
+
     /// A database of the version before plays had their time: its plays are kept, and
     /// none of them has one.
     #[test]
@@ -3829,14 +4085,19 @@ mod tests {
         assert_eq!(tracks(&db), vec![ids[1], ids[0]]);
         assert!(!db.replace_playlist_items(playlist + 1, &ids).unwrap());
 
-        // The second half fails: the playlist keeps what it had (not emptied).
+        // The second half fails: the playlist keeps what it had (not emptied, and the
+        // songs that were to stay not moved). (A song that is in the list keeps its
+        // row, so a row has to be added for the failure to come: a second place.)
         db.conn
             .execute_batch(
                 "CREATE TRIGGER refuse_items BEFORE INSERT ON playlist_items
                  BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
             )
             .unwrap();
-        assert!(db.replace_playlist_items(playlist, &[ids[0]]).is_err());
+        assert!(
+            db.replace_playlist_items(playlist, &[ids[0], ids[0]])
+                .is_err()
+        );
         assert_eq!(tracks(&db), vec![ids[1], ids[0]]);
     }
 
