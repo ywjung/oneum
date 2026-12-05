@@ -212,18 +212,20 @@ fn song_lines(facts: SongFacts) -> Vec<SongLine> {
     if facts.missing {
         lines.push(SongLine::Relink);
     }
-    lines.extend([
-        SongLine::PlayNext,
-        SongLine::Enqueue,
-        SongLine::AddToPlaylist,
-        // The stars it has, and the way to give it others.
-        SongLine::Rating,
-        SongLine::Favorite,
-    ]);
-    // (A song of a media server is in no album of the library, nor in a folder of the
-    // phone: the desk leaves those out too.)
+    lines.extend([SongLine::PlayNext, SongLine::Enqueue]);
+    // A song of a media server is played, and that is all: it is not in the library,
+    // so it goes into no playlist, has no stars and no heart, is in no album of the
+    // library nor in a folder of the phone, and cannot be taken out of the library.
+    // The lines for those are not in its sheet: each could only be answered with
+    // "not for songs of the network" (its info shows no stars to give either).
     if !facts.remote {
-        lines.push(SongLine::GoToAlbum);
+        lines.extend([
+            SongLine::AddToPlaylist,
+            // The stars it has, and the way to give it others.
+            SongLine::Rating,
+            SongLine::Favorite,
+            SongLine::GoToAlbum,
+        ]);
     }
     if facts.artist {
         lines.push(SongLine::GoToArtist);
@@ -247,14 +249,16 @@ fn song_lines(facts: SongFacts) -> Vec<SongLine> {
             SongLine::Sleep,
         ]);
     }
-    // What takes the song away comes last: out of where it was reached.
-    lines.push(if facts.in_queue {
-        SongLine::RemoveFromQueue
+    // What takes the song away comes last: out of where it was reached. (A song of
+    // a media server that was reached in the player is in nothing it could be taken
+    // out of here.)
+    if facts.in_queue {
+        lines.push(SongLine::RemoveFromQueue);
     } else if facts.in_playlist {
-        SongLine::RemoveFromPlaylist
-    } else {
-        SongLine::RemoveFromLibrary
-    });
+        lines.push(SongLine::RemoveFromPlaylist);
+    } else if !facts.remote {
+        lines.push(SongLine::RemoveFromLibrary);
+    }
     lines
 }
 
@@ -6345,6 +6349,32 @@ mod tests {
             ..SongFacts::default()
         });
         assert_eq!(queued.last(), Some(&RemoveFromQueue));
+        // A song of a media server, from the player's "more" and from the queue: what
+        // is done to a song of the library (a playlist, stars, a heart, taking it out
+        // of the library) is not offered for it. Each of those lines could only be
+        // answered with "not for songs of the network".
+        let server = SongFacts {
+            remote: true,
+            playing: true,
+            artist: true,
+            file_manager: true,
+            ..SongFacts::default()
+        };
+        assert_eq!(
+            song_lines(server),
+            [
+                PlayNext, Enqueue, GoToArtist, Info, StopAfter, Section, Sleep
+            ]
+        );
+        let server_queued = song_lines(SongFacts {
+            playing: false,
+            in_queue: true,
+            ..server
+        });
+        assert_eq!(
+            server_queued,
+            [PlayNext, Enqueue, GoToArtist, Info, RemoveFromQueue]
+        );
     }
 
     /// A song of a media server plays without being in the library: its sheet does
