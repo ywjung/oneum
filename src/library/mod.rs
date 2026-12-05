@@ -1042,7 +1042,9 @@ impl Inner {
                         && old.track.file_size == track.file_size
                     {
                         track.measured = old.track.measured;
-                        track.unmeasurable = old.track.unmeasurable;
+                        // (That it could not be read is no longer known of a file
+                        // that was away and is back.)
+                        track.unmeasurable = old.track.unmeasurable && old.track.available;
                         track.check = old.track.check;
                     }
                     false
@@ -1055,6 +1057,9 @@ impl Inner {
         if touched {
             for &id in touches {
                 state.update(id, |t| {
+                    // (Back after being away: whether it can be measured is to be
+                    // found out again, see `revive`.)
+                    t.unmeasurable &= t.available;
                     t.available = true;
                     t.root_id = touch_root;
                 });
@@ -1063,7 +1068,9 @@ impl Inner {
         committed
     }
 
-    /// Marks tracks whose files are back as available.
+    /// Marks tracks whose files are back as available. A file that could not be read
+    /// for measuring while it was away (see `Track::unmeasurable`) is one to try
+    /// again: what was remembered was that it was not there.
     fn revive(&self, ids: &[TrackId]) {
         if ids.is_empty() {
             return;
@@ -1073,7 +1080,10 @@ impl Inner {
             Ok(()) => {
                 let mut state = lock(&self.state);
                 for &id in ids {
-                    state.update(id, |t| t.available = true);
+                    state.update(id, |t| {
+                        t.unmeasurable &= t.available;
+                        t.available = true;
+                    });
                 }
             }
             Err(err) => tracing::warn!(%err, "could not mark tracks available"),

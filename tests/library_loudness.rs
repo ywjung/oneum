@@ -213,6 +213,155 @@ fn a_file_that_cannot_be_read_does_not_stop_the_run() {
     assert!(by_title(&library, "One").wants_measuring());
 }
 
+/// A file whose tags give its album's gain but none of its own counts as waiting to
+/// be measured, and the run measures it: by itself, since its album has a value that
+/// was not measured here. It then has a gain of its own and no longer waits.
+#[test]
+fn a_song_with_an_album_gain_but_none_of_its_own_is_measured() {
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::tag::{ItemKey, Tag, TagType};
+
+    let env = TestEnv::new();
+    let music = env.music();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gap_a.flac");
+    std::fs::create_dir_all(music.join("album")).unwrap();
+    for (name, title, album_gain) in [
+        ("tagged.flac", "Album Gain Only", Some("-8.00 dB")),
+        ("plain.flac", "No Gain", None),
+    ] {
+        let path = music.join("album").join(name);
+        std::fs::copy(&fixture, &path).unwrap();
+        let mut tagged = lofty::read_from_path(&path).unwrap();
+        tagged.insert_tag(Tag::new(TagType::VorbisComments));
+        let tag = tagged.primary_tag_mut().expect("vorbis comments");
+        assert!(tag.insert_text(ItemKey::TrackTitle, title.into()));
+        assert!(tag.insert_text(ItemKey::AlbumTitle, "One Album".into()));
+        if let Some(gain) = album_gain {
+            assert!(tag.insert_text(ItemKey::ReplayGainAlbumGain, gain.into()));
+        }
+        tagged.save_to_path(&path, WriteOptions::default()).unwrap();
+    }
+    let (library, _) = env.open_scanned();
+    let song = by_title(&library, "Album Gain Only");
+    assert_eq!(song.replaygain.album_gain_db, Some(-8.0));
+    assert_eq!(song.replaygain.track_gain_db, None);
+    assert!(song.wants_measuring(), "it has no gain of its own");
+    assert_eq!(song.album_key, by_title(&library, "No Gain").album_key);
+
+    measure(&library);
+    let status = library.loudness_status();
+    assert_eq!((status.total, status.done, status.failed), (2, 2, 0));
+    let song = by_title(&library, "Album Gain Only");
+    assert!(!song.wants_measuring(), "nothing is left waiting");
+    let values = song.leveling();
+    assert!(values.track_gain_db.is_some(), "{values:?}");
+    assert_eq!(
+        values.album_gain_db,
+        Some(-8.0),
+        "the tag's album gain stays"
+    );
+    // Neither gets an album value of the app's own: the album was not measured as one.
+    let measured = song.measured.expect("measured");
+    assert_eq!(measured.album_gain_db, None);
+    let plain = by_title(&library, "No Gain");
+    assert_eq!(plain.measured.expect("measured").album_gain_db, None);
+    assert!(!plain.wants_measuring());
+
+    // And a second run finds nothing to do.
+    measure(&library);
+    assert_eq!(library.loudness_status().total, 0);
+}
+
+/// A drive that is unplugged (a share that drops out) while a run is under way: its
+/// songs fail one after the other, and that says nothing about their files. They are
+/// still waiting to be measured, and are measured once the drive is back, without
+/// the app being started again.
+#[test]
+fn songs_of_a_drive_that_went_away_are_still_to_be_measured() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tone(&music.join("a/one.wav"), 2.0, -12.0, "One", "Pair");
+    write_tone(&music.join("a/two.wav"), 2.0, -12.0, "Two", "Pair");
+    write_tone(&music.join("b/three.wav"), 2.0, -20.0, "Three", "Alone");
+    let (library, _) = env.open_scanned();
+    // The folder with everything in it is gone, as a drive's folders are.
+    let away = env.dir.path().join("away");
+    std::fs::rename(music.join("a"), &away).unwrap();
+    measure(&library);
+    let status = library.loudness_status();
+    assert_eq!((status.total, status.done, status.failed), (3, 3, 2));
+    for title in ["One", "Two"] {
+        let track = by_title(&library, title);
+        assert!(!track.unmeasurable, "{title} is not said to be unreadable");
+        assert_eq!(track.measured, None);
+    }
+    assert!(!by_title(&library, "Three").wants_measuring());
+
+    // Back as it was (the same files, of the same dates).
+    std::fs::rename(&away, music.join("a")).unwrap();
+    rescan(&library);
+    for title in ["One", "Two"] {
+        let track = by_title(&library, title);
+        assert!(track.available && track.wants_measuring(), "{title}");
+    }
+    measure(&library);
+    let status = library.loudness_status();
+    assert_eq!((status.total, status.done, status.failed), (2, 2, 0));
+    let (one, two) = (
+        by_title(&library, "One").leveling(),
+        by_title(&library, "Two").leveling(),
+    );
+    assert!(near(one.track_gain_db, -6.0), "{one:?}");
+    assert!(near(two.track_gain_db, -6.0), "{two:?}");
+    assert!(near(one.album_gain_db, -6.0), "{one:?}");
+    assert_eq!(one.album_gain_db, two.album_gain_db);
+}
+
+/// A file that was not there when it was to be measured is remembered as one that
+/// could not be read. Once the library has seen it gone and seen it come back, that
+/// no longer holds: the file is measured like any other.
+#[test]
+fn a_file_that_came_back_is_measured_again() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tone(&music.join("a/one.wav"), 2.0, -12.0, "One", "Pair");
+    write_tone(&music.join("a/two.wav"), 2.0, -12.0, "Two", "Pair");
+    let (library, _) = env.open_scanned();
+    // (A favourite: a song the library keeps when its file goes.)
+    let id = by_title(&library, "Two").id;
+    library.set_favorite(&[id], true).unwrap();
+    let away = env.dir.path().join("two.wav");
+    std::fs::rename(music.join("a/two.wav"), &away).unwrap();
+    measure(&library);
+    assert_eq!(library.loudness_status().failed, 1);
+    // Its folder is there and it is not: remembered, as before.
+    assert!(by_title(&library, "Two").unmeasurable);
+    rescan(&library);
+    let two = by_title(&library, "Two");
+    assert!(!two.available, "the library has seen that it is gone");
+
+    // The same file again, of the same date and size.
+    std::fs::rename(&away, music.join("a/two.wav")).unwrap();
+    rescan(&library);
+    let two = by_title(&library, "Two");
+    assert!(two.available);
+    assert!(
+        !two.unmeasurable && two.wants_measuring(),
+        "a file that is back is to be measured"
+    );
+    measure(&library);
+    let status = library.loudness_status();
+    assert_eq!((status.total, status.done, status.failed), (2, 2, 0));
+    let (one, two) = (
+        by_title(&library, "One").leveling(),
+        by_title(&library, "Two").leveling(),
+    );
+    assert!(near(two.track_gain_db, -6.0), "{two:?}");
+    assert!(near(one.album_gain_db, -6.0), "{one:?}");
+    assert_eq!(one.album_gain_db, two.album_gain_db);
+}
+
 #[test]
 fn a_run_can_be_cancelled_and_shutdown_ends_it() {
     let env = TestEnv::new();

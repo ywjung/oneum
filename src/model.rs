@@ -73,7 +73,8 @@ pub struct Track {
     /// `library::loudness`); kept in the app's database, never written to the file.
     pub measured: Option<ReplayGainTags>,
     /// The app tried to measure the file as it is and could not read it: not tried
-    /// again until the file changes (a rescan replaces the track) or the app restarts.
+    /// again until the file changes (a rescan replaces the track), comes back after
+    /// having been away, or the app restarts.
     pub unmeasurable: bool,
     /// What the file check found for the file as it is (see `library::check`); kept
     /// in the app's database.
@@ -260,5 +261,30 @@ mod tests {
         assert_eq!(values.album_gain_db, Some(-4.0));
         assert_eq!(values.album_peak, Some(0.95));
         assert!(!track.wants_measuring());
+    }
+
+    /// The album's gain in the tags is not the track's own: such a file is still one
+    /// to measure (and the measuring run takes it, see `library::loudness`), until it
+    /// has been measured or could not be.
+    #[test]
+    fn the_albums_gain_alone_leaves_a_track_to_measure() {
+        let mut track = test_track(1);
+        track.replaygain.album_gain_db = Some(-8.0);
+        assert!(track.wants_measuring());
+        track.unmeasurable = true;
+        assert!(!track.wants_measuring());
+        track.unmeasurable = false;
+        track.measured = Some(ReplayGainTags {
+            track_gain_db: Some(-5.0),
+            track_peak: Some(0.9),
+            album_gain_db: None,
+            album_peak: None,
+        });
+        assert!(!track.wants_measuring());
+        let values = track.leveling();
+        assert_eq!(
+            (values.track_gain_db, values.album_gain_db),
+            (Some(-5.0), Some(-8.0))
+        );
     }
 }

@@ -91,7 +91,11 @@ struct Candidate {
     job: Job,
     album_key: u64,
     available: bool,
+    /// The file's tags give the track's gain: there is nothing to measure for it.
     tagged: bool,
+    /// The file's tags give the album's gain, with or without the track's: the album
+    /// has a value that was not measured here, and is not measured as a whole.
+    album_tagged: bool,
     measured: bool,
 }
 
@@ -113,11 +117,13 @@ fn plan(tracks: impl Iterator<Item = Candidate>) -> Vec<Group> {
         let Some(tracks) = albums.remove(&key) else {
             continue;
         };
+        // The songs `Track::wants_measuring` counts as waiting, and no others: what
+        // the settings say is waiting is what a run measures.
         let wanting = |t: &Candidate| t.available && !t.tagged && !t.measured;
         if !tracks.iter().any(wanting) {
             continue;
         }
-        let untagged = tracks.iter().all(|t| !t.tagged);
+        let untagged = tracks.iter().all(|t| !t.tagged && !t.album_tagged);
         if untagged && tracks.len() <= ALBUM_TRACK_LIMIT {
             // The whole album again, also the tracks measured before: a track that
             // joined the album changes what the album as a whole reads.
@@ -205,7 +211,18 @@ impl Inner {
     }
 
     /// Remembers that `job`'s file, as it is, could not be read for measuring.
+    ///
+    /// Only while the folder it lies in can be seen. Where that is gone too (a drive
+    /// unplugged, a share that dropped out in the middle of a run), the failure says
+    /// nothing about the file: remembered, every song of that drive that the run
+    /// still came to would stay unmeasured until the app is started again.
     fn mark_unmeasurable(&self, job: &Job) {
+        let folder_is_there = super::cue::backing_file(&job.path)
+            .parent()
+            .is_some_and(std::path::Path::is_dir);
+        if !folder_is_there {
+            return;
+        }
         let marked = {
             let mut state = lock(&self.state);
             let same = state.tracks.get(&job.id).is_some_and(|e| {
@@ -231,8 +248,10 @@ impl Inner {
                 },
                 album_key: t.album_key,
                 available: t.available,
-                tagged: t.replaygain.track_gain_db.is_some()
-                    || t.replaygain.album_gain_db.is_some(),
+                // (A file with the album's gain alone still lacks its own, which is
+                // what track mode levels by: it is measured like one without tags.)
+                tagged: t.replaygain.track_gain_db.is_some(),
+                album_tagged: t.replaygain.album_gain_db.is_some(),
                 // One that could not be read (in this run of the app, as it is now) is
                 // left alone like one that was measured: trying again would read it,
                 // and its whole album with it, for nothing.
@@ -385,6 +404,7 @@ mod tests {
             album_key,
             available: true,
             tagged: false,
+            album_tagged: false,
             measured: false,
         }
     }
@@ -422,6 +442,26 @@ mod tests {
         measured.measured = true;
         let groups = plan([measured, candidate(2, 10)].into_iter());
         assert_eq!(ids(&groups), [(true, vec![1, 2])]);
+    }
+
+    /// Tags that give the album's gain and not the track's leave the track without
+    /// a gain of its own: it is measured. Alone, and so are the others of its album:
+    /// the album has a value from elsewhere, and one measured here beside it would
+    /// set its tracks against each other by two measures.
+    #[test]
+    fn a_track_with_the_albums_gain_alone_is_measured_on_its_own() {
+        let mut album_only = candidate(1, 10);
+        album_only.album_tagged = true;
+        let groups = plan([album_only, candidate(2, 10)].into_iter());
+        assert_eq!(ids(&groups), [(false, vec![1]), (false, vec![2])]);
+        // With a gain of its own as well there is nothing to measure for it.
+        let mut whole = candidate(1, 10);
+        (whole.tagged, whole.album_tagged) = (true, true);
+        assert!(plan([whole].into_iter()).is_empty());
+        // Measured once, it is left alone like any other.
+        let mut done = candidate(1, 10);
+        (done.album_tagged, done.measured) = (true, true);
+        assert!(plan([done].into_iter()).is_empty());
     }
 
     #[test]
