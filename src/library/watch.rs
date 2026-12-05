@@ -313,8 +313,7 @@ fn reconcile(
                 match watcher.watch(&path, RecursiveMode::Recursive) {
                     Ok(()) => {
                         unwatchable.remove(&id);
-                        let canonical =
-                            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        let canonical = super::resolve_dir(&path);
                         watched.insert(
                             id,
                             Watched {
