@@ -12,8 +12,11 @@
 //!
 //! Removing a track from the library is the one destructive thing a scan does, so it
 //! only happens on positive evidence:
-//! - the directory walk saw everything (any directory that could not be read makes the
-//!   scan incomplete, and an incomplete scan removes and marks nothing);
+//! - the directory walk saw everything it may see: a directory that could not be read
+//!   (an I/O error, a listing that broke off) makes the scan incomplete, and an
+//!   incomplete scan removes and marks nothing. A directory the scan is not let into
+//!   ("permission denied": some are closed for good) is passed by, and nothing is
+//!   concluded about what the library has below it;
 //! - the file itself is confirmed absent ("not found", not "permission denied");
 //! - the folder is demonstrably the folder we know: at least one known file is still
 //!   there, or was found again in it under a new name. A folder path that exists but
@@ -441,8 +444,17 @@ struct WalkResult {
     covers: HashMap<PathBuf, (usize, PathBuf)>,
     /// Directory links that were followed: `(link path, resolved target)`.
     links: Vec<(PathBuf, PathBuf)>,
-    /// Number of directories (or entries) that could not be read. Whatever is below
-    /// them was not seen, so nothing may be concluded from its absence.
+    /// Directories (or entries) the scan was not let into: "permission denied". What
+    /// the library has below them was not seen and is left exactly as it is, like what
+    /// lies where a scan does not go; the rest of the scanned area is concluded as
+    /// usual. Such a directory can be there for good (the system's own at the top of
+    /// a drive, another app's on a phone, a folder the listener closed), and must not
+    /// keep the folder around it from ever being scanned to the end.
+    closed: Vec<PathBuf>,
+    /// Number of directories (or entries) that could not be read for another reason
+    /// (an I/O error, a listing that broke off): the disk or the share is in trouble.
+    /// Whatever is below them was not seen, and with the folder in that state nothing
+    /// is concluded from any file's absence.
     unreadable: usize,
     /// Audio files a CUE sheet is for, with the paths of that sheet's tracks: they are
     /// added as the sheet's tracks, not alone.
@@ -480,10 +492,85 @@ struct WalkResult {
 }
 
 impl WalkResult {
-    /// The walk saw the whole scanned area.
+    /// The walk saw the whole scanned area, but for what it was not let into (see
+    /// `closed`).
     fn complete(&self) -> bool {
         self.finished && self.unreadable == 0
     }
+
+    /// Whether `path` lies where the walk was not let in.
+    fn is_closed(&self, path: &Path) -> bool {
+        self.closed.iter().any(|dir| path.starts_with(dir))
+    }
+}
+
+/// Whether the system refused to let us read something (as opposed to failing to).
+fn is_denied(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Notes what the walk of `dir` could not see for `err` (not a file that vanished,
+/// nor a link that leads in a circle): a place it is not let into, or part of a folder
+/// that cannot be read at all (see `WalkResult::closed` and `unreadable`). `trail` is
+/// the directory being listed at each depth of the walk; `asked`, the directories
+/// whose entries were already asked for one by one.
+fn note_unseen(
+    err: &walkdir::Error,
+    dir: &Path,
+    trail: &[PathBuf],
+    asked: &mut HashSet<PathBuf>,
+    result: &mut WalkResult,
+) {
+    if !err.io_error().is_some_and(is_denied) {
+        // A directory that cannot be listed, a listing that broke off, a link that
+        // cannot be followed: with or without a path, what lies behind it was not seen.
+        tracing::debug!(%err, "part of the folder could not be read");
+        result.unreadable += 1;
+        return;
+    }
+    tracing::debug!(%err, "part of the folder is closed to the scan");
+    // A directory we may not list, a link we may not follow.
+    if let Some(path) = err.path() {
+        result.closed.push(path.to_path_buf());
+        return;
+    }
+    // The walk does not say what it was not let into (a link to a directory that is
+    // closed; on Windows any such directory): something in the directory it is
+    // listing. Its entries are asked one by one; if none of them turns out to be
+    // closed, the whole directory counts as not seen.
+    let Some(listed) = err.depth().checked_sub(1).and_then(|at| trail.get(at)) else {
+        result.closed.push(dir.to_path_buf());
+        return;
+    };
+    if asked.insert(listed.clone()) {
+        match closed_entries_of(listed) {
+            Some(closed) => result.closed.extend(closed),
+            None => result.closed.push(listed.clone()),
+        }
+    }
+}
+
+/// The entries of `dir` that the scan is not let into: directories (or links to
+/// them) that cannot be listed for want of permission, and entries that may not even
+/// be examined. For an error of the walk that does not say which entry of `dir` it is
+/// about. `None` when none is found (or `dir` cannot be listed again): the caller
+/// then takes all of `dir` as not seen.
+fn closed_entries_of(dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut closed = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                if fs::read_dir(&path).is_err_and(|err| is_denied(&err)) {
+                    closed.push(path);
+                }
+            }
+            Ok(_) => {}
+            Err(err) if is_denied(&err) => closed.push(path),
+            Err(_) => {}
+        }
+    }
+    (!closed.is_empty()).then_some(closed)
 }
 
 /// A file that was looked at and not added.
@@ -1437,6 +1524,14 @@ fn scan_root(
                 "scan incomplete: some directories could not be read; nothing was removed"
             );
         }
+        if !walk.closed.is_empty() {
+            // (Not worth a line of the log each time: on a phone the folders are
+            // looked through every half minute.)
+            tracing::debug!(
+                closed = walk.closed.len(),
+                "directories the scan is not let into were passed by"
+            );
+        }
     }
     inner.reload_playlists();
     inner.publish();
@@ -1488,11 +1583,19 @@ fn walk(
             Ok(_) => {}
             // The directory is gone: whatever was known below it is missing.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if is_denied(&err) => {
+                result.closed.push(dir.clone());
+                continue;
+            }
             Err(_) => {
                 result.unreadable += 1;
                 continue;
             }
         }
+        // The directory being listed at each depth of the walk, and those whose
+        // entries were asked for one by one (see `closed_entries_of`).
+        let mut trail: Vec<PathBuf> = Vec::new();
+        let mut asked: HashSet<PathBuf> = HashSet::new();
         let home = home_dir();
         let canonical_root = super::resolved(dir).unwrap_or_else(|_| dir.to_path_buf());
         // In each folder its CUE sheets come first: the files they cover are then known
@@ -1549,17 +1652,15 @@ fn walk(
                     if link_loop {
                         tracing::debug!("symbolic link loop skipped");
                     } else if !vanished {
-                        // A directory that cannot be listed, a listing that broke off,
-                        // a link that cannot be followed: with or without a path, what
-                        // lies behind it was not seen.
-                        tracing::debug!(%err, "part of the folder could not be read");
-                        result.unreadable += 1;
+                        note_unseen(&err, dir, &trail, &mut asked, &mut result);
                     }
                     continue;
                 }
             };
             let path = entry.path();
             if entry.file_type().is_dir() {
+                trail.truncate(entry.depth());
+                trail.push(path.to_path_buf());
                 if entry.depth() > 0
                     && entry.path_is_symlink()
                     && let Ok(target) = super::resolved(path)
@@ -2573,10 +2674,13 @@ fn finish_scan(
         met.others_of(path)
             .any(|now| same_file(file, super::cue::backing_file(now)))
     };
+    // Never missing: what lies where the walk was not let in. It was not seen, and
+    // that is all that is known of it.
     let mut missing: Vec<(&Path, TrackId)> = known
         .iter()
         .filter(|(path, known)| {
             !replaced.contains(&known.id)
+                && !walk.is_closed(path)
                 && (given(path) == Some(false)
                     || outdone.contains(&known.id)
                     || (!walk.encountered.contains(*path)
@@ -2635,6 +2739,12 @@ fn finish_scan(
                 || other_tracks_exist(inner, root_id, known, newest_before, counts))
     };
     let alive = missing.is_empty() || proof();
+    // (With nothing missing no proof was asked for; a whole scan wants it below.)
+    let by_its_tracks = if missing.is_empty() {
+        full && proof()
+    } else {
+        alive
+    };
     // A folder in doubt is so about the tracks from before the doubt began. Those added
     // since were found in the folder as it has been since: for them, a file known
     // since then that is still there (or found again in it) shows that it is that
@@ -2652,9 +2762,15 @@ fn finish_scan(
             && !held.in_scan.contains(&id)
     };
     // A scoped scan that simply found nothing missing says nothing about the folder.
+    // Nor does a whole scan that was not let into part of it, unless it saw one of the
+    // files the doubt is about: the others may all lie where it could not look.
     let verdict = match (alive, unconfirmed) {
         (false, None) => Some(Some(newest_before)),
-        (true, Some(_)) if !missing.is_empty() || full => Some(None),
+        (true, Some(_))
+            if !missing.is_empty() || (full && (walk.closed.is_empty() || by_its_tracks)) =>
+        {
+            Some(None)
+        }
         _ => None,
     };
     if let Some(mark) = verdict {
@@ -2699,19 +2815,24 @@ fn finish_scan(
 
     // What is concluded with no track to judge by (a sheet's record, a file whose song
     // the user removed: see `scan_root`) is concluded from a file's not being there
-    // all the same, and wants the same proof that the folder is the one known. With
-    // nothing missing none was asked for above. A removed song's file that is where it
-    // was is such proof too (not for a folder in doubt: the file may have come since).
-    let by_its_tracks = if missing.is_empty() { proof() } else { alive };
+    // all the same, and wants the same proof that the folder is the one known. A
+    // removed song's file that is where it was is such proof too (not for a folder in
+    // doubt: the file may have come since).
     let shown =
         by_its_tracks || (alive && root_present && unconfirmed.is_none() && walk.removed_met);
     // Sheets of this folder that the whole walk did not meet are gone: so is their
     // record. (Not that of a sheet behind a link that leads nowhere just now: it is
-    // away with its drive, as its tracks are.)
+    // away with its drive, as its tracks are. Nor that of one where the walk was not
+    // let in.)
     if full && shown {
         let gone: Vec<String> = lock(&inner.sheets_read)
             .keys()
-            .filter(|key| Path::new(key).starts_with(root_path) && !walk.sheets.contains(*key))
+            .filter(|key| {
+                let sheet = Path::new(key);
+                sheet.starts_with(root_path)
+                    && !walk.sheets.contains(*key)
+                    && !walk.is_closed(sheet)
+            })
             .cloned()
             .collect();
         let gone: Vec<String> = gone
@@ -2727,7 +2848,13 @@ fn finish_scan(
         }
     }
 
-    if full && alive {
+    // The scan is recorded as one that saw the folder, unless songs of the library lie
+    // where it was not let in (or all of the folder does): what changed there since
+    // the last scan that did see them is looked for by its time (`changed_since`), and
+    // would be passed over once they can be seen again.
+    let all_seen = walk.closed.is_empty()
+        || !(walk.is_closed(root_path) || known.keys().any(|path| walk.is_closed(path)));
+    if full && alive && all_seen {
         let db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {
             return false;
@@ -3341,6 +3468,42 @@ mod tests {
         // to the end with no length known.
         assert_eq!(sheet_track_length(s(240), Some(s(400)), 0), Some(160_000));
         assert_eq!(sheet_track_length(s(240), None, 0), Some(0));
+    }
+
+    /// Of a directory's entries, those the scan is not let into are told: a closed
+    /// directory, a link to one. With none, nothing is told.
+    #[cfg(unix)]
+    #[test]
+    fn closed_entries_are_told_from_the_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(top.join("open")).unwrap();
+        fs::create_dir_all(top.join("closed")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(top.join("file.flac"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, top.join("link")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), top.join("dangling")).unwrap();
+        assert_eq!(closed_entries_of(&top), None, "all of it can be read");
+
+        let shut = [top.join("closed"), outside.clone()];
+        for path in &shut {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let readable_anyway = fs::read_dir(&shut[0]).is_ok();
+        let found = closed_entries_of(&top);
+        for path in &shut {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if readable_anyway {
+            eprintln!("note: test skipped: this user can read directories without permission");
+            return;
+        }
+        let mut found = found.expect("two closed entries");
+        found.sort();
+        assert_eq!(found, [top.join("closed"), top.join("link")]);
+        assert_eq!(closed_entries_of(&dir.path().join("nowhere")), None);
     }
 
     #[test]

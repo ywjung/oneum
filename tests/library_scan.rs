@@ -2843,8 +2843,14 @@ impl Drop for RestorePermissions {
     }
 }
 
+/// Directories the scan is not let into (a permission, a privacy restriction) are
+/// passed by: nothing is concluded about the songs the library has under them, which
+/// stay exactly as they are, and the rest of the folder is handled as always. (One
+/// such directory made the whole scan count for nothing. With one that is closed for
+/// good, as some of the system's own are at the top of every drive, nothing that was
+/// deleted ever left the library, and the folder was never recorded as scanned.)
 #[test]
-fn unreadable_directories_make_a_scan_incomplete_not_destructive() {
+fn directories_that_may_not_be_read_are_passed_by_and_never_concluded_from() {
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new();
     let music = env.music();
@@ -2860,7 +2866,14 @@ fn unreadable_directories_make_a_scan_incomplete_not_destructive() {
     assert_eq!(titles(&library), ["Doomed", "Free", "Inside", "Linked"]);
     let first_scan = library.roots()[0].last_scan_at;
     assert!(first_scan.is_some());
-    let ids: Vec<i64> = library.snapshot().tracks.iter().map(|t| t.id).collect();
+    let doomed = by_title(&library, "Doomed").id;
+    let ids: Vec<i64> = library
+        .snapshot()
+        .tracks
+        .iter()
+        .map(|t| t.id)
+        .filter(|id| *id != doomed)
+        .collect();
 
     // Both directories become unreadable (as with a permission or privacy restriction).
     let locked = vec![music.join("locked"), external.clone()];
@@ -2878,32 +2891,117 @@ fn unreadable_directories_make_a_scan_incomplete_not_destructive() {
     std::thread::sleep(Duration::from_millis(1100)); // scan times have 1 s resolution
     rescan(&library);
 
-    // Nothing was removed and nothing marked missing — not the tracks behind the
-    // unreadable directories, and (because the scan could not see everything) not the
-    // deleted file either. The new file was still taken in.
-    assert_eq!(
-        titles(&library),
-        ["Doomed", "Free", "Inside", "Linked", "New"]
-    );
+    // The deleted file left the library and the new one is in it. The tracks behind
+    // the closed directories are as they were: none removed, none marked missing.
+    assert_eq!(titles(&library), ["Free", "Inside", "Linked", "New"]);
     for id in &ids {
         assert!(
             library.track(*id).is_some_and(|t| t.available),
             "track {id}"
         );
     }
+    // Songs of the library lie where the scan could not look: it is not recorded as
+    // one that saw the folder (what changed there since the last one that did is
+    // still to be looked for).
     assert_eq!(
         library.roots()[0].last_scan_at,
         first_scan,
-        "an incomplete scan must not be recorded as a completed one"
+        "a scan that could not see all of the library's songs is not recorded"
     );
-    // The same holds when the individually registered files are checked.
+    // The same holds at the scans after it, and when the individually registered
+    // files are checked.
     rescan(&library);
-    assert_eq!(library.snapshot().len(), 5);
+    assert_eq!(titles(&library), ["Free", "Inside", "Linked", "New"]);
+    for id in &ids {
+        assert!(
+            library.track(*id).is_some_and(|t| t.available),
+            "track {id}"
+        );
+    }
 
-    // With the permissions back, a scan completes and applies the normal policy.
+    // With the permissions back, a scan sees everything again.
     drop(restore);
     rescan(&library);
     assert_eq!(titles(&library), ["Free", "Inside", "Linked", "New"]);
+    assert!(library.snapshot().tracks.iter().all(|t| t.available));
+    assert!(library.roots()[0].last_scan_at > first_scan);
+}
+
+/// Directories that are closed to the scan for good and hold nothing of the library
+/// (the system's own at the top of a drive, another app's on a phone), one of them
+/// behind a link: the folder is scanned to its end all the same. What was deleted
+/// leaves the library, and the scan is recorded. (Neither ever happened.)
+#[test]
+fn closed_directories_with_nothing_of_the_library_do_not_hold_a_scan_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("open/free.wav"), 300, "Free", "A", "B");
+    write_tagged_wav(&music.join("open/doomed.wav"), 310, "Doomed", "A", "B");
+    let system = music.join("System Volume Information");
+    fs::create_dir_all(&system).unwrap();
+    fs::write(system.join("IndexerVolumeGuid"), b"{}").unwrap();
+    let elsewhere = env.dir.path().join("not for us");
+    fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, music.join("open/link")).unwrap();
+    let locked = vec![system, elsewhere];
+    let _restore = RestorePermissions(locked.clone());
+    for dir in &locked {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    if fs::read_dir(&locked[0]).is_ok() {
+        eprintln!("note: test skipped: this user can read directories without permission");
+        return;
+    }
+
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["Doomed", "Free"]);
+    let first_scan = library.roots()[0].last_scan_at;
+    assert!(first_scan.is_some(), "the scan is recorded");
+
+    fs::remove_file(music.join("open/doomed.wav")).unwrap();
+    std::thread::sleep(Duration::from_millis(1100)); // scan times have 1 s resolution
+    rescan(&library);
+    assert_eq!(titles(&library), ["Free"], "the deleted file left");
+    assert!(by_title(&library, "Free").available);
+    assert!(library.roots()[0].last_scan_at > first_scan);
+}
+
+/// A music folder that may not be read at all (the system took the permission back):
+/// nothing is concluded about any of its songs, which stay as they are, and the scan
+/// is not recorded.
+#[test]
+fn a_music_folder_that_may_not_be_read_keeps_its_songs_as_they_are() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a/one.wav"), 300, "One", "A", "B");
+    write_tagged_wav(&music.join("a/two.wav"), 310, "Two", "A", "B");
+    let (library, _) = env.open_scanned();
+    let first_scan = library.roots()[0].last_scan_at;
+    assert!(first_scan.is_some());
+    let ids: Vec<i64> = library.snapshot().tracks.iter().map(|t| t.id).collect();
+
+    let restore = RestorePermissions(vec![music.clone()]);
+    fs::set_permissions(&music, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&music).is_ok() {
+        eprintln!("note: test skipped: this user can read directories without permission");
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(1100)); // scan times have 1 s resolution
+    rescan(&library);
+    rescan(&library);
+    for id in &ids {
+        assert!(
+            library.track(*id).is_some_and(|t| t.available),
+            "track {id}"
+        );
+    }
+    assert_eq!(library.roots()[0].last_scan_at, first_scan);
+
+    drop(restore);
+    rescan(&library);
+    assert_eq!(titles(&library), ["One", "Two"]);
     assert!(library.snapshot().tracks.iter().all(|t| t.available));
     assert!(library.roots()[0].last_scan_at > first_scan);
 }
@@ -4661,12 +4759,15 @@ fn write_model_sheet(path: &Path, album: usize, sheet: &ModelSheet, spelling: us
 /// The scan of CUE sheets and their files, driven through random changes: files that
 /// get longer, shorter or go; sheets that change, break, move or go, one or two for a
 /// file; tracks made favourites, put in a playlist, removed from the library; scans
-/// that cannot finish (a folder that cannot be read). After every scan that finished,
-/// the library has to be exactly what the folders say: the tracks that are there, each
-/// once, with the right lengths; nothing else available; nothing kept that nobody
-/// refers to. Except what was removed from the library: that stays out, until its
-/// file is opened by hand or is gone. And a scan right after it has to find nothing
-/// to read.
+/// that cannot finish (a part of the folder that cannot be read). After every scan
+/// that finished, the library has to be exactly what the folders say: the tracks that
+/// are there, each once, with the right lengths; nothing else available; nothing kept
+/// that nobody refers to. Except what was removed from the library: that stays out,
+/// until its file is opened by hand or is gone. And a scan right after it has to find
+/// nothing to read.
+///
+/// All the while the music folder holds a directory the scan is not let into, with
+/// nothing of the library in it: that changes none of the above.
 #[test]
 fn random_changes_to_sheets_and_files_leave_the_library_right() {
     // More seeds for a longer search: ONEUM_MODEL_SEEDS=2000 cargo test … random_changes
@@ -4691,13 +4792,26 @@ fn sheet_model_run(seed: u64, steps: usize) {
     let env = TestEnv::new();
     let music = env.music();
     write_tagged_wav(&music.join("anchor.wav"), 1000, "Anchor", "Band", "Anchor");
-    // A folder that can be made unreadable: a scan that meets it concludes nothing.
+    // A folder that can be made one the scan cannot get through, by a link in it that
+    // cannot be followed (it leads through a file): a scan that meets it concludes
+    // nothing. (Not by taking away the permission to read it: a directory the scan is
+    // not let into is passed by, like the one below.)
     let locked_dir = music.join("locked");
     fs::create_dir_all(&locked_dir).unwrap();
     let lock_dir = |on: bool| {
-        let mode = if on { 0o000 } else { 0o755 };
-        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(mode)).unwrap();
+        let link = locked_dir.join("out");
+        if on {
+            symlink("../anchor.wav/nowhere", &link).unwrap();
+        } else {
+            let _ = fs::remove_file(&link);
+        }
     };
+    // A directory that is closed to the scan from beginning to end.
+    let closed_dir = music.join("closed");
+    fs::create_dir_all(&closed_dir).unwrap();
+    fs::write(closed_dir.join("not ours"), b"x").unwrap();
+    let _reopen = RestorePermissions(vec![closed_dir.clone()]);
+    fs::set_permissions(&closed_dir, fs::Permissions::from_mode(0o000)).unwrap();
     let (library, _) = env.open_scanned();
     let playlist = library.create_playlist("Mix").unwrap();
     let mut albums = vec![
@@ -4894,10 +5008,10 @@ fn sheet_model_run(seed: u64, steps: usize) {
             }
         }
 
-        // A scan that could not read the locked folder concludes nothing about what is
-        // gone: what the library holds then is checked once a scan of everything can
-        // finish. (A scan of an album's folder alone does not meet the locked folder.)
-        let cannot_finish = locked && fs::read_dir(&locked_dir).is_err();
+        // A scan that could not get through the locked folder concludes nothing about
+        // what is gone: what the library holds then is checked once a scan of everything
+        // can finish. (A scan of an album's folder alone does not meet the locked folder.)
+        let cannot_finish = locked;
         if folder_only && !whole_due {
             library.debug_rescan_dirs(std::slice::from_ref(&dir));
             wait_scan(&library);
