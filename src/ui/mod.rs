@@ -2443,8 +2443,15 @@ impl OneumApp {
                 self.eq_open = false;
                 self.guide_open = false;
                 self.dialog = None;
+                self.dialog_shown = false;
                 self.folder_form = None;
                 self.smart_editor = None;
+                // (The window that links missing songs is a form like those: left
+                // open unseen, it kept Space and Escape from the player.)
+                self.relink = None;
+                // The search field is not there to have the keyboard: Escape does
+                // not empty the search of a list that is not shown.
+                self.search_had_focus = false;
                 let size = egui::vec2(MINI_WIDTH, theme::PLAYER_BAR_HEIGHT);
                 ctx.send_viewport_cmd(Tell::MinInnerSize(size));
                 ctx.send_viewport_cmd(Tell::InnerSize(size));
@@ -4622,8 +4629,7 @@ impl eframe::App for OneumApp {
                 || self.settings_open
                 || self.eq_open
                 || self.guide_open
-                || self.folder_form.is_some()
-                || self.smart_editor_open()
+                || self.form_open()
                 || self.alert.is_some())
         {
             self.toggle_mini(&ctx);
