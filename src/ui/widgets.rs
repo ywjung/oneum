@@ -673,6 +673,20 @@ pub fn stars(ui: &mut Ui, rating: u8, size: f32, label: Option<&str>) -> Option<
         // (Asked before the input is taken: it holds the context, and asking who has
         // the keyboard while it is held would wait for ever.)
         let focused = response.has_focus();
+        if focused {
+            // The arrow keys belong to the stars while they have the keyboard: they
+            // would otherwise also take it on to the control that lies that way.
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
         let step = ui.input_mut(|input| {
             use egui::accesskit::Action;
             let mut step = input.num_accesskit_action_requests(id, Action::Increment) as i32
@@ -784,34 +798,67 @@ mod tests {
     /// Stars that can be given are a control of their own: Tab reaches them, and the
     /// arrows and the digits set them, without the window ever stopping to answer (they
     /// once asked who had the keyboard while holding the input, and Song Info froze).
+    /// The arrows are theirs while they have the keyboard: with other controls on
+    /// every side (as in Song Info), an arrow gives or takes a star and the keyboard
+    /// stays with the stars for the next one.
     #[test]
     fn stars_are_set_from_the_keyboard() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut rating = 2u8;
+        // Draws one pass and says whether the stars have the keyboard after it.
         let frame = |events: Vec<egui::Event>, rating: &mut u8| {
             let input = egui::RawInput {
                 events,
                 ..Default::default()
             };
+            let mut focused = false;
             let mut output = ctx.run_ui(input, |ui| {
-                if let Some(chosen) = stars(ui, *rating, 16.0, Some("Rating")) {
-                    *rating = chosen;
-                }
+                let _ = ui.button("above");
+                ui.horizontal(|ui| {
+                    let _ = ui.button("left");
+                    let id = ui.next_auto_id();
+                    if let Some(chosen) = stars(ui, *rating, 16.0, Some("Rating")) {
+                        *rating = chosen;
+                    }
+                    focused = ui.memory(|memory| memory.has_focus(id));
+                    let _ = ui.button("right");
+                });
+                let _ = ui.button("below");
             });
             output.textures_delta.clear();
+            focused
         };
         frame(Vec::new(), &mut rating);
-        frame(vec![key(egui::Key::Tab)], &mut rating);
-        frame(Vec::new(), &mut rating);
+        // Tab goes by "above" and "left" to the stars.
+        for _ in 0..3 {
+            frame(vec![key(egui::Key::Tab)], &mut rating);
+            frame(Vec::new(), &mut rating);
+        }
+        assert!(frame(Vec::new(), &mut rating), "Tab reaches them");
         assert_eq!(rating, 2, "Tab only reaches them");
         frame(vec![key(egui::Key::ArrowRight)], &mut rating);
         assert_eq!(rating, 3);
+        // One arrow a pass, as they are pressed: each of them is the stars'.
+        for (arrow, stars) in [
+            (egui::Key::ArrowLeft, 2),
+            (egui::Key::ArrowLeft, 1),
+            (egui::Key::ArrowUp, 2),
+            (egui::Key::ArrowDown, 1),
+            (egui::Key::ArrowRight, 2),
+        ] {
+            frame(vec![key(arrow)], &mut rating);
+            assert_eq!(rating, stars, "after {arrow:?}");
+            assert!(
+                frame(Vec::new(), &mut rating),
+                "the keyboard stays with the stars after {arrow:?}"
+            );
+        }
         frame(
             vec![key(egui::Key::ArrowLeft), key(egui::Key::ArrowLeft)],
             &mut rating,
         );
-        assert_eq!(rating, 1);
+        assert_eq!(rating, 0, "two in one pass are two stars");
         frame(vec![key(egui::Key::Num5)], &mut rating);
         assert_eq!(rating, 5);
         frame(vec![key(egui::Key::ArrowRight)], &mut rating);
