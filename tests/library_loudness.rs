@@ -55,6 +55,50 @@ fn write_tone(path: &Path, seconds: f64, peak_db: f64, title: &str, album: &str)
     std::fs::write(path, file).unwrap();
 }
 
+/// A 16-bit mono 8 kHz WAV of `seconds` of a quiet triangle wave, titled `title`:
+/// written piece by piece, for files of hours (a few hundred megabytes).
+fn write_long_wav(path: &Path, seconds: u32, title: &str) {
+    use std::io::Write;
+    const RATE: u32 = 8000;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut value = title.as_bytes().to_vec();
+    value.push(0);
+    if value.len() % 2 == 1 {
+        value.push(0);
+    }
+    let mut list = b"INFOINAM".to_vec();
+    list.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    list.extend_from_slice(&value);
+    let data_bytes = seconds * RATE * 2;
+    let mut head = b"RIFF".to_vec();
+    head.extend_from_slice(&(4 + 24 + 8 + list.len() as u32 + 8 + data_bytes).to_le_bytes());
+    head.extend_from_slice(b"WAVEfmt ");
+    head.extend_from_slice(&16u32.to_le_bytes());
+    head.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    head.extend_from_slice(&1u16.to_le_bytes()); // mono
+    head.extend_from_slice(&RATE.to_le_bytes());
+    head.extend_from_slice(&(RATE * 2).to_le_bytes());
+    head.extend_from_slice(&2u16.to_le_bytes());
+    head.extend_from_slice(&16u16.to_le_bytes());
+    head.extend_from_slice(b"LIST");
+    head.extend_from_slice(&(list.len() as u32).to_le_bytes());
+    head.extend_from_slice(&list);
+    head.extend_from_slice(b"data");
+    head.extend_from_slice(&data_bytes.to_le_bytes());
+    // One second of the wave (its period is forty samples), over and over.
+    let second: Vec<u8> = (0..RATE as i32)
+        .flat_map(|i| (((((i % 40) - 20).abs() - 10) * 800) as i16).to_le_bytes())
+        .collect();
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    file.write_all(&head).unwrap();
+    for _ in 0..seconds {
+        file.write_all(&second).unwrap();
+    }
+    file.flush().unwrap();
+}
+
 fn by_title(library: &Library, title: &str) -> Arc<Track> {
     let snapshot = library.snapshot();
     let found = snapshot
@@ -496,29 +540,45 @@ fn readings_agree_with_an_independent_scanner() {
 /// file that was not read whole.
 #[test]
 fn quitting_stops_a_file_check_in_the_middle_of_a_file() {
-    let env = TestEnv::new();
-    // Long enough that the check is still in it when the library shuts down (checking
-    // it takes a few seconds as the tests are built).
-    write_wav(&env.music().join("long.wav"), 400_000, &[("INAM", "Long")]);
-    let (library, _) = env.open_scanned();
-    assert!(library.check_files());
-    wait_until("the check to have its file", TIMEOUT, || {
-        library.check_status().total == 1
-    });
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let began = std::time::Instant::now();
-    library.shutdown();
-    let waited = began.elapsed();
-    let status = library.check_status();
-    assert!(
-        !status.running,
-        "the run ended with the library: {status:?}"
-    );
-    assert_eq!(status.done, 0, "the file was not read to its end");
-    assert!(by_title(&library, "Long").check.is_none());
-    assert!(
-        waited < std::time::Duration::from_secs(2),
-        "quitting waited {waited:?}"
+    // How long a file has to be for the check to be still in it when the library
+    // shuts down depends on the machine and on how the tests are built (here the
+    // first is checked in some three seconds). Where a file was read whole before
+    // the library was told to go, that shows nothing, and a longer one is tried:
+    // some seven minutes of sound, forty minutes, four hours (230 MB).
+    for seconds in [400, 2_400, 14_400] {
+        let env = TestEnv::new();
+        write_long_wav(&env.music().join("long.wav"), seconds, "Long");
+        let (library, _) = env.open_scanned();
+        assert!(library.check_files());
+        wait_until("the check to have its file", TIMEOUT, || {
+            library.check_status().total == 1
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let began = std::time::Instant::now();
+        library.shutdown();
+        let waited = began.elapsed();
+        let status = library.check_status();
+        // Whatever the file's length: quitting does not wait for it, and leaves no
+        // run behind. (A check that went on to the end of a long file would show
+        // here; of a short one, in the longer file that is tried next.)
+        assert!(
+            !status.running,
+            "the run ended with the library: {status:?}"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "quitting waited {waited:?}"
+        );
+        if status.done == 1 {
+            continue;
+        }
+        assert_eq!(status.done, 0, "the file was not read to its end");
+        assert!(by_title(&library, "Long").check.is_none());
+        return;
+    }
+    panic!(
+        "four hours of sound were checked before the library could shut down: \
+         on this machine the test cannot show that a check stops in the middle of a file"
     );
 }
 
