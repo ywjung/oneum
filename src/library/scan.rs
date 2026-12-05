@@ -1729,6 +1729,8 @@ fn scan_root(
     let work_rx = Mutex::new(work_rx);
     let folder_art: FolderArt = Mutex::new(HashMap::new());
     let mut new_ids: Vec<TrackId> = Vec::new();
+    // Whether everything the scan read is in the library (see `commit_batch`).
+    let mut all_stored = true;
     // Every track with a higher id than this was added by this scan.
     let newest_before = lock(&inner.state).tracks.keys().copied().max().unwrap_or(0);
     // A whole scan also reads again what changed on the disk since the last one
@@ -1816,6 +1818,7 @@ fn scan_root(
                     std::mem::take(&mut batch),
                     cancel,
                     &mut new_ids,
+                    &mut all_stored,
                 );
                 let interval =
                     Duration::from_millis(inner.publish_interval_ms.load(Ordering::Relaxed));
@@ -1852,6 +1855,7 @@ fn scan_root(
                 &walk,
                 &new_ids,
                 newest_before,
+                all_stored,
                 began,
                 cancel,
             );
@@ -2231,12 +2235,16 @@ pub(crate) fn record_sheets_read(inner: &Inner, sheets: Vec<SheetRead>) {
     }
 }
 
+/// Writes a batch of what the readers found. `all_stored` is cleared when the batch
+/// could not be written: the scan has then read files that are not in the library as
+/// they were read, and is not one to record (see `finish_scan`).
 fn commit_batch(
     inner: &Inner,
     root_id: i64,
     batch: Vec<Outcome>,
     cancel: &AtomicBool,
     new_ids: &mut Vec<TrackId>,
+    all_stored: &mut bool,
 ) {
     let mut files = Vec::with_capacity(batch.len());
     let mut touches = Vec::new();
@@ -2256,7 +2264,12 @@ fn commit_batch(
             } => sheets.push((key, record, tracks)),
         }
     }
-    let committed = inner.commit_scanned(files, &touches, Some(root_id), Some(cancel));
+    let committed = inner
+        .try_commit_scanned(files, &touches, Some(root_id), Some(cancel))
+        .unwrap_or_else(|super::NotStored| {
+            *all_stored = false;
+            Vec::new()
+        });
     record_sheets_read(inner, sheets);
     let mut added = 0;
     let mut updated = 0;
@@ -2919,6 +2932,7 @@ fn finish_scan(
     walk: &WalkResult,
     new_ids: &[TrackId],
     newest_before: TrackId,
+    all_stored: bool,
     began: i64,
     cancel: &AtomicBool,
 ) -> bool {
@@ -3229,10 +3243,12 @@ fn finish_scan(
     // The scan is recorded as one that saw the folder, unless songs of the library lie
     // where it was not let in (or all of the folder does): what changed there since
     // the last scan that did see them is looked for by its time (`changed_since`), and
-    // would be passed over once they can be seen again.
+    // would be passed over once they can be seen again. Nor is it recorded when
+    // something it read could not be written (`all_stored`): the files it read for
+    // that time alone would not be read again, with what was read of them lost.
     let all_seen = walk.closed.is_empty()
         || !(walk.is_closed(root_path) || known.keys().any(|path| walk.is_closed(path)));
-    if full && alive && all_seen {
+    if full && alive && all_seen && all_stored {
         let db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {
             return false;
@@ -4113,6 +4129,7 @@ mod tests {
             &walk,
             &[],
             newest,
+            true,
             unix_now() + 5,
             &cancel,
         );
@@ -4161,6 +4178,7 @@ mod tests {
                 walk,
                 &[],
                 newest,
+                true,
                 unix_now(),
                 &cancel,
             )

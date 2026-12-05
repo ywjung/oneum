@@ -2347,6 +2347,57 @@ fn a_rescan_reads_tags_edited_without_a_new_file_time() {
     assert_eq!(titles(&library), ["Song Z"]);
 }
 
+/// A reading that could not be written (the database refused it: locked by another
+/// program, the disk full) is one to make again: the scan it was made by is not
+/// recorded as one that saw the folder, so the next one still finds what changed
+/// since the last scan that was. (It was recorded all the same, and tags edited
+/// without a new file time were never read once the database took writes again.)
+#[test]
+fn a_scan_whose_readings_could_not_be_written_is_not_recorded() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 300, "Song A", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["Song A"]);
+    let first_scan = library.roots()[0].last_scan_at;
+    assert!(first_scan.is_some());
+    let modified = fs::metadata(music.join("a.wav"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    // (The times are compared in whole seconds.)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_tagged_wav(&music.join("a.wav"), 300, "Song Z", "Artist", "Album");
+    fs::File::options()
+        .write(true)
+        .open(music.join("a.wav"))
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+
+    // The database refuses to change a track for a while.
+    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON tracks
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["Song A"], "the reading was not written");
+    assert_eq!(
+        library.roots()[0].last_scan_at,
+        first_scan,
+        "a scan whose readings are not in the library is not recorded"
+    );
+    database.execute_batch("DROP TRIGGER refuse").unwrap();
+    drop(database);
+
+    rescan(&library);
+    assert_eq!(titles(&library), ["Song Z"], "the file is read again");
+    assert!(library.roots()[0].last_scan_at > first_scan);
+}
+
 /// A title that an earlier version made Korean by mistake (a Western word in Latin-1
 /// with two accented letters in a row, kept as "CORA플O") is put right without the
 /// file changing: the first whole scan by the rules of now reads again, once, the

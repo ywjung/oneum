@@ -532,6 +532,11 @@ pub(crate) struct Inner {
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
+/// Files that were read could not be written to the library (see
+/// `Inner::try_commit_scanned`).
+#[derive(Debug)]
+pub(crate) struct NotStored;
+
 /// Lock order: `db` before `state`; `publish_lock` before `state`. The notifier is never
 /// called with a lock held. Tracks in `state` are only changed while `db` is held, so
 /// holding `db` alone is enough to read a stable view; `state` itself is only ever held
@@ -1008,11 +1013,6 @@ impl Inner {
         true
     }
 
-    /// Writes scanned files to the database and the in-memory state, in one transaction.
-    /// Returns `(track id, newly added)` per file, in order (empty if nothing was
-    /// written). `touches` are unchanged files to mark as present and assign to
-    /// `touch_root`. Nothing is written once `cancel` is set (checked under the database
-    /// lock, see `Library::remove_folder`).
     /// Whether the user removed the song of this file from the library (see
     /// [`Inner::removed`]): a scan leaves such a file alone.
     pub(crate) fn is_removed(&self, path: &Path) -> bool {
@@ -1070,13 +1070,33 @@ impl Inner {
         }
     }
 
+    /// Writes scanned files to the database and the in-memory state, in one transaction.
+    /// Returns `(track id, newly added)` per file, in order (empty if nothing was
+    /// written). `touches` are unchanged files to mark as present and assign to
+    /// `touch_root`. Nothing is written once `cancel` is set (checked under the database
+    /// lock, see `Library::remove_folder`).
     fn commit_scanned(
+        &self,
+        files: Vec<ScannedFile>,
+        touches: &[TrackId],
+        touch_root: Option<i64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<(TrackId, bool)> {
+        self.try_commit_scanned(files, touches, touch_root, cancel)
+            .unwrap_or_default()
+    }
+
+    /// [`Inner::commit_scanned`], telling when the files could not be written (the
+    /// database refused: it is locked, the disk is full): what was read of them is
+    /// then not in the library, and whoever goes by its being there (a scan that is
+    /// about to be recorded as one that saw the folder) must know.
+    fn try_commit_scanned(
         &self,
         mut files: Vec<ScannedFile>,
         touches: &[TrackId],
         touch_root: Option<i64>,
         cancel: Option<&AtomicBool>,
-    ) -> Vec<(TrackId, bool)> {
+    ) -> Result<Vec<(TrackId, bool)>, NotStored> {
         if touch_root.is_some() {
             // A scan: what the user removed from the library stays out (a CUE sheet
             // that is read again gives all of its tracks, the removed ones too).
@@ -1090,7 +1110,7 @@ impl Inner {
             self.forget_removed(|path| opened.contains(path));
         }
         if files.is_empty() && touches.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let now = unix_now();
         let mut rows: Vec<StoredTrack> =
@@ -1098,7 +1118,7 @@ impl Inner {
 
         let mut db = lock(&self.db);
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         {
             // A folder may have been removed since the file was read; such a file is
@@ -1117,7 +1137,7 @@ impl Inner {
                 self.counters
                     .errors
                     .fetch_add(rows.len() as u64, Ordering::Relaxed);
-                return Vec::new();
+                return Err(NotStored);
             }
         };
         let touched = match db.adopt_tracks(touches, touch_root) {
@@ -1176,7 +1196,7 @@ impl Inner {
         if !committed.is_empty() || (touched && !touches.is_empty()) {
             self.prints_due.store(true, Ordering::Release);
         }
-        committed
+        Ok(committed)
     }
 
     /// Marks tracks whose files are back as available. A file that could not be read
