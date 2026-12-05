@@ -219,8 +219,11 @@ pub(super) struct Browser {
     folder: Option<Folder>,
     /// Why the open folder could not be read.
     pub(super) why: Option<Why>,
-    /// A folder that was tried, for the app to keep or to say why not.
-    tried: Option<(Folder, Secret, Result<(), Why>)>,
+    /// The folders that were tried, for the app to keep or to say why not: each
+    /// try that ended, in the order they ended in. (Not the last one alone. A try
+    /// the listener has left behind can end in the same frame as the one the form
+    /// waits for; had it taken that one's place, the form would wait for ever.)
+    tried: VecDeque<(Folder, Secret, Result<(), Why>)>,
     /// The try under way was asked for by a verification script (there is no form).
     pub(super) scripted_try: bool,
     /// Why the last try of a folder failed (for verification scripts).
@@ -253,7 +256,7 @@ impl Browser {
             added: VecDeque::new(),
             folder: None,
             why: None,
-            tried: None,
+            tried: VecDeque::new(),
             scripted_try: false,
             last_try_failed: None,
             secret_selftest: None,
@@ -343,7 +346,7 @@ impl Browser {
                     folder,
                     password,
                     result,
-                } => self.tried = Some((folder, password, result)),
+                } => self.tried.push_back((folder, password, result)),
                 Event::Added { ticket, server } => {
                     self.adding = self.adding.saturating_sub(1);
                     let Some(server) = server else {
@@ -390,10 +393,10 @@ impl Browser {
         });
     }
 
-    /// The folder that was tried since the last call, with its password and how the
-    /// try went.
+    /// A folder that was tried and has not been handed out yet, with its password
+    /// and how the try went.
     pub(super) fn take_tried(&mut self) -> Option<(Folder, Secret, Result<(), Why>)> {
-        self.tried.take()
+        self.tried.pop_front()
     }
 
     /// Opens a network folder at its top.
@@ -938,7 +941,11 @@ impl OneumApp {
     /// address into the settings.
     pub(super) fn sync_network(&mut self) {
         self.network.poll();
-        self.take_tried_folder();
+        // (Every try that ended, not one a frame: nothing asks for another frame
+        // on behalf of those that would be left waiting.)
+        for _ in 0..self.network.tried.len() {
+            self.take_tried_folder();
+        }
         while let Some(server) = self.network.take_added() {
             let known = self
                 .settings
@@ -2052,6 +2059,39 @@ mod folder_tests {
             ["flac", "wv", "m4a", "mp3"]
         );
         assert_eq!(tracks[0].server, "NAS");
+    }
+
+    /// A try the listener has left behind (its form was closed, or another address
+    /// is being tried by now) can end in the same frame as the try the form waits
+    /// for. Each is handed out, in the order they ended in: the one that ended last
+    /// does not take the other's place. (It did, and where it was the one left
+    /// behind, the form went on saying that it was asking the server.)
+    #[test]
+    fn every_try_that_ended_is_handed_out() {
+        let mut browser = Browser::new(egui::Context::default());
+        let ended = [("of-the-form", Ok(())), ("left-behind", Err(Why::NotFound))];
+        for (id, result) in ended.clone() {
+            let folder = Folder {
+                id: id.to_string(),
+                name: String::new(),
+                url: format!("https://nas.local:5006/{id}/"),
+                user: String::new(),
+                pinned: None,
+            };
+            let sent = browser.tx.send(Event::Tried {
+                folder,
+                password: Secret::new(""),
+                result,
+            });
+            assert!(sent.is_ok());
+        }
+        browser.poll();
+        let mut handed_out = Vec::new();
+        while let Some((folder, _, result)) = browser.take_tried() {
+            handed_out.push((folder.id, result));
+        }
+        let ended = ended.map(|(id, result)| (id.to_string(), result));
+        assert_eq!(handed_out, ended);
     }
 
     #[test]
