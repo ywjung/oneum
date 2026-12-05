@@ -4439,10 +4439,17 @@ fn control_click_is_secondary(events: &mut [egui::Event]) {
     }
 }
 
-/// A pin as the library shows its thing now: an album by the key it is shown under.
+/// A pin as the library shows its thing now: an album by the key it is shown under,
+/// an artist by the name it is shown under (the pin may hold another spelling: the
+/// one the library showed when it was made, or the one of the page it was made on).
 fn shown_pin(snapshot: &LibrarySnapshot, pin: &Pin) -> Pin {
     match pin {
         Pin::Album(key) => Pin::Album(snapshot.shown_album_key(*key)),
+        Pin::Artist(name) => Pin::Artist(
+            snapshot
+                .artist_named(name)
+                .map_or_else(|| name.clone(), |artist| artist.name.clone()),
+        ),
         other => other.clone(),
     }
 }

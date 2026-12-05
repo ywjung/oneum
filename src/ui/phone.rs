@@ -2123,8 +2123,12 @@ impl OneumApp {
                 .map(|album| lists::album_title(album, &self.snapshot, s.unknown_album))
                 .unwrap_or(s.unknown_album)
                 .to_string(),
-            Nav::Artist(name) if name.is_empty() => s.unknown_artist.into(),
-            Nav::Artist(name) | Nav::Genre(name) | Nav::Smart(name) => name.clone(),
+            // (Under the name the library shows the artist by, as on a desk.)
+            Nav::Artist(name) => match artist_shown(&self.snapshot, name) {
+                "" => s.unknown_artist.into(),
+                shown => shown.into(),
+            },
+            Nav::Genre(name) | Nav::Smart(name) => name.clone(),
             Nav::Playlist(id) => self
                 .playlists
                 .iter()
@@ -5432,10 +5436,10 @@ impl OneumApp {
                     self.phone.sheet = Some(Sheet::AddToPlaylist(tracks));
                     return false;
                 }
-                if self.snapshot.artist_named(&album.artist).is_some()
+                if let Some(page) = album_artist_page(&self.snapshot, &album)
                     && Self::sheet_item(ui, Icon::Person, s.go_to_artist, false)
                 {
-                    actions.push(Action::Go(Nav::Artist(album.artist.clone())));
+                    actions.push(Action::Go(Nav::Artist(page)));
                     return true;
                 }
                 self.sheet_pin_item(ui, Pin::Album(*key), actions)
@@ -5447,18 +5451,21 @@ impl OneumApp {
                 let summary = self
                     .lang
                     .artist_summary(artist.albums.len(), artist.track_count);
-                let shown = if name.is_empty() {
+                // (The artist's own name, whatever spelling the sheet was asked for
+                // under: the pin is the artist's, one however its page was reached.)
+                let shown = if artist.name.is_empty() {
                     s.unknown_artist
                 } else {
-                    name.as_str()
+                    artist.name.as_str()
                 };
+                let pin = Pin::Artist(artist.name.clone());
                 Self::sheet_heading(ui, shown, &summary);
                 if let Some(close) =
                     self.sheet_play_items(ui, actions, |app| app.phone_artist_tracks(name))
                 {
                     return close;
                 }
-                self.sheet_pin_item(ui, Pin::Artist(name.clone()), actions)
+                self.sheet_pin_item(ui, pin, actions)
             }
             Sheet::Genre(name) => {
                 Self::sheet_heading(ui, name, s.genres);
@@ -5709,23 +5716,48 @@ impl OneumApp {
 
     /// The songs of an artist, album by album.
     fn phone_artist_tracks(&self, name: &str) -> Vec<TrackId> {
-        let snapshot = &self.snapshot;
-        snapshot
-            .artists()
-            .iter()
-            .find(|artist| artist.name == name)
-            .map(|artist| {
-                artist
-                    .albums
-                    .iter()
-                    .filter_map(|&index| snapshot.albums().get(index as usize))
-                    .flat_map(|album| album.tracks.iter())
-                    .filter_map(|&index| snapshot.tracks.get(index as usize))
-                    .map(|track| track.id)
-                    .collect()
-            })
-            .unwrap_or_default()
+        artist_songs(&self.snapshot, name)
     }
+}
+
+/// The songs of the artist `name` is a spelling of, album by album. (The artist is
+/// found as its page is: a page can be open under another spelling than the one the
+/// library shows the artist by, and what its sheet plays is that page's songs.)
+fn artist_songs(snapshot: &crate::library::LibrarySnapshot, name: &str) -> Vec<TrackId> {
+    snapshot
+        .artist_named(name)
+        .map(|artist| {
+            artist
+                .albums
+                .iter()
+                .filter_map(|&index| snapshot.albums().get(index as usize))
+                .flat_map(|album| album.tracks.iter())
+                .filter_map(|&index| snapshot.tracks.get(index as usize))
+                .map(|track| track.id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The page of the artist an album is by, as the album's sheet leads to it: under
+/// the name the library shows the artist by, which need not be the album's spelling
+/// of it. None for "Various Artists" and the like, which have no page.
+fn album_artist_page(
+    snapshot: &crate::library::LibrarySnapshot,
+    album: &crate::library::Album,
+) -> Option<String> {
+    snapshot
+        .artist_named(&album.artist)
+        .map(|artist| artist.name.clone())
+}
+
+/// The name an artist's page and sheet are headed with: the one the library shows the
+/// artist by, of which `name` (what the page was reached under) is a spelling. The
+/// name itself for an artist the library does not have.
+fn artist_shown<'a>(snapshot: &'a crate::library::LibrarySnapshot, name: &'a str) -> &'a str {
+    snapshot
+        .artist_named(name)
+        .map_or(name, |artist| artist.name.as_str())
 }
 
 #[cfg(test)]
@@ -6156,6 +6188,64 @@ mod tests {
             lines[lines.len() - 4..],
             [StopAfter, Section, Sleep, RemoveFromQueue]
         );
+    }
+
+    /// A library whose artist is written "IU" by the songs of one album and "iu" by
+    /// those of another: one artist, shown as "IU" (the spelling of its first song).
+    fn an_artist_in_two_spellings() -> crate::library::LibrarySnapshot {
+        let song = |id: TrackId, artist: &str, album: &str, album_key: u64| Track {
+            artist: artist.into(),
+            album: album.into(),
+            album_key,
+            ..crate::model::test_track(id)
+        };
+        let snapshot = crate::library::LibrarySnapshot::from_tracks(vec![
+            song(1, "IU", "Palette", 10),
+            song(2, "IU", "Palette", 10),
+            song(3, "iu", "Real", 20),
+        ]);
+        let names: Vec<&str> = snapshot.artists().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["IU"], "one artist, under the first spelling");
+        snapshot
+    }
+
+    /// An artist's page reached under another spelling of the name than the library
+    /// shows the artist by (an album of that spelling, a pin made when the library
+    /// showed that one) is the artist's page: what its sheet plays is the artist's
+    /// songs, and its pin is the artist's pin. (The songs were looked for letter by
+    /// letter: "Play" did nothing, and "Pin" kept a second pin of the same artist.)
+    #[test]
+    fn an_artists_page_under_another_spelling_is_that_artists() {
+        let snapshot = an_artist_in_two_spellings();
+        assert_eq!(artist_songs(&snapshot, "IU"), [1, 2, 3]);
+        assert_eq!(artist_songs(&snapshot, "iu"), [1, 2, 3]);
+        assert_eq!(artist_songs(&snapshot, "Nobody"), [0; 0]);
+        // The page is headed with the name the library shows the artist by.
+        assert_eq!(artist_shown(&snapshot, "iu"), "IU");
+        assert_eq!(artist_shown(&snapshot, "Nobody"), "Nobody");
+        // The album written the other way leads to the page under the artist's name.
+        let other = snapshot
+            .albums()
+            .iter()
+            .find(|album| album.artist == "iu")
+            .expect("the album of the other spelling");
+        assert_eq!(
+            album_artist_page(&snapshot, other).as_deref(),
+            Some("IU"),
+            "the page the album leads to"
+        );
+        // One pin, whichever spelling it is asked for under: pinned is pinned.
+        let pin = |name: &str| super::super::shown_pin(&snapshot, &Pin::Artist(name.into()));
+        assert_eq!(pin("iu"), Pin::Artist("IU".into()));
+        assert_eq!(pin("IU"), Pin::Artist("IU".into()));
+        // (An artist the library does not have keeps the name it was pinned under.)
+        assert_eq!(pin("Nobody"), Pin::Artist("Nobody".into()));
+        // As "Unpin" does it (`Action::TogglePin`): a pin kept under the one spelling
+        // goes when the artist is unpinned under the other, and no second one comes.
+        let mut pinned = vec![Pin::Artist("iu".into()), Pin::Genre("Jazz".into())];
+        super::super::restate_pins(&mut pinned, |each| super::super::shown_pin(&snapshot, each));
+        super::super::toggle_pin(&mut pinned, pin("IU"), |_| true);
+        assert_eq!(pinned, [Pin::Genre("Jazz".into())]);
     }
 
     /// The title of the song that plays, in the player: what a screen reader is told

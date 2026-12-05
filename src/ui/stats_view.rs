@@ -168,11 +168,12 @@ impl OneumApp {
                 if listening.plays > 0 {
                     let snapshot = self.snapshot.clone();
                     let artists = listening.top_artists.iter().map(|(name, n)| {
-                        (
-                            name.clone(),
-                            *n,
-                            Some(Action::Go(Nav::Artist(name.clone()))),
-                        )
+                        // (The page under the name the library shows the artist by
+                        // now: the figures may be older than the library is.)
+                        let page = snapshot
+                            .artist_named(name)
+                            .map_or_else(|| name.clone(), |artist| artist.name.clone());
+                        (name.clone(), *n, Some(Action::Go(Nav::Artist(page))))
                     });
                     let albums = listening.top_albums.iter().map(|(key, title, artist, n)| {
                         let name = if artist.is_empty() {

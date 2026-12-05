@@ -916,8 +916,8 @@ impl OneumApp {
 
     /// The pins that still lead somewhere (those the sidebar shows). Only these count
     /// toward the limit: one whose playlist was deleted makes room.
-    /// Albums are given by the key they are shown under now (see `shown_pin`), each
-    /// pin once.
+    /// Albums are given by the key they are shown under now, artists by the name they
+    /// are shown under now (see `shown_pin`), each pin once.
     pub(super) fn live_pins(&self) -> Vec<Pin> {
         let mut live: Vec<Pin> = self
             .settings
@@ -945,12 +945,7 @@ impl OneumApp {
                 // for that (or the pins too many), the whole bar scrolls as one: or
                 // the playlists, and then the last rows above them, would lie
                 // below the window's edge, out of reach.
-                let pinned = self
-                    .settings
-                    .pinned
-                    .iter()
-                    .filter(|pin| self.pin_target(pin).is_some())
-                    .count();
+                let pinned = self.live_pins().len();
                 let as_one = ui.available_height() < sidebar_fixed_height(pinned) + 3.0 * 30.0;
                 let mut content = |ui: &mut Ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -962,14 +957,16 @@ impl OneumApp {
                         });
                         ui.add_space(2.0);
                     };
-                    // Pinned things first, those that still exist.
+                    // Pinned things first, those that still exist: each as the
+                    // library shows it now (an artist under the name its page has,
+                    // so that the row leads to that page and is marked while it is
+                    // open, however the page was reached).
                     let pins: Vec<(Pin, Icon, String)> = self
-                        .settings
-                        .pinned
-                        .iter()
+                        .live_pins()
+                        .into_iter()
                         .filter_map(|pin| {
-                            let (icon, name) = self.pin_target(pin)?;
-                            Some((pin.clone(), icon, name))
+                            let (icon, name) = self.pin_target(&pin)?;
+                            Some((pin, icon, name))
                         })
                         .collect();
                     let live_pins: Vec<Pin> = pins.iter().map(|(pin, _, _)| pin.clone()).collect();
