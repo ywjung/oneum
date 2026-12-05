@@ -71,6 +71,13 @@ pub struct LibraryData {
 pub struct Song {
     /// The song's file, as [`song_key`] names it.
     pub file: String,
+    /// The name begins with no music folder's own name: a song of a music folder
+    /// without one (the top of a drive), or of no music folder. Left out for every
+    /// other song. It tells how much of the name has to be found again where the
+    /// music lies elsewhere (see `match_elsewhere`); a file of a build that did not
+    /// write it reads as if every name began with a folder's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub without_folder: bool,
     /// For someone who reads the file; the song is not found by it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
@@ -219,10 +226,10 @@ struct Named {
 /// would go to the other for good. That is right for an export whose folders are
 /// another program's; the app's own names say where a song lies in full.
 ///
-/// `ours` are `(id, name, whether the name begins with a folder's name)`; the names
-/// of the file are taken to begin with one, as nearly all do (the file does not say).
+/// Both are `(id, name, whether the name begins with a music folder's name)`. A
+/// file of a build that did not say so reads as if every name did, as nearly all do.
 fn match_elsewhere(
-    theirs: &[(u32, &str)],
+    theirs: &[(u32, &str, bool)],
     ours: &[(TrackId, &str, bool)],
 ) -> apple::TailMatch<u32, TrackId> {
     let parts = |name: &str| -> Vec<String> {
@@ -300,10 +307,13 @@ fn match_elsewhere(
             .collect()
     };
 
-    let their_parts: Vec<Vec<String>> = theirs.iter().map(|(_, name)| parts(name)).collect();
+    let their_parts: Vec<Vec<String>> = theirs.iter().map(|(_, name, _)| parts(name)).collect();
     let our_parts: Vec<Vec<String>> = ours.iter().map(|(_, name, _)| parts(name)).collect();
-    let their_below: Vec<Option<String>> =
-        their_parts.iter().map(|parts| below(parts, true)).collect();
+    let their_below: Vec<Option<String>> = their_parts
+        .iter()
+        .zip(theirs)
+        .map(|(parts, (_, _, with_folder))| below(parts, *with_folder))
+        .collect();
     let our_below: Vec<Option<String>> = our_parts
         .iter()
         .zip(ours)
@@ -485,15 +495,23 @@ impl Library {
             .collect();
         let songs: Vec<Song> = ours
             .iter()
-            .map(|Named { key, track, .. }| Song {
-                file: key.clone(),
-                title: track.title.clone(),
-                plays: track.play_count,
-                last_played: track.last_played_at,
-                added: Some(track.added_at),
-                favorite: track.favorite,
-                rating: track.rating,
-            })
+            .map(
+                |Named {
+                     key,
+                     with_folder,
+                     track,
+                     ..
+                 }| Song {
+                    file: key.clone(),
+                    without_folder: !with_folder,
+                    title: track.title.clone(),
+                    plays: track.play_count,
+                    last_played: track.last_played_at,
+                    added: Some(track.added_at),
+                    favorite: track.favorite,
+                    rating: track.rating,
+                },
+            )
             .collect();
         let (plays, mut listened): (Vec<(u32, i64)>, Vec<Option<u64>>) = lock(&self.inner.db)
             .plays_since(i64::MIN)?
@@ -587,12 +605,12 @@ impl Library {
             }
         }
         let taken: HashSet<TrackId> = found.values().copied().collect();
-        let theirs: Vec<(u32, &str)> = data
+        let theirs: Vec<(u32, &str, bool)> = data
             .songs
             .iter()
             .enumerate()
             .filter(|(at, _)| !found.contains_key(&(*at as u32)))
-            .map(|(at, song)| (at as u32, song.file.as_str()))
+            .map(|(at, song)| (at as u32, song.file.as_str(), !song.without_folder))
             .collect();
         let rest: Vec<(TrackId, &str, bool)> = ours
             .iter()
@@ -744,12 +762,11 @@ mod tests {
     /// folder and the file's name alone do not make two songs one.
     #[test]
     fn songs_are_found_by_what_lies_below_their_music_folder() {
-        let fits = |theirs: &[&str], ours: &[(&str, bool)]| {
-            let theirs: Vec<(u32, &str)> = theirs
+        let fits_told = |theirs: &[(&str, bool)], ours: &[(&str, bool)]| {
+            let theirs: Vec<(u32, &str, bool)> = theirs
                 .iter()
-                .copied()
                 .zip(0..)
-                .map(|(n, at)| (at, n))
+                .map(|((name, with_folder), at)| (at, *name, *with_folder))
                 .collect();
             let ours: Vec<(TrackId, &str, bool)> = ours
                 .iter()
@@ -762,6 +779,11 @@ mod tests {
             let mut doubtful: Vec<u32> = matched.doubtful.into_iter().collect();
             doubtful.sort();
             (found, doubtful)
+        };
+        // (The names of a file: each begins with its music folder's name.)
+        let fits = |theirs: &[&str], ours: &[(&str, bool)]| {
+            let theirs: Vec<(&str, bool)> = theirs.iter().map(|name| (*name, true)).collect();
+            fits_told(&theirs, ours)
         };
         let none = (Vec::new(), Vec::new());
         // Another name for the music folder; case and the way Hangul is put together.
@@ -866,6 +888,51 @@ mod tests {
             fits(&["Music/a.MP3"], &[("music/A.mp3", true)]),
             (vec![(0, 100)], vec![])
         );
+        // The same of a name of the file that says it begins with no folder's name
+        // (written where the music folder is the top of a drive): its first part is
+        // the artist's folder, and another artist's album is not taken for it.
+        assert_eq!(
+            fits_told(
+                &[("Artist/Album/01.flac", false)],
+                &[("Music/Other/Album/01.flac", true)]
+            ),
+            none
+        );
+        assert_eq!(
+            fits_told(
+                &[("Artist/Album/01.flac", false)],
+                &[
+                    ("Music/Other/Album/01.flac", true),
+                    ("Music/Artist/Album/01.flac", true)
+                ]
+            ),
+            (vec![(0, 101)], vec![])
+        );
+        // Both at the top of a drive, under names that differ in case alone.
+        assert_eq!(
+            fits_told(
+                &[("Artist/Album/01.FLAC", false)],
+                &[("artist/album/01.flac", false)]
+            ),
+            (vec![(0, 100)], vec![])
+        );
+    }
+
+    /// A song whose name begins with no music folder's name is written as such, and
+    /// read back as such; a file that does not say it (an earlier build's) reads as
+    /// names that begin with one.
+    #[test]
+    fn a_name_without_a_folders_name_is_told_in_the_file() {
+        let mut data = sample();
+        data.songs[1].without_folder = true;
+        let text = serde_json::to_string(&data).unwrap();
+        assert!(
+            text.contains(r#"{"file":"Music/A/B/2.flac","without_folder":true}"#),
+            "{text}"
+        );
+        assert_eq!(text.matches("without_folder").count(), 1, "{text}");
+        let read = parse(text.as_bytes()).unwrap();
+        assert!(read.songs[1].without_folder && !read.songs[0].without_folder);
     }
 
     fn sample() -> LibraryData {
@@ -876,6 +943,7 @@ mod tests {
             songs: vec![
                 Song {
                     file: "Music/A/B/1.flac".into(),
+                    without_folder: false,
                     title: "One".into(),
                     plays: 3,
                     last_played: Some(1_700_000_000),

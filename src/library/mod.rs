@@ -3334,9 +3334,7 @@ impl Library {
     pub fn merged_into(&self, id: TrackId) -> Option<TrackId> {
         let merged = lock(&self.inner.merged);
         let mut at = *merged.get(&id)?;
-        // (No further than there are tracks that went: a ring, which nothing makes,
-        // would not be followed for ever.)
-        for _ in 0..merged.len() {
+        for _ in 0..8 {
             match merged.get(&at) {
                 Some(next) => at = *next,
                 None => break,
