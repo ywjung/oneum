@@ -63,7 +63,7 @@ fn android_main(app: AndroidApp) {
     core.shutdown();
     // The process must not outlive its one window: a later start in the same process
     // could not make another (and would find this one's state).
-    std::process::exit(0);
+    super::exit_now();
 }
 
 /// A verification run may name the interface to the graphics hardware (`ONEUM_GRAPHICS`:
@@ -105,7 +105,7 @@ pub(super) fn end(finishing: bool) {
         core.shutdown();
     }
     tracing::info!("OnEum stopped");
-    std::process::exit(0);
+    super::exit_now();
 }
 
 /// Panics go in the log, whatever thread they happen on.

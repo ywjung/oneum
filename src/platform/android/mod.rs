@@ -65,6 +65,21 @@ pub fn fatal_alert(title: &str, body: &str) {
     }
 }
 
+/// Ends the process now. What the app keeps must have been saved, and the log
+/// written: nothing more runs. (Each line of the log is written to its file as it is
+/// made; nothing of it waits in the app.)
+///
+/// Not `std::process::exit`: that runs what the C library and every library the
+/// system loaded into the process have registered for its end (their global objects
+/// are destroyed) while the app's other threads, the drawing and the Java machine's
+/// among them, still run. A thread that then takes a lock that was just destroyed
+/// has the process aborted, and the system records a crash for an app that only
+/// closed.
+pub fn exit_now() -> ! {
+    // SAFETY: `_exit` only ends the process; it takes no argument that could be wrong.
+    unsafe { libc::_exit(0) }
+}
+
 /// Asks for the app to be opened again once this process is gone: for a process that
 /// cannot go on (its graphics device is lost, and a process gets no second one). The
 /// caller saves what it keeps and ends the process. False when it could not be asked

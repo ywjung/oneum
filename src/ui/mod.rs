@@ -972,7 +972,7 @@ impl OneumApp {
         {
             start_anew_after_loss(&self.core.paths.data_dir, playing, self.s());
             self.shutdown();
-            std::process::exit(0);
+            crate::platform::android::exit_now();
         }
         #[cfg(not(target_os = "android"))]
         {
