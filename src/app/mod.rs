@@ -407,12 +407,29 @@ fn add_phone_music_folder(library: &Library, marker: &std::path::Path) {
     }
 }
 
+/// Whether the app starts for the first time in its data folder: the library's
+/// database is not there yet (asked before the library is opened, which makes it).
+/// A database that cannot be looked for is not taken for one that is not there.
+#[cfg(any(target_os = "ios", test))]
+fn is_first_start(data_dir: &std::path::Path) -> bool {
+    matches!(
+        data_dir.join(crate::storage::db::DB_FILE_NAME).try_exists(),
+        Ok(false)
+    )
+}
+
 /// Opens the library, starts the player and the file watcher.
 pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     let _ = PROCESS_START.set(std::time::Instant::now());
     let paths = AppPaths::resolve()?;
     logging::init(&paths.log_dir);
     tracing::info!(version = VERSION, "starting OnEum");
+    // An iPhone keeps what an app left in its keychain when the app is removed: what
+    // an earlier installation left there for the widgets is not this one's.
+    #[cfg(target_os = "ios")]
+    if is_first_start(&paths.data_dir) {
+        platform::ios::widget::forget_earlier_installation();
+    }
     let mut settings: Settings =
         crate::storage::settings::load_json::<Settings>(&paths.settings_file()).sanitized();
     // The room correction, where it is switched on. One whose file cannot be read
@@ -604,7 +621,46 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{delete_own_copies, sweep_own_copies};
+    use super::{delete_own_copies, is_first_start, sweep_own_copies};
+
+    /// What an earlier installation left for an iPhone's widgets is taken away when
+    /// the app starts for the first time in its data folder, and on no other start:
+    /// from the moment the library has been opened there, what the widgets show is
+    /// this installation's own.
+    #[test]
+    fn a_start_is_the_first_only_until_the_library_was_opened() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        // (The folders are made before the library is opened: `AppPaths::resolve`.)
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("settings.json"), b"{}").unwrap();
+        assert!(is_first_start(&data_dir));
+
+        let paths = crate::library::LibraryPaths {
+            data_dir: data_dir.clone(),
+            cache_dir: temp.path().join("cache"),
+        };
+        let (library, _) = crate::library::Library::open(paths).unwrap();
+        library.shutdown();
+        assert!(!is_first_start(&data_dir));
+
+        // A database that cannot be looked for is not one that is not there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = temp.path().join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let reads_all = std::fs::read_dir(&locked).is_ok();
+            let first = is_first_start(&locked);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if reads_all {
+                eprintln!("note: skipped: this user reads folders it has no right to");
+            } else {
+                assert!(!first);
+            }
+        }
+    }
 
     /// The sweep removes old files of the copies folder that no song stands for (a
     /// file that was no music, a half-written copy), and nothing else: not a copy a

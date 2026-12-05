@@ -197,11 +197,51 @@ fn tell(song: Song) {
     }
 }
 
+/// Held while what lies in the shared group is changed: one thread at a time.
+static LEAVING: Mutex<()> = Mutex::new(());
+
+/// The app starts for the first time in this installation. An iPhone keeps what an
+/// app left in the keychain when the app is removed, so the widgets of a new
+/// installation showed the last song of the one before, which nobody has played
+/// here: what lies in the shared group is taken away, and the widgets are told.
+///
+/// Only then. On every other start what lies there is this installation's own, the
+/// song that was on last, and it stays.
+pub fn forget_earlier_installation() {
+    let Some(group) = shared_group() else {
+        return;
+    };
+    // Not on the caller's thread (the app is starting, and the keychain is asked
+    // twice).
+    let spawned = std::thread::Builder::new()
+        .name("widgets".into())
+        .spawn(move || {
+            let _one = LEAVING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A song that was told meanwhile is this installation's: it is left by
+            // its own thread, over what the earlier one left.
+            if told().is_some() {
+                return;
+            }
+            remove(&group, COVER);
+            remove(&group, SONG);
+            // SAFETY: a function without arguments that calls WidgetKit, from any
+            // thread.
+            #[cfg(oneum_widget_bridge)]
+            unsafe {
+                oneum_reload_widgets()
+            };
+        });
+    if let Err(error) = spawned {
+        tracing::warn!("what an earlier installation left for the widgets stays: {error}");
+    }
+}
+
 /// Leaves `song` for the widgets and tells the system that they are out of date.
 fn leave(group: &str, song: &Song) {
     // One at a time, and only the song that is the last one told: a song that was
     // told while this waited is left by its own thread.
-    static LEAVING: Mutex<()> = Mutex::new(());
     let _one = LEAVING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
