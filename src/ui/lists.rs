@@ -997,7 +997,9 @@ impl OneumApp {
             };
             (
                 step,
-                plain && i.key_pressed(egui::Key::Enter),
+                // (Pressed, not held: the list is not started again and again. The
+                // arrows and Delete are held to go on.)
+                plain && self.key_presses.pressed(i, egui::Key::Enter),
                 plain && (i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)),
                 i.modifiers.shift,
             )

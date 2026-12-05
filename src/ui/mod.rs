@@ -15,6 +15,7 @@ mod guide;
 #[cfg(any(target_os = "android", test))]
 mod hardkeys;
 mod icons;
+mod keys;
 mod lists;
 mod markdown;
 mod memory;
@@ -562,6 +563,8 @@ pub struct OneumApp {
     /// A button or other control has keyboard focus (Tab navigation): Space, Return and
     /// the arrows are that control's, not the list's.
     widget_focused: bool,
+    /// Which keys were pressed in this pass, as against held down (see `keys`).
+    key_presses: keys::KeyPresses,
     key_pane: KeyPane,
     info_track: Option<TrackId>,
     /// The song that plays went on to another, and what showed the one before has not
@@ -820,6 +823,7 @@ impl OneumApp {
             keyboard_away_until: None,
             settings_unsavable: false,
             widget_focused: false,
+            key_presses: keys::KeyPresses::default(),
             key_pane: KeyPane::List,
             info_track: None,
             playback_moved: None,
@@ -1380,6 +1384,10 @@ impl OneumApp {
     /// The part of the per-frame bookkeeping that needs a visible frame's input.
     fn sync_frame(&mut self, ctx: &egui::Context) {
         self.art.begin_frame(ctx);
+        // Which keys are pressed in this pass, and which only held (before any of
+        // the pass asks).
+        let frame = ctx.cumulative_frame_nr();
+        ctx.input(|input| self.key_presses.begin_pass(frame, input));
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -3164,10 +3172,12 @@ impl OneumApp {
         if self.dialog.is_some() || self.form_open() {
             return;
         }
+        // (Pressed, not held: a key that is held down sends its presses on and on,
+        // and would pause and play in turn, and put away one thing after another.)
         let (space, escape) = ctx.input(|i| {
             (
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::Escape),
+                self.key_presses.pressed(i, egui::Key::Space),
+                self.key_presses.pressed(i, egui::Key::Escape),
             )
         });
         // While letters are being typed to find a song, Space belongs to that title
@@ -4454,21 +4464,11 @@ impl eframe::App for OneumApp {
         );
         // What the on-screen keyboard of Android typed (see platform::android::text_input).
         #[cfg(target_os = "android")]
-        for typed in crate::platform::text_input::drain() {
-            use crate::platform::text_input::Typed;
-            let key = |key| egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::default(),
-            };
-            raw.events.push(match typed {
-                Typed::Text(text) => egui::Event::Text(text),
-                Typed::Backspace => key(egui::Key::Backspace),
-                Typed::Enter => key(egui::Key::Enter),
-            });
-        }
+        raw.events.extend(
+            crate::platform::text_input::drain()
+                .into_iter()
+                .flat_map(hardkeys::typed_events),
+        );
         // The input as the hook leaves it: eframe gives it again when the pass shows
         // nothing (see `touch::GivenAgain`).
         self.given_again.remember(&raw.events, raw.time);

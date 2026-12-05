@@ -146,9 +146,10 @@ impl OneumApp {
         // Return pressed on a button that opens a dialog (a focused "Remove" or
         // "Delete") is seen by that dialog in the same frame: egui makes it the
         // button's click and leaves the key in the input. It asked for the dialog;
-        // it does not answer it.
+        // it does not answer it. Nor do the presses that key sends while it is still
+        // held down: the answer is a key that was pressed for it.
         let fresh = !std::mem::replace(&mut self.dialog_shown, true);
-        let enter = !fresh && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter = !fresh && ctx.input(|i| self.key_presses.pressed(i, egui::Key::Enter));
         let s = self.s();
         let mut outcome = Outcome::Open;
         let modal = self.modal(ctx, egui::Id::unique("oneum-dialog"));

@@ -2319,7 +2319,8 @@ impl OneumApp {
             (
                 free && i.key_pressed(egui::Key::ArrowDown),
                 free && i.key_pressed(egui::Key::ArrowUp),
-                free && i.key_pressed(egui::Key::Enter),
+                // (Pressed, not held: the song is not started again and again.)
+                free && self.key_presses.pressed(i, egui::Key::Enter),
                 free && (i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)),
                 i.modifiers.shift,
                 i.modifiers.alt,
