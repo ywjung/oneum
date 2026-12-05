@@ -654,7 +654,9 @@ pub(super) struct Phone {
     sheet_dragging: bool,
     /// Since when the sheet has been on its way down, and which one that was.
     sheet_leaving: Option<(Instant, Sheet)>,
-    /// The line of the lyrics that was current when they were last drawn.
+    /// The song whose words were last drawn (the entry of the queue it is), and the
+    /// line of them that was being sung then.
+    lyrics_of: Option<u64>,
     lyrics_line: Option<usize>,
     /// The list in which several songs are being chosen.
     selecting: Option<Nav>,
@@ -706,6 +708,7 @@ impl Phone {
             sheet_drag: 0.0,
             sheet_dragging: false,
             sheet_leaving: None,
+            lyrics_of: None,
             lyrics_line: None,
             selecting: None,
             reorder: None,
@@ -790,6 +793,114 @@ impl Phone {
         // (A list's search field that was opened on the tab that is left: Back would
         // otherwise be spent on putting it away, out of sight.)
         self.searching = None;
+    }
+
+    /// The words of a song where they scroll, in the place of the cover: `lyrics` are
+    /// those of `song` (the entry of the queue that plays), and `current` is the line
+    /// that is being sung, where they have time stamps. That line is brought to the
+    /// middle when it is another one than when the words were last drawn. A tap on a
+    /// line says the place in the song to go to, in milliseconds.
+    ///
+    /// The words of another song than the one that was last drawn are shown from
+    /// their beginning: where the view stood is a place among the words of the song
+    /// before (far down, where that one ended).
+    fn lyrics_words(
+        &mut self,
+        ui: &mut Ui,
+        s: &crate::i18n::Strings,
+        song: u64,
+        lyrics: &crate::library::lyrics::Lyrics,
+        found_online: bool,
+        current: Option<usize>,
+    ) -> Option<u64> {
+        let from_top = self.lyrics_of != Some(song);
+        if from_top {
+            self.lyrics_of = Some(song);
+            self.lyrics_line = None;
+        }
+        let line_changed = self.lyrics_line != current;
+        self.lyrics_line = current;
+        let dim = theme::dim(ui);
+        let strong = ui.visuals().strong_text_color();
+        let accent = theme::accent(ui.visuals().dark_mode);
+        let mut seek = None;
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("phone-lyrics-words")
+            .auto_shrink(false);
+        if from_top {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 9.0;
+            ui.set_width(ui.available_width());
+            let Some(lines) = lyrics.timed.as_ref() else {
+                ui.add(
+                    egui::Label::new(RichText::new(&lyrics.plain).font(font(17.0)).color(strong))
+                        .wrap(),
+                );
+                if found_online {
+                    ui.label(
+                        RichText::new(s.lyrics_found_online)
+                            .font(font(12.0))
+                            .color(dim),
+                    );
+                }
+                return;
+            };
+            for (index, line) in lines.iter().enumerate() {
+                // A stamp without words is a pause in the singing.
+                let words = if line.text.is_empty() {
+                    "♪"
+                } else {
+                    &line.text
+                };
+                let is_current = current == Some(index);
+                let sung = current.is_some_and(|now| index < now);
+                let text = if is_current {
+                    RichText::new(words)
+                        .font(theme::semibold(20.0))
+                        .color(accent)
+                } else if sung {
+                    RichText::new(words).font(font(17.0)).color(dim)
+                } else {
+                    RichText::new(words)
+                        .font(font(17.0))
+                        .color(strong.gamma_multiply(0.85))
+                };
+                let response = ui.add(egui::Label::new(text).wrap().sense(Sense::click()));
+                if is_current && line_changed {
+                    response.scroll_to_me(Some(Align::Center));
+                }
+                let mut tapped = response.clicked();
+                // A translation or pronunciation of the same moment, under it.
+                for also in &line.also {
+                    let color = if is_current {
+                        accent.gamma_multiply(0.75)
+                    } else {
+                        dim
+                    };
+                    tapped |= ui
+                        .add(
+                            egui::Label::new(RichText::new(also).font(font(14.0)).color(color))
+                                .wrap()
+                                .sense(Sense::click()),
+                        )
+                        .clicked();
+                }
+                if tapped {
+                    seek = Some(u64::from(line.at_ms));
+                }
+            }
+            if found_online {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(s.lyrics_found_online)
+                        .font(font(12.0))
+                        .color(dim),
+                );
+            }
+        });
+        seek
     }
 
     /// What is on screen, for verification dumps.
@@ -4341,90 +4452,16 @@ impl OneumApp {
             }
             return;
         };
-        let found_online = details.lyrics_online;
+        // (Which entry of the queue plays: the same song once more is sung from its
+        // beginning too.)
+        let Some(song) = self.player.current.map(|current| current.item_id) else {
+            return;
+        };
         let position = self.player.position_now_ms();
         let current = lyrics.line_at(position);
-        let line_changed = self.phone.lyrics_line != current;
-        self.phone.lyrics_line = current;
-        let dim = theme::dim(ui);
-        let strong = ui.visuals().strong_text_color();
-        let accent = theme::accent(ui.visuals().dark_mode);
-        let mut seek = None;
-        egui::ScrollArea::vertical()
-            .id_salt("phone-lyrics-words")
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 9.0;
-                ui.set_width(ui.available_width());
-                let Some(lines) = lyrics.timed.as_ref() else {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&lyrics.plain).font(font(17.0)).color(strong),
-                        )
-                        .wrap(),
-                    );
-                    if found_online {
-                        ui.label(
-                            RichText::new(s.lyrics_found_online)
-                                .font(font(12.0))
-                                .color(dim),
-                        );
-                    }
-                    return;
-                };
-                for (index, line) in lines.iter().enumerate() {
-                    // A stamp without words is a pause in the singing.
-                    let words = if line.text.is_empty() {
-                        "♪"
-                    } else {
-                        &line.text
-                    };
-                    let is_current = current == Some(index);
-                    let sung = current.is_some_and(|now| index < now);
-                    let text = if is_current {
-                        RichText::new(words)
-                            .font(theme::semibold(20.0))
-                            .color(accent)
-                    } else if sung {
-                        RichText::new(words).font(font(17.0)).color(dim)
-                    } else {
-                        RichText::new(words)
-                            .font(font(17.0))
-                            .color(strong.gamma_multiply(0.85))
-                    };
-                    let response = ui.add(egui::Label::new(text).wrap().sense(Sense::click()));
-                    if is_current && line_changed {
-                        response.scroll_to_me(Some(Align::Center));
-                    }
-                    let mut tapped = response.clicked();
-                    // A translation or pronunciation of the same moment, under it.
-                    for also in &line.also {
-                        let color = if is_current {
-                            accent.gamma_multiply(0.75)
-                        } else {
-                            dim
-                        };
-                        tapped |= ui
-                            .add(
-                                egui::Label::new(RichText::new(also).font(font(14.0)).color(color))
-                                    .wrap()
-                                    .sense(Sense::click()),
-                            )
-                            .clicked();
-                    }
-                    if tapped {
-                        seek = Some(u64::from(line.at_ms));
-                    }
-                }
-                if found_online {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(s.lyrics_found_online)
-                            .font(font(12.0))
-                            .color(dim),
-                    );
-                }
-            });
+        let seek = self
+            .phone
+            .lyrics_words(ui, s, song, lyrics, details.lyrics_online, current);
         if let Some(position) = seek {
             self.core.player.send(Command::SeekTo(position));
         }
@@ -6295,6 +6332,168 @@ mod tests {
             assert_eq!(told(&sheet, now.section), (Role::Button, None));
             assert_eq!(told(&sheet, "Sleep Timer"), (Role::Button, None));
         }
+    }
+
+    /// The words of a song on the screen of a phone, as the player shows them.
+    struct Words {
+        ctx: egui::Context,
+        phone: Phone,
+        time: f64,
+    }
+
+    impl Words {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            Self {
+                ctx,
+                phone: Phone::new(),
+                time: 0.0,
+            }
+        }
+
+        /// One pass with the words of `song`, `current` being the line that is sung:
+        /// how far down the screen the line that says `line` stands (above the screen,
+        /// less than nothing).
+        fn pass(
+            &mut self,
+            events: Vec<egui::Event>,
+            song: u64,
+            lyrics: &crate::library::lyrics::Lyrics,
+            current: Option<usize>,
+            line: &str,
+        ) -> f32 {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 800.0))),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let phone = &mut self.phone;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                phone.lyrics_words(ui, &crate::i18n::EN, song, lyrics, false, current);
+            });
+            // (The font texture is not drawn anywhere here.)
+            output.textures_delta.clear();
+            let update = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .expect("an accessibility tree");
+            // (Every line of a text is told with where it stands.)
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    let words = node.value().or(node.label())?;
+                    let bounds = node.bounds()?;
+                    (words.trim_end() == line).then_some(bounds.y0 as f32)
+                })
+                .unwrap_or_else(|| panic!("no line says {line:?}"))
+        }
+
+        /// The words are pushed up by `by` points (with the wheel of a mouse, which
+        /// moves them as a finger does), and come to rest.
+        fn push_up(
+            &mut self,
+            by: f32,
+            song: u64,
+            lyrics: &crate::library::lyrics::Lyrics,
+            current: Option<usize>,
+            line: &str,
+        ) -> f32 {
+            let wheel = vec![
+                egui::Event::PointerMoved(pos2(200.0, 400.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -by),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let mut at = self.pass(wheel, song, lyrics, current, line);
+            for _ in 0..40 {
+                at = self.pass(Vec::new(), song, lyrics, current, line);
+            }
+            at
+        }
+    }
+
+    /// Words without time stamps: 300 lines, each beginning with `word`.
+    fn plain_words(word: &str) -> crate::library::lyrics::Lyrics {
+        let text: Vec<String> = (0..300).map(|line| format!("{word} {line}")).collect();
+        crate::library::lyrics::Lyrics::from_text(&text.join("\n")).expect("words")
+    }
+
+    /// Words with time stamps: a line every ten seconds from 0:10 on.
+    fn timed_words(word: &str) -> crate::library::lyrics::Lyrics {
+        let text: Vec<String> = (0..300)
+            .map(|line| {
+                let at = 10 + line * 10;
+                format!("[{:02}:{:02}.00]{word} {line}", at / 60, at % 60)
+            })
+            .collect();
+        let lyrics = crate::library::lyrics::Lyrics::from_text(&text.join("\n")).expect("words");
+        assert!(lyrics.timed.is_some(), "the stamps were read");
+        lyrics
+    }
+
+    /// The words of the next song are shown from their beginning. (They stood where
+    /// the words of the song before had been left: far down, where that song ended.
+    /// Words without time stamps never came back up by themselves, and words with
+    /// them only when their first line was sung.)
+    #[test]
+    fn the_words_of_the_next_song_are_shown_from_their_beginning() {
+        let (first, second) = (plain_words("la"), plain_words("na"));
+        let mut words = Words::new();
+        let top = words.pass(Vec::new(), 1, &first, None, "la 0");
+        // Read along to somewhere far down.
+        let down = words.push_up(900.0, 1, &first, None, "la 0");
+        assert!(
+            down < top - 500.0,
+            "the words were pushed up: {top} to {down}"
+        );
+        assert_eq!(
+            words.pass(Vec::new(), 1, &first, None, "la 0"),
+            down,
+            "the same song keeps its place"
+        );
+        // The next entry of the queue begins to play.
+        assert_eq!(
+            words.pass(Vec::new(), 2, &second, None, "na 0"),
+            top,
+            "the words of the next song begin at the top"
+        );
+        // With time stamps, before the first line is sung.
+        words.push_up(900.0, 2, &second, None, "na 0");
+        let timed = timed_words("da");
+        assert_eq!(words.pass(Vec::new(), 3, &timed, None, "da 0"), top);
+        // The same song once more, as the next entry of the queue.
+        words.push_up(900.0, 3, &timed, None, "da 0");
+        assert_eq!(words.pass(Vec::new(), 4, &timed, None, "da 0"), top);
+    }
+
+    /// With time stamps the line that is sung is brought into view when it changes,
+    /// in the words of the next song as in those of the song before.
+    #[test]
+    fn the_line_that_is_sung_is_brought_into_view() {
+        let (first, second) = (timed_words("la"), timed_words("na"));
+        let mut words = Words::new();
+        let top = words.pass(Vec::new(), 1, &first, None, "la 0");
+        // Line 200 is sung: it comes to the middle of the screen.
+        let mut at = 0.0;
+        for _ in 0..60 {
+            at = words.pass(Vec::new(), 1, &first, Some(200), "la 200");
+        }
+        assert!((200.0..600.0).contains(&at), "line 200 stands at {at}");
+        assert!(words.pass(Vec::new(), 1, &first, Some(200), "la 0") < top - 1000.0);
+        // The next song begins in its seventh line (its entry was tapped there).
+        for _ in 0..60 {
+            at = words.pass(Vec::new(), 2, &second, Some(6), "na 6");
+        }
+        assert!((0.0..600.0).contains(&at), "line 6 stands at {at}");
     }
 
     /// "Find" shows the search tab and gives its field the keyboard: not behind a
