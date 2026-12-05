@@ -228,6 +228,8 @@ strings! {
     startup_failed_log: "자세한 내용(로그)", "Details (log)";
     startup_graphics_body: "창을 그릴 그래픽 장치를 준비하지 못했습니다. 그래픽 드라이버를 업데이트하거나, 가상 머신에서 실행 중이라면 3D 가속을 켠 뒤 다시 실행해 주세요.", "No graphics device could be set up to draw the window. Update the graphics driver or, in a virtual machine, turn on 3D acceleration, then start OnEum again.";
     startup_window_body: "창을 열지 못했습니다.", "The window could not be opened.";
+    already_running_title: "실행 중인 OnEum이 응답하지 않습니다", "The OnEum that is running does not answer";
+    already_running_body: "OnEum이 이미 실행 중이지만 요청을 받지 않아, 열려던 파일을 넘기지 못했습니다. 실행 중인 OnEum이 멈췄거나 관리자 권한으로 실행 중일 수 있습니다. 그 OnEum을 종료한 뒤 다시 열어 주세요.", "OnEum is already running but did not take the request, so what was to be opened was not handed to it. It may have stopped responding, or it may be running as administrator. Quit that OnEum, then open it again.";
     crashed_title: "OnEum에 오류가 생겨 종료됩니다", "OnEum ran into an error and will quit";
     crashed_body: "예기치 못한 오류입니다. 아래 내용은 로그에도 남습니다.", "This was not expected. What follows is also in the log.";
     alert_copy_hint: "이 창에서 Ctrl+C를 누르면 내용을 복사할 수 있습니다.", "Press Ctrl+C in this window to copy its text.";

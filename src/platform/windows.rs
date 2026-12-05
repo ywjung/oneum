@@ -26,7 +26,7 @@ pub fn run_on_main(f: impl FnOnce() + Send + 'static) {
 /// Whether there is a first one is told by a mark of the system's, not by the window
 /// (see [`holder`]); only a version from before there was a mark is told by its window.
 mod hidden {
-    use crate::platform::windows_rules::Holder;
+    use crate::platform::windows_rules::{Holder, Offer};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -96,6 +96,7 @@ mod hidden {
             name: *const u16,
         ) -> isize;
         fn WaitForSingleObject(handle: isize, timeout_ms: u32) -> u32;
+        fn SetLastError(code: u32);
     }
 
     const WAIT_OBJECT_0: u32 = 0;
@@ -250,13 +251,13 @@ mod hidden {
         }
     }
 
-    /// Hands `paths` to an OnEum whose window answers. True if one took them.
-    pub(super) fn hand_to_running(paths: &[PathBuf]) -> bool {
+    /// Hands `paths` to an OnEum whose window answers, and says what came of it.
+    pub(super) fn hand_to_running(paths: &[PathBuf]) -> Offer {
         let (class, name) = (wide(CLASS), wide(&window_name()));
         // SAFETY: NUL-terminated strings that outlive the call.
         let other = unsafe { FindWindowExW(HWND_MESSAGE, 0, class.as_ptr(), name.as_ptr()) };
         if other == 0 {
-            return false;
+            return Offer::NotYet;
         }
         let mut payload: Vec<u16> = Vec::new();
         for path in paths {
@@ -276,6 +277,8 @@ mod hidden {
         let sent = unsafe {
             // The running app may then bring its window to the front.
             AllowSetForegroundWindow(ASFW_ANY);
+            // (So that the error read below is this call's and no earlier one's.)
+            SetLastError(0);
             SendMessageTimeoutW(
                 other,
                 WM_COPYDATA,
@@ -286,7 +289,21 @@ mod hidden {
                 &mut answer,
             )
         };
-        sent != 0 && answer as isize == RECEIVED
+        if sent != 0 {
+            return if answer as isize == RECEIVED {
+                Offer::Taken
+            } else {
+                Offer::NotYet
+            };
+        }
+        // The system lets no message through to the window of a program that runs
+        // with more rights than this one (an OnEum started as administrator), and
+        // says so with this error. Anything else is an app that is busy or hangs.
+        if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+            Offer::Refused
+        } else {
+            Offer::NotYet
+        }
     }
 
     /// Creates the window (on the main thread, before the event loop starts).
@@ -441,8 +458,23 @@ pub mod app_hooks {
             || super::hidden::hand_to_running(&paths),
             || began.elapsed() >= PATIENCE,
         );
-        if start == Start::Leave {
-            std::process::exit(0);
+        match start {
+            Start::Run => {}
+            Start::Leave => std::process::exit(0),
+            Start::GiveUp => {
+                // The OnEum that runs did not take what this start was to open (it
+                // hangs, or it runs as administrator and this start does not).
+                // Nothing would show that: it is said before this start goes.
+                tracing::warn!("another OnEum runs and did not answer: this start gives up");
+                let lang = if super::locale::prefers_korean() {
+                    crate::i18n::Lang::Ko
+                } else {
+                    crate::i18n::Lang::En
+                };
+                let s = lang.strings();
+                super::fatal_alert(s.already_running_title, s.already_running_body);
+                std::process::exit(1);
+            }
         }
         super::hidden::create();
         receive(paths);

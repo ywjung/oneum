@@ -15,13 +15,29 @@ pub(super) enum Holder {
     Unknown,
 }
 
+/// What came of offering the files a start was to open to an OnEum that runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Offer {
+    /// A window took them.
+    Taken,
+    /// No window answered (yet: an app that is still opening its library has none).
+    NotYet,
+    /// There is a window, and the system does not let this start talk to it (the
+    /// OnEum that runs was started with other rights, as administrator). Waiting
+    /// changes nothing about that.
+    Refused,
+}
+
 /// What a start of the app does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Start {
     /// It is the app from here on.
     Run,
-    /// It ends: another OnEum is the app.
+    /// It ends: another OnEum is the app, and has what this start was to open.
     Leave,
+    /// It ends, and says so first: another OnEum is the app, and did not take what
+    /// this start was to open.
+    GiveUp,
 }
 
 /// Decides what a start of the app does: one OnEum at a time has the library (its
@@ -29,8 +45,8 @@ pub(super) enum Start {
 /// the files it was started with and leaves.
 ///
 /// `holder` looks who holds the mark of the OnEum that runs, waiting a moment for it;
-/// `hand_over` offers the files to an OnEum whose window answers, and says whether one
-/// took them; `patience_over` says whether this start has waited as long as it will.
+/// `hand_over` offers the files to an OnEum whose window answers, and says what came
+/// of it; `patience_over` says whether this start has waited as long as it will.
 ///
 /// Whether another OnEum lives is told by the mark, not by whether a window answers:
 /// an app that is still opening its library has no window that answers yet, and two
@@ -39,9 +55,13 @@ pub(super) enum Start {
 /// beside it however long that takes. Only an OnEum from before there was a mark (an
 /// older version that is still open) is told by its window alone: the start that got
 /// the mark offers its files once, and leaves if a window took them.
+///
+/// A start that leaves without its files having been taken gives up
+/// ([`Start::GiveUp`]): whoever started it is told, since nothing else would show
+/// that the start came to nothing.
 pub(super) fn settle(
     mut holder: impl FnMut() -> Holder,
-    mut hand_over: impl FnMut() -> bool,
+    mut hand_over: impl FnMut() -> Offer,
     mut patience_over: impl FnMut() -> bool,
 ) -> Start {
     loop {
@@ -53,27 +73,30 @@ pub(super) fn settle(
             // long as it has a window, so a window that answers here is of one that
             // keeps none.
             Holder::This => {
-                return if hand_over() {
-                    Start::Leave
-                } else {
-                    Start::Run
+                return match hand_over() {
+                    Offer::Taken => Start::Leave,
+                    Offer::NotYet | Offer::Refused => Start::Run,
                 };
             }
             // One lives. It takes the files once its window answers; one that never
-            // does (it hangs) is not waited for without end, and not joined either.
-            Holder::Another => {
-                if hand_over() || patience_over() {
-                    return Start::Leave;
+            // does (it hangs) is not waited for without end, one that may not be
+            // talked to is not waited for at all, and neither is joined.
+            Holder::Another => match hand_over() {
+                Offer::Taken => return Start::Leave,
+                Offer::Refused => return Start::GiveUp,
+                Offer::NotYet => {
+                    if patience_over() {
+                        return Start::GiveUp;
+                    }
                 }
-            }
+            },
             // No mark to go by: what a window says is all there is. Without one that
-            // answers this start runs, since an app that cannot be started at all
-            // would be the worse failure.
+            // takes the files this start runs, since an app that cannot be started
+            // at all would be the worse failure.
             Holder::Unknown => {
-                return if hand_over() {
-                    Start::Leave
-                } else {
-                    Start::Run
+                return match hand_over() {
+                    Offer::Taken => Start::Leave,
+                    Offer::NotYet | Offer::Refused => Start::Run,
                 };
             }
         }
@@ -127,7 +150,7 @@ mod tests {
             looks(&[Holder::This], &asked),
             || {
                 offered.set(offered.get() + 1);
-                false
+                Offer::NotYet
             },
             || panic!("nothing is waited for"),
         );
@@ -141,7 +164,7 @@ mod tests {
     #[test]
     fn a_start_beside_an_app_from_before_the_mark_hands_its_files_over_and_leaves() {
         let asked = Cell::new(0);
-        let start = settle(looks(&[Holder::This], &asked), || true, || false);
+        let start = settle(looks(&[Holder::This], &asked), || Offer::Taken, || false);
         assert_eq!(start, Start::Leave);
         assert_eq!(asked.get(), 1);
     }
@@ -150,7 +173,7 @@ mod tests {
     #[test]
     fn a_start_beside_a_running_app_hands_its_files_over_and_leaves() {
         let asked = Cell::new(0);
-        let start = settle(looks(&[], &asked), || true, || false);
+        let start = settle(looks(&[], &asked), || Offer::Taken, || false);
         assert_eq!(start, Start::Leave);
         assert_eq!(asked.get(), 1);
     }
@@ -165,7 +188,11 @@ mod tests {
             looks(&[], &asked),
             || {
                 offered.set(offered.get() + 1);
-                offered.get() == 6
+                if offered.get() == 6 {
+                    Offer::Taken
+                } else {
+                    Offer::NotYet
+                }
             },
             || false,
         );
@@ -175,20 +202,52 @@ mod tests {
 
     /// An app that lives and never answers: the start beside it gives up after its
     /// patience and leaves. Two programs on one library are worse than a file that
-    /// was not opened.
+    /// was not opened; but it is not the leaving of a start whose files were taken:
+    /// this one has to say that nothing came of it.
     #[test]
     fn a_start_never_runs_beside_an_app_that_does_not_answer() {
         let (asked, waited) = (Cell::new(0), Cell::new(0));
         let start = settle(
             looks(&[], &asked),
-            || false,
+            || Offer::NotYet,
             || {
                 waited.set(waited.get() + 1);
                 waited.get() == 40
             },
         );
-        assert_eq!(start, Start::Leave);
+        assert_eq!(start, Start::GiveUp);
         assert_eq!(asked.get(), 40);
+    }
+
+    /// An app that lives and may not be talked to (it was started as administrator,
+    /// this start was not): no waiting changes that. The start gives up at once and
+    /// says so, instead of waiting out its patience where nobody sees it.
+    #[test]
+    fn a_start_beside_an_app_it_may_not_talk_to_gives_up_at_once() {
+        let asked = Cell::new(0);
+        let start = settle(
+            looks(&[], &asked),
+            || Offer::Refused,
+            || panic!("nothing is waited for"),
+        );
+        assert_eq!(start, Start::GiveUp);
+        assert_eq!(asked.get(), 1);
+        // While that app has no window yet, the start waits as beside any other.
+        let (asked, offered) = (Cell::new(0), Cell::new(0));
+        let start = settle(
+            looks(&[], &asked),
+            || {
+                offered.set(offered.get() + 1);
+                if offered.get() == 3 {
+                    Offer::Refused
+                } else {
+                    Offer::NotYet
+                }
+            },
+            || false,
+        );
+        assert_eq!(start, Start::GiveUp);
+        assert_eq!((asked.get(), offered.get()), (3, 3));
     }
 
     /// The app that ran is gone while this start waited (it was closed just then, or
@@ -201,7 +260,7 @@ mod tests {
             looks(&[Holder::Another, Holder::Another, Holder::This], &asked),
             || {
                 offered.set(offered.get() + 1);
-                false
+                Offer::NotYet
             },
             || false,
         );
@@ -211,15 +270,21 @@ mod tests {
 
     /// Where the system gives no mark and says nothing of one, a start does what
     /// starts did before there was a mark: its files go to an app whose window
-    /// answers, and without one it runs (an app that cannot start at all helps
-    /// nobody).
+    /// takes them, and without one it runs (an app that cannot start at all helps
+    /// nobody). The same with the mark in hand, beside a window that does not take
+    /// them.
     #[test]
     fn where_the_system_cannot_say_a_start_goes_by_the_window_alone() {
-        let unknown = [Holder::Unknown];
-        for (taken, start) in [(true, Start::Leave), (false, Start::Run)] {
-            let asked = Cell::new(0);
-            assert_eq!(settle(looks(&unknown, &asked), || taken, || false), start);
-            assert_eq!(asked.get(), 1);
+        for seen in [[Holder::Unknown], [Holder::This]] {
+            for (offer, start) in [
+                (Offer::Taken, Start::Leave),
+                (Offer::NotYet, Start::Run),
+                (Offer::Refused, Start::Run),
+            ] {
+                let asked = Cell::new(0);
+                assert_eq!(settle(looks(&seen, &asked), || offer, || false), start);
+                assert_eq!(asked.get(), 1);
+            }
         }
     }
 
