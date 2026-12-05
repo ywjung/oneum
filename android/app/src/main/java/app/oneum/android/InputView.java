@@ -35,6 +35,18 @@ final class InputView extends View {
     }
 
     /**
+     * Where the letter that ends at `end` begins: one unit before it, or two for a
+     * letter that takes two in Java's strings (an emoji, a rare Chinese character).
+     * Half of such a letter is no text: left behind, the app cannot read what is held.
+     */
+    static int letterBefore(CharSequence text, int end) {
+        boolean pair = end >= 2
+                && Character.isLowSurrogate(text.charAt(end - 1))
+                && Character.isHighSurrogate(text.charAt(end - 2));
+        return Math.max(end - (pair ? 2 : 1), 0);
+    }
+
+    /**
      * What is typed now is a password (or no longer is): the input method is told,
      * so that it neither suggests from it nor learns it. It asks anew what kind of
      * field this is.
@@ -183,7 +195,7 @@ final class InputView extends View {
                         enter();
                     } else if (held.length() > 0) {
                         finishComposingText();
-                        held.delete(held.length() - 1, held.length());
+                        held.delete(letterBefore(held, held.length()), held.length());
                         report();
                     } else {
                         Native.onKey(1);

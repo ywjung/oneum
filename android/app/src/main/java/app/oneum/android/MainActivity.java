@@ -1230,9 +1230,21 @@ public final class MainActivity extends NativeActivity {
         if (name.length() > 70) {
             int dot = name.lastIndexOf('.');
             String ending = dot > 0 && name.length() - dot <= 10 ? name.substring(dot) : "";
-            name = name.substring(0, 70 - ending.length()) + ending;
+            name = name.substring(0, cutBefore(name, 70 - ending.length())) + ending;
         }
         return name.isEmpty() || name.equals(".") || name.equals("..") ? "file" : name;
+    }
+
+    /**
+     * Where to cut `text` so that at most `length` of it stays: at `length`, or one
+     * before it where that would cut a letter in two (an emoji, a rare Chinese
+     * character: two units in Java's strings, which make no letter apart).
+     */
+    static int cutBefore(CharSequence text, int length) {
+        boolean inside = length > 0 && length < text.length()
+                && Character.isHighSurrogate(text.charAt(length - 1))
+                && Character.isLowSurrogate(text.charAt(length));
+        return inside ? length - 1 : length;
     }
 
     /** A music file another app asked to have opened ("Open with"). */
