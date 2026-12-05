@@ -23,7 +23,9 @@
 //!   holds none of the known files (a stale mount point, a recreated directory) is
 //!   treated like an offline folder: its tracks become unavailable and none is
 //!   removed. (A copy of one of its songs in another music folder shows nothing about
-//!   it.)
+//!   it.) That file has to be there when the scan concludes, after the others were
+//!   found gone: a drive can go in the middle of a walk, and what the walk saw before
+//!   that shows nothing about what it did not come to.
 use super::tags::{self, FileTags, ReadError};
 use super::{FollowedLink, Inner, State, art, lock, unix_now};
 use crate::model::{Track, TrackId};
@@ -639,9 +641,9 @@ struct WalkResult {
     /// Likewise, the files that such sheets have (also one that is taken in alone, no
     /// track of its sheet lying within it): another sheet for it is not used meanwhile.
     held_for_sheet: HashSet<u64>,
-    /// The walk met a file whose song the user removed from the library (see
-    /// `Inner::removed`): a file the library knew is where it was.
-    removed_met: bool,
+    /// Files the walk met whose songs the user removed from the library (see
+    /// `Inner::removed`), a few of them: a file the library knew is where it was.
+    removed_met: Vec<PathBuf>,
     /// The walk ran to its end (it was not cancelled).
     finished: bool,
 }
@@ -656,6 +658,14 @@ impl WalkResult {
     /// Whether `path` lies where the walk was not let in.
     fn is_closed(&self, path: &Path) -> bool {
         self.closed.iter().any(|dir| path.starts_with(dir))
+    }
+
+    /// Notes that the walk met `path`, whose song the user removed from the library.
+    /// (A few are kept, to be asked about again when the scan concludes.)
+    fn met_removed(&mut self, path: &Path) {
+        if self.removed_met.len() < LIVENESS_SAMPLE {
+            self.removed_met.push(path.to_path_buf());
+        }
     }
 }
 
@@ -952,14 +962,39 @@ fn folder_and_size(dir: &Path, size: u64) -> u64 {
 /// the sheet itself (no longer usable, or without that track), or the audio file it was
 /// cut from (now alone, found by its size, which the track recorded). Either shows that
 /// the music folder is the one scanned before, not an empty or different drive.
+///
+/// Asked when the scan concludes, of the folder as it is then: the file the walk found
+/// alone has to be there still (see [`is_there_now`]).
 fn sheet_left_traces(path: &Path, known: &Known, walk: &WalkResult) -> bool {
     let Some(sheet) = super::cue::sheet_of(path) else {
         return false;
     };
     sheet.is_file()
-        || sheet
-            .parent()
-            .is_some_and(|dir| walk.new_sizes.contains(&folder_and_size(dir, known.size)))
+        || sheet.parent().is_some_and(|dir| {
+            walk.new_sizes.contains(&folder_and_size(dir, known.size))
+                && holds_file_of_size(dir, known.size)
+        })
+}
+
+/// Whether the folder `dir` lists a file of `size` bytes at this moment.
+fn holds_file_of_size(dir: &Path, size: u64) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file() && meta.len() == size)
+        })
+    })
+}
+
+/// Whether what a walk met at `path` (a file, a sheet's track) is there at this
+/// moment: the file, for a sheet's track the sheet.
+///
+/// What a walk saw is only what was there when it came by. A drive can go in the
+/// middle of a walk and leave its mount point behind, empty: everything the walk had
+/// not come to yet is "not there" from then on, exactly as if it had been deleted.
+/// So a file the walk met shows that the folder is the one the library knows only if
+/// it is still there once the others have been found gone.
+fn is_there_now(path: &Path) -> bool {
+    super::cue::backing_file(path).is_file()
 }
 
 /// True if the file is positively there to be played: the file itself, or for a
@@ -1271,7 +1306,7 @@ fn walk_sheet(
             }
             // Removed from the library by the user: not missing, and not a reason to
             // read the sheet again.
-            None if inner.is_removed(path) => result.removed_met = true,
+            None if inner.is_removed(path) => result.met_removed(path),
             None => unchanged = false,
         }
     }
@@ -2015,7 +2050,7 @@ fn walk(
                 result.encountered.insert(path.to_path_buf());
             } else if inner.is_removed(path) {
                 // Removed from the library by the user: it is not taken in again.
-                result.removed_met = true;
+                result.met_removed(path);
                 continue;
             }
             counters.files_found.fetch_add(1, Ordering::Relaxed);
@@ -3038,6 +3073,11 @@ fn finish_scan(
         .root(root_id)
         .and_then(|root| root.unconfirmed_after);
     let counts = |id: TrackId| unconfirmed.is_none_or(|limit| id <= limit);
+    // All of it is asked now, after the missing files were found gone, and of the
+    // folder as it is now: what the walk saw earlier may have gone with its drive
+    // since (see `is_there_now`), and would then show nothing about the files that
+    // are not there.
+    //
     // What the walk itself shows of files that were known, among those `counts` holds
     // for: one still where it was, one that a sheet now covers (found where it was),
     // or what a sheet's track that has gone came from.
@@ -3045,8 +3085,8 @@ fn finish_scan(
         walk.encountered
             .iter()
             .chain(walk.covered.keys())
-            .filter_map(|path| known.get(path))
-            .any(|known| counts(known.id))
+            .filter(|path| known.get(*path).is_some_and(|known| counts(known.id)))
+            .any(|path| is_there_now(path))
             || missing.iter().any(|(path, id)| {
                 counts(*id)
                     && known
@@ -3054,9 +3094,22 @@ fn finish_scan(
                         .is_some_and(|k| sheet_left_traces(path, k, walk))
             })
     };
+    // Of the missing tracks whose file the scan found again in the folder, one that
+    // `counts` holds for and whose file is there.
+    let found_again = |counts: &dyn Fn(TrackId) -> bool| {
+        found_here.iter().any(|id| {
+            counts(*id) && {
+                let path = lock(&inner.state)
+                    .tracks
+                    .get(id)
+                    .map(|entry| entry.track.path.clone());
+                path.is_some_and(|path| is_there_now(&path))
+            }
+        })
+    };
     let proof = || {
         root_present
-            && (found_here.iter().any(|id| counts(*id))
+            && (found_again(&counts)
                 || seen_by_walk(&counts)
                 || other_tracks_exist(inner, root_id, known, newest_before, counts))
     };
@@ -3074,7 +3127,7 @@ fn finish_scan(
     let alive_since = root_present
         && unconfirmed.is_some_and(|limit| {
             let since = |id: TrackId| id > limit;
-            found_here.iter().any(|id| since(*id)) || seen_by_walk(&since)
+            found_again(&since) || seen_by_walk(&since)
         });
     // (A song whose sound came in this scan under other tags is not in doubt: its file
     // is plainly not lost with a drive, though the folder is not known by it.)
@@ -3139,9 +3192,12 @@ fn finish_scan(
     // the user removed: see `scan_root`) is concluded from a file's not being there
     // all the same, and wants the same proof that the folder is the one known. A
     // removed song's file that is where it was is such proof too (not for a folder in
-    // doubt: the file may have come since).
-    let shown =
-        by_its_tracks || (alive && root_present && unconfirmed.is_none() && walk.removed_met);
+    // doubt: the file may have come since), if it is there still.
+    let shown = by_its_tracks
+        || (alive
+            && root_present
+            && unconfirmed.is_none()
+            && walk.removed_met.iter().any(|path| is_there_now(path)));
     // Sheets of this folder that the whole walk did not meet are gone: so is their
     // record. (Not that of a sheet behind a link that leads nowhere just now: it is
     // away with its drive, as its tracks are. Nor that of one where the walk was not
@@ -3971,6 +4027,150 @@ mod tests {
         assert!(library.snapshot().is_empty());
         lock(&library.inner.scan.state).current = None;
     }
+    /// A library over a music folder with the given files, scanned, and what a scan
+    /// of the whole folder knows of it when it begins.
+    fn scanned_folder(
+        names: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        Arc<crate::library::Library>,
+        i64,
+        PathBuf,
+        HashMap<PathBuf, Known>,
+    ) {
+        use crate::library::{Library, LibraryPaths};
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        fs::create_dir_all(&music).unwrap();
+        // (Each of another size: files alike in everything are taken for copies of
+        // one another, which is not what these tests are about.)
+        for (nth, name) in names.iter().enumerate() {
+            let path = music.join(name);
+            crate::library::tests::write_wav(&path);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.resize(bytes.len() + 16 * nth, 0);
+            fs::write(&path, bytes).unwrap();
+        }
+        let (library, _) = Library::open(LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .unwrap();
+        let root_id = library.add_folder(&music).unwrap();
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        assert_eq!(library.snapshot().len(), names.len());
+        let known = lock(&library.inner.state)
+            .tracks
+            .values()
+            .map(|entry| {
+                let t = &entry.track;
+                (
+                    t.path.clone(),
+                    Known {
+                        id: t.id,
+                        size: t.file_size,
+                        mtime_ns: t.mtime_ns,
+                        needs_touch: false,
+                        reread: false,
+                        art_id: None,
+                        folder_art: false,
+                    },
+                )
+            })
+            .collect();
+        (dir, library, root_id, music, known)
+    }
+
+    /// A drive that goes while its folder is walked leaves a walk that saw some of the
+    /// known files and then nothing (the mount point stays, empty; what it lists from
+    /// then on is "not there"). What the walk saw shows that the folder is the one
+    /// known only while it is still there when the scan concludes: with every file
+    /// gone by then, the songs the walk had not come to are kept, the folder is in
+    /// doubt, and the scan is not recorded. (The files seen earlier were taken for
+    /// proof, and every song not yet listed left the library.)
+    #[test]
+    fn what_a_walk_saw_shows_nothing_once_it_is_gone() {
+        let (_dir, library, root_id, music, known) = scanned_folder(&["a.wav", "b.wav"]);
+        let inner = &library.inner;
+        let recorded = lock(&inner.state).root(root_id).unwrap().last_scan_at;
+        let newest = known.values().map(|k| k.id).max().unwrap();
+        let (a, b) = (music.join("a.wav"), music.join("b.wav"));
+        // The walk came to `a`, and the drive went before it came to `b`.
+        let walk = WalkResult {
+            encountered: HashSet::from([a.clone()]),
+            finished: true,
+            ..WalkResult::default()
+        };
+        fs::remove_file(&a).unwrap();
+        fs::remove_file(&b).unwrap();
+        let cancel = AtomicBool::new(false);
+        let shown = finish_scan(
+            inner,
+            root_id,
+            &music,
+            true,
+            &known,
+            &walk,
+            &[],
+            newest,
+            unix_now() + 5,
+            &cancel,
+        );
+        assert!(!shown, "nothing shows that this is the folder known");
+        let state = lock(&inner.state);
+        assert_eq!(state.tracks.len(), 2, "no song left the library");
+        let b = &state.tracks[&known[&b].id].track;
+        assert!(!b.available, "what is not there is away with its drive");
+        let root = state.root(root_id).unwrap();
+        assert_eq!(
+            root.unconfirmed_after,
+            Some(newest),
+            "the folder is in doubt"
+        );
+        assert_eq!(root.last_scan_at, recorded, "and the scan is not recorded");
+    }
+
+    /// The same for what else a walk goes by: a file whose song the listener removed
+    /// from the library, met where it was, shows that the folder is the one known
+    /// only while it is still there. With the drive gone since, the list of removed
+    /// songs is not gone through (those of the drive would be forgotten, and be back
+    /// as new songs with the drive).
+    #[test]
+    fn a_removed_songs_file_shows_nothing_once_it_is_gone() {
+        let (_dir, library, root_id, music, mut known) = scanned_folder(&["a.wav", "r.wav"]);
+        let inner = &library.inner;
+        let (a, r) = (music.join("a.wav"), music.join("r.wav"));
+        library.remove_tracks(&[known[&r].id]);
+        known.remove(&r);
+        assert!(inner.is_removed(&r));
+        let newest = known[&a].id;
+        let mut walk = WalkResult {
+            encountered: HashSet::from([a.clone()]),
+            finished: true,
+            ..WalkResult::default()
+        };
+        walk.met_removed(&r);
+        let cancel = AtomicBool::new(false);
+        let finish = |walk: &WalkResult| {
+            finish_scan(
+                inner,
+                root_id,
+                &music,
+                true,
+                &known,
+                walk,
+                &[],
+                newest,
+                unix_now(),
+                &cancel,
+            )
+        };
+        assert!(finish(&walk), "with the files there, the folder is known");
+        fs::remove_file(&a).unwrap();
+        fs::remove_file(&r).unwrap();
+        assert!(!finish(&walk), "with them gone, nothing shows it");
+    }
+
     #[test]
     fn directories_inside_others_are_left_out_and_paths_are_found_in_them() {
         let dirs: BTreeSet<PathBuf> = ["/m/a", "/m/a/b", "/m/ab", "/m/c/d", "/m/c/d/e/f", "/m/c"]
