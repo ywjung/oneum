@@ -1929,11 +1929,20 @@ impl OneumApp {
     fn add_folder(&mut self, path: PathBuf) {
         self.edit(move |library| {
             Some(match library.add_folder(&path) {
-                Ok(_) => AppEvent::FolderAdded(path),
+                Ok(_) => {
+                    // A Mac app in the sandbox kept the right to read the folder as
+                    // it was chosen: now that the folder stays, that right stands for
+                    // what lies in it too. (Not before: see below.)
+                    #[cfg(target_os = "macos")]
+                    files::folder_added(&path);
+                    AppEvent::FolderAdded(path)
+                }
                 Err(error) => {
-                    // On a phone the folder was linked as it was chosen: a link that
-                    // nothing uses is dropped (not the one of a folder that is in the
-                    // library already).
+                    // On a phone (and for a Mac app in the sandbox) the folder was
+                    // linked as it was chosen: a link that nothing uses is dropped
+                    // (not the one of a folder that is in the library already). Only
+                    // that link: a folder that holds one of the library's is not
+                    // taken, and the right to read that one must stay.
                     if !matches!(error, crate::library::LibraryError::AlreadyAdded) {
                         files::forget_linked_folder(&path);
                     }

@@ -66,6 +66,12 @@ static NOT_KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// forgotten; `None` where the system did not give it: nothing to give back.)
 static REACHED: Mutex<Vec<(String, Option<Retained<NSURL>>)>> = Mutex::new(Vec::new());
 
+/// Held while the list of links is read, changed and written again: that is done from
+/// the window's thread (something is handed over) and from the threads that add and
+/// remove folders, and a change made between another's reading and writing would be
+/// lost.
+static CHANGING: Mutex<()> = Mutex::new(());
+
 /// Locks a mutex whether or not a thread panicked while holding it: what these hold
 /// stays usable.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -172,23 +178,28 @@ fn bookmark_of(path: &Path) -> Option<String> {
 }
 
 /// Puts `path` into `links` with a bookmark made now. Says whether one could be made.
-/// A folder takes the place of the links to what lies in it; of single files only the
-/// newest [`MOST_FILES`] stay.
+/// Of single files only the newest [`MOST_FILES`] stay.
 fn put_link(links: &mut Vec<Link>, path: &Path) -> bool {
     let Some(bookmark) = bookmark_of(path) else {
         return false;
     };
-    let file = !path.is_dir();
-    let at = resolved(path);
-    links.retain(|link| {
-        let there = Path::new(&link.path);
-        !is_at(link, path, &at) && (file || !(there.starts_with(path) || there.starts_with(&at)))
-    });
-    links.push(Link {
+    let link = Link {
         path: path.to_string_lossy().into_owned(),
         bookmark,
-        file,
-    });
+        file: !path.is_dir(),
+    };
+    place_link(links, link, &resolved(path));
+    true
+}
+
+/// The list's part of [`put_link`]: `link`, whose place resolves to `at`, goes into
+/// `links` in the place of an earlier link to the same place. The links to what lies
+/// in a folder stay as they are: whether the folder's own link stays is not known yet
+/// (see [`drop_links_inside`]).
+fn place_link(links: &mut Vec<Link>, link: Link, at: &Path) {
+    let path = PathBuf::from(&link.path);
+    links.retain(|earlier| !is_at(earlier, &path, at));
+    links.push(link);
     let files = links.iter().filter(|link| link.file).count();
     let mut over = files.saturating_sub(MOST_FILES);
     links.retain(|link| {
@@ -196,7 +207,38 @@ fn put_link(links: &mut Vec<Link>, path: &Path) -> bool {
         over -= usize::from(goes);
         !goes
     });
-    true
+}
+
+/// The list's part of [`forget_linked_folder`]: the links to `folder`, which resolves
+/// to `at`, go out of `links`. Says whether there was one.
+fn drop_links_at(links: &mut Vec<Link>, folder: &Path, at: &Path) -> bool {
+    let before = links.len();
+    links.retain(|link| !is_same(Path::new(&link.path), folder, at));
+    links.len() != before
+}
+
+/// The list's part of [`folder_added`]: the links to what lies in `folder`, which
+/// resolves to `at`, go out of `links`, where the folder's own link is there to stand
+/// for them. Says whether there were any.
+fn drop_links_inside(links: &mut Vec<Link>, folder: &Path, at: &Path) -> bool {
+    let stands = links
+        .iter()
+        .any(|link| !link.file && is_same(Path::new(&link.path), folder, at));
+    if !stands {
+        return false;
+    }
+    let before = links.len();
+    links.retain(|link| {
+        let there = Path::new(&link.path);
+        !(there.starts_with(folder) || there.starts_with(at)) || is_same(there, folder, at)
+    });
+    links.len() != before
+}
+
+/// Whether `path` is `folder`, which resolves to `at`: spelled alike, or alike once
+/// resolved.
+fn is_same(path: &Path, folder: &Path, at: &Path) -> bool {
+    path == folder || path == at || resolved(path) == at
 }
 
 /// Keeps the right to read what the user just handed to the app (chosen in the open
@@ -209,6 +251,7 @@ pub fn keep_access(paths: &[PathBuf]) {
         return;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let _one = lock(&CHANGING);
     let mut links = load_links();
     let mut changed = false;
     for path in paths {
@@ -259,9 +302,22 @@ pub fn keep_links_again() -> bool {
     links_not_kept() == 0
 }
 
+/// How a link is looked for again. This is asked on the window's thread, at start-up
+/// (before there is a window) and whenever the folders are looked at again, once for
+/// every link. Left to itself the system would try to mount the volume a link lies on
+/// (a share of a server that is switched off: it waits for the network to give up) and
+/// may put a window of its own on the screen. A volume that is not there is a folder
+/// that cannot be reached, as it is for the app outside the sandbox: it is reached the
+/// next time the folders are looked at after it was mounted.
+fn reach_options() -> NSURLBookmarkResolutionOptions {
+    NSURLBookmarkResolutionOptions::WithSecurityScope
+        | NSURLBookmarkResolutionOptions::WithoutUI
+        | NSURLBookmarkResolutionOptions::WithoutMounting
+}
+
 /// Asks the system for the right to read a link again. Says where it is now and, if
 /// its bookmark has aged, a fresh one; `None` while it cannot be reached (a drive that
-/// is not plugged in, a folder that was deleted).
+/// is not plugged in, a share that is not mounted, a folder that was deleted).
 fn reach(link: &Link) -> Option<(PathBuf, Option<String>)> {
     let bytes = from_hex(&link.bookmark)?;
     let data = NSData::with_bytes(&bytes);
@@ -270,7 +326,7 @@ fn reach(link: &Link) -> Option<(PathBuf, Option<String>)> {
     let resolved = unsafe {
         NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
             &data,
-            NSURLBookmarkResolutionOptions::WithSecurityScope,
+            reach_options(),
             None,
             &mut stale,
         )
@@ -312,6 +368,7 @@ pub fn restore_linked_folders(data_dir: &Path) -> Vec<(PathBuf, Option<PathBuf>)
     if !in_sandbox() {
         return Vec::new();
     }
+    let _one = lock(&CHANGING);
     let mut links = load_links();
     tracing::info!(links = links.len(), "running in the App Sandbox");
     let mut changed = false;
@@ -365,18 +422,34 @@ pub fn reach_linked_folders() -> bool {
     any
 }
 
-/// Forgets the link to `folder` (it was taken out of the library) and gives the right
-/// to read it back.
+/// `folder` was taken into the library: from here on its link stands for what lies in
+/// it, and the links to that (songs that were opened one by one) are let go. Not
+/// before: a folder that is chosen and then not taken (it holds a folder that is in
+/// the library already) is forgotten again, and the links to what lies in it are then
+/// all the right there is to read that on later runs.
+pub fn folder_added(folder: &Path) {
+    if !in_sandbox() {
+        return;
+    }
+    let at = resolved(folder);
+    let _one = lock(&CHANGING);
+    let mut links = load_links();
+    if drop_links_inside(&mut links, folder, &at) {
+        let _ = save_links(&links);
+    }
+}
+
+/// Forgets the link to `folder` (it was taken out of the library, or chosen and not
+/// taken into it) and gives the right to read it back. No other link is touched.
 pub fn forget_linked_folder(folder: &Path) {
     if !in_sandbox() {
         return;
     }
     let at = resolved(folder);
-    let same = |path: &Path| path == folder || path == at || resolved(path) == at;
+    let same = |path: &Path| is_same(path, folder, &at);
+    let _one = lock(&CHANGING);
     let mut links = load_links();
-    let before = links.len();
-    links.retain(|link| !same(Path::new(&link.path)));
-    if links.len() != before {
+    if drop_links_at(&mut links, folder, &at) {
         let _ = save_links(&links);
     }
     lock(&NOT_KEPT).retain(|path| !same(path));
@@ -412,8 +485,10 @@ mod tests {
         assert!(!written.contains("file"), "{written}");
     }
 
+    /// A folder's link stands for what lies in it once the folder is in the library,
+    /// and not before; what is put again stands once, at the end.
     #[test]
-    fn a_folder_takes_the_place_of_what_lies_in_it_and_old_files_are_let_go() {
+    fn a_folder_that_was_added_takes_the_place_of_what_lies_in_it() {
         let dir = tempfile::tempdir().unwrap();
         let album = dir.path().join("album");
         std::fs::create_dir(&album).unwrap();
@@ -431,15 +506,134 @@ mod tests {
         }
         assert!(put_link(&mut links, &other));
         assert!(links.iter().all(|link| link.file));
+        // Chosen: the song in it keeps its own link for now.
         assert!(put_link(&mut links, &album));
-        let kept: Vec<&str> = links.iter().map(|link| link.path.as_str()).collect();
-        assert_eq!(kept, [other.to_str().unwrap(), album.to_str().unwrap()]);
-        assert!(!links[1].file);
+        let (song, other, album) = (
+            song.to_str().unwrap(),
+            other.to_str().unwrap(),
+            album.to_str().unwrap(),
+        );
+        assert_eq!(places(&links), [song, other, album]);
+        assert!(!links[2].file);
+        // Taken into the library: the folder's link is the one that is kept.
+        let at = resolved(Path::new(album));
+        assert!(drop_links_inside(&mut links, Path::new(album), &at));
+        assert_eq!(places(&links), [other, album]);
+        assert!(!drop_links_inside(&mut links, Path::new(album), &at));
 
         // The same file again stands once, at the end.
-        assert!(put_link(&mut links, &other));
-        assert_eq!(links.len(), 2);
-        assert_eq!(links[1].path, other.to_str().unwrap());
+        assert!(put_link(&mut links, Path::new(other)));
+        assert_eq!(places(&links), [album, other]);
+    }
+
+    /// Where a folder's own link is not in the list (no bookmark could be made of it,
+    /// or the list could not be written), the links to what lies in it are all there
+    /// is: they stay. A folder beside it whose name begins alike is another folder.
+    #[test]
+    fn links_inside_a_folder_go_only_where_its_own_link_stands_for_them() {
+        let folder = Path::new("/Volumes/x/music");
+        let mut links = vec![
+            link_to("/Volumes/x/music/a.flac", true),
+            link_to("/Volumes/x/music 2/b.flac", true),
+            link_to("/Volumes/x/music/old", false),
+        ];
+        assert!(!drop_links_inside(&mut links, folder, folder));
+        assert_eq!(links.len(), 3);
+        // (A song of that name is no folder that could stand for anything.)
+        links.push(link_to("/Volumes/x/music", true));
+        assert!(!drop_links_inside(&mut links, folder, folder));
+        links.pop();
+
+        place_link(&mut links, link_to("/Volumes/x/music", false), folder);
+        assert!(drop_links_inside(&mut links, folder, folder));
+        assert_eq!(
+            places(&links),
+            ["/Volumes/x/music 2/b.flac", "/Volumes/x/music"]
+        );
+    }
+
+    #[test]
+    fn of_single_files_only_the_newest_are_kept() {
+        let mut links = vec![link_to("/Volumes/x", false)];
+        for n in 0..MOST_FILES + 2 {
+            let path = format!("/Volumes/y/{n}.flac");
+            place_link(&mut links, link_to(&path, true), Path::new(&path));
+        }
+        assert_eq!(links.len(), 1 + MOST_FILES);
+        assert_eq!(links[0].path, "/Volumes/x", "a folder is never let go");
+        assert_eq!(links[1].path, "/Volumes/y/2.flac", "the oldest went");
+    }
+
+    fn link_to(path: &str, file: bool) -> Link {
+        Link {
+            path: path.to_string(),
+            bookmark: "00".to_string(),
+            file,
+        }
+    }
+
+    fn places(links: &[Link]) -> Vec<&str> {
+        links.iter().map(|link| link.path.as_str()).collect()
+    }
+
+    /// A folder that was chosen and is not taken into the library after all (it holds
+    /// a folder that is in the library already) is forgotten again. The links to what
+    /// lies in it are the only right the app has to read the library's folders on its
+    /// next run: they must be there as they were.
+    #[test]
+    fn a_folder_that_is_forgotten_again_takes_no_other_link_with_it() {
+        let outer = Path::new("/Volumes/x");
+        let mut links = vec![
+            link_to("/Volumes/x/music", false),
+            link_to("/Volumes/x/loose/song.flac", true),
+            link_to("/Volumes/y", false),
+        ];
+        place_link(&mut links, link_to("/Volumes/x", false), outer);
+        assert!(drop_links_at(&mut links, outer, outer));
+        assert_eq!(
+            places(&links),
+            [
+                "/Volumes/x/music",
+                "/Volumes/x/loose/song.flac",
+                "/Volumes/y"
+            ]
+        );
+        // Forgotten once: there is nothing more to forget.
+        assert!(!drop_links_at(&mut links, outer, outer));
+    }
+
+    /// A link is looked for again without the system mounting a volume or showing a
+    /// window of its own for it (neither can be seen from here: only that it is asked
+    /// so), and a folder of this Mac is still found that way.
+    #[test]
+    fn a_link_is_reached_without_mounting_and_without_a_window() {
+        let options = reach_options();
+        for asked in [
+            NSURLBookmarkResolutionOptions::WithSecurityScope,
+            NSURLBookmarkResolutionOptions::WithoutUI,
+            NSURLBookmarkResolutionOptions::WithoutMounting,
+        ] {
+            assert!(options.contains(asked), "{asked:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut links = Vec::new();
+        if !put_link(&mut links, dir.path()) {
+            eprintln!("no bookmark could be made here: reaching it is not looked at");
+            return;
+        }
+        let reached = reach(&links[0]);
+        // (The right that was asked for is given back: nothing here forgets the link.)
+        lock(&REACHED).retain(|(path, url)| {
+            let goes = *path == links[0].path;
+            if goes && let Some(url) = url {
+                // SAFETY: a plain call on the URL the right was given for.
+                unsafe { url.stopAccessingSecurityScopedResource() };
+            }
+            !goes
+        });
+        let (now, _) = reached.expect("a folder of this Mac is reached");
+        assert_eq!(resolved(&now), resolved(dir.path()));
     }
 
     #[test]
@@ -452,6 +646,8 @@ mod tests {
         assert_eq!(links_not_kept(), 0);
         assert!(restore_linked_folders(dir.path()).is_empty());
         assert!(!reach_linked_folders());
+        folder_added(dir.path());
+        forget_linked_folder(dir.path());
         assert!(!dir.path().join("linked-folders.json").exists());
     }
 }
