@@ -1460,6 +1460,134 @@ fn an_invalidated_stream_or_a_device_change_continues_at_the_same_position() {
     assert_eq!(changed.notice, None);
 }
 
+/// A rig whose "output" is one the system routes by itself, as on Android: a stream
+/// that is reported lost there was ended for a change of the route, and the output is
+/// still there.
+fn rerouting_rig(host: TestHost) -> Rig {
+    Rig::start_configured(host, Duration::from_secs(15), |engine| {
+        engine.set_offline_routed(Some(true));
+    })
+}
+
+/// The system moves the sound to another output while a song plays (earbuds are
+/// connected, on Android): the stream it played through is ended, and the song goes
+/// on through a new one, from where it was, after a moment of silence. Nothing is
+/// "disconnected": no notice, and nothing for the listener to do.
+#[test]
+fn a_song_plays_on_after_the_system_moved_the_sound_to_another_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rig = rerouting_rig(long_host(&dir));
+    rig.send(play(&[LONG, A], 0));
+    let before = rig.wait("playing", |s| {
+        s.state == PlayState::Playing && s.position_ms >= 500
+    });
+    assert_eq!(rig.feeds(), 1);
+    let moved = Instant::now();
+    rig.signals.signal_lost();
+    // Silent first, for as long as a pause could still be on its way.
+    let waiting = rig.wait("silent", |s| s.state != PlayState::Playing);
+    assert_eq!(waiting.state, PlayState::Seeking, "still to be played");
+    assert!(!waiting.device_lost);
+    assert_eq!(waiting.notice, None);
+    let frames = rig.frames_at_rest();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        rig.total_frames() <= frames + 600,
+        "nothing plays meanwhile"
+    );
+    assert_eq!(rig.feeds(), 1);
+    // Then on, by itself.
+    let after = rig.wait("playing on the new output", |s| {
+        s.state == PlayState::Playing
+    });
+    assert!(
+        moved.elapsed() >= Duration::from_millis(900),
+        "not before the time a pause may take: {:?}",
+        moved.elapsed()
+    );
+    assert_eq!(rig.feeds(), 2);
+    assert_eq!(Rig::track(&after), Some(LONG));
+    assert!(after.position_ms >= before.position_ms);
+    assert!(!after.device_lost);
+    assert_eq!(after.notice, None);
+}
+
+/// Headphones are pulled out (Android): the stream is ended for the change of the
+/// route, and the system asks for a pause. Whichever comes first, the music is never
+/// heard from the output the sound has moved to: it is silent when the stream ends,
+/// and the pause that follows keeps it so. Nothing is told as lost, and "play" goes
+/// on from the same place.
+#[test]
+fn a_pause_that_follows_a_change_of_the_output_finds_the_song_silent() {
+    for pause_first in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rig = rerouting_rig(long_host(&dir));
+        rig.send(play(&[LONG, A], 0));
+        rig.wait("playing", |s| {
+            s.state == PlayState::Playing && s.position_ms >= 500
+        });
+        if pause_first {
+            rig.send(Command::Pause);
+            rig.wait("paused", |s| s.state == PlayState::Paused);
+            rig.signals.signal_lost();
+        } else {
+            rig.signals.signal_lost();
+            rig.wait("silent", |s| s.state != PlayState::Playing);
+            // (Later than the stream's end, and within the time it is waited for.)
+            std::thread::sleep(Duration::from_millis(200));
+            rig.send(Command::Pause);
+        }
+        let paused = rig.wait("paused", |s| s.state == PlayState::Paused);
+        let frames = rig.frames_at_rest();
+        // Well past the time the player waits for a pause: it stays one.
+        std::thread::sleep(Duration::from_millis(1_500));
+        let later = rig.player.snapshot();
+        assert_eq!(later.state, PlayState::Paused, "pause first: {pause_first}");
+        assert_eq!(rig.feeds(), 1, "no stream sounded on the new output");
+        assert!(rig.total_frames() <= frames + 600);
+        assert!(!later.device_lost, "pause first: {pause_first}");
+        assert_eq!(later.notice, None);
+        // (Where it was paused, give or take the pause's own fade-out.)
+        assert!(
+            later.position_ms >= 500 && later.position_ms.abs_diff(paused.position_ms) < 200,
+            "pause first: {pause_first}: at {} ms, paused at {} ms",
+            later.position_ms,
+            paused.position_ms
+        );
+        rig.send(Command::Play);
+        let back = rig.wait("playing again", |s| s.state == PlayState::Playing);
+        assert_eq!(Rig::track(&back), Some(LONG));
+        assert!(back.position_ms >= paused.position_ms);
+        assert_eq!(rig.feeds(), 2);
+    }
+}
+
+/// While a song waits to play on after a change of the output, nothing else starts
+/// to sound either: "next" (a button of the headphones that are being pulled out)
+/// makes the next song the one that waits, and that one plays when the wait is over.
+#[test]
+fn nothing_starts_to_sound_while_a_change_of_the_output_settles() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rig = rerouting_rig(long_host(&dir));
+    rig.send(play(&[LONG, A], 0));
+    rig.wait("playing", |s| {
+        s.state == PlayState::Playing && s.position_ms >= 500
+    });
+    rig.signals.signal_lost();
+    rig.wait("silent", |s| s.state != PlayState::Playing);
+    rig.send(Command::Next);
+    let next = rig.wait("the next song stands ready", |s| Rig::track(s) == Some(A));
+    assert_ne!(next.state, PlayState::Playing);
+    let frames = rig.frames_at_rest();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.feeds(), 1, "nothing sounds while the output settles");
+    assert!(rig.total_frames() <= frames + 600);
+    let playing = rig.wait("the next song plays", |s| s.state == PlayState::Playing);
+    assert_eq!(Rig::track(&playing), Some(A));
+    assert_eq!(rig.feeds(), 2);
+    rig.wait("end", |s| s.state == PlayState::Ended);
+}
+
 #[test]
 fn sleep_pauses_keeps_the_position_and_never_resumes_on_its_own() {
     let dir = tempfile::tempdir().expect("tempdir");

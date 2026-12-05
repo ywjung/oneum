@@ -63,6 +63,47 @@ pub enum EngineEvent {
     /// The stream must be reopened (format change, or the system default moved to another
     /// device that is still connected). The engine has closed its stream.
     OutputChanged,
+    /// The system moved the sound to another output and ended the stream for it (see
+    /// `output::SYSTEM_REROUTES`). The engine has closed its stream; a new one plays on
+    /// the output the system has chosen. Not at once: the output that was played to
+    /// may be gone (headphones pulled out), and then the listener is to be paused,
+    /// which the system says on a way of its own that may be the slower one (see the
+    /// player's `reroute_settle`).
+    OutputRerouted,
+}
+
+/// What a stream means whose backend reports its device as gone, or that would not
+/// start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    /// The device is gone: playing stops there.
+    Device,
+    /// The system moved the sound elsewhere while the stream was open
+    /// ([`EngineEvent::OutputRerouted`]).
+    Rerouted,
+    /// The stream went stale while nothing played through it (the route changed and
+    /// it was not told): a new one is opened in its place, and plays at once.
+    Stale,
+}
+
+/// Tells which [`Loss`] it is. `reroutes`: the system moves streams between outputs
+/// by itself (`output::SYSTEM_REROUTES`). `present`: whether the output the stream
+/// was on is still there, if the system could be asked. `start_failed`: the stream
+/// was not reported as gone but would not start, and whether it had run before.
+fn loss_of(reroutes: bool, present: Option<bool>, start_failed: Option<bool>) -> Loss {
+    // Where a stream is on a device of its own, that device is gone (a chosen device
+    // stays lost, also while the list still names it). So it is where the output is
+    // no longer there, or cannot be asked about.
+    if !reroutes || present != Some(true) {
+        return Loss::Device;
+    }
+    match start_failed {
+        None => Loss::Rerouted,
+        Some(true) => Loss::Stale,
+        // A stream that was only just opened and does not start is an output that
+        // does not work: told as such, and not opened again and again.
+        Some(false) => Loss::Device,
+    }
 }
 
 enum Sink {
@@ -122,6 +163,12 @@ pub struct Engine {
     /// Offline engines only: rates a pretend device offers, so that the rate-matching
     /// decisions can be tested without hardware.
     offline_rates: Vec<(u32, u32)>,
+    /// Offline engines only: `Some` pretends the output is one the system routes by
+    /// itself (as on Android), and says whether it is still there.
+    offline_routed: Option<bool>,
+    /// The stream would not start (see `wake_stream`), and whether it had run before.
+    /// Answered in the next poll.
+    start_failed: Option<bool>,
 }
 
 /// What the output is doing, for display.
@@ -174,6 +221,8 @@ impl Engine {
             opened_use: (false, false),
             refused_rate: None,
             offline_rates: Vec::new(),
+            offline_routed: None,
+            start_failed: None,
         }
     }
 
@@ -216,6 +265,14 @@ impl Engine {
     /// Offline engines: pretend the device offers exactly these rates.
     pub fn set_offline_rates(&mut self, rates: &[u32]) {
         self.offline_rates = rates.iter().map(|r| (*r, *r)).collect();
+    }
+
+    /// Offline engines: pretend the output is one the system routes by itself (as on
+    /// Android), which is still there (`Some(true)`) or gone (`Some(false)`) when its
+    /// stream is reported lost; `None` (as an engine starts): a device of its own, as
+    /// on a desk. So that what follows a lost stream can be tested without a phone.
+    pub fn set_offline_routed(&mut self, present: Option<bool>) {
+        self.offline_routed = present;
     }
 
     /// True while the device is claimed (exclusive access or a changed format). Such a
@@ -389,6 +446,8 @@ impl Engine {
                 }
             };
         self.signals = signals;
+        // (Like the signals: a start that failed was that of the stream before.)
+        self.start_failed = None;
         self.device_missing_polls = 0;
         self.hardware_bits = match &self.hold {
             Some(hold) => hold.hardware_bits(),
@@ -588,11 +647,12 @@ impl Engine {
         } else {
             Some(Instant::now())
         };
-        if let Sink::Device(stream) = &mut self.sink
-            && let Err(e) = stream.set_running(true)
-        {
-            tracing::warn!("could not start output stream: {e}");
-            self.signals.signal_lost();
+        if let Sink::Device(stream) = &mut self.sink {
+            let had_run = stream.has_run();
+            if let Err(e) = stream.set_running(true) {
+                tracing::warn!("could not start output stream: {e}");
+                self.start_failed = Some(had_run);
+            }
         }
     }
 
@@ -808,10 +868,35 @@ impl Engine {
             Sink::Device(stream) => Some(stream.device_id.clone()),
             _ => None,
         };
-        if signal.lost {
-            tracing::warn!("output device lost");
-            self.drop_output();
-            events.push(EngineEvent::DeviceLost);
+        let start_failed = self.start_failed.take();
+        if signal.lost || start_failed.is_some() {
+            let (reroutes, present) = match &self.sink {
+                Sink::Device(_) => (
+                    output::SYSTEM_REROUTES,
+                    device_id.as_deref().and_then(output::device_present),
+                ),
+                _ => (self.offline_routed.is_some(), self.offline_routed),
+            };
+            // (Reported lost as well: then that is what happened to the stream, and
+            // that it would not start only follows from it.)
+            let start_failed = start_failed.filter(|_| !signal.lost);
+            match loss_of(reroutes, present, start_failed) {
+                Loss::Device => {
+                    tracing::warn!("output device lost");
+                    self.drop_output();
+                    events.push(EngineEvent::DeviceLost);
+                }
+                Loss::Rerouted => {
+                    tracing::info!("the system moved the sound to another output");
+                    self.close_stream();
+                    events.push(EngineEvent::OutputRerouted);
+                }
+                Loss::Stale => {
+                    tracing::info!("the output stream went stale while idle; opening anew");
+                    self.close_stream();
+                    events.push(EngineEvent::OutputChanged);
+                }
+            }
         } else if signal.invalidated {
             // A stream is also invalidated when its device is unplugged. Reopening would
             // then land on the default device, i.e. move the music to the speakers.
@@ -947,5 +1032,58 @@ mod tests {
             engine.feed_has_audio(3),
             "complete: its end is the device's to play"
         );
+    }
+
+    /// A stream that is reported lost has lost its device where the app opens a
+    /// device of its own (macOS, Windows): also a chosen device that the list still
+    /// names. Where the system routes the sound by itself (Android) and the output is
+    /// still there, the stream was ended for a change of the route: a new one is
+    /// opened, after a moment when the old one was sounding, at once when it had
+    /// only gone stale while idle. A stream that was just opened and does not start
+    /// is an output that does not work, there too.
+    #[test]
+    fn a_lost_stream_is_a_lost_device_only_where_the_app_chose_the_device() {
+        let starts = [None, Some(true), Some(false)];
+        for present in [None, Some(false), Some(true)] {
+            for start_failed in starts {
+                assert_eq!(loss_of(false, present, start_failed), Loss::Device);
+            }
+        }
+        assert_eq!(loss_of(true, Some(true), None), Loss::Rerouted);
+        assert_eq!(loss_of(true, Some(true), Some(true)), Loss::Stale);
+        assert_eq!(loss_of(true, Some(true), Some(false)), Loss::Device);
+        // The output itself is gone (a chosen device that was unplugged), or the
+        // system could not be asked: lost.
+        for start_failed in starts {
+            assert_eq!(loss_of(true, Some(false), start_failed), Loss::Device);
+            assert_eq!(loss_of(true, None, start_failed), Loss::Device);
+        }
+    }
+
+    /// What the engine tells the player when the stream's error callback reports the
+    /// device as gone, with the presence check stood in for: the route was changed
+    /// (the output is there), or the device is lost. Either way the stream's feeds
+    /// are stopped.
+    #[test]
+    fn a_stream_ended_by_a_change_of_route_is_told_apart_from_a_lost_device() {
+        for (routed, expected) in [
+            (None, EngineEvent::DeviceLost),
+            (Some(false), EngineEvent::DeviceLost),
+            (Some(true), EngineEvent::OutputRerouted),
+        ] {
+            let (mut engine, _renderer) =
+                Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+            engine.set_offline_routed(routed);
+            engine.active = Some(FeedHandle::stand_in(1, 48_000, false));
+            engine.output_signals().signal_lost();
+            let mut events = Vec::new();
+            engine.poll(&mut events);
+            assert_eq!(events, vec![expected], "{routed:?}");
+            assert_eq!(engine.active_epoch(), None);
+            // Told once.
+            events.clear();
+            engine.poll(&mut events);
+            assert!(events.is_empty(), "{routed:?}: {events:?}");
+        }
     }
 }

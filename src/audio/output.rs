@@ -438,6 +438,14 @@ pub fn list_output_devices() -> Vec<OutputDeviceInfo> {
         .collect()
 }
 
+/// Whether the system moves the sound between outputs by itself and ends a stream
+/// when it does. Android does: a stream is on "the output", wherever the system sends
+/// that at the moment, and is disconnected at every change of the route (headphones
+/// put in or pulled out, a Bluetooth speaker that connects or goes). Its device is
+/// then still there, and playing goes on with a new stream. Elsewhere a stream is
+/// opened on one device, and a stream that reports its device as gone has lost it.
+pub const SYSTEM_REROUTES: bool = cfg!(target_os = "android");
+
 /// Whether the device is connected. `None` when the system could not be asked, which
 /// says nothing about the device and must not be read as "gone".
 pub fn device_present(id: &str) -> Option<bool> {
@@ -466,6 +474,8 @@ pub struct OutputStream {
     /// samples are rounded to, and dithered for, when the device does not say more).
     pub integer_bits: Option<u32>,
     running: bool,
+    /// The stream has been started at least once.
+    ran: bool,
 }
 
 impl OutputStream {
@@ -542,6 +552,7 @@ impl OutputStream {
             channels,
             integer_bits,
             running: false,
+            ran: false,
         })
     }
 
@@ -551,6 +562,11 @@ impl OutputStream {
 
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    /// Whether the stream has been started at least once since it was opened.
+    pub fn has_run(&self) -> bool {
+        self.ran
     }
 
     /// Stops the callback without the engine's knowledge, the way the backend does before
@@ -585,6 +601,7 @@ impl OutputStream {
             _ => OutputError::Backend(e.to_string()),
         })?;
         self.running = run;
+        self.ran |= run;
         Ok(())
     }
 }

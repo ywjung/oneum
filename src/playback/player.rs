@@ -459,6 +459,15 @@ pub struct PlayerConfig {
     /// Playback that is wanted but produces no audio for this long is treated as a
     /// failure (a read stuck on a dead drive, a device that stopped asking for audio).
     pub stall_timeout: Duration,
+    /// How long a song stays silent after the system moved the sound to another
+    /// output (`EngineEvent::OutputRerouted`) before it plays on there. The output
+    /// that was played to may be gone (headphones pulled out), and then the system
+    /// asks for a pause (Android: "becoming noisy"), on a way of its own: usually a
+    /// second ahead of the change, but nothing says in which order the two arrive.
+    /// Played on at once, the music would be heard from the phone's speaker until
+    /// the pause came. A pause that comes within this time finds the song silent,
+    /// and it stays so; without one (earbuds were connected) the song goes on.
+    pub reroute_settle: Duration,
 }
 
 impl Default for PlayerConfig {
@@ -480,6 +489,7 @@ impl Default for PlayerConfig {
             device_pref: None,
             output: OutputSettings::default(),
             stall_timeout: Duration::from_secs(15),
+            reroute_settle: Duration::from_secs(1),
         }
     }
 }
@@ -833,6 +843,12 @@ struct Player<H: PlayerHost> {
     meta_dirty_since: Option<Instant>,
     listen: Listen,
     stall_timeout: Duration,
+    /// See [`PlayerConfig::reroute_settle`].
+    reroute_settle: Duration,
+    /// Since when a song that plays is kept silent because the system moved the
+    /// sound to another output. While it is set nothing starts to sound but by the
+    /// listener's own word (see `start_current`, `play_on_after_reroute`).
+    rerouted_at: Option<Instant>,
     /// Since when playback is wanted but no audio is coming.
     starved_since: Option<Instant>,
     /// Ticks in a row that saw no audio moving.
@@ -933,6 +949,8 @@ impl<H: PlayerHost> Player<H> {
             meta_dirty_since: None,
             listen: Listen::default(),
             stall_timeout: config.stall_timeout,
+            reroute_settle: config.reroute_settle,
+            rerouted_at: None,
             starved_since: None,
             starved_ticks: 0,
             last_render_position: (0, 0),
@@ -956,6 +974,7 @@ impl<H: PlayerHost> Player<H> {
                 .is_some_and(|at| at.saturating_duration_since(Instant::now()) <= SLEEP_FADE);
             let busy = fading
                 || self.sleep_restore_at.is_some()
+                || self.rerouted_at.is_some()
                 || self.chain.is_some()
                     && (self.want_playing
                         || matches!(self.state, PlayState::Loading | PlayState::Seeking));
@@ -987,6 +1006,7 @@ impl<H: PlayerHost> Player<H> {
             }
             self.follow_section();
             self.follow_sleep_timer();
+            self.play_on_after_reroute();
             self.watch_for_stall();
             self.release_paused_feed();
             if self
@@ -1480,6 +1500,19 @@ impl<H: PlayerHost> Player<H> {
                 self.stop_after = None;
             }
             self.resume_ms = start_ms;
+            if self.want_playing && self.rerouted_at.is_some() {
+                // The system has just moved the sound to another output, and a pause
+                // may be on its way (see `PlayerConfig::reroute_settle`): the song
+                // stands ready and silent, and `play_on_after_reroute` starts it.
+                self.drop_chain();
+                self.engine.set_playing(false);
+                self.state = if is_seek {
+                    PlayState::Seeking
+                } else {
+                    PlayState::Loading
+                };
+                return;
+            }
             if self.want_playing && !self.host.may_sound() {
                 // Something else has the sound: the song stands ready and starts when
                 // the sound comes, as after an interruption.
@@ -1572,6 +1605,10 @@ impl<H: PlayerHost> Player<H> {
     fn handle(&mut self, command: Command) {
         if command.decides_playing() {
             self.interrupted = false;
+            // (And nothing is waited for after a change of the output: a pause stays
+            // a pause, and what the listener starts now is meant for where the sound
+            // goes now.)
+            self.rerouted_at = None;
         }
         match command {
             Command::PlayTracks {
@@ -2191,6 +2228,7 @@ impl<H: PlayerHost> Player<H> {
                 let position = self.position_ms();
                 self.chain = None;
                 self.want_playing = false;
+                self.rerouted_at = None;
                 self.engine.set_playing(false);
                 if !self.holds_a_song() {
                     // Nothing was playing (the queue had ended, the stream was left
@@ -2211,6 +2249,39 @@ impl<H: PlayerHost> Player<H> {
                     self.start_current(position, true);
                 }
             }
+            EngineEvent::OutputRerouted => {
+                let position = self.position_ms();
+                self.chain = None;
+                if !self.holds_a_song() {
+                    return;
+                }
+                // A song that plays goes on where the sound goes now, but not before
+                // it is known that no pause follows (the output it played to may be
+                // the one that is gone). A paused one stands ready where it is, as
+                // after any other change of the output.
+                if self.want_playing {
+                    self.rerouted_at = Some(Instant::now());
+                }
+                self.start_current(position, true);
+            }
+        }
+    }
+
+    /// After the system moved the sound to another output: when the time a pause may
+    /// take to arrive is over and none came, the song that waits plays on (the one
+    /// that stands ready now, where it stands: the listener may have gone to another
+    /// song or place meanwhile).
+    fn play_on_after_reroute(&mut self) {
+        let Some(since) = self.rerouted_at else {
+            return;
+        };
+        if since.elapsed() < self.reroute_settle {
+            return;
+        }
+        self.rerouted_at = None;
+        if self.want_playing && self.chain.is_none() && self.holds_a_song() {
+            let position = self.resume_ms;
+            self.start_current(position, true);
         }
     }
 
