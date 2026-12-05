@@ -1566,7 +1566,9 @@ impl OneumApp {
             }
             UiRequest::ImportPlaylist => self.pick_playlist_to_import(),
             UiRequest::GoToCurrent => {
-                if let Some(track) = current {
+                // (A song of a media server has no row among all songs: the sheet of
+                // such a song has no "Show in Songs" either.)
+                if let Some(track) = super::player_bar::song_to_show(&self.snapshot, current) {
                     if let Some(state) = self.views.get_mut(&Nav::Songs) {
                         state.query.clear();
                     }

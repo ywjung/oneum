@@ -1806,9 +1806,11 @@ impl OneumApp {
         }
     }
 
-    /// Shows the playing track in the song list.
+    /// Shows the playing track in the song list. Nothing for a song that has no row
+    /// there (one of a media server: see `player_bar::song_to_show`).
     fn go_to_current(&mut self) {
-        let Some(current) = self.player.current else {
+        let playing = self.player.current.map(|current| current.track_id);
+        let Some(track) = player_bar::song_to_show(&self.snapshot, playing) else {
             return;
         };
         self.history.clear();
@@ -1816,9 +1818,9 @@ impl OneumApp {
         let state = self.views.entry(Nav::Songs).or_default();
         state.query.clear();
         state.built = None;
-        state.selection = HashSet::from([current.track_id as u64]);
-        state.anchor = Some(current.track_id as u64);
-        state.cursor = Some(current.track_id as u64);
+        state.selection = HashSet::from([track as u64]);
+        state.anchor = Some(track as u64);
+        state.cursor = Some(track as u64);
         self.key_pane = KeyPane::List;
         // The row index is resolved when the rows are rebuilt.
         state.scroll_to = Some(usize::MAX);

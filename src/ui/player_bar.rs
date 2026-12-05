@@ -101,7 +101,8 @@ impl OneumApp {
     }
 
     /// Cover, title and artist of the current track. Clicking the cover opens the album,
-    /// clicking the title shows the track in the song list.
+    /// clicking the title shows the track in the song list (each where the library has
+    /// what it leads to).
     fn now_playing(&mut self, ui: &mut Ui) {
         let s = self.s();
         let track = self
@@ -151,11 +152,8 @@ impl OneumApp {
         ui.vertical(|ui| {
             ui.add_space((ui.available_height() - 36.0).max(0.0) / 2.0);
             ui.spacing_mut().item_spacing.y = 3.0;
-            let title = RichText::new(&track.title)
-                .font(theme::semibold(13.5))
-                .color(ui.visuals().strong_text_color());
-            let response = ui.add(egui::Label::new(title).truncate().sense(Sense::click()));
-            go_to_track = response.clicked();
+            let listed = song_to_show(&self.snapshot, Some(track.id)).is_some();
+            go_to_track = now_playing_title(ui, &track.title, listed);
             let artist = if track.artist.is_empty() {
                 s.unknown_artist
             } else {
@@ -866,6 +864,34 @@ pub(super) fn section_marks(
     }
 }
 
+/// The song "Go to Current Song" shows among all songs: the one that plays, where
+/// it has a row there. A song of a media server or of a network folder plays without
+/// being in the library (and a song can be taken out of the library while it plays):
+/// there is no row to show, and going there all the same opened the list on nothing,
+/// with the search that was typed and the way back gone for it.
+pub(super) fn song_to_show(
+    snapshot: &crate::library::LibrarySnapshot,
+    current: Option<crate::model::TrackId>,
+) -> Option<crate::model::TrackId> {
+    current.filter(|track| snapshot.get(*track).is_some())
+}
+
+/// The title of the song that plays, in the player bar. A click on it shows the song
+/// among all songs, where it has a row there (`listed`: see [`song_to_show`]): true
+/// when it was clicked then. The title of another song is text, with nothing to
+/// press (as its cover is, which leads to no album).
+fn now_playing_title(ui: &mut Ui, title: &str, listed: bool) -> bool {
+    let text = RichText::new(title)
+        .font(theme::semibold(13.5))
+        .color(ui.visuals().strong_text_color());
+    let label = egui::Label::new(text).truncate();
+    if !listed {
+        ui.add(label);
+        return false;
+    }
+    ui.add(label.sense(Sense::click())).clicked()
+}
+
 /// A control's name with the keys that do the same, named as this system's keyboard
 /// has them ("Next (⌘→)" on a Mac, "Next (Ctrl+→)" elsewhere).
 fn with_keys(label: &str, keys: &str) -> String {
@@ -881,6 +907,67 @@ mod tests {
 
     /// How long the songs of these tests are, in seconds.
     const LENGTH_S: f64 = 200.0;
+
+    /// Whether a click on the title of the song that plays, drawn in the player bar,
+    /// asks for the song to be shown, and whether the title is told to a screen
+    /// reader as something that can be pressed.
+    fn title_clicked(listed: bool) -> (bool, bool) {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        // (As the app's theme has it: text is not there to be marked with the pointer,
+        // which would make every label something that takes a click.)
+        ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
+        let (mut at, mut clicked, mut pressable) = (Pos2::ZERO, false, false);
+        for (pass, pressed) in [None, Some(true), Some(false)].into_iter().enumerate() {
+            let events = match pressed {
+                None => Vec::new(),
+                Some(pressed) => vec![Event::PointerMoved(at), button(at, pressed)],
+            };
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))),
+                events,
+                time: Some(pass as f64 * 0.05),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let from = ui.cursor().min;
+                clicked |= now_playing_title(ui, "Song of a Server", listed);
+                at = pos2(from.x + 10.0, (from.y + ui.cursor().top()) / 2.0);
+            });
+            // (The font texture is not drawn anywhere here.)
+            output.textures_delta.clear();
+            let update = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .expect("an accessibility tree");
+            pressable = update.nodes.iter().any(|(_, node)| {
+                node.value() == Some("Song of a Server")
+                    && node.supports_action(egui::accesskit::Action::Click)
+            });
+        }
+        (clicked, pressable)
+    }
+
+    /// "Go to Current Song" shows the song that plays among all songs. A song of a
+    /// media server has no row there (it plays without being in the library): asked
+    /// for, the list opened with nothing shown in it, the search that was typed and
+    /// the way back gone. For such a song there is nothing to go to: the command does
+    /// nothing, and its title in the player bar is text, not something to press.
+    #[test]
+    fn a_song_that_is_not_among_all_songs_is_not_gone_to() {
+        let snapshot =
+            crate::library::LibrarySnapshot::from_tracks(vec![crate::model::test_track(3)]);
+        assert_eq!(song_to_show(&snapshot, Some(3)), Some(3));
+        assert!(crate::library::Library::is_remote(-3));
+        assert_eq!(song_to_show(&snapshot, Some(-3)), None);
+        // (Nor one that was taken out of the library while it plays.)
+        assert_eq!(song_to_show(&snapshot, Some(4)), None);
+        assert_eq!(song_to_show(&snapshot, None), None);
+
+        assert_eq!(title_clicked(true), (true, true));
+        assert_eq!(title_clicked(false), (false, false));
+    }
 
     /// A song of the usual length that is `live_s` seconds in.
     fn song(item: ItemId, live_s: f64) -> Option<SeekSong> {
