@@ -3250,8 +3250,17 @@ impl Library {
 
     // ---- session persistence for the playback module -------------------------------
 
+    /// The value saved under `key`: `Ok(None)` where there is none, an error where
+    /// the database could not be asked. The two are told apart for whoever would
+    /// write something new in the place of a value that is only out of reach (the
+    /// playback session, see `LibraryHost::load_session`).
+    pub fn kv_read(&self, key: &str) -> Result<Option<String>, LibraryError> {
+        Ok(lock(&self.inner.db).kv_get(key)?)
+    }
+
+    /// [`Self::kv_read`], with a value that could not be read taken for none.
     pub fn kv_get(&self, key: &str) -> Option<String> {
-        lock(&self.inner.db).kv_get(key).unwrap_or_else(|err| {
+        self.kv_read(key).unwrap_or_else(|err| {
             tracing::warn!(%err, "could not read a saved value");
             None
         })
@@ -3348,9 +3357,17 @@ impl Library {
         }
     }
 
-    /// The saved play queue; entries whose track no longer exists are dropped.
+    /// The saved play queue (entries whose track no longer exists are dropped), or
+    /// that it could not be read, which is not an empty queue (see
+    /// [`Self::kv_read`]).
+    pub fn read_queue(&self) -> Result<Vec<(u64, TrackId)>, LibraryError> {
+        Ok(lock(&self.inner.db).load_queue()?)
+    }
+
+    /// [`Self::read_queue`], with a queue that could not be read taken for an empty
+    /// one.
     pub fn load_queue(&self) -> Vec<(u64, TrackId)> {
-        lock(&self.inner.db).load_queue().unwrap_or_else(|err| {
+        self.read_queue().unwrap_or_else(|err| {
             tracing::warn!(%err, "could not load the queue");
             Vec::new()
         })

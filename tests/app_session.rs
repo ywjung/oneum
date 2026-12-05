@@ -239,6 +239,174 @@ fn the_current_song_is_kept_by_itself_and_the_order_with_the_queue() {
     library.shutdown();
 }
 
+/// A library of a few short songs, its host, and a session of them in their order
+/// with the one at `current` playing, left off at `position_ms`.
+fn hosted(dir: &Path, songs: usize) -> (Arc<Library>, LibraryHost, Vec<i64>) {
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music dir");
+    let files: Vec<_> = (0..songs).map(|n| music.join(format!("{n}.wav"))).collect();
+    for file in &files {
+        write_wav(file, 4000);
+    }
+    let library = open(dir);
+    let ids = library.import_files(&files);
+    assert_eq!(ids.len(), songs);
+    let host = LibraryHost::new(library.clone(), || {});
+    (library, host, ids)
+}
+
+fn session_of(tracks: &[i64], current: Option<usize>, position_ms: u64) -> Session {
+    Session {
+        queue: QueueState {
+            items: tracks
+                .iter()
+                .enumerate()
+                .map(|(at, &track)| QueueItem {
+                    id: at as u64 + 1,
+                    track,
+                })
+                .collect(),
+            current,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            unshuffled: Vec::new(),
+        },
+        position_ms,
+        volume: 0.5,
+    }
+}
+
+/// The queue as the database holds it, read beside the app: the tracks in order.
+fn stored_queue(db: &rusqlite::Connection) -> Vec<i64> {
+    let mut stmt = db
+        .prepare("SELECT track_id FROM queue ORDER BY position")
+        .expect("query");
+    let rows = stmt.query_map([], |row| row.get(0)).expect("rows");
+    rows.collect::<Result<_, _>>().expect("queue")
+}
+
+/// A session that could not be written (the database refused it for a while) is
+/// written by the host itself once it can be, though the player does not save
+/// again: the host told it that the session was handed over, and a queue changed
+/// while nothing plays is followed by no other save. (It stayed unwritten until the
+/// next save, and was lost when the app was ended without one.)
+#[test]
+fn a_session_that_could_not_be_written_is_written_once_it_can_be() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (library, host, ids) = hosted(dir.path(), 3);
+    let first = session_of(&ids, Some(2), 100);
+    assert!(host.save_session(&first, true));
+    host.flush();
+    let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+    assert_eq!(stored_queue(&db), ids);
+
+    // Writing the queue fails (a trigger stands in for a full disk or a held file).
+    db.execute_batch(
+        "CREATE TRIGGER fail_queue BEFORE INSERT ON queue \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .expect("trigger");
+    let second = session_of(&[ids[1], ids[0]], Some(0), 5000);
+    host.save_session(&second, true);
+    // (Tried, and failed, by the time this returns.)
+    host.flush();
+    assert_eq!(stored_queue(&db), ids, "the old session, whole");
+    db.execute_batch("DROP TRIGGER fail_queue")
+        .expect("drop trigger");
+
+    // Nothing more is asked of the host: it writes what it still holds.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while stored_queue(&db) != [ids[1], ids[0]] {
+        assert!(
+            Instant::now() < deadline,
+            "the session that could not be written was never written"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(host.load_session(), Some(second));
+    library.shutdown();
+}
+
+/// The song that was playing is no longer in the queue at the next start (its row
+/// went with its track while no save of the session followed): the song that stands
+/// in its place begins at its beginning, not where the other one was left off.
+#[test]
+fn a_song_is_not_begun_where_another_one_was_left_off() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (library, host, ids) = hosted(dir.path(), 4);
+    assert!(host.save_session(&session_of(&ids, Some(2), 160_000), true));
+    host.flush();
+    let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+    // An entry before it goes: the song is found by itself, with its place in it.
+    db.execute("DELETE FROM queue WHERE item_id = 1", [])
+        .expect("drop the first entry");
+    let loaded = host.load_session().expect("session");
+    let current = loaded.queue.current.expect("a current item");
+    assert_eq!(loaded.queue.items[current].track, ids[2]);
+    assert_eq!(loaded.position_ms, 160_000);
+    // The song itself goes.
+    db.execute("DELETE FROM queue WHERE item_id = 3", [])
+        .expect("drop the current entry");
+    let loaded = host.load_session().expect("session");
+    assert_eq!(loaded.queue.items.len(), 2);
+    assert_eq!(loaded.position_ms, 0, "another song: from its beginning");
+    library.shutdown();
+}
+
+/// A session that cannot be read at the start (the database did not answer) is not
+/// taken for none: the player begins with nothing, and what it saves as it quits,
+/// its empty queue, is not written over the session that is stored, which is read
+/// at the next start. A queue the listener makes in such a run is saved like any.
+#[test]
+fn a_session_that_could_not_be_read_is_not_written_over_with_nothing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (library, host, ids) = hosted(dir.path(), 3);
+    let stored = session_of(&ids, Some(1), 42_000);
+    assert!(host.save_session(&stored, true));
+    drop(host);
+    let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+    let nothing = session_of(&[], None, 0);
+
+    for makes_a_queue in [false, true] {
+        // The next start: the queue cannot be read (its table is away for a moment).
+        let host = LibraryHost::new(library.clone(), || {});
+        db.execute_batch("ALTER TABLE queue RENAME TO queue_away")
+            .expect("away");
+        let started = host.load_session();
+        db.execute_batch("ALTER TABLE queue_away RENAME TO queue")
+            .expect("back");
+        assert_eq!(
+            started.map(|session| session.queue.items),
+            None,
+            "not read: the player begins with nothing"
+        );
+        // The player saves what it has, now and then and as the app quits.
+        assert!(host.save_session(&nothing, true));
+        assert!(host.save_session(&nothing, false));
+        if makes_a_queue {
+            let own = session_of(&[ids[2]], Some(0), 7);
+            assert!(host.save_session(&own, true));
+            drop(host);
+            let host = LibraryHost::new(library.clone(), || {});
+            assert_eq!(host.load_session(), Some(own), "the listener's own queue");
+            // (And from then on an empty queue is the listener's too.)
+            assert!(host.save_session(&nothing, true));
+            let emptied = host.load_session().expect("a session");
+            assert!(emptied.queue.items.is_empty());
+        } else {
+            drop(host);
+            let host = LibraryHost::new(library.clone(), || {});
+            assert_eq!(
+                host.load_session(),
+                Some(stored.clone()),
+                "what was stored is still there at the next start"
+            );
+        }
+    }
+    library.shutdown();
+}
+
 /// What the player says of a song whose row was taken into another while it played
 /// (its folder left the library and the same file is in another folder; the player
 /// still names the song by the id it began under) is written for the song it is now:

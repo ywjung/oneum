@@ -4,9 +4,19 @@ use crate::model::TrackId;
 use crate::playback::{PlayableTrack, PlayerHost, QueueItem, QueueState, RepeatMode, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How long after a session could not be written the writing thread tries again by
+/// itself (see [`Pending`]).
+const SESSION_RETRY: Duration = Duration::from_secs(2);
+/// How often the stored session is asked for at the start while the database does not
+/// answer, and how long apart (see `LibraryHost::load_session`).
+const READ_TRIES: u32 = 3;
+const READ_RETRY: Duration = Duration::from_millis(300);
 
 const SESSION_KEY: &str = "playback_session";
 /// The order a shuffled queue had before it was shuffled: written with the queue,
@@ -62,6 +72,9 @@ impl SessionMeta {
     }
 }
 
+/// The stored session as it is read (see `LibraryHost::stored_session`).
+type Stored = (SessionMeta, Vec<QueueItem>, Option<String>);
+
 pub struct LibraryHost {
     library: Arc<Library>,
     on_change: Box<dyn Fn() + Send + Sync>,
@@ -73,6 +86,10 @@ pub struct LibraryHost {
     /// The places remembered in long tracks, read once: asked for as a song starts,
     /// which must not wait for the database either.
     resume: Mutex<HashMap<TrackId, u64>>,
+    /// The stored session could not be read at the start (the database did not
+    /// answer), so the player began with nothing: its empty queue is not the
+    /// listener's, and is not written over the stored one (see `save_session`).
+    session_unread: AtomicBool,
 }
 
 struct Writer {
@@ -110,6 +127,7 @@ impl LibraryHost {
             on_change: Box::new(on_change),
             writer: Mutex::new(thread.map(|thread| Writer { jobs, thread })),
             resume: Mutex::new(resume),
+            session_unread: AtomicBool::new(false),
         }
     }
 
@@ -131,6 +149,23 @@ impl LibraryHost {
         self.library.merged_into(id).unwrap_or(id)
     }
 
+    /// The session as it is stored: what the player keeps beside the queue, the
+    /// queue, and the order before shuffling where that has a value of its own.
+    /// `Ok(None)`: none was ever saved. An error: the database could not be asked.
+    fn stored_session(&self) -> Result<Option<Stored>, crate::library::LibraryError> {
+        let Some(meta) = self.library.kv_read(SESSION_KEY)? else {
+            return Ok(None);
+        };
+        let items = self
+            .library
+            .read_queue()?
+            .into_iter()
+            .map(|(id, track)| QueueItem { id, track })
+            .collect();
+        let order = self.library.kv_read(SHUFFLE_ORDER_KEY)?;
+        Ok(Some((SessionMeta::read(&meta), items, order)))
+    }
+
     /// Waits until what was handed to the writing thread has been written.
     pub fn flush(&self) {
         let (done, wait) = channel();
@@ -150,20 +185,84 @@ impl Drop for LibraryHost {
     }
 }
 
-/// What the writing thread keeps between jobs: a queue that could not be written
-/// (written with the next save that comes, the queue's own or not) with what was to
-/// be saved along with it (the order before shuffling is that queue's), and whether
-/// the failure has been told already.
+/// What of the session the writing thread has not written yet. A save that failed
+/// stays here whole: its queue, when it brought one, and the latest of each of its
+/// values (the order before shuffling is that queue's, and the queue is not written
+/// without it). It is written with the next save that comes, the queue's own or not,
+/// and until then tried again every few seconds by the thread itself: the player is
+/// told that a session is saved as soon as it is handed over (it must not wait for
+/// the database), so it does not ask again, and a queue that was changed while
+/// nothing plays is followed by no other save.
 #[derive(Default)]
 struct Pending {
     queue: Option<Vec<(u64, TrackId)>>,
-    with_queue: Vec<(&'static str, String)>,
+    values: Vec<(&'static str, String)>,
+    /// Whether the failure has been told already.
     failing: bool,
+    /// When it is tried again, if no save comes before.
+    retry_at: Option<Instant>,
+}
+
+impl Pending {
+    /// A save that came: what it brings takes the place of what was to be written.
+    fn take_in(&mut self, queue: Option<Vec<(u64, TrackId)>>, values: Vec<(&'static str, String)>) {
+        if queue.is_some() {
+            self.queue = queue;
+        }
+        for (key, value) in values {
+            match self.values.iter_mut().find(|(known, _)| *known == key) {
+                Some(known) => known.1 = value,
+                None => self.values.push((key, value)),
+            }
+        }
+    }
+
+    /// Writes what is still to be written, all of it together or none of it.
+    fn write(&mut self, library: &Library) {
+        if self.queue.is_none() && self.values.is_empty() {
+            return;
+        }
+        let values: Vec<(&str, &str)> = self
+            .values
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
+        if library.save_session_quietly(self.queue.as_deref(), &values) {
+            self.queue = None;
+            self.values.clear();
+            self.retry_at = None;
+            if std::mem::take(&mut self.failing) {
+                tracing::info!("the playback session is saved again");
+            }
+        } else {
+            self.retry_at = Some(Instant::now() + SESSION_RETRY);
+            // (Told once: it is tried again every few seconds, and with each save.)
+            if !std::mem::replace(&mut self.failing, true) {
+                tracing::warn!("could not save the playback session: trying again");
+            }
+        }
+    }
 }
 
 fn write_all(library: &Library, jobs: &std::sync::mpsc::Receiver<Job>) {
     let mut pending = Pending::default();
-    while let Ok(job) = jobs.recv() {
+    loop {
+        // (With a session that could not be written: no longer than until it is
+        // tried again.)
+        let job = match pending.retry_at {
+            None => match jobs.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+            Some(at) => match jobs.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(job) => job,
+                Err(RecvTimeoutError::Timeout) => {
+                    pending.write(library);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
         write_one(library, job, &mut pending);
     }
 }
@@ -174,37 +273,13 @@ fn write_one(library: &Library, job: Job, pending: &mut Pending) {
         Job::Listened(id, ms) => library.record_listened(id, ms),
         Job::Resume(id, position) => library.set_resume_point(id, position),
         Job::Session { queue, values } => {
-            if queue.is_some() {
-                pending.queue = queue;
-                pending.with_queue = values
-                    .iter()
-                    .filter(|(key, _)| *key != SESSION_KEY)
-                    .cloned()
-                    .collect();
-            }
-            // (A save of the position alone, after one of the queue that failed,
-            // takes along what that one had: the queue is not written without it.)
-            let kept = pending
-                .with_queue
-                .iter()
-                .filter(|(key, _)| !values.iter().any(|(own, _)| own == key));
-            let values: Vec<(&str, &str)> = values
-                .iter()
-                .chain(kept)
-                .map(|(k, v)| (*k, v.as_str()))
-                .collect();
-            if library.save_session_quietly(pending.queue.as_deref(), &values) {
-                pending.queue = None;
-                pending.with_queue.clear();
-                if std::mem::take(&mut pending.failing) {
-                    tracing::info!("the playback session is saved again");
-                }
-            } else if !std::mem::replace(&mut pending.failing, true) {
-                // (Told once: the player tries again every few seconds.)
-                tracing::warn!("could not save the playback session: trying again with each save");
-            }
+            pending.take_in(queue, values);
+            pending.write(library);
         }
         Job::Flush(done) => {
+            // (A session that could not be written before is tried now: whoever
+            // waits for what was handed over waits for that too.)
+            pending.write(library);
             let _ = done.send(());
         }
     }
@@ -293,18 +368,42 @@ impl PlayerHost for LibraryHost {
     fn load_session(&self) -> Option<Session> {
         // (What was saved last is read: written first, where it is still on its way.)
         self.flush();
-        let meta = SessionMeta::read(&self.library.kv_get(SESSION_KEY)?);
-        let items: Vec<QueueItem> = self
-            .library
-            .load_queue()
-            .into_iter()
-            .map(|(id, track)| QueueItem { id, track })
-            .collect();
-        let current = meta
+        // A database that does not answer is asked a few times. If it still does not,
+        // there is a session and it cannot be read, which is not "no session": the
+        // player begins with nothing, and that nothing is not saved over it.
+        let mut tries = 1;
+        let stored = loop {
+            match self.stored_session() {
+                Err(_) if tries < READ_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(READ_RETRY);
+                }
+                read => break read,
+            }
+        };
+        let (meta, items, order) = match stored {
+            Ok(Some(stored)) => stored,
+            Ok(None) => {
+                self.session_unread.store(false, Ordering::Relaxed);
+                return None;
+            }
+            Err(err) => {
+                tracing::warn!(%err, "the saved playback session could not be read: it is kept");
+                self.session_unread.store(true, Ordering::Relaxed);
+                return None;
+            }
+        };
+        self.session_unread.store(false, Ordering::Relaxed);
+        let found = meta
             .current_item
-            .and_then(|id| items.iter().position(|item| item.id == id))
-            .or(meta.current);
-        let unshuffled = match self.library.kv_get(SHUFFLE_ORDER_KEY) {
+            .and_then(|id| items.iter().position(|item| item.id == id));
+        // The song that was playing is no longer in the queue (its row went with its
+        // track, and no save of the session followed). What stands at its place now
+        // is the best guess at where to go on, but it is another song: it begins at
+        // its beginning, not where that one was left off.
+        let another_song = meta.current_item.is_some() && found.is_none();
+        let current = found.or(meta.current);
+        let unshuffled = match order {
             Some(order) => serde_json::from_str(&order).unwrap_or_default(),
             None if !meta.unshuffled.is_empty() => {
                 // Written by an earlier version: from now on kept in its own place,
@@ -324,12 +423,28 @@ impl PlayerHost for LibraryHost {
                 repeat: meta.repeat,
                 unshuffled,
             },
-            position_ms: meta.position_ms,
+            position_ms: if another_song { 0 } else { meta.position_ms },
             volume: meta.volume.unwrap_or(0.8),
         })
     }
 
+    /// Hands the session to the writing thread. True once it is handed over: the
+    /// player must not wait for the database, and a session that cannot be written
+    /// then is kept by that thread and tried again until it is (see [`Pending`]).
     fn save_session(&self, session: &Session, queue_changed: bool) -> bool {
+        let mut queue_changed = queue_changed;
+        if self.session_unread.load(Ordering::Relaxed) {
+            if session.queue.items.is_empty() {
+                // The stored session could not be read, so the player began with
+                // nothing. Saved, that would be written over the listener's queue,
+                // which is still there and is read at the next start.
+                return true;
+            }
+            // A queue the listener made in this run is theirs: saved like any other,
+            // whole, in the place of the one that could not be read.
+            self.session_unread.store(false, Ordering::Relaxed);
+            queue_changed = true;
+        }
         let items: Option<Vec<(u64, TrackId)>> = queue_changed.then(|| {
             session
                 .queue
@@ -421,17 +536,25 @@ mod tests {
         };
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         std::fs::create_dir_all(&paths.cache_dir).unwrap();
+        // (Two songs that are in the library: a session is read back with the place
+        // in its song only where that song is still in its queue.)
+        let files = [dir.path().join("a.wav"), dir.path().join("b.wav")];
+        for file in &files {
+            write_wav(file);
+        }
         let library = Library::open(paths).unwrap().0;
+        let ids = library.import_files(&files);
+        assert_eq!(ids.len(), 2);
         let host = Arc::new(LibraryHost::new(library.clone(), || {}));
         let held = library.hold_database();
         let (done, finished) = channel();
         let player = {
-            let host = host.clone();
+            let (host, ids) = (host.clone(), ids.clone());
             std::thread::spawn(move || {
-                host.set_resume_point(7, Some(90_000));
-                let known = host.resume_point(7);
-                host.record_play(7);
-                let saved = host.save_session(&session(&[7, 8], 1_000), true);
+                host.set_resume_point(ids[0], Some(90_000));
+                let known = host.resume_point(ids[0]);
+                host.record_play(ids[0]);
+                let saved = host.save_session(&session(&ids, 1_000), true);
                 let _ = done.send((known, saved));
             })
         };
@@ -444,10 +567,28 @@ mod tests {
         // Once free, all of it is there.
         let loaded = host.load_session().expect("the session was written");
         assert_eq!(loaded.position_ms, 1_000);
-        assert_eq!(
-            loaded.queue.items.len(),
-            0,
-            "(tracks 7 and 8 are not in this library)"
-        );
+        assert_eq!(loaded.queue.items.len(), 2);
+        assert_eq!(library.resume_point(ids[0]), Some(90_000));
+        assert_eq!(library.track(ids[0]).unwrap().play_count, 1);
+    }
+
+    /// Minimal 16-bit mono PCM WAV, a quarter of a second long.
+    fn write_wav(path: &std::path::Path) {
+        let data = vec![0u8; 4000];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&16000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&data);
+        std::fs::write(path, bytes).unwrap();
     }
 }
