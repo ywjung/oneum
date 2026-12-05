@@ -461,13 +461,16 @@ pub(super) fn refused_ahead(
 }
 
 /// The server took an answer made with `password` (anything but 401 came back to a
-/// request with one).
+/// request with one). They are not held back any longer, if they were: a request
+/// that was on its way when another was refused has been taken, and the server's
+/// yes is the later word.
 pub(super) fn note_accepted(server: &str, user: &str, password: &str) {
     let mut standing = STANDING.lock().unwrap_or_else(|p| p.into_inner());
     let found = standing_of(&mut standing, account(server, user, password));
     found.accepted = true;
     found.refusals = 0;
     found.refused_path = None;
+    found.held_since = None;
 }
 
 /// The listener is trying a name and password now (a folder's form): an earlier
@@ -1013,6 +1016,27 @@ mod tests {
         // (Another server, or another name, knows nothing of all this.)
         assert!(asked("https://other-name.test", basic, "old").is_some());
         assert!(answer_asked(server, &challenges, "you", "old", "GET", "/").is_some());
+    }
+
+    /// A password the server takes is not held back any longer. Two requests go out
+    /// with it at the same time (a song that is read, a folder that is listed); one
+    /// is refused, which holds the password back, and then the other is taken: the
+    /// server's yes is the later word, and the password is given again. (It stayed
+    /// held back for its ten minutes, taken or not.)
+    #[test]
+    fn a_password_the_server_takes_is_not_held_back_any_longer() {
+        let server = "https://taking.test";
+        let digest = r#"Digest realm="x", qop="auth", nonce="n1""#;
+        assert!(asked(server, digest, "word").is_some());
+        note_refused(server, "/music/a.flac", &[digest.to_string()], "me", "word");
+        assert_eq!(asked(server, digest, "word"), None);
+        note_accepted(server, "me", "word");
+        assert!(asked(server, digest, "word").is_some());
+        assert!(answer_ahead(server, "me", "word", "GET", "/", true).is_some());
+        // And it stands as a password the server took: one address refused to it
+        // is that address.
+        note_refused(server, "/music/b.flac", &[digest.to_string()], "me", "word");
+        assert!(asked(server, digest, "word").is_some());
     }
 
     /// A password is held back for a while, not for good: after it, it is tried
