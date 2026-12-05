@@ -898,7 +898,7 @@ strings! {
     phone_link_keep_again: "다시 시도", "Try Again";
     phone_link_kept: "폴더 연결을 저장했습니다.", "The folder's link is kept.";
     phone_unlink: "연결 해제", "Unlink";
-    phone_linked_hint: "연결한 폴더는 그 자리에 있는 동안 읽습니다. 저장 장치를 뺐다가 다시 꽂았으면 다시 읽기를 누르세요. iCloud Drive의 곡은 iPhone에 내려받은 것만 읽습니다. 연결을 해제해도 파일은 그대로입니다.", "A linked folder is read while it is where it was. After plugging a drive in again, press Rescan. Of the songs in iCloud Drive only those downloaded to the iPhone are read. Unlinking leaves the files as they are.";
+    phone_linked_hint: "연결한 폴더는 그 자리에 있는 동안 읽습니다. 저장 장치를 뺐다가 다시 꽂았으면 다시 스캔을 누르세요. iCloud Drive의 곡은 iPhone에 내려받은 것만 읽습니다. 연결을 해제해도 파일은 그대로입니다.", "A linked folder is read while it is where it was. After plugging a drive in again, press Rescan. Of the songs in iCloud Drive only those downloaded to the iPhone are read. Unlinking leaves the files as they are.";
     phone_search_here: "이 목록에서 검색", "Search This List";
     phone_search_here_hint: "이 목록에서 찾기", "Find in this list";
     phone_show_in_songs: "곡 목록에서 보기", "Show in Songs";

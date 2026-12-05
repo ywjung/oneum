@@ -385,12 +385,16 @@ impl OneumApp {
         // After a seek the snapshot still shows the old position for a moment; keep
         // the thumb where the listener put it until the player has caught up.
         let live_s = song.map_or(0.0, |song| song.live_s);
-        if let Some((target, since)) = self.seek_pending
-            && ((live_s - target).abs() < 1.5 || since.elapsed() > Duration::from_millis(1500))
+        // (It is that song's place: when another one has begun meanwhile, the thumb
+        // of that one is not put there.)
+        if let Some((item, target, since)) = self.seek_pending
+            && (song.map(|song| song.item) != Some(item)
+                || (live_s - target).abs() < 1.5
+                || since.elapsed() > Duration::from_millis(1500))
         {
             self.seek_pending = None;
         }
-        let pending = self.seek_pending.map(|(target, _)| target);
+        let pending = self.seek_pending.map(|(_, target, _)| target);
         SeekBar::begin(&mut self.seek_drag, song, pending, ctx.cumulative_pass_nr())
     }
 
@@ -401,7 +405,10 @@ impl OneumApp {
         let (response, seek_to) = bar.slider(ui, &mut self.seek_drag, self.touch_taken, name);
         if let Some(to) = seek_to {
             self.core.player.send(Command::SeekTo((to * 1000.0) as u64));
-            self.seek_pending = Some((to, Instant::now()));
+            self.seek_pending = self
+                .player
+                .current
+                .map(|current| (current.item_id, to, Instant::now()));
         }
         response
     }

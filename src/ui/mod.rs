@@ -614,8 +614,9 @@ pub struct OneumApp {
     /// one of a phone's player), and in which song.
     seek_drag: Option<player_bar::SeekDrag>,
     /// A seek that was sent but is not yet reflected in the player snapshot:
-    /// `(target seconds, when)`. The thumb stays there instead of jumping back.
-    seek_pending: Option<(f64, Instant)>,
+    /// `(queue item, target seconds, when)`. The thumb stays there instead of jumping
+    /// back, for as long as that item is the one that plays.
+    seek_pending: Option<(u64, f64, Instant)>,
     last_settings_save: Instant,
     /// What earlier runs left of their errors (see `past_errors`): read once, when the
     /// About page first asks.
@@ -1403,7 +1404,13 @@ impl OneumApp {
                 }
             }
         }
-        let opened = app_hooks::take_opened_paths();
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+        let mut opened = app_hooks::take_opened_paths();
+        // On Android what comes this way is what another app asked to have opened:
+        // a file to play. A folder named there is not taken for a music folder (the
+        // Java side passes none on; music folders are added in the settings).
+        #[cfg(target_os = "android")]
+        opened.retain(|path| !path.is_dir());
         if !opened.is_empty() {
             self.open_paths(opened);
         }

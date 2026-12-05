@@ -122,7 +122,9 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
             continue;
         };
         stats.plays += 1;
-        stats.listened_ms += listened_ms.unwrap_or(track.duration_ms);
+        stats.listened_ms = stats
+            .listened_ms
+            .saturating_add(listened_ms.unwrap_or(track.duration_ms));
         *songs.entry(id).or_default() += 1;
         let artist = if track.album_artist.is_empty() {
             &track.artist

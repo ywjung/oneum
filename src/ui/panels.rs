@@ -391,8 +391,10 @@ pub(super) fn known_artist(
         .flatten()
 }
 
+/// (As the artist pages group names: see `LibrarySnapshot::artist_named`. A name in
+/// another case, width or Unicode form is the same artist.)
 fn folded(text: &str) -> String {
-    text.trim().to_lowercase()
+    crate::library::normalize(text.trim())
 }
 
 impl OneumApp {

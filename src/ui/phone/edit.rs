@@ -373,7 +373,11 @@ impl OneumApp {
 
     /// The songs chosen in the list of `nav`, in the order the list shows them, with
     /// the keys of their rows (in a playlist: its items).
-    fn phone_chosen(&self, nav: &Nav) -> (Vec<TrackId>, Vec<u64>) {
+    fn phone_chosen(&mut self, nav: &Nav) -> (Vec<TrackId>, Vec<u64>) {
+        // (A row's song is found by its place in the library: the rows are made
+        // current first. Under the raised player the page was not drawn in this
+        // pass, and the library may have changed since it was.)
+        self.ensure_rows(nav);
         let mut tracks = Vec::new();
         let mut keys = Vec::new();
         if let Some(state) = self.views.get(nav) {

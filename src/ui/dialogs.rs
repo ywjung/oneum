@@ -218,6 +218,12 @@ impl OneumApp {
                 Dialog::AddServer { .. } => s.network_add_hint,
                 _ => s.playlist_name,
             };
+            // What the field is, for a screen reader: the hint of the server's field
+            // is an example of an address, not a name.
+            let field_name = match dialog {
+                Dialog::AddServer { .. } => s.network_add_title,
+                _ => hint,
+            };
             if let Dialog::NewPlaylist { name, focus, .. }
             | Dialog::RenamePlaylist { name, focus, .. }
             | Dialog::AddServer { name, focus }
@@ -233,7 +239,7 @@ impl OneumApp {
                 }
                 let response = ui.add(edit);
                 response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, s.playlist_name)
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, field_name)
                 });
                 if *focus {
                     *focus = false;

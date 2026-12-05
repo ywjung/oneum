@@ -1300,7 +1300,12 @@ impl OneumApp {
         // that nothing takes it for carried in this pass.)
         self.phone.carried(&ctx);
         // The system's Back (a gesture or a button on Android).
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
+        // (Once per press: a key that is held goes back one step, not page after page.)
+        let back = ctx.input_mut(|i| {
+            let pressed = self.key_presses.pressed(i, egui::Key::BrowserBack);
+            i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack) && pressed
+        });
+        if back {
             self.phone_back(&ctx);
         }
         let full = ctx.viewport_rect();
@@ -5427,11 +5432,7 @@ impl OneumApp {
                     self.phone.sheet = Some(Sheet::AddToPlaylist(tracks));
                     return false;
                 }
-                if self
-                    .snapshot
-                    .artists()
-                    .iter()
-                    .any(|a| a.name == album.artist)
+                if self.snapshot.artist_named(&album.artist).is_some()
                     && Self::sheet_item(ui, Icon::Person, s.go_to_artist, false)
                 {
                     actions.push(Action::Go(Nav::Artist(album.artist.clone())));
@@ -5440,7 +5441,7 @@ impl OneumApp {
                 self.sheet_pin_item(ui, Pin::Album(*key), actions)
             }
             Sheet::Artist(name) => {
-                let Some(artist) = self.snapshot.artists().iter().find(|a| &a.name == name) else {
+                let Some(artist) = self.snapshot.artist_named(name) else {
                     return true;
                 };
                 let summary = self
@@ -5667,7 +5668,7 @@ impl OneumApp {
 
     /// The artist's page a song leads to, by the name the artist pages have: the
     /// artist as those pages group the song (as the desktop's menu finds it), its album
-    /// artist, in whatever case, or else its own artist (a compilation's "Various
+    /// artist, in whatever spelling, or else its own artist (a compilation's "Various
     /// Artists" has no page).
     fn phone_artist_page(&self, track: &Track) -> Option<String> {
         let grouped_under = if track.album_artist.is_empty() {
@@ -5675,15 +5676,9 @@ impl OneumApp {
         } else {
             &track.album_artist
         };
-        let artists = self.snapshot.artists();
-        artists
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(grouped_under))
-            .or_else(|| {
-                artists
-                    .iter()
-                    .find(|a| a.name.eq_ignore_ascii_case(&track.artist))
-            })
+        self.snapshot
+            .artist_named(grouped_under)
+            .or_else(|| self.snapshot.artist_named(&track.artist))
             .map(|a| a.name.clone())
     }
 

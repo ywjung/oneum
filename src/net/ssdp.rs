@@ -106,8 +106,13 @@ fn collect(to: SocketAddr, wait: Duration, found: &mut Vec<Found>) -> io::Result
         .collect();
     let send = |socket: &UdpSocket| -> io::Result<()> {
         send_by_each(&ways, |way| {
-            if let Way::From(network) = *way {
-                crate::platform::multicast::send_from(socket, network)?;
+            match *way {
+                Way::From(network) => crate::platform::multicast::send_from(socket, network)?,
+                // (The system's own pick again: when the search is repeated, the
+                // socket still sends out of the network it was told last.)
+                Way::Picked => {
+                    let _ = crate::platform::multicast::send_from(socket, Ipv4Addr::UNSPECIFIED);
+                }
             }
             socket.send_to(request.as_bytes(), to).map(|_| ())
         })
