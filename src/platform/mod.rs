@@ -21,6 +21,8 @@ pub mod no_device;
 pub mod secrets;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod typed;
+#[cfg(any(windows, test))]
+mod windows_rules;
 
 pub use menu_action::MenuAction;
 

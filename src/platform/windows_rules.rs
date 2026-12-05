@@ -1,0 +1,246 @@
+//! What the Windows side decides without asking the system: how a start of the app
+//! comes to run or to leave, and how a path is named to File Explorer. Kept apart from
+//! `windows` (which is only built for Windows) so that it is tested on every system.
+use std::ffi::OsString;
+use std::path::Path;
+
+/// Who holds the mark of the OnEum that runs (see `windows::hidden::holder`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Holder {
+    /// This start of the app: no other one lives.
+    This,
+    /// Another start of the app, which lives.
+    Another,
+    /// The system would not say.
+    Unknown,
+}
+
+/// What a start of the app does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Start {
+    /// It is the app from here on.
+    Run,
+    /// It ends: another OnEum is the app.
+    Leave,
+}
+
+/// Decides what a start of the app does: one OnEum at a time has the library (its
+/// database, its settings, the session it saves), so a start beside another gives it
+/// the files it was started with and leaves.
+///
+/// `holder` looks who holds the mark of the OnEum that runs, waiting a moment for it;
+/// `hand_over` offers the files to an OnEum whose window answers, and says whether one
+/// took them; `patience_over` says whether this start has waited as long as it will.
+///
+/// Whether another OnEum lives is told by the mark alone, never by whether a window
+/// answers: an app that is still opening its library has no window that answers yet,
+/// and two starts at the same moment find no window at all. A start that did not get
+/// the mark waits for the one that did, to take the files or to be gone, and does not
+/// run beside it however long that takes.
+pub(super) fn settle(
+    mut holder: impl FnMut() -> Holder,
+    mut hand_over: impl FnMut() -> bool,
+    mut patience_over: impl FnMut() -> bool,
+) -> Start {
+    loop {
+        match holder() {
+            // No other OnEum lives, or the one that did is gone.
+            Holder::This => return Start::Run,
+            // One lives. It takes the files once its window answers; one that never
+            // does (it hangs) is not waited for without end, and not joined either.
+            Holder::Another => {
+                if hand_over() || patience_over() {
+                    return Start::Leave;
+                }
+            }
+            // No mark to go by: what a window says is all there is. Without one that
+            // answers this start runs, since an app that cannot be started at all
+            // would be the worse failure.
+            Holder::Unknown => {
+                return if hand_over() {
+                    Start::Leave
+                } else {
+                    Start::Run
+                };
+            }
+        }
+    }
+}
+
+/// What stands behind `explorer.exe` on its command line to have File Explorer show
+/// `path`: a folder is opened, a file is selected in its folder.
+///
+/// Explorer reads its command line itself and splits it at commas, so the path stands
+/// in quotation marks of its own, written as it is. (The standard library puts them
+/// only around an argument with a space in it: a folder "Bach,J.S" was two things to
+/// Explorer, and it opened another place.)
+///
+/// `None` for a path that names nothing on Windows: an empty one, and one with a
+/// quotation mark in it, which no file's name has there and behind which Explorer
+/// would read words of its own (another path to open).
+pub(super) fn explorer_arguments(path: &Path, folder: bool) -> Option<OsString> {
+    let spelled = path.as_os_str();
+    if spelled.is_empty() || spelled.as_encoded_bytes().contains(&b'"') {
+        return None;
+    }
+    let mut arguments = OsString::from(if folder { "\"" } else { "/select,\"" });
+    arguments.push(spelled);
+    arguments.push("\"");
+    Some(arguments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Looks at the mark that see what `seen` says, one after the other, and `Another`
+    /// from then on; `asked` counts them.
+    fn looks<'a>(seen: &'a [Holder], asked: &'a Cell<usize>) -> impl FnMut() -> Holder + 'a {
+        move || {
+            let at = asked.get();
+            asked.set(at + 1);
+            seen.get(at).copied().unwrap_or(Holder::Another)
+        }
+    }
+
+    /// The first start is the app at once: there is nobody to offer files to.
+    #[test]
+    fn the_first_start_runs_without_looking_for_another() {
+        let asked = Cell::new(0);
+        let start = settle(
+            looks(&[Holder::This], &asked),
+            || panic!("no other OnEum lives: nothing is handed over"),
+            || panic!("nothing is waited for"),
+        );
+        assert_eq!(start, Start::Run);
+        assert_eq!(asked.get(), 1);
+    }
+
+    /// A start beside an app whose window answers gives it the files and leaves.
+    #[test]
+    fn a_start_beside_a_running_app_hands_its_files_over_and_leaves() {
+        let asked = Cell::new(0);
+        let start = settle(looks(&[], &asked), || true, || false);
+        assert_eq!(start, Start::Leave);
+        assert_eq!(asked.get(), 1);
+    }
+
+    /// The app that runs may still be starting (a large library is opened before its
+    /// window answers), or two starts came at the same moment: the one that did not
+    /// get the mark waits until its files are taken. It never runs beside the other.
+    #[test]
+    fn a_start_waits_for_an_app_that_is_still_starting() {
+        let (asked, offered) = (Cell::new(0), Cell::new(0));
+        let start = settle(
+            looks(&[], &asked),
+            || {
+                offered.set(offered.get() + 1);
+                offered.get() == 6
+            },
+            || false,
+        );
+        assert_eq!(start, Start::Leave);
+        assert_eq!((asked.get(), offered.get()), (6, 6));
+    }
+
+    /// An app that lives and never answers: the start beside it gives up after its
+    /// patience and leaves. Two programs on one library are worse than a file that
+    /// was not opened.
+    #[test]
+    fn a_start_never_runs_beside_an_app_that_does_not_answer() {
+        let (asked, waited) = (Cell::new(0), Cell::new(0));
+        let start = settle(
+            looks(&[], &asked),
+            || false,
+            || {
+                waited.set(waited.get() + 1);
+                waited.get() == 40
+            },
+        );
+        assert_eq!(start, Start::Leave);
+        assert_eq!(asked.get(), 40);
+    }
+
+    /// The app that ran is gone while this start waited (it was closed just then, or
+    /// it failed): the mark is this start's, and it runs.
+    #[test]
+    fn a_start_runs_once_the_app_before_it_is_gone() {
+        let (asked, offered) = (Cell::new(0), Cell::new(0));
+        let start = settle(
+            looks(&[Holder::Another, Holder::Another, Holder::This], &asked),
+            || {
+                offered.set(offered.get() + 1);
+                false
+            },
+            || false,
+        );
+        assert_eq!(start, Start::Run);
+        assert_eq!((asked.get(), offered.get()), (3, 2));
+    }
+
+    /// Where the system gives no mark and says nothing of one, a start does what
+    /// starts did before there was a mark: its files go to an app whose window
+    /// answers, and without one it runs (an app that cannot start at all helps
+    /// nobody).
+    #[test]
+    fn where_the_system_cannot_say_a_start_goes_by_the_window_alone() {
+        let unknown = [Holder::Unknown];
+        for (taken, start) in [(true, Start::Leave), (false, Start::Run)] {
+            let asked = Cell::new(0);
+            assert_eq!(settle(looks(&unknown, &asked), || taken, || false), start);
+            assert_eq!(asked.get(), 1);
+        }
+    }
+
+    fn arguments(path: &str, folder: bool) -> Option<String> {
+        explorer_arguments(Path::new(path), folder)
+            .map(|arguments| arguments.to_string_lossy().into_owned())
+    }
+
+    /// Explorer reads its command line itself and splits it at commas: a folder is
+    /// named in quotation marks whether or not its name has a space in it.
+    #[test]
+    fn a_folder_with_a_comma_in_its_name_is_named_in_quotation_marks() {
+        assert_eq!(
+            arguments(r"D:\Music\Bach,J.S", true).as_deref(),
+            Some(r#""D:\Music\Bach,J.S""#)
+        );
+        assert_eq!(
+            arguments(r"D:\My Music\Bach, J.S", true).as_deref(),
+            Some(r#""D:\My Music\Bach, J.S""#)
+        );
+        assert_eq!(
+            arguments(r"D:\Music", true).as_deref(),
+            Some(r#""D:\Music""#)
+        );
+        assert_eq!(arguments(r"D:\", true).as_deref(), Some(r#""D:\""#));
+        assert_eq!(
+            arguments(r"\\nas\음악\모음,하나", true).as_deref(),
+            Some(r#""\\nas\음악\모음,하나""#)
+        );
+    }
+
+    /// A file is selected in its folder, named the same way.
+    #[test]
+    fn a_file_is_selected_by_its_path_in_quotation_marks() {
+        assert_eq!(
+            arguments(r"D:\Music\a,b\01 Song.flac", false).as_deref(),
+            Some(r#"/select,"D:\Music\a,b\01 Song.flac""#)
+        );
+    }
+
+    /// Windows has no file with a quotation mark in its name, and Explorer would read
+    /// what stands behind the mark as words of its own (another path to open): nothing
+    /// is said to it of such a path, nor of none.
+    #[test]
+    fn a_path_that_names_nothing_on_windows_is_not_handed_to_explorer() {
+        assert_eq!(
+            arguments(r#"D:\Music\a" "C:\Windows\System32\calc.exe"#, false),
+            None
+        );
+        assert_eq!(arguments(r#"D:\Music" /e,C:\"#, true), None);
+        assert_eq!(arguments("", true), None);
+        assert_eq!(arguments("", false), None);
+    }
+}

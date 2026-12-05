@@ -4,8 +4,9 @@
 //! What Windows does differently, and what is not implemented there:
 //! - The menu bar is drawn inside the window (`ui::menubar`); there is no system menu.
 //! - Closing the window quits (there is no Dock icon to bring a hidden window back).
-//! - Files are handed to the app on its command line (Explorer's "Open with"). A second
-//!   start hands its files to the window that is already open and ends (`app_hooks`).
+//! - Files are handed to the app on its command line (Explorer's "Open with"). One
+//!   OnEum runs at a time: a second start hands its files to the one that runs and
+//!   ends (`app_hooks`).
 //! - Media keys and the system's media overlay go through the System Media Transport
 //!   Controls of the main window (`nowplaying`).
 //! - The output device is always used in shared mode at the rate Windows runs it at:
@@ -20,12 +21,15 @@ pub fn run_on_main(f: impl FnOnce() + Send + 'static) {
 }
 
 /// A hidden message-only window on the main thread. It runs work handed to the main
-/// thread, and it is how a second start of the app finds the first one: the second
+/// thread, and it is how a second start of the app reaches the first one: the second
 /// sends its files there (`WM_COPYDATA`) and ends once the first has acknowledged them.
+/// Whether there is a first one is told by a mark of the system's, not by the window
+/// (see [`holder`]).
 mod hidden {
+    use crate::platform::windows_rules::Holder;
     use std::path::PathBuf;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     type Hwnd = isize;
     type Job = Box<dyn FnOnce() + Send>;
@@ -86,7 +90,22 @@ mod hidden {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> isize;
+        fn CreateMutexW(
+            attributes: *const core::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> isize;
+        fn WaitForSingleObject(handle: isize, timeout_ms: u32) -> u32;
     }
+
+    const WAIT_OBJECT_0: u32 = 0;
+    /// The thread that held the mutex ended without giving it back: it is the
+    /// caller's now.
+    const WAIT_ABANDONED: u32 = 0x80;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    /// How long one look at the mark waits for it.
+    const LOOK_MS: u32 = 250;
 
     const HWND_MESSAGE: Hwnd = -3;
     const WM_APP: u32 = 0x8000;
@@ -174,7 +193,64 @@ mod hidden {
         }
     }
 
-    /// Hands `paths` to an OnEum that is open already. True if one took them.
+    /// The mark of the OnEum that runs, as this start has it.
+    enum Mark {
+        /// A mutex with a name (its handle, kept until the process ends).
+        Mutex(isize),
+        /// There is one, and this start may not touch it: an OnEum lives that was
+        /// started with other rights (as administrator).
+        Kept,
+        /// The system gave none.
+        None,
+    }
+
+    /// Looks who holds the mark of the OnEum that runs, waiting up to [`LOOK_MS`] for
+    /// it (not the first time: a start beside an app that runs hands its files over at
+    /// once): a mutex of the system's with the window's name, one per data folder. The
+    /// thread that gets it keeps it for as long as it lives, so this is asked on the
+    /// main thread; when that thread ends, however it ends, the system gives the mutex
+    /// to one of the starts that wait for it. That an app lives is so told from its
+    /// first moment to its last: while it opens its library and has no window that
+    /// answers yet, and while it still saves what it has to after its window closed.
+    pub(super) fn holder() -> Holder {
+        static MARK: OnceLock<Mark> = OnceLock::new();
+        let mark = MARK.get_or_init(|| {
+            // (Within this user's session, where the window is looked for too.)
+            let name = wide(&format!("Local\\{}", window_name()));
+            // SAFETY: no security attributes, and a NUL-terminated name that outlives
+            // the call. The handle is never closed: the mark is this process's until
+            // it ends.
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle != 0 {
+                Mark::Mutex(handle)
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+                Mark::Kept
+            } else {
+                Mark::None
+            }
+        });
+        static LOOKED: AtomicBool = AtomicBool::new(false);
+        let wait_ms = if LOOKED.swap(true, Ordering::Relaxed) {
+            LOOK_MS
+        } else {
+            0
+        };
+        match mark {
+            // SAFETY: a handle of this process that is never closed.
+            Mark::Mutex(handle) => match unsafe { WaitForSingleObject(*handle, wait_ms) } {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Holder::This,
+                WAIT_TIMEOUT => Holder::Another,
+                _ => Holder::Unknown,
+            },
+            Mark::Kept => {
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(wait_ms)));
+                Holder::Another
+            }
+            Mark::None => Holder::Unknown,
+        }
+    }
+
+    /// Hands `paths` to an OnEum whose window answers. True if one took them.
     pub(super) fn hand_to_running(paths: &[PathBuf]) -> bool {
         let (class, name) = (wide(CLASS), wide(&window_name()));
         // SAFETY: NUL-terminated strings that outlive the call.
@@ -339,17 +415,33 @@ pub fn fatal_alert(title: &str, body: &str) {
 
 pub mod app_hooks {
     use super::PathBuf;
+    use crate::platform::windows_rules::{Start, settle};
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
+    /// How long a start waits for an OnEum that lives to take its files before it
+    /// gives up and leaves: longer than the app takes to open a large library on a
+    /// slow disk (until then its window does not answer). An app that has not answered
+    /// by then hangs.
+    const PATIENCE: Duration = Duration::from_secs(120);
+
     /// Remembers the files the app was started with (double-click, "Open with", a file
-    /// dropped on the program). If OnEum is open already, they go to it and this start
-    /// ends here; otherwise this one becomes the one that later starts hand files to.
+    /// dropped on the program). If an OnEum lives already, they go to it and this
+    /// start ends here, never to run beside it (see `windows_rules::settle`);
+    /// otherwise this one becomes the one that later starts hand files to. Main
+    /// thread, first thing.
     pub fn install_before_launch() {
         let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-        if super::hidden::hand_to_running(&paths) {
+        let began = Instant::now();
+        let start = settle(
+            super::hidden::holder,
+            || super::hidden::hand_to_running(&paths),
+            || began.elapsed() >= PATIENCE,
+        );
+        if start == Start::Leave {
             std::process::exit(0);
         }
         super::hidden::create();
@@ -389,21 +481,16 @@ pub mod finder {
 
     /// Shows `path` in File Explorer: a file is selected in its folder, a folder is opened.
     pub fn reveal(path: &Path) -> bool {
-        let mut explorer = super::explorer();
-        if path.is_dir() {
-            explorer.arg(path);
-        } else {
-            // Explorer parses its own command line and splits it at commas: the path
-            // goes in quotes of its own (a file name cannot contain a quote), written
-            // as it is rather than quoted as a whole by the standard library.
-            use std::os::windows::process::CommandExt;
-            let mut select = std::ffi::OsString::from("/select,\"");
-            select.push(path);
-            select.push("\"");
-            explorer.raw_arg(select);
-        }
+        use std::os::windows::process::CommandExt;
+        // Written as Explorer reads it, not as the standard library would quote it
+        // (see `explorer_arguments`).
+        let Some(arguments) =
+            crate::platform::windows_rules::explorer_arguments(path, path.is_dir())
+        else {
+            return false;
+        };
         // Explorer returns a non-zero status even when it worked; starting it is enough.
-        explorer.spawn().is_ok()
+        super::explorer().raw_arg(arguments).spawn().is_ok()
     }
 
     /// `DRIVE_REMOTE` of `GetDriveTypeW`.
