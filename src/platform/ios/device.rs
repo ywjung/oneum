@@ -63,6 +63,27 @@ impl AudioDevice {
         }
     }
 
+    /// Puts the app's wish for the output's rate back to `rate` (what the output ran
+    /// at before a song's rate was asked for): for when the app has finished playing
+    /// at a rate of its own. Unlike [`Self::set_nominal_rate`] this does not make the
+    /// session the active one and waits for nothing: an app that plays nothing must
+    /// not take the sound from one that does. If the session is the active one the
+    /// output follows; if it is not, the wish stands for when it next is. True when
+    /// the system took the wish.
+    pub fn put_back_rate(&self, rate: u32) -> bool {
+        // SAFETY: the shared session and a plain setter.
+        let asked = unsafe {
+            AVAudioSession::sharedInstance().setPreferredSampleRate_error(f64::from(rate))
+        };
+        match asked {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(rate, "the audio session refused the sample rate: {error}");
+                false
+            }
+        }
+    }
+
     pub fn hog_owner(&self) -> Option<i32> {
         None
     }

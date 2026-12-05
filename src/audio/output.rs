@@ -280,9 +280,7 @@ impl DeviceHold {
         {
             return;
         }
-        let mut restored = original
-            .rate
-            .is_none_or(|rate| self.device.set_nominal_rate(rate, FORMAT_SWITCH_TIMEOUT));
+        let mut restored = original.rate.is_none_or(|rate| self.put_rate_back(rate));
         if let Some(format) = original.format
             && format.sample_rate > 0
             && self.device.physical_format().is_some_and(|now| {
@@ -298,6 +296,23 @@ impl DeviceHold {
             );
         }
         tracing::info!(restored, "output device format put back");
+    }
+
+    /// Runs the device at `rate` again: the rate it had before it was changed.
+    #[cfg(not(target_os = "ios"))]
+    fn put_rate_back(&self, rate: u32) -> bool {
+        self.device.set_nominal_rate(rate, FORMAT_SWITCH_TIMEOUT)
+    }
+
+    /// An iPhone has no device to put back: the rate is a wish of the app's own audio
+    /// session, and that wish is what is put back. Not the way a rate is asked for
+    /// (which makes the session the active one first, and waits for the output to
+    /// follow): this runs when the app has stopped playing, half a minute after a
+    /// pause, and a session made active then takes the sound from whatever app the
+    /// listener has gone on to.
+    #[cfg(target_os = "ios")]
+    fn put_rate_back(&self, rate: u32) -> bool {
+        self.device.put_back_rate(rate)
     }
 }
 
