@@ -54,6 +54,38 @@ pub fn search_at(to: SocketAddr, wait: Duration) -> Vec<Found> {
     found
 }
 
+/// A way a search leaves the device.
+#[derive(Clone, Copy)]
+enum Way {
+    /// Out of the network the system picks.
+    Picked,
+    /// Out of the network the device has this address on.
+    From(Ipv4Addr),
+}
+
+/// Sends a search by each of `ways`. One that fails does not keep the others from
+/// being tried: the network the system picks may be one a search cannot leave by (a
+/// VPN, mobile data), and the home network comes after it. `Err` only when the
+/// search left by none of them: with the first failure, the one that says most
+/// about why.
+fn send_by_each<W>(ways: &[W], mut send: impl FnMut(&W) -> io::Result<()>) -> io::Result<()> {
+    let mut sent = false;
+    let mut failed = None;
+    for way in ways {
+        match send(way) {
+            Ok(()) => sent = true,
+            Err(error) => {
+                tracing::debug!(%error, "a search could not be sent out of one network");
+                failed.get_or_insert(error);
+            }
+        }
+    }
+    match failed {
+        Some(error) if !sent => Err(error),
+        _ => Ok(()),
+    }
+}
+
 fn collect(to: SocketAddr, wait: Duration, found: &mut Vec<Found>) -> io::Result<()> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     // As UPnP says: far enough for the home network, not out into the world.
@@ -69,17 +101,19 @@ fn collect(to: SocketAddr, wait: Duration, found: &mut Vec<Found>) -> io::Result
     } else {
         Vec::new()
     };
+    let ways: Vec<Way> = std::iter::once(Way::Picked)
+        .chain(networks.into_iter().map(Way::From))
+        .collect();
     let send = |socket: &UdpSocket| -> io::Result<()> {
-        socket.send_to(request.as_bytes(), to)?;
-        for &network in &networks {
-            let sent = crate::platform::multicast::send_from(socket, network)
-                .and_then(|()| socket.send_to(request.as_bytes(), to));
-            if let Err(error) = sent {
-                tracing::debug!(%error, "a search could not be sent out of one network");
+        send_by_each(&ways, |way| {
+            if let Way::From(network) = *way {
+                crate::platform::multicast::send_from(socket, network)?;
             }
-        }
-        Ok(())
+            socket.send_to(request.as_bytes(), to).map(|_| ())
+        })
     };
+    // (A search that left by no way at all asked nobody: there is nothing to wait
+    // for.)
     send(&socket)?;
     let started = Instant::now();
     let mut repeated = false;
@@ -95,7 +129,12 @@ fn collect(to: SocketAddr, wait: Duration, found: &mut Vec<Found>) -> io::Result
         if !repeated {
             if elapsed >= REPEAT_AFTER {
                 repeated = true;
-                send(&socket)?;
+                // The first one went out, and servers take up to two seconds to
+                // answer it: a second one that cannot be sent does not end the
+                // wait for them.
+                if let Err(error) = send(&socket) {
+                    tracing::debug!(%error, "the search for media servers was not sent again");
+                }
                 continue;
             }
             until = until.min(REPEAT_AFTER.saturating_sub(elapsed));
@@ -253,6 +292,41 @@ mod tests {
         let found = parse_reply(reply.as_bytes()).unwrap();
         assert_eq!(found.location, "http://nas.local/desc.xml");
     }
+
+    /// A search that cannot leave by one way still leaves by the others: the
+    /// network the system picks may be one that takes no search (a VPN, mobile
+    /// data), and the Wi-Fi the servers are on comes after it. Only a search that
+    /// left by no way at all is an error, and it is the first one that is told.
+    #[test]
+    fn a_search_that_cannot_leave_by_one_way_leaves_by_the_others() {
+        let no_route = || io::Error::from(io::ErrorKind::NetworkUnreachable);
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        // Which of the three ways fail, and whether the search went out.
+        for (failing, went_out) in [
+            (vec![], true),
+            (vec![0], true),
+            (vec![1], true),
+            (vec![0, 2], true),
+            (vec![0, 1, 2], false),
+        ] {
+            let mut tried = Vec::new();
+            let sent = send_by_each(&[0, 1, 2], |way| {
+                tried.push(*way);
+                match failing.contains(way) {
+                    true if *way == 0 => Err(no_route()),
+                    true => Err(denied()),
+                    false => Ok(()),
+                }
+            });
+            assert_eq!(tried, [0, 1, 2], "every way is tried: {failing:?}");
+            assert_eq!(sent.is_ok(), went_out, "{failing:?}");
+            if let Err(error) = sent {
+                assert_eq!(error.kind(), io::ErrorKind::NetworkUnreachable);
+            }
+        }
+        assert!(send_by_each(&[] as &[u8], |_| Err(denied())).is_ok());
+    }
+
     #[test]
     fn an_answer_counts_only_for_its_senders_own_address() {
         let sender: IpAddr = "192.168.0.10".parse().unwrap();
