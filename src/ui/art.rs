@@ -1,9 +1,27 @@
 //! Cover art textures. Decoding happens on a worker thread; the UI only uploads pixels.
+//!
+//! What waits on either side of the worker is kept small on purpose. A request is for
+//! a cover that is on screen now: it is dropped when its row has scrolled away before
+//! its turn, and what came on screen last is served first, so that a fast scroll
+//! through thousands of albums does not leave the rows in view at the end of a long
+//! line. A decoded cover waits for the next frame in a place that holds only a few:
+//! while no frame is drawn (the window is hidden; a phone's screen is off and the app
+//! plays on in the background) the worker waits with them, instead of filling memory
+//! with pictures that nobody sees.
 use crate::library::{ArtImage, Library};
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+/// The most requests that wait for the worker; beyond it the oldest gives way (and is
+/// made again if its row is still seen). More than any screen shows at once: what is
+/// not on screen any more is dropped every frame anyway, this bounds a single frame
+/// that asks for more.
+const REQUESTS_KEPT: usize = 512;
+/// How many decoded covers wait for the next frame. With these and the one in its
+/// hands the worker stops until a frame takes them: a few megabytes at the most.
+const RESULTS_HELD: usize = 4;
 
 /// How large a cover is wanted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,7 +59,7 @@ impl ArtSize {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     id: String,
     size: ArtSize,
@@ -69,14 +87,71 @@ fn to_evict<K>(mut used: Vec<(u64, K)>, frame: u64, cap: usize) -> Vec<K> {
     used.into_iter().take(over).map(|(_, key)| key).collect()
 }
 
+/// The requests that wait for the worker.
+#[derive(Default)]
+struct Requests {
+    /// The frame in which each was made, and what for, in the order they were made
+    /// (frames only go up: the newest are at the back).
+    waiting: VecDeque<(u64, Key)>,
+    /// There is no worker (any more): nothing is taken from here.
+    closed: bool,
+}
+
+impl Requests {
+    /// Adds a request. When more than [`REQUESTS_KEPT`] would wait, the oldest gives
+    /// way and is returned.
+    fn push(&mut self, frame: u64, key: Key) -> Option<Key> {
+        self.waiting.push_back((frame, key));
+        if self.waiting.len() > REQUESTS_KEPT {
+            self.waiting.pop_front().map(|(_, key)| key)
+        } else {
+            None
+        }
+    }
+
+    /// The request to serve next: of those made in the latest frame, the first. What
+    /// has just come on screen is so loaded before what waits from earlier frames,
+    /// and a screen fills from its top.
+    fn take(&mut self) -> Option<Key> {
+        let newest = self.waiting.back()?.0;
+        let first = self.waiting.partition_point(|(frame, _)| *frame < newest);
+        self.waiting.remove(first).map(|(_, key)| key)
+    }
+}
+
+/// What the cache and its worker share.
+#[derive(Default)]
+struct Shared {
+    requests: Mutex<Requests>,
+    /// Signalled when a request is added, and when the cache goes.
+    wake: Condvar,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A request that has not been answered.
+struct Asked {
+    /// The frame in which the cover was last asked for: it is on screen while that is
+    /// this frame or the one before.
+    frame: u64,
+    /// [`ArtCache::changes`] when the request was made.
+    changes: u64,
+}
+
 pub struct ArtCache {
     textures: HashMap<Key, Entry>,
-    pending: HashSet<Key>,
+    /// What was asked of the worker and is still wanted.
+    pending: HashMap<Key, Asked>,
     /// Ids that could not be loaded; retried when the library changes.
     failed: HashSet<Key>,
-    requests: Sender<Key>,
+    shared: Arc<Shared>,
     results: Receiver<(Key, Option<ArtImage>)>,
     frame: u64,
+    /// How often the library has said that covers may be there now (see
+    /// [`ArtCache::library_changed`]).
+    changes: u64,
     /// How many images were made into textures so far (for verification dumps: a
     /// screen at rest must not keep loading).
     uploads: u64,
@@ -84,29 +159,34 @@ pub struct ArtCache {
 
 impl ArtCache {
     pub fn new(library: Arc<Library>, ctx: egui::Context) -> Self {
-        let (req_tx, req_rx) = channel::<Key>();
-        let (res_tx, res_rx) = channel();
-        let spawned = std::thread::Builder::new()
-            .name("oneum-art".into())
-            .spawn(move || {
-                while let Ok(key) = req_rx.recv() {
-                    let image = library.load_art_rgba(&key.id, key.size.pixels());
-                    if res_tx.send((key, image)).is_err() {
-                        break;
-                    }
-                    ctx.request_repaint();
-                }
-            });
+        Self::with_loader(move |id, pixels| library.load_art_rgba(id, pixels), ctx)
+    }
+
+    /// A cache whose covers are decoded by `load` (an id and the edge length wanted),
+    /// on the worker thread.
+    fn with_loader(
+        load: impl Fn(&str, u32) -> Option<ArtImage> + Send + 'static,
+        ctx: egui::Context,
+    ) -> Self {
+        let shared = Arc::new(Shared::default());
+        let (res_tx, res_rx) = sync_channel(RESULTS_HELD);
+        let spawned = std::thread::Builder::new().name("oneum-art".into()).spawn({
+            let shared = Arc::clone(&shared);
+            move || run_worker(&shared, &res_tx, load, &ctx)
+        });
         if let Err(e) = spawned {
             tracing::error!("cannot start the artwork thread: {e}");
+            // Nothing would ever answer: nothing is asked.
+            lock(&shared.requests).closed = true;
         }
         Self {
             textures: HashMap::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             failed: HashSet::new(),
-            requests: req_tx,
+            shared,
             results: res_rx,
             frame: 0,
+            changes: 0,
             uploads: 0,
         }
     }
@@ -114,10 +194,17 @@ impl ArtCache {
     /// Call once per frame: uploads finished images and evicts old textures.
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
         self.frame += 1;
+        self.drop_requests_out_of_sight();
         while let Ok((key, image)) = self.results.try_recv() {
-            self.pending.remove(&key);
+            let Some(asked) = self.pending.remove(&key) else {
+                // Its row went out of sight while it was decoded: no texture is
+                // made of it (it is asked for again if the row comes back).
+                continue;
+            };
             let valid = image.filter(|i| {
-                i.width > 0 && i.height > 0 && i.rgba.len() == (i.width * i.height * 4) as usize
+                i.width > 0
+                    && i.height > 0
+                    && i.rgba.len() == i.width as usize * i.height as usize * 4
             });
             match valid {
                 Some(image) => {
@@ -136,9 +223,14 @@ impl ArtCache {
                         },
                     );
                 }
-                None => {
+                // "No picture" is what is known of the cover only if the library has
+                // not said since the request that covers were made: the attempt
+                // itself has a missing cover made, and that can be done before this
+                // answer is taken. The cover is then simply asked for again.
+                None if asked.changes == self.changes => {
                     self.failed.insert(key);
                 }
+                None => {}
             }
         }
         for size in ArtSize::ALL {
@@ -160,6 +252,21 @@ impl ArtCache {
         }
     }
 
+    /// Forgets the requests for covers that were not asked for in the frame before
+    /// this one: their rows are not on screen any more. What the worker has not
+    /// begun is not decoded at all.
+    fn drop_requests_out_of_sight(&mut self) {
+        let (frame, before) = (self.frame, self.pending.len());
+        self.pending.retain(|_, asked| asked.frame + 1 >= frame);
+        if self.pending.len() == before {
+            return;
+        }
+        let pending = &self.pending;
+        lock(&self.shared.requests)
+            .waiting
+            .retain(|(_, key)| pending.contains_key(key));
+    }
+
     /// Textures held, images being loaded, and images loaded so far.
     pub fn counts(&self) -> (usize, usize, u64) {
         (self.textures.len(), self.pending.len(), self.uploads)
@@ -168,6 +275,7 @@ impl ArtCache {
     /// Forget failures so missing images are retried (the library may have regenerated them).
     pub fn library_changed(&mut self) {
         self.failed.clear();
+        self.changes += 1;
     }
 
     /// Texture for `art_id`, requesting it in the background when not loaded yet.
@@ -191,12 +299,7 @@ impl ArtCache {
             entry.last_used = self.frame;
             return Some(entry.texture.id());
         }
-        if !self.pending.contains(&key)
-            && !self.failed.contains(&key)
-            && self.requests.send(key.clone()).is_ok()
-        {
-            self.pending.insert(key.clone());
-        }
+        self.ask(&key);
         let frame = self.frame;
         ArtSize::ALL
             .into_iter()
@@ -212,11 +315,390 @@ impl ArtCache {
                 Some(entry.texture.id())
             })
     }
+
+    /// Asks the worker for a cover that is on screen and not loaded, unless it has
+    /// been asked already or could not be loaded.
+    fn ask(&mut self, key: &Key) {
+        if let Some(asked) = self.pending.get_mut(key) {
+            asked.frame = self.frame;
+            return;
+        }
+        if self.failed.contains(key) {
+            return;
+        }
+        let gave_way = {
+            let mut requests = lock(&self.shared.requests);
+            if requests.closed {
+                return;
+            }
+            requests.push(self.frame, key.clone())
+        };
+        self.shared.wake.notify_one();
+        if let Some(gave_way) = gave_way {
+            // Not waiting any more: asked for again when its row is drawn again.
+            self.pending.remove(&gave_way);
+        }
+        self.pending.insert(
+            key.clone(),
+            Asked {
+                frame: self.frame,
+                changes: self.changes,
+            },
+        );
+    }
+}
+
+impl Drop for ArtCache {
+    fn drop(&mut self) {
+        // The worker ends: here if it waits for a request, and at its next answer
+        // otherwise (nobody takes answers any more).
+        lock(&self.shared.requests).closed = true;
+        self.shared.wake.notify_all();
+    }
+}
+
+/// Body of the worker thread: decodes what is asked for, one cover at a time, and
+/// waits when [`RESULTS_HELD`] answers have not been taken.
+fn run_worker(
+    shared: &Shared,
+    results: &SyncSender<(Key, Option<ArtImage>)>,
+    load: impl Fn(&str, u32) -> Option<ArtImage>,
+    ctx: &egui::Context,
+) {
+    loop {
+        let key = {
+            let mut requests = lock(&shared.requests);
+            loop {
+                if requests.closed {
+                    return;
+                }
+                if let Some(key) = requests.take() {
+                    break key;
+                }
+                requests = shared
+                    .wake
+                    .wait(requests)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let image = load(&key.id, key.size.pixels());
+        if results.send((key, image)).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn picture(width: u32, height: u32) -> ArtImage {
+        ArtImage {
+            width,
+            height,
+            rgba: vec![200; (width * height * 4) as usize],
+        }
+    }
+
+    fn id(n: usize) -> String {
+        format!("{n:016x}")
+    }
+
+    /// Waits until `done` says so; panics with `what` when it takes too long.
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Waits until the worker has stopped decoding (nothing more is counted for a
+    /// while), and returns how many it decoded.
+    fn settled(count: &AtomicUsize) -> usize {
+        let mut seen = count.load(Ordering::SeqCst);
+        loop {
+            std::thread::sleep(Duration::from_millis(150));
+            let now = count.load(Ordering::SeqCst);
+            if now == seen {
+                return now;
+            }
+            seen = now;
+        }
+    }
+
+    /// A door the stand-in decoder waits at, so that a test decides when it goes on.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// A cache whose decoder writes down what it is asked for, in order, and waits at
+    /// the gate before it answers with a small picture.
+    fn recording_cache(ctx: &egui::Context) -> (ArtCache, Arc<Mutex<Vec<String>>>, Arc<Gate>) {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(Gate::default());
+        let cache = ArtCache::with_loader(
+            {
+                let (order, gate) = (Arc::clone(&order), Arc::clone(&gate));
+                move |id, _| {
+                    order.lock().unwrap().push(id.to_string());
+                    gate.wait();
+                    Some(picture(4, 4))
+                }
+            },
+            ctx.clone(),
+        );
+        (cache, order, gate)
+    }
+
+    /// While no frame is drawn (the window is hidden; a phone's screen is off and the
+    /// app plays on) nobody takes the decoded covers. The worker then waits with a
+    /// few of them: it does not decode the whole backlog into memory.
+    #[test]
+    fn covers_do_not_pile_up_decoded_while_nothing_is_drawn() {
+        let ctx = egui::Context::default();
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let mut cache = ArtCache::with_loader(
+            {
+                let decoded = Arc::clone(&decoded);
+                move |_, _| {
+                    decoded.fetch_add(1, Ordering::SeqCst);
+                    Some(picture(4, 4))
+                }
+            },
+            ctx.clone(),
+        );
+        cache.begin_frame(&ctx);
+        for n in 0..200 {
+            assert!(cache.get(Some(&id(n)), false).is_none());
+        }
+        // (No frame from here on.)
+        wait_for("the worker to begin", || decoded.load(Ordering::SeqCst) > 0);
+        let waiting = settled(&decoded);
+        assert!(
+            waiting <= RESULTS_HELD + 1,
+            "{waiting} covers were decoded for nobody"
+        );
+        // Frames are drawn again, with the same rows on screen: all of them come.
+        wait_for("every cover", || {
+            cache.begin_frame(&ctx);
+            (0..200)
+                .filter(|n| cache.get(Some(&id(*n)), false).is_some())
+                .count()
+                == 200
+        });
+        assert_eq!(decoded.load(Ordering::SeqCst), 200, "each was decoded once");
+    }
+
+    /// The requests that wait are served newest frame first, in the order of that
+    /// frame; when too many wait, the oldest gives way.
+    #[test]
+    fn the_oldest_request_gives_way_when_too_many_wait() {
+        let key = |n: usize| Key {
+            id: id(n),
+            size: ArtSize::Thumb,
+        };
+        let mut requests = Requests::default();
+        assert_eq!(requests.take(), None);
+        for n in 0..REQUESTS_KEPT {
+            // (Three frames' worth.)
+            let frame = (n * 3 / REQUESTS_KEPT) as u64;
+            assert_eq!(requests.push(frame, key(n)), None);
+        }
+        assert_eq!(requests.push(3, key(1000)), Some(key(0)));
+        assert_eq!(requests.push(3, key(1001)), Some(key(1)));
+        assert_eq!(requests.waiting.len(), REQUESTS_KEPT);
+        // The latest frame first, in its order; then the frame before it, in its.
+        assert_eq!(requests.take(), Some(key(1000)));
+        assert_eq!(requests.take(), Some(key(1001)));
+        let first_of_frame_2 = (0..REQUESTS_KEPT)
+            .find(|n| n * 3 / REQUESTS_KEPT == 2)
+            .unwrap();
+        assert_eq!(requests.take(), Some(key(first_of_frame_2)));
+        assert_eq!(requests.take(), Some(key(first_of_frame_2 + 1)));
+    }
+
+    /// What has just come on screen is decoded before what waits from earlier frames;
+    /// what is asked for in one frame, in the order it is drawn.
+    #[test]
+    fn the_covers_asked_for_last_are_decoded_first() {
+        let ctx = egui::Context::default();
+        let (mut cache, order, gate) = recording_cache(&ctx);
+        cache.begin_frame(&ctx);
+        cache.get(Some("first"), false);
+        wait_for("the worker to take the first", || {
+            order.lock().unwrap().len() == 1
+        });
+        // A screen of rows, while the worker is busy with the first …
+        for n in 0..50 {
+            cache.get(Some(&id(n)), false);
+        }
+        // … and in the next frame two more have scrolled in below them.
+        cache.begin_frame(&ctx);
+        for n in 0..52 {
+            cache.get(Some(&id(n)), false);
+        }
+        gate.open();
+        wait_for("the next covers", || order.lock().unwrap().len() >= 5);
+        let order = order.lock().unwrap().clone();
+        assert_eq!(
+            order[..5],
+            ["first".to_string(), id(50), id(51), id(0), id(1)]
+        );
+    }
+
+    /// A row that has scrolled out of sight before its cover's turn came costs nothing
+    /// more: the cover is not decoded, and one that was being decoded is not made a
+    /// texture.
+    #[test]
+    fn a_cover_that_went_out_of_sight_before_its_turn_is_not_decoded() {
+        let ctx = egui::Context::default();
+        let (mut cache, order, gate) = recording_cache(&ctx);
+        cache.begin_frame(&ctx);
+        cache.get(Some("first"), false);
+        wait_for("the worker to take the first", || {
+            order.lock().unwrap().len() == 1
+        });
+        for n in 0..50 {
+            cache.get(Some(&id(n)), false);
+        }
+        // Scrolled far on: other rows are on screen now, frame after frame.
+        let mut shown = 0;
+        let mut frames = 0;
+        wait_for("the covers on screen", || {
+            cache.begin_frame(&ctx);
+            shown = (100..110)
+                .filter(|n| cache.get(Some(&id(*n)), false).is_some())
+                .count();
+            frames += 1;
+            if frames == 3 {
+                gate.open();
+            }
+            shown == 10
+        });
+        // (Whatever the worker still had to do is done.)
+        wait_for("the worker to finish", || {
+            cache.begin_frame(&ctx);
+            (100..110).for_each(|n| {
+                cache.get(Some(&id(n)), false);
+            });
+            cache.counts().1 == 0
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        let mut expected: Vec<String> = (100..110).map(id).collect();
+        expected.insert(0, "first".to_string());
+        assert_eq!(*order.lock().unwrap(), expected);
+        // The first was decoded for nothing, and is not held.
+        let (textures, pending, uploads) = cache.counts();
+        assert_eq!((textures, pending, uploads), (10, 0, 10));
+    }
+
+    /// A cover that is on screen arrives, however many are asked for at once: a
+    /// request that had to give way to newer ones is made again while its row is seen.
+    #[test]
+    fn every_cover_on_screen_arrives_even_when_more_are_asked_for_than_wait() {
+        let ctx = egui::Context::default();
+        let mut cache = ArtCache::with_loader(|_, _| Some(picture(4, 4)), ctx.clone());
+        const ON_SCREEN: usize = 700;
+        wait_for("every cover", || {
+            cache.begin_frame(&ctx);
+            (0..ON_SCREEN)
+                .filter(|n| cache.get(Some(&id(*n)), false).is_some())
+                .count()
+                == ON_SCREEN
+        });
+        assert_eq!(cache.counts().1, 0);
+    }
+
+    /// A cover that could not be loaded is asked for again when the library says that
+    /// covers were made. That word can come before the answer to the first attempt is
+    /// taken (the attempt itself started the making): the late "no picture" is then
+    /// not what is known of the cover, and the cover is asked for again.
+    #[test]
+    fn a_late_no_picture_answer_does_not_undo_the_retry() {
+        let ctx = egui::Context::default();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Gate::default());
+        let mut cache = ArtCache::with_loader(
+            {
+                let (attempts, gate) = (Arc::clone(&attempts), Arc::clone(&gate));
+                move |_, _| {
+                    // The first attempt finds no file; by the second it has been made.
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        gate.wait();
+                        return None;
+                    }
+                    Some(picture(4, 4))
+                }
+            },
+            ctx.clone(),
+        );
+        cache.begin_frame(&ctx);
+        assert!(cache.get(Some("cover"), false).is_none());
+        wait_for("the first attempt", || attempts.load(Ordering::SeqCst) == 1);
+        // The cover has been made again, and the library has said so.
+        cache.library_changed();
+        gate.open();
+        wait_for("the cover", || {
+            cache.begin_frame(&ctx);
+            cache.get(Some("cover"), false).is_some()
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    /// A cover that cannot be loaded is not asked for frame after frame: once, and
+    /// once more each time the library says that covers may be there now.
+    #[test]
+    fn a_cover_that_cannot_be_loaded_is_asked_for_once_per_change_of_the_library() {
+        let ctx = egui::Context::default();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut cache = ArtCache::with_loader(
+            {
+                let attempts = Arc::clone(&attempts);
+                move |_, _| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    None
+                }
+            },
+            ctx.clone(),
+        );
+        let frames = |cache: &mut ArtCache, attempts_wanted: usize| {
+            wait_for("the answer", || {
+                cache.begin_frame(&ctx);
+                assert!(cache.get(Some("cover"), false).is_none());
+                attempts.load(Ordering::SeqCst) == attempts_wanted && cache.counts().1 == 0
+            });
+            for _ in 0..20 {
+                cache.begin_frame(&ctx);
+                assert!(cache.get(Some("cover"), false).is_none());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), attempts_wanted);
+        };
+        frames(&mut cache, 1);
+        cache.library_changed();
+        frames(&mut cache, 2);
+    }
 
     #[test]
     fn nothing_goes_while_there_is_room() {
