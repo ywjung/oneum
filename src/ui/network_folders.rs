@@ -89,6 +89,40 @@ pub(super) fn folder_address(typed: &str) -> String {
     address
 }
 
+/// A field of the form: `hint` shows while it is empty and is what a screen reader
+/// says the field is for, `name` is the field's own (see [`PASSWORD_FIELD`]).
+fn form_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    name: &str,
+    touch: bool,
+    enabled: bool,
+) -> egui::Response {
+    let secret = name == PASSWORD_FIELD;
+    let mut edit = egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .password(secret)
+        .desired_width(f32::INFINITY)
+        .id(egui::Id::unique(name));
+    if touch {
+        edit = edit
+            .font(egui::FontId::proportional(17.0))
+            .margin(egui::Margin::symmetric(10, 9));
+    }
+    let response = ui.add_enabled(enabled, edit);
+    // The name is told with the kind of field it is: told as an ordinary one, the
+    // password field would no longer be one a screen reader keeps to itself (the
+    // UI library says so of the field, and what is said here replaces it).
+    let role = if secret {
+        egui::Role::PasswordInput
+    } else {
+        egui::Role::TextInput
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, true, hint));
+    response
+}
+
 impl OneumApp {
     /// The folder the form describes, to be tried. `trusted`: the fingerprint of the
     /// server's certificate, when the listener has just said to trust it.
@@ -182,21 +216,7 @@ impl OneumApp {
                 // two ways, and a field that is typed into stays the same field when
                 // the way changes, as it does when a phone is turned.)
                 let field = |ui: &mut egui::Ui, text: &mut String, hint: &str, name: &str| {
-                    let secret = name == PASSWORD_FIELD;
-                    let mut edit = egui::TextEdit::singleline(text)
-                        .hint_text(hint)
-                        .password(secret)
-                        .desired_width(f32::INFINITY)
-                        .id(egui::Id::unique(name));
-                    if touch {
-                        edit = edit
-                            .font(egui::FontId::proportional(17.0))
-                            .margin(egui::Margin::symmetric(10, 9));
-                    }
-                    let response = ui.add_enabled(!trying, edit);
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint)
-                    });
+                    let response = form_field(ui, text, hint, name, touch, !trying);
                     if response.gained_focus() {
                         ui.data_mut(|d| d.insert_temp(reveal_id, true));
                     }
@@ -473,6 +493,55 @@ impl OneumApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a screen reader is told of the form's fields: the password field is one
+    /// for a password (what is typed into it is not read out as it is typed), the
+    /// others are ordinary ones, each by what it is for.
+    #[test]
+    fn the_password_field_is_told_to_a_screen_reader_as_one() {
+        use crate::ui::accessible::{Mirror, PASSWORD};
+        use egui::accesskit::{Action, Role};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (mut user, mut password) = (String::new(), String::from("open sesame"));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            form_field(ui, &mut user, "Name", "oneum-folder-user", false, true);
+            form_field(ui, &mut password, "Password", PASSWORD_FIELD, false, true);
+        });
+        // (The font texture is not drawn anywhere here.)
+        output.textures_delta.clear();
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("an accessibility tree");
+        let mut fields: Vec<(String, Role)> = update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.supports_action(Action::SetValue))
+            .map(|(_, node)| (node.label().unwrap_or_default().to_string(), node.role()))
+            .collect();
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            fields,
+            [
+                ("Name".to_string(), Role::TextInput),
+                ("Password".to_string(), Role::PasswordInput),
+            ]
+        );
+        // The same as TalkBack is told it, and never the password itself.
+        let mut mirror = Mirror::default();
+        mirror.apply(&update);
+        let flat = mirror.flatten();
+        let told: Vec<(&str, bool)> = flat
+            .nodes
+            .iter()
+            .filter(|node| !node.hint.is_empty())
+            .map(|node| (node.hint.as_str(), node.flags & PASSWORD != 0))
+            .collect();
+        assert_eq!(told, [("Name", false), ("Password", true)]);
+        assert!(flat.nodes.iter().all(|node| !node.text.contains("sesame")));
+    }
 
     #[test]
     fn an_address_is_completed_as_a_folders() {
