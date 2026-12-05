@@ -31,6 +31,10 @@
   <key>NSRemovableVolumesUsageDescription</key><string>추가한 음악 폴더의 파일을 읽어 재생합니다. 파일을 바꾸지 않습니다.</string>
   <key>NSNetworkVolumesUsageDescription</key><string>추가한 음악 폴더의 파일을 읽어 재생합니다. 파일을 바꾸지 않습니다.</string>
   <key>NSLocalNetworkUsageDescription</key><string>같은 네트워크의 미디어 서버(DLNA)를 찾아 그 음악을 재생합니다. 네트워크 화면을 열 때만 씁니다.</string>
+  <!-- The audio types are the kinds of file the scanner reads (library/tags.rs), the
+       same list as in ios/Info.plist: tests/system_file_types.rs holds the two to
+       that. Not offered: protected purchases (m4p), and containers that are films to
+       the system (mp4 as a film, webm). -->
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
@@ -40,13 +44,18 @@
       <key>LSItemContentTypes</key>
       <array>
         <string>public.mp3</string>
+        <string>public.mp2</string>
+        <string>app.oneum.mp1-audio</string>
         <string>org.xiph.flac</string>
         <string>com.microsoft.waveform-audio</string>
         <string>public.aiff-audio</string>
-        <string>public.aifc-audio</string>
         <string>com.apple.m4a-audio</string>
         <string>public.mpeg-4-audio</string>
+        <string>com.apple.protected-mpeg-4-audio-b</string>
         <string>org.xiph.ogg-audio</string>
+        <string>org.xiph.opus</string>
+        <string>com.wavpack.wv</string>
+        <string>com.monkeysaudio.ape</string>
         <string>app.oneum.dsf-audio</string>
         <string>app.oneum.dsdiff-audio</string>
         <string>org.matroska.mka</string>
@@ -67,10 +76,46 @@
       <array><string>public.folder</string></array>
     </dict>
   </array>
-  <!-- Audio formats macOS has no type for. Declared as imported, so that a type another
-       app declares for the same extension takes precedence. -->
+  <!-- Audio formats macOS has no type for, or not in every version the app runs on.
+       Declared as imported, so that a type the system or another app declares for the
+       same extension takes precedence. -->
   <key>UTImportedTypeDeclarations</key>
   <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>app.oneum.mp1-audio</string>
+      <key>UTTypeDescription</key><string>MPEG Layer I Audio</string>
+      <key>UTTypeConformsTo</key><array><string>public.audio</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict><key>public.filename-extension</key><array><string>mp1</string></array></dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.xiph.ogg-audio</string>
+      <key>UTTypeDescription</key><string>Ogg Audio</string>
+      <key>UTTypeConformsTo</key><array><string>public.audio</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict><key>public.filename-extension</key><array><string>ogg</string><string>oga</string></array></dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.xiph.opus</string>
+      <key>UTTypeDescription</key><string>Opus Audio</string>
+      <key>UTTypeConformsTo</key><array><string>public.audio</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict><key>public.filename-extension</key><array><string>opus</string></array></dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.wavpack.wv</string>
+      <key>UTTypeDescription</key><string>WavPack Audio</string>
+      <key>UTTypeConformsTo</key><array><string>public.audio</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict><key>public.filename-extension</key><array><string>wv</string></array></dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.monkeysaudio.ape</string>
+      <key>UTTypeDescription</key><string>Monkey's Audio</string>
+      <key>UTTypeConformsTo</key><array><string>public.audio</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict><key>public.filename-extension</key><array><string>ape</string></array></dict>
+    </dict>
     <dict>
       <key>UTTypeIdentifier</key><string>app.oneum.dsf-audio</string>
       <key>UTTypeDescription</key><string>DSD Stream File</string>
