@@ -15,6 +15,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
@@ -109,6 +110,8 @@ public final class MainActivity extends NativeActivity {
     /** Which file is offered under which request code. */
     private final SparseArray<String> handingOut = new SparseArray<>();
     private boolean askedForNotifications;
+    /** A message that ends the app is on the screen, or on its way there (see alert). */
+    private volatile boolean alertUp;
     /**
      * When the system was last asked for the right to read music, and whether it
      * would have explained the question then (see onRequestPermissionsResult).
@@ -486,9 +489,19 @@ public final class MainActivity extends NativeActivity {
         }
     }
 
+    /**
+     * For the app: a message of something that ends it. The app is told through
+     * {@link #alertUp} when the message has been put away, and ends only then: a
+     * dialog that is only asked for is gone with the process before it can be read.
+     */
     public void alert(String title, String body) {
+        alertUp = true;
         runOnUiThread(() -> {
-            if (!isFinishing()) {
+            if (isFinishing() || isDestroyed()) {
+                alertUp = false;
+                return;
+            }
+            try {
                 // What went wrong can be copied, to be passed on as it is written.
                 new AlertDialog.Builder(this)
                         .setTitle(title)
@@ -496,9 +509,23 @@ public final class MainActivity extends NativeActivity {
                         .setPositiveButton(android.R.string.ok, null)
                         .setNeutralButton(android.R.string.copy,
                                 (dialog, which) -> putOnClipboard(title + "\n" + body))
+                        .setOnDismissListener(dialog -> alertUp = false)
                         .show();
+            } catch (RuntimeException error) {
+                // (No window to show it in: the app does not wait for what is not there.)
+                Log.w(TAG, "cannot show the message", error);
+                alertUp = false;
             }
         });
+    }
+
+    /**
+     * For the app: whether the message of {@link #alert} is still to be read. Never on
+     * the main thread, which must not wait for a dialog that only it can show and put
+     * away.
+     */
+    public boolean alertUp() {
+        return alertUp && !Looper.getMainLooper().isCurrentThread();
     }
 
     /** For the app: keeps the password of a network folder (see {@link Secrets}). */

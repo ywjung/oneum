@@ -52,10 +52,17 @@ pub(super) fn open_in_browser(address: &str) -> bool {
 }
 
 /// A failure that ends the app, or keeps it from starting. It goes to the log (which
-/// `adb logcat` shows) and, where the activity is up, into a dialog.
+/// `adb logcat` shows) and, where the activity is up, into a dialog. Returns when the
+/// dialog has been put away, as on the other systems: the caller ends the app next,
+/// and a dialog that was only asked for would be gone with it before anyone read it.
+/// (Not on Java's main thread, which shows the dialog and cannot wait for it: there
+/// this returns at once.)
 pub fn fatal_alert(title: &str, body: &str) {
     eprintln!("OnEum: {title}: {body}");
     java::alert(title, body);
+    while java::alert_up() {
+        java::wait_attending(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Asks for the app to be opened again once this process is gone: for a process that

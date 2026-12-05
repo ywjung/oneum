@@ -12,9 +12,38 @@ type JniResult<T> = jni::errors::Result<T>;
 /// The activity's handle, kept from the start of `android_main` for as long as the
 /// process lives.
 static APP: OnceLock<AndroidApp> = OnceLock::new();
+/// The thread `android_main` runs on: the app's own, the one the activity waits for
+/// (see [`wait_attending`]).
+static APP_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
 
+/// Called first thing in `android_main`, on its thread.
 pub(super) fn set_app(app: AndroidApp) {
+    let _ = APP_THREAD.set(std::thread::current().id());
     let _ = APP.set(app);
+}
+
+/// Waits for `duration`. On the app's own thread the activity is attended to
+/// meanwhile, as the window's loop does while it runs: Java's main thread hands what
+/// happens to the activity (it starts, comes to the screen, gets its window, leaves)
+/// to this thread and waits until it has been taken. A thread of the app's that only
+/// slept, before the window's loop runs or after it has ended, would stop Java's main
+/// thread at the next such thing, and with it everything the main thread shows.
+pub(super) fn wait_attending(duration: std::time::Duration) {
+    use winit::platform::android::activity::{InputStatus, MainEvent, PollEvent};
+    let on_app_thread = APP_THREAD.get() == Some(&std::thread::current().id());
+    let Some(app) = APP.get().filter(|_| on_app_thread) else {
+        std::thread::sleep(duration);
+        return;
+    };
+    let mut input = false;
+    app.poll_events(Some(duration), |event| {
+        input |= matches!(event, PollEvent::Main(MainEvent::InputAvailable));
+    });
+    // A touch or a key that came to the app's window is given back as not taken: one
+    // that is never answered has the system say the app does not respond.
+    if input && let Ok(mut events) = app.input_events_iter() {
+        while events.next(|_| InputStatus::Unhandled) {}
+    }
 }
 
 /// Runs `f` with this thread's Java environment and the app's activity.
@@ -147,6 +176,16 @@ pub(super) fn alert(title: &str, body: &str) {
         )?;
         Ok(())
     });
+}
+
+/// Whether the message of [`alert`] is still to be read (it is on the screen, or on
+/// its way there). False where that cannot be asked.
+pub(super) fn alert_up() -> bool {
+    with_activity("alertUp", |env, activity| {
+        env.call_method(activity, jni_str!("alertUp"), jni_sig!("()Z"), &[])?
+            .z()
+    })
+    .unwrap_or(false)
 }
 
 /// A method of the activity that takes one truth value and answers nothing.
