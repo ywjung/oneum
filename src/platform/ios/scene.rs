@@ -325,8 +325,9 @@ fn attach_window() {
     apply_appearance();
 }
 
-/// Files handed over by the system: copied into the app's folder if they lie outside it,
-/// then given to the app like files opened from Finder on a Mac. The copying (and the
+/// Files handed over by the system: copied into the app's folder if they lie outside it
+/// (and not in a folder that is linked: those are in the library where they are), then
+/// given to the app like files opened from Finder on a Mac. The copying (and the
 /// comparing with a file that is there already) is done off the main thread, as for
 /// files chosen in the app's own picker: a large file would hold the screen still.
 fn open(contexts: &NSSet<UIOpenURLContext>) {

@@ -184,15 +184,7 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
         }
         let to = free_name(into, name, Some(from))?;
         if !to.exists() {
-            // Copied under a name the scan does not read and named only when it is
-            // whole: what a copy that stopped half-way left (it failed, or the app
-            // was ended while it copied) is not a song, and not a name taken either.
-            let part = unfinished(&to);
-            std::fs::copy(from, &part)
-                .and_then(|_| std::fs::rename(&part, &to))
-                .inspect_err(|_| {
-                    let _ = std::fs::remove_file(&part);
-                })?;
+            copy_whole(from, &to)?;
         }
         told.files += 1;
         Ok(to)
@@ -202,6 +194,40 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
             "neither a file nor a folder",
         ))
     }
+}
+
+/// Copies the file `from` to `to`, which is there whole or not at all: copied under a
+/// name the scan does not read and named only when it is whole. What a copy that
+/// stopped half-way left (it failed, or the app was ended while it copied) is not a
+/// song, and not a name taken either.
+pub fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
+    let part = unfinished(to);
+    std::fs::copy(from, &part)
+        .and_then(|_| std::fs::rename(&part, to))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })
+}
+
+/// `path` as it is spelled below the one of `folders` it lies in (or is): the folder
+/// as it is written there, with the rest of the path behind it. `None` if it lies in
+/// none of them.
+///
+/// The paths are compared as the system resolves them (a phone's folders are reached
+/// through `/var` and through `/private/var`): a file the system names one way is
+/// found in a folder the library names the other way, and comes back under the name
+/// the library has for it.
+pub fn spelled_within(path: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
+    let resolve = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let at = resolve(path);
+    folders.iter().find_map(|folder| {
+        let rest = at.strip_prefix(resolve(folder)).ok()?;
+        Some(if rest.as_os_str().is_empty() {
+            folder.clone()
+        } else {
+            folder.join(rest)
+        })
+    })
 }
 
 /// Where the file that will be `to` is while it is being copied: a hidden name beside
@@ -427,6 +453,69 @@ mod tests {
         assert_eq!(names, ["03 노래.flac"], "nothing is left beside it");
         // Another file gets another name for its copy.
         assert_ne!(unfinished(&inside.join("04 노래.flac")), part);
+    }
+
+    /// A file that is copied whole has its name only when all of it is there, and a
+    /// copy that fails leaves nothing: no file of that name, and nothing beside it.
+    #[test]
+    fn a_copy_is_there_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, inside) = (dir.path().join("outside"), dir.path().join("inside"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        let names = |folder: &Path| -> Vec<String> {
+            std::fs::read_dir(folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let song = outside.join("song.flac");
+        std::fs::write(&song, b"the whole song").unwrap();
+
+        let to = inside.join("song.flac");
+        copy_whole(&song, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"the whole song");
+        assert_eq!(names(&inside), ["song.flac"]);
+
+        // What cannot be copied (it is gone; a folder is no file).
+        for from in [outside.join("gone.flac"), outside.clone()] {
+            let to = inside.join("other.flac");
+            assert!(copy_whole(&from, &to).is_err());
+            assert!(!to.exists());
+            assert_eq!(names(&inside), ["song.flac"]);
+        }
+    }
+
+    /// A file that lies in one of the folders is named the way that folder is
+    /// written, however the system names it (a phone's folders are reached through
+    /// two spellings); one that lies in none of them is in none.
+    #[test]
+    fn what_lies_in_a_folder_is_named_as_the_folder_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let linked = dir.path().join("Linked");
+        let song = linked.join("Album").join("01 노래.flac");
+        std::fs::create_dir_all(linked.join("Album")).unwrap();
+        std::fs::write(&song, b"x").unwrap();
+        let beside = dir.path().join("Linked 2").join("02.flac");
+        std::fs::create_dir_all(beside.parent().unwrap()).unwrap();
+        std::fs::write(&beside, b"x").unwrap();
+        let folders = [dir.path().join("Elsewhere"), linked.clone()];
+
+        // As it is written, and as the system resolves it (on a Mac the temporary
+        // folder is reached through `/var` and is `/private/var`).
+        let resolved = std::fs::canonicalize(&song).unwrap();
+        for spelled in [&song, &resolved] {
+            assert_eq!(spelled_within(spelled, &folders), Some(song.clone()));
+        }
+        // The folder itself is the folder, written as it is (nothing behind it).
+        let itself = spelled_within(&std::fs::canonicalize(&linked).unwrap(), &folders);
+        assert_eq!(
+            itself.as_deref().map(Path::as_os_str),
+            Some(linked.as_os_str())
+        );
+        // A folder beside it whose name begins alike is another folder.
+        assert_eq!(spelled_within(&beside, &folders), None);
+        assert_eq!(spelled_within(&song, &[]), None);
     }
 
     /// A folder of which a file cannot be read: the rest comes, and what was left

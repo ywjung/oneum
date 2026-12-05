@@ -257,13 +257,15 @@ fn handed_out(outcome: HandedOut) {
 }
 
 /// A file or folder the system handed over ("Open in OnEum"), as a path the app can
-/// read for good: itself if it lies in the app's container, otherwise a copy in the
-/// Documents folder. Copying a large file takes a while: not on the main thread.
+/// read for good: itself if it lies in the app's container or in a folder that is
+/// linked, otherwise a copy in the Documents folder. Copying a large file takes a
+/// while: not on the main thread.
 pub(super) fn take_in(url: &NSURL) -> Option<PathBuf> {
     bring(url, Keep::Music)
 }
 
-/// `url` as a path inside the app's container, copying it there if need be.
+/// `url` as a path the app can read for good: inside the app's container, copying it
+/// there if need be, or where it is in a folder that is linked.
 fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
     let path = PathBuf::from(url.path()?.to_string());
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -295,9 +297,19 @@ fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
                     let _ = std::fs::remove_file(&path);
                     return Some(to);
                 }
+                // Moved, which is whole or not at all. Where it cannot be moved it is
+                // copied, and then has its name only when all of it is there: a copy
+                // that was cut off would be a song that ends early, and would keep
+                // the whole one from being brought in under its name.
                 std::fs::rename(&path, &to)
-                    .or_else(|_| std::fs::copy(&path, &to).map(|_| ()))
-                    .inspect_err(|error| tracing::warn!("cannot keep an imported file: {error}"))
+                    .or_else(|_| {
+                        crate::storage::files::copy_whole(&path, &to)?;
+                        let _ = std::fs::remove_file(&path);
+                        Ok(())
+                    })
+                    .inspect_err(|error: &std::io::Error| {
+                        tracing::warn!("cannot keep an imported file: {error}")
+                    })
                     .ok()?;
                 Some(to)
             })();
@@ -306,6 +318,14 @@ fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
         } else {
             Some(path)
         };
+    }
+    // Music in a folder that is linked is in the library where it is. Handed over by
+    // another app ("Open in OnEum" in the Files app) it is that music: a copy of it
+    // among the app's own would be every song of it twice.
+    if keep == Keep::Music
+        && let Some(there) = in_linked_folder(&path)
+    {
+        return Some(there);
     }
     // Somewhere else: read with the access the system granted for this URL.
     // SAFETY: balanced with the stop below; the URL is alive across both.
@@ -502,36 +522,84 @@ fn keep_link(url: &NSURL) -> Result<(), ()> {
 /// Links the folder at `url`: the app goes on reading it where it is, now and (by the
 /// bookmark kept for it) on later runs. A folder of the app's own needs no link. A
 /// link that cannot be kept for later runs leaves the folder read in this one (see
-/// [`links_not_kept`]).
+/// [`links_not_kept`]). `None` for a folder the system does not let the app read.
 fn link(url: &NSURL) -> Option<PathBuf> {
     let path = PathBuf::from(url.path()?.to_string());
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     if is_inside(&path, &home) {
         return Some(spelled_below(&path, &home));
     }
+    // Chosen again while it is linked: the right the app holds is the right, and the
+    // folder is the one the library knows, under the name it knows it by. (Asked for
+    // a second time, the right would be held twice, and each one that is held counts
+    // against what the system lets an app hold.) Only a link that could not be kept
+    // for later runs is tried again.
+    let linked = lock(&REACHED)
+        .iter()
+        .find(|reached| reached.url.is_some() && same_place(Path::new(&reached.path), &path))
+        .map(|reached| PathBuf::from(&reached.path));
+    if let Some(linked) = linked {
+        let waiting: Vec<Retained<NSURL>> = {
+            let mut not_kept = lock(&NOT_KEPT);
+            let (again, rest) = std::mem::take(&mut *not_kept)
+                .into_iter()
+                .partition(|earlier| is_at(earlier, &linked));
+            *not_kept = rest;
+            again
+        };
+        for earlier in waiting {
+            if keep_link(&earlier).is_err() {
+                lock(&NOT_KEPT).push(earlier);
+            }
+        }
+        return Some(linked);
+    }
     // The right to read it lasts while the app runs, or until the folder is taken out
     // of the library ([`forget_linked_folder`] gives it back).
     // SAFETY: a plain call on a URL the picker handed over.
     let scoped = unsafe { url.startAccessingSecurityScopedResource() };
-    if !scoped {
+    // A folder the system does not let the app read is not linked: in the library it
+    // would be a folder without a song, said to be there. (What counts is whether it
+    // can be read, not what the system answered to the asking.)
+    if !scoped && std::fs::read_dir(&path).is_err() {
         tracing::warn!(
             "the system did not let the folder be read: {}",
             crate::storage::files::for_log(&path)
         );
+        return None;
     }
-    lock(&REACHED).push(Reached {
-        path: path.to_string_lossy().into_owned(),
-        url: scoped.then(|| objc2::Message::retain(url)),
-    });
     {
-        let mut not_kept = lock(&NOT_KEPT);
-        let spelled = url.path().map(|p| p.to_string());
-        not_kept.retain(|earlier| earlier.path().map(|p| p.to_string()) != spelled);
+        // (What stood for this place without the right, from a start at which the
+        // system did not give it, goes: the folder is reached now.)
+        let mut reached = lock(&REACHED);
+        reached.retain(|earlier| !same_place(Path::new(&earlier.path), &path));
+        reached.push(Reached {
+            path: path.to_string_lossy().into_owned(),
+            url: scoped.then(|| objc2::Message::retain(url)),
+        });
     }
+    lock(&NOT_KEPT).retain(|earlier| !is_at(earlier, &path));
     if keep_link(url).is_err() {
         lock(&NOT_KEPT).push(objc2::Message::retain(url));
     }
     Some(path)
+}
+
+/// Whether `url` names the folder at `path`.
+fn is_at(url: &NSURL, path: &Path) -> bool {
+    url.path()
+        .is_some_and(|spelled| same_place(Path::new(&spelled.to_string()), path))
+}
+
+/// `path` as the library names it, if it lies in a linked folder the app has been
+/// given the right to read in this run (or is that folder).
+fn in_linked_folder(path: &Path) -> Option<PathBuf> {
+    let folders: Vec<PathBuf> = lock(&REACHED)
+        .iter()
+        .filter(|reached| reached.url.is_some())
+        .map(|reached| PathBuf::from(&reached.path))
+        .collect();
+    crate::storage::files::spelled_within(path, &folders)
 }
 
 /// A linked folder the app has been given the right to read in this run.
