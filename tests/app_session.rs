@@ -239,6 +239,76 @@ fn the_current_song_is_kept_by_itself_and_the_order_with_the_queue() {
     library.shutdown();
 }
 
+/// What the player says of a song whose row was taken into another while it played
+/// (its folder left the library and the same file is in another folder; the player
+/// still names the song by the id it began under) is written for the song it is now:
+/// the play is counted, how long it was listened to is noted with that play, and the
+/// place left off in it is kept, and forgotten, where the song is now.
+#[test]
+fn what_the_player_says_of_a_song_taken_into_another_is_written_for_that_one() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    for folder in [&old, &new] {
+        std::fs::create_dir_all(folder).expect("music dir");
+    }
+    write_wav(&old.join("song.wav"), 8000);
+    std::fs::copy(old.join("song.wav"), new.join("song.wav")).expect("copy");
+    let library = open(dir.path());
+    let old_root = library.add_folder(&old).expect("add folder");
+    assert!(library.wait_for_scan(Duration::from_secs(30)));
+    library.add_folder(&new).expect("add folder");
+    assert!(library.wait_for_scan(Duration::from_secs(30)));
+    let at = |path: &Path| {
+        let snapshot = library.snapshot();
+        let track = snapshot.tracks.iter().find(|t| t.path == path);
+        track.expect("scanned").id
+    };
+    let (gone, keep) = (at(&old.join("song.wav")), at(&new.join("song.wav")));
+    let host = LibraryHost::new(library.clone(), || {});
+    // The song plays: it is in the queue, and half heard.
+    let session = Session {
+        queue: QueueState {
+            items: vec![QueueItem { id: 1, track: gone }],
+            current: Some(0),
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            unshuffled: Vec::new(),
+        },
+        position_ms: 300,
+        volume: 0.5,
+    };
+    assert!(host.save_session(&session, true));
+    host.flush();
+
+    library.remove_folder(old_root).expect("folder removed");
+    assert!(
+        library.track(gone).is_none(),
+        "the row went with its folder"
+    );
+    assert_eq!(host.merged_into(gone), Some(keep), "into the same file's");
+
+    host.record_play(gone);
+    host.record_listened(gone, 5_000);
+    host.set_resume_point(gone, Some(90_000));
+    host.flush();
+    assert_eq!(library.track(keep).expect("kept").play_count, 1);
+    let plays = library.plays_since(0);
+    assert_eq!(plays.len(), 1, "{plays:?}");
+    assert_eq!((plays[0].0, plays[0].2), (keep, Some(5_000)));
+    assert_eq!(library.recent_plays(10), vec![keep]);
+    assert_eq!(library.resume_point(keep), Some(90_000));
+    assert_eq!(host.resume_point(keep), Some(90_000));
+    // Told again as the play goes on, and heard to its end.
+    host.record_listened(gone, 7_000);
+    host.set_resume_point(gone, None);
+    host.flush();
+    assert_eq!(library.plays_since(0)[0].2, Some(7_000));
+    assert_eq!(library.resume_point(keep), None);
+    assert_eq!(host.resume_point(keep), None);
+    library.shutdown();
+}
+
 /// A session written before the shuffled order had a place of its own keeps that
 /// order when it is read, and after it is saved again.
 #[test]

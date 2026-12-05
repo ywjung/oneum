@@ -62,16 +62,17 @@ const RECENT_PLAYS_KEPT: usize = 1000;
 /// How many tracks the history row of their last counted play is remembered for.
 const COUNTED_PLAYS_KEPT: usize = 256;
 
-/// The most merges of tracks kept for the queue (see [`Library::merged_into`]).
-const MERGES_KEPT: usize = 4096;
-
-/// Track `from` was taken into `to`: the queue keeps it as `to`.
+/// Track `from` was taken into `to`: the queue keeps it as `to` (see
+/// [`Library::merged_into`]).
+///
+/// All of them are kept for as long as the app runs, two numbers each and no more of
+/// them than rows went: they are asked for long after (the queue once a scan is over,
+/// which for a music folder that was moved took thousands of rows into others; the
+/// player's host for the places left off, which it read at the start; a play that is
+/// counted at the end of a long song). Forgotten at some number, the songs that went
+/// first were no longer found, and left the queue.
 fn note_merged(inner: &Inner, from: TrackId, to: TrackId) {
-    let mut merged = lock(&inner.merged);
-    if merged.len() >= MERGES_KEPT {
-        merged.clear();
-    }
-    merged.insert(from, to);
+    lock(&inner.merged).insert(from, to);
 }
 
 /// The `kv` key of the record of read CUE sheets (see `Inner::sheets_read`).
@@ -2708,13 +2709,29 @@ impl Library {
         true
     }
 
+    /// The track that what is said of track `id` is written for: itself, or, where
+    /// its row was taken into another in this run, that one. The player names a song
+    /// by the id it began to play it under for as long as it plays, and a scan may
+    /// take that row into another meanwhile (the file found moved, the same file in
+    /// another folder): what it says of the song then (a play, where it was left
+    /// off) is the song's still. Asked while the database is held: rows are taken
+    /// into others, and noted as taken, under it.
+    fn written_as(&self, id: TrackId) -> TrackId {
+        if lock(&self.inner.state).tracks.contains_key(&id) {
+            return id;
+        }
+        self.merged_into(id).unwrap_or(id)
+    }
+
     /// Records that a track was played: adds a history row and updates its play count
-    /// and last-played time.
+    /// and last-played time. A track whose row was taken into another in this run is
+    /// played as that one (see `written_as`).
     pub fn record_play(&self, id: TrackId) {
         let now = unix_now();
-        {
+        let played = {
             let mut db = lock(&self.inner.db);
-            let row = match db.record_play_row(id, now) {
+            let played = self.written_as(id);
+            let row = match db.record_play_row(played, now) {
                 Ok(Some(row)) => row,
                 Ok(None) => return,
                 Err(err) => {
@@ -2725,22 +2742,25 @@ impl Library {
                 }
             };
             {
+                // (Under the id the play was told by: how long it was listened to is
+                // told by the same.)
                 let mut counted = lock(&self.inner.counted_plays);
                 if counted.len() >= COUNTED_PLAYS_KEPT {
                     counted.clear();
                 }
                 counted.insert(id, row);
             }
-            lock(&self.inner.state).update(id, |t| {
+            lock(&self.inner.state).update(played, |t| {
                 t.play_count = t.play_count.saturating_add(1);
                 t.last_played_at = Some(now);
             });
             let mut recent = lock(&self.inner.recent_plays);
-            recent.retain(|played| *played != id);
-            recent.insert(0, id);
+            recent.retain(|earlier| *earlier != played);
+            recent.insert(0, played);
             recent.truncate(RECENT_PLAYS_KEPT);
-        }
-        self.inner.publish_patch(&[id]);
+            played
+        };
+        self.inner.publish_patch(&[played]);
     }
 
     /// Notes how long the play that was counted last for a track has been listened to
@@ -3287,7 +3307,9 @@ impl Library {
     pub fn merged_into(&self, id: TrackId) -> Option<TrackId> {
         let merged = lock(&self.inner.merged);
         let mut at = *merged.get(&id)?;
-        for _ in 0..8 {
+        // (No further than there are tracks that went: a ring, which nothing makes,
+        // would not be followed for ever.)
+        for _ in 0..merged.len() {
             match merged.get(&at) {
                 Some(next) => at = *next,
                 None => break,
@@ -3315,9 +3337,13 @@ impl Library {
         lock(&self.inner.db)
     }
 
-    /// Remembers where the user left off in a track, or forgets it (`None`).
+    /// Remembers where the user left off in a track, or forgets it (`None`). A track
+    /// whose row was taken into another in this run is that one (see `written_as`):
+    /// the place went over with the row, and is kept or forgotten where it is now.
     pub fn set_resume_point(&self, track: TrackId, position_ms: Option<u64>) {
-        if let Err(err) = lock(&self.inner.db).set_resume_point(track, position_ms, unix_now()) {
+        let db = lock(&self.inner.db);
+        let track = self.written_as(track);
+        if let Err(err) = db.set_resume_point(track, position_ms, unix_now()) {
             tracing::warn!(%err, "could not save a resume point");
         }
     }
@@ -3462,6 +3488,30 @@ mod tests {
             "Apple Music"
         ));
         assert!(!is_marked_name("Driveway", "Drive", "2"));
+    }
+
+    /// Every track that was taken into another in this run stays known as that one,
+    /// however many there were: the queue asks after a whole scan has run, and a
+    /// music folder that was moved is thousands of tracks taken into others. (Past
+    /// 4096 of them all were forgotten at once, and the queue lost its songs.)
+    #[test]
+    fn a_track_taken_into_another_is_known_however_many_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library, _) = Library::open(LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .unwrap();
+        for from in 1..=5_000 {
+            note_merged(&library.inner, from, from + 10_000);
+        }
+        assert_eq!(library.merged_into(1), Some(10_001));
+        assert_eq!(library.merged_into(4_096), Some(14_096));
+        assert_eq!(library.merged_into(5_000), Some(15_000));
+        assert_eq!(library.merged_into(5_001), None);
+        // One that went on into another.
+        note_merged(&library.inner, 10_001, 20_000);
+        assert_eq!(library.merged_into(1), Some(20_000));
     }
 
     /// A library in a temporary directory with one scanned, untagged WAV file named

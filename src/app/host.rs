@@ -125,6 +125,12 @@ impl LibraryHost {
         write_one(&self.library, job, &mut Pending::default());
     }
 
+    /// The track a track is now: itself, or the one its row was taken into in this
+    /// run (and is no longer there under its own id).
+    fn as_it_is_now(&self, id: TrackId) -> TrackId {
+        self.library.merged_into(id).unwrap_or(id)
+    }
+
     /// Waits until what was handed to the writing thread has been written.
     pub fn flush(&self) {
         let (done, wait) = channel();
@@ -252,6 +258,7 @@ impl PlayerHost for LibraryHost {
     }
 
     fn resume_point(&self, id: TrackId) -> Option<u64> {
+        let id = self.as_it_is_now(id);
         let resume = held(&self.resume);
         // (The places were read once: one of a track that was taken into this one
         // since, as the database has handed it over, is still under that track.)
@@ -264,6 +271,10 @@ impl PlayerHost for LibraryHost {
     }
 
     fn set_resume_point(&self, id: TrackId, position_ms: Option<u64>) {
+        // (The player names a song by the id it began to play it under: where its row
+        // was taken into another since, the place is that one's, here as in the
+        // database, which looks again as it writes.)
+        let id = self.as_it_is_now(id);
         {
             let mut resume = held(&self.resume);
             resume.retain(|was, _| self.library.merged_into(*was) != Some(id));
