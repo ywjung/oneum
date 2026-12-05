@@ -1950,6 +1950,54 @@ fn two_takes_of_one_time_are_told_apart_by_their_prints() {
     assert_eq!(after.rating, 0);
 }
 
+/// The prints of a folder's songs are made when the folder comes back, though it was
+/// away while the library went through the files without one (as it does after it is
+/// opened): its songs are there again, and are found by the scan thread once that
+/// scan is done. (Nothing told it to look: the scan brought no new file and changed
+/// none, and the prints waited for the next start.)
+#[test]
+fn sound_prints_are_made_for_a_folder_that_comes_back() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a/one.wav"), 12_000, "One", "Artist", "Album");
+    write_tagged_wav(&music.join("a/two.wav"), 13_000, "Two", "Artist", "Album");
+    let database = env.paths().data_dir.join("library.db");
+    {
+        let (library, _) = env.open_scanned();
+        assert_eq!(library.snapshot().len(), 2);
+        library.shutdown();
+    }
+    // No print was made yet, and the drive is away at the next start.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute("DELETE FROM prints", [])
+        .unwrap();
+    let away = env.dir.path().join("music-unplugged");
+    fs::rename(&music, &away).unwrap();
+    let library = env.open();
+    rescan(&library);
+    assert!(library.snapshot().tracks.iter().all(|t| !t.available));
+    let prints = || -> i64 {
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM prints WHERE print IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(prints(), 0);
+
+    fs::rename(&away, &music).unwrap();
+    rescan(&library);
+    assert!(library.snapshot().tracks.iter().all(|t| t.available));
+    assert_eq!(library.debug_tag_reads(), 0, "no file was read again");
+    wait_until("the prints of the folder's songs", TIMEOUT, || {
+        prints() == 2
+    });
+}
+
 /// The same where no print of the take that leaves was made yet (it is read then,
 /// as its file is still there): its stars do not go over to the other take either.
 #[test]

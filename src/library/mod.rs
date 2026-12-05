@@ -514,7 +514,9 @@ pub(crate) struct Inner {
     /// `sheets_read` changed since it was last saved.
     sheets_dirty: AtomicBool,
     /// There may be files without a print of their sound (see `scan::fill_prints`):
-    /// when the library is opened, and after a scan that brought or changed files.
+    /// when the library is opened, and whenever files came, changed or are there
+    /// again (`commit_scanned`, `revive`), whoever wrote them. The scan thread takes
+    /// the mark when it next has nothing else to do.
     prints_due: AtomicBool,
     /// Makes the next folder scan panic (tests of the scan thread's containment).
     #[cfg(test)]
@@ -1164,6 +1166,12 @@ impl Inner {
                 });
             }
         }
+        // Files that came or changed have no print of the state they are in, and one
+        // that is there again (a folder that was away) may never have had one: the
+        // files that are away are passed over when the prints are made.
+        if !committed.is_empty() || (touched && !touches.is_empty()) {
+            self.prints_due.store(true, Ordering::Release);
+        }
         committed
     }
 
@@ -1184,6 +1192,8 @@ impl Inner {
                         t.available = true;
                     });
                 }
+                // (They may be without a print: see `commit_scanned`.)
+                self.prints_due.store(true, Ordering::Release);
             }
             Err(err) => tracing::warn!(%err, "could not mark tracks available"),
         }

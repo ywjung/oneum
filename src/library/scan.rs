@@ -74,7 +74,26 @@ pub(crate) struct Counters {
     pub errors: AtomicU64,
 }
 
+/// The counters of a scan session as it ended (see `Next::Idle`).
+struct Totals {
+    files: u64,
+    added: u64,
+    updated: u64,
+    unsupported: u64,
+    errors: u64,
+}
+
 impl Counters {
+    fn totals(&self) -> Totals {
+        Totals {
+            files: self.files_found.load(Ordering::Relaxed),
+            added: self.tracks_added.load(Ordering::Relaxed),
+            updated: self.tracks_updated.load(Ordering::Relaxed),
+            unsupported: self.unsupported.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+        }
+    }
+
     fn reset(&self) {
         for counter in [
             &self.files_found,
@@ -211,12 +230,16 @@ impl ScanQueue {
 
 enum Next {
     Job(Job, Arc<AtomicBool>),
-    Idle,
+    /// The queue ran empty: the session is over, with these counts.
+    Idle(Totals),
     Stop,
 }
 
 /// Body of the scan thread.
 pub(crate) fn run_scan_thread(inner: Arc<Inner>) {
+    // When the files whose print could not be made for want of opening them are asked
+    // again (see `fill_prints`).
+    let mut prints_again: Option<Instant> = None;
     loop {
         let next = {
             let mut state = lock(&inner.scan.state);
@@ -231,9 +254,11 @@ pub(crate) fn run_scan_thread(inner: Arc<Inner>) {
                     break Next::Job(job, cancel);
                 }
                 if state.running {
-                    // The queue ran empty (or its last request was cancelled).
+                    // The queue ran empty (or its last request was cancelled). The
+                    // counts are read while the queue is held: a request that comes
+                    // from now on begins a session of its own, and sets them to zero.
                     state.running = false;
-                    break Next::Idle;
+                    break Next::Idle(inner.counters.totals());
                 }
                 state = inner
                     .scan
@@ -248,15 +273,13 @@ pub(crate) fn run_scan_thread(inner: Arc<Inner>) {
                 inner.scan.changed.notify_all();
                 return;
             }
-            Next::Idle => {
-                let c = &inner.counters;
-                let (files, added, updated, unsupported, errors) = (
-                    c.files_found.load(Ordering::Relaxed),
-                    c.tracks_added.load(Ordering::Relaxed),
-                    c.tracks_updated.load(Ordering::Relaxed),
-                    c.unsupported.load(Ordering::Relaxed),
-                    c.errors.load(Ordering::Relaxed),
-                );
+            Next::Idle(Totals {
+                files,
+                added,
+                updated,
+                unsupported,
+                errors,
+            }) => {
                 // On a phone the folders are looked through again every half minute
                 // (see `watch`): a look that brought nothing is not worth a line.
                 if crate::platform::PHONE && added == 0 && updated == 0 {
@@ -275,18 +298,23 @@ pub(crate) fn run_scan_thread(inner: Arc<Inner>) {
                 lock(&inner.art_jobs).failed.clear();
                 inner.scan.changed.notify_all();
                 inner.notify();
-                // The prints of what came or changed (and, the first time, of the
-                // whole library), until a scan is asked for: it goes first.
-                if added > 0 || updated > 0 {
-                    inner.prints_due.store(true, Ordering::Relaxed);
-                }
-                if inner.prints_due.load(Ordering::Relaxed) {
-                    let through = fill_prints(&inner, &|| {
+                // The prints of what came, changed or is there again (and, the first
+                // time, of the whole library), until a scan is asked for: it goes
+                // first. Whoever writes such files says so (`Inner::prints_due`); the
+                // mark is taken before the pass, so that one set while it runs (a file
+                // opened by hand meanwhile) is kept for the next.
+                let again = prints_again.is_some_and(|at| Instant::now() >= at);
+                if inner.prints_due.swap(false, Ordering::AcqRel) || again {
+                    let pass = fill_prints(&inner, &|| {
                         let state = lock(&inner.scan.state);
                         state.stopped || !state.pending.is_empty()
                     });
-                    if through {
-                        inner.prints_due.store(false, Ordering::Relaxed);
+                    match pass {
+                        PrintsPass::Through => prints_again = None,
+                        PrintsPass::LeftSome => {
+                            prints_again = Some(Instant::now() + READ_AGAIN_AFTER);
+                        }
+                        PrintsPass::Stopped => inner.prints_due.store(true, Ordering::Release),
                     }
                 }
             }
@@ -322,23 +350,43 @@ pub(crate) fn run_scan_thread(inner: Arc<Inner>) {
 /// How many files' prints are written to the database at a time.
 const PRINT_BATCH: usize = 200;
 
+/// How a pass over the files without a print ended (see [`fill_prints`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrintsPass {
+    /// It came through all of them: each has its print, or waits for a scan (see
+    /// `fill_prints`), which marks the prints as due again.
+    Through,
+    /// It came through, and left files that could not be opened just now. Nothing
+    /// tells when they can be: they are asked again after a while.
+    LeftSome,
+    /// It was stopped, or could not go on: the rest is still to be done.
+    Stopped,
+}
+
 /// Makes the prints (`audio::decoder::sound_print`) of the files that have none of
-/// the state they are in, and returns whether it got through all of them (`stop` is
-/// asked before every file). A file that changed since its track was read is left
-/// for the scan that reads it again; a file no print can be made of is recorded as
-/// such, and not tried again until it changes.
-pub(crate) fn fill_prints(inner: &Inner, stop: &dyn Fn() -> bool) -> bool {
+/// the state they are in, and tells how far it got (`stop` is asked before every
+/// file). A file that changed since its track was read is left for the scan that
+/// reads it again; a file no print can be made of is recorded as such, and not tried
+/// again until it changes; a file that cannot be opened at the moment (no right to
+/// read it, a share that does not answer) is not recorded, and is why the pass ends
+/// as [`PrintsPass::LeftSome`].
+pub(crate) fn fill_prints(inner: &Inner, stop: &dyn Fn() -> bool) -> PrintsPass {
     let mut after: TrackId = 0;
+    let mut left_some = false;
     loop {
         let wanted = match lock(&inner.db).tracks_without_print(after, PRINT_BATCH) {
             Ok(wanted) => wanted,
             Err(err) => {
                 tracing::warn!(%err, "could not list the files without a print");
-                return false;
+                return PrintsPass::Stopped;
             }
         };
         let Some(last) = wanted.last().map(|(id, ..)| *id) else {
-            return true;
+            return if left_some {
+                PrintsPass::LeftSome
+            } else {
+                PrintsPass::Through
+            };
         };
         let mut rows = Vec::with_capacity(wanted.len());
         let mut stopped = false;
@@ -352,9 +400,15 @@ pub(crate) fn fill_prints(inner: &Inner, stop: &dyn Fn() -> bool) -> bool {
             } else {
                 let as_read = fs::metadata(&path)
                     .is_ok_and(|meta| meta.len() == of_size && mtime_ns(&meta) == of_mtime);
+                // (Changed, or not to be looked at: the scan that reads it again, or
+                // finds it there again, has its print made.)
+                if !as_read {
+                    continue;
+                }
                 // (Nor is a file that cannot be opened at the moment recorded as one
                 // without a print: it is asked again another time.)
-                if !as_read || fs::File::open(&path).is_err() {
+                if fs::File::open(&path).is_err() {
+                    left_some = true;
                     continue;
                 }
                 crate::audio::decoder::sound_print(&path)
@@ -363,10 +417,10 @@ pub(crate) fn fill_prints(inner: &Inner, stop: &dyn Fn() -> bool) -> bool {
         }
         if let Err(err) = lock(&inner.db).set_prints(&rows) {
             tracing::warn!(%err, "could not store prints");
-            return false;
+            return PrintsPass::Stopped;
         }
         if stopped {
-            return false;
+            return PrintsPass::Stopped;
         }
         after = last;
     }
@@ -3599,6 +3653,59 @@ mod tests {
         found.sort();
         assert_eq!(found, [top.join("closed"), top.join("link")]);
         assert_eq!(closed_entries_of(&dir.path().join("nowhere")), None);
+    }
+
+    /// A file that cannot be opened when its print is to be made is passed over, and
+    /// the pass says that it left one: it is asked again another time. (The pass said
+    /// it had got through all, and nothing asked again until a scan brought a file.)
+    #[cfg(unix)]
+    #[test]
+    fn a_pass_over_the_prints_tells_of_a_file_it_could_not_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        fs::create_dir_all(&music).unwrap();
+        let song = music.join("song.wav");
+        super::super::tests::write_wav(&song);
+        let data_dir = dir.path().join("data");
+        let (library, _) = super::super::Library::open(super::super::LibraryPaths {
+            data_dir: data_dir.clone(),
+            cache_dir: dir.path().join("cache"),
+        })
+        .unwrap();
+        library.add_folder(&music).unwrap();
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        let other = rusqlite::Connection::open(data_dir.join("library.db")).unwrap();
+        let rows = || -> i64 {
+            other
+                .query_row("SELECT COUNT(*) FROM prints", [], |row| row.get(0))
+                .unwrap()
+        };
+        // The scan thread goes through the files itself once the scan is done: after
+        // that it reads none until another scan.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while rows() == 0 {
+            assert!(Instant::now() < deadline, "the first pass was not made");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        fs::set_permissions(&song, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = fs::File::open(&song).is_ok();
+        other.execute("DELETE FROM prints", []).unwrap();
+        let closed = fill_prints(&library.inner, &|| false);
+        let rows_closed = rows();
+        fs::set_permissions(&song, fs::Permissions::from_mode(0o644)).unwrap();
+        if readable_anyway {
+            eprintln!("note: test skipped: this user can open files without permission");
+            return;
+        }
+        assert_eq!(closed, PrintsPass::LeftSome, "a file was left");
+        assert_eq!(rows_closed, 0, "and nothing was recorded of it");
+        assert_eq!(fill_prints(&library.inner, &|| false), PrintsPass::Through);
+        assert_eq!(rows(), 1);
+        // Stopped before its first file, it says that too.
+        other.execute("DELETE FROM prints", []).unwrap();
+        assert_eq!(fill_prints(&library.inner, &|| true), PrintsPass::Stopped);
     }
 
     #[test]
