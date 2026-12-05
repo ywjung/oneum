@@ -1719,6 +1719,74 @@ fn a_file_that_never_opens_is_skipped_after_the_stall_timeout() {
     assert_eq!(rig.host.plays(), vec![A]);
 }
 
+/// A file that gives a first moment of sound and then nothing more (a server that
+/// stops sending in the middle, a drive that dies) is skipped like one that never
+/// opens. What was decoded of it is less than a feed is given before it is first
+/// played: nothing of it waits for the device, and the device is not what failed.
+/// (Once any decoded frame counted as audio the device did not take: the song stayed,
+/// paused, under "the output device stopped responding".)
+#[test]
+fn a_file_that_stops_coming_after_its_first_moment_is_skipped_not_blamed_on_the_device() {
+    use net_support::{HttpServer, Reply, response};
+    const STOPS: TrackId = 62;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Half a minute of sound: so long that the reader asks the server for the end of
+    // the file (where it looks for tags when it opens it) rather than wait for it.
+    let body = std::fs::read(write_long_wav(dir.path(), 31)).expect("read");
+    // The server sends the first 3,000 frames and then nothing, on a connection that
+    // stays open; the end of the file it gives to whoever asks for it.
+    let first = 44 + 4 * 3_000;
+    let server = HttpServer::start(move |request| {
+        let len = body.len();
+        let from: usize = request
+            .header("range")
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.trim_end_matches('-').parse().ok())
+            .unwrap_or(0);
+        if from == 0 {
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n\
+                 Accept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{len}\r\n\
+                 Content-Length: {len}\r\nConnection: close\r\n\r\n",
+                len - 1
+            );
+            let mut bytes = head.into_bytes();
+            bytes.extend_from_slice(&body[..first]);
+            Reply::Partial(bytes)
+        } else if from + 4096 >= len {
+            let range = format!("bytes {from}-{}/{len}", len - 1);
+            Reply::Bytes(response(
+                206,
+                "Partial Content",
+                &[("Content-Type", "audio/wav"), ("Content-Range", &range)],
+                &body[from.min(len)..],
+            ))
+        } else {
+            Reply::Stall
+        }
+    });
+    let host = TestHost::new().with_track(STOPS, PathBuf::from(server.url("/stops.wav")), 31_000);
+    let rig = Rig::start_with(host, Duration::from_millis(300));
+    rig.send(play(&[STOPS, A], 0));
+    let s = rig.wait("the stall is answered", |s| {
+        s.device_lost || Rig::track(s) == Some(A)
+    });
+    assert!(
+        !s.device_lost,
+        "the device is not what failed: {:?}",
+        s.notice
+    );
+    assert_eq!(
+        s.notice,
+        Some(Notice::TrackSkipped {
+            track_id: STOPS,
+            kind: PlaybackErrorKind::FileUnreadable
+        })
+    );
+    rig.wait("end", |s| s.state == PlayState::Ended);
+    assert_eq!(rig.host.plays(), vec![A]);
+}
+
 #[test]
 fn a_device_that_stops_asking_for_audio_is_reported_not_blamed_on_the_track() {
     let dir = tempfile::tempdir().expect("tempdir");

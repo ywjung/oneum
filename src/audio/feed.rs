@@ -395,6 +395,19 @@ impl FeedHandle {
         })
     }
 
+    /// Unit tests only: a feed without a decode thread, which has written `written`
+    /// frames so far and has finished or has not.
+    #[cfg(test)]
+    pub(crate) fn stand_in(epoch: u16, written: u64, finished: bool) -> FeedHandle {
+        FeedHandle {
+            epoch,
+            cancel: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(finished)),
+            written: Arc::new(AtomicU64::new(written)),
+            consumer: None,
+        }
+    }
+
     /// Output frames written to the ring so far.
     pub fn written_frames(&self) -> u64 {
         self.written.load(Ordering::Relaxed)

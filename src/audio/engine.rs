@@ -9,7 +9,7 @@ use super::output::{
     self, DeviceHold, OutputError, OutputSettings, OutputSignals, OutputStream, choose_rate,
 };
 use super::peq::{PeqProfile, PeqShared};
-use super::render::{RenderLink, RenderShared, Renderer, render_pair};
+use super::render::{RenderLink, RenderShared, Renderer, refill_frames, render_pair};
 use crate::model::TrackId;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -133,6 +133,12 @@ pub struct OutputStatus {
     pub hardware_bits: Option<(u32, bool)>,
     /// This app has exclusive access to the device.
     pub exclusive: bool,
+}
+
+/// Whether a feed that is loading has what it is given before it is first played, at
+/// an output of `rate` Hz: `PREBUFFER_SECONDS` of audio, or all there will be.
+fn prebuffered(feed: &FeedHandle, rate: u32) -> bool {
+    feed.is_finished() || feed.written_frames() as f64 >= f64::from(rate) * PREBUFFER_SECONDS
 }
 
 impl Engine {
@@ -674,17 +680,26 @@ impl Engine {
         ))
     }
 
-    /// True when feed `epoch` has decoded audio waiting to be played (or is complete).
-    /// If nothing is heard in that situation, the output side is at fault, not the file.
+    /// True when feed `epoch` has audio that the device would be given if it asked for
+    /// it (or is complete). If nothing is heard in that situation, the output side is
+    /// at fault, not the file.
+    ///
+    /// Not all that is decoded is such audio. A new feed is handed to the output only
+    /// when it has its prebuffer, and a ring that ran dry is played on only when it
+    /// holds its refill: a decode thread that gave a little and then hung (a drive
+    /// that died, a server that stopped sending) leaves less than that. It is the
+    /// engine that holds those frames back, and the file that failed.
     pub fn feed_has_audio(&self, epoch: u16) -> bool {
+        let rate = self.sample_rate().unwrap_or(48_000);
         if let Some(feed) = self.active.as_ref().filter(|f| f.epoch == epoch) {
             let (played_epoch, consumed) = self.shared.position();
             let consumed = if played_epoch == epoch { consumed } else { 0 };
-            return feed.is_finished() || feed.written_frames() > consumed;
+            let waiting = feed.written_frames().saturating_sub(consumed);
+            return feed.is_finished() || waiting >= refill_frames(rate).max(1) as u64;
         }
         self.loading
             .as_ref()
-            .is_some_and(|f| f.epoch == epoch && (f.is_finished() || f.written_frames() > 0))
+            .is_some_and(|f| f.epoch == epoch && prebuffered(f, rate))
     }
 
     pub fn underruns(&self) -> u64 {
@@ -707,9 +722,7 @@ impl Engine {
 
         // Promote the loading feed once it has enough audio (or is already complete).
         let rate = self.sample_rate().unwrap_or(48_000);
-        let ready = self.loading.as_ref().is_some_and(|f| {
-            f.is_finished() || f.written_frames() as f64 >= f64::from(rate) * PREBUFFER_SECONDS
-        });
+        let ready = self.loading.as_ref().is_some_and(|f| prebuffered(f, rate));
         if ready && let Some(mut feed) = self.loading.take() {
             let mut handed_over = false;
             if let Some(consumer) = feed.take_consumer() {
@@ -876,5 +889,63 @@ impl Engine {
         {
             let _ = stream.set_running(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::render::FeedConsumer;
+    use std::sync::atomic::AtomicBool;
+
+    /// What the stall watchdog asks when nothing is heard: only audio that would be
+    /// played counts as waiting for the device. A feed that has less than it is given
+    /// before it is first played, or less than a ring that ran dry is played on
+    /// with, is held back by the engine itself: there the file is what gives nothing.
+    #[test]
+    fn only_audio_that_would_be_played_waits_for_the_device() {
+        let (mut engine, mut renderer) =
+            Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+        // 0.12 s at 48 kHz, for the prebuffer and for the refill.
+        let enough = 5_760;
+        // A feed that is loading.
+        engine.loading = Some(FeedHandle::stand_in(3, 0, false));
+        assert!(!engine.feed_has_audio(3));
+        engine.loading = Some(FeedHandle::stand_in(3, enough - 1, false));
+        assert!(!engine.feed_has_audio(3), "less than its prebuffer");
+        engine.loading = Some(FeedHandle::stand_in(3, enough, false));
+        assert!(engine.feed_has_audio(3));
+        engine.loading = Some(FeedHandle::stand_in(3, 10, true));
+        assert!(engine.feed_has_audio(3), "all there will be");
+        assert!(!engine.feed_has_audio(4), "another feed");
+        // The feed that plays: the renderer has taken the 1,000 frames it found.
+        engine.loading = None;
+        let (mut tx, rx) = rtrb::RingBuffer::new(96_000);
+        for _ in 0..2_000 {
+            tx.push(0.1f32).expect("room");
+        }
+        let consumer = FeedConsumer {
+            epoch: 3,
+            consumer: rx,
+            finished: Arc::new(AtomicBool::new(false)),
+            from_start: true,
+        };
+        let link = engine.link_mut().expect("an offline output");
+        assert!(link.incoming.push(consumer).is_ok());
+        engine.shared.set_playing(true);
+        let mut out = vec![0f32; 4_096];
+        renderer.render(&mut out, 2);
+        assert_eq!(engine.shared.position(), (3, 1_000));
+        engine.active = Some(FeedHandle::stand_in(3, 1_000, false));
+        assert!(!engine.feed_has_audio(3), "nothing more was decoded");
+        engine.active = Some(FeedHandle::stand_in(3, 1_000 + enough - 1, false));
+        assert!(!engine.feed_has_audio(3), "less than the refill");
+        engine.active = Some(FeedHandle::stand_in(3, 1_000 + enough, false));
+        assert!(engine.feed_has_audio(3));
+        engine.active = Some(FeedHandle::stand_in(3, 1_000, true));
+        assert!(
+            engine.feed_has_audio(3),
+            "complete: its end is the device's to play"
+        );
     }
 }

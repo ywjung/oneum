@@ -12,6 +12,13 @@ const FADE_SECONDS: f32 = 0.006;
 /// new feed is given before it is first heard, see the engine's prebuffer).
 const REFILL_SECONDS: f32 = 0.12;
 const VOLUME_RAMP_SECONDS: f32 = 0.03;
+
+/// How many frames have to be in a ring that ran dry before it is played on, at
+/// `sample_rate` (see `REFILL_SECONDS`). Less than this is audio the renderer itself
+/// holds back: it does not wait for the device.
+pub(super) fn refill_frames(sample_rate: u32) -> usize {
+    (REFILL_SECONDS * sample_rate.max(1) as f32) as usize
+}
 const EPOCH_SHIFT: u32 = 48;
 const FRAME_MASK: u64 = (1 << EPOCH_SHIFT) - 1;
 
@@ -301,7 +308,7 @@ pub fn render_pair(shared: Arc<RenderShared>, sample_rate: u32) -> (Renderer, Re
         vol_step: 1.0 / (VOLUME_RAMP_SECONDS * rate),
         noise: 0x9E37_79B9,
         starved: false,
-        refill_frames: (REFILL_SECONDS * rate) as usize,
+        refill_frames: refill_frames(sample_rate),
         block: [0.0; BLOCK * 2],
     };
     (
