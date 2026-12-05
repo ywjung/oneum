@@ -685,16 +685,21 @@ impl LinkRules {
     /// Whether a scan of the whole music folder comes to `dir`, a directory in it that
     /// is to be scanned alone (the watcher asks for one when something changed in it,
     /// and for a link the moment it is made): not when `dir` is, or lies behind, a
-    /// link that the whole scan does not follow. Scanned alone it would be walked all
-    /// the same, and the songs it leads to would be in the library a second time,
-    /// which no later scan undoes (their files are there).
+    /// link that the whole scan does not follow, or lies in a folder of the system's
+    /// (see [`is_system_folder`]). Scanned alone it would be walked all the same, and
+    /// the songs it leads to would be in the library a second time, which no later
+    /// scan undoes (their files are there).
     fn whole_scan_comes_to(&self, dir: &Path) -> bool {
         dir.ancestors()
             .take_while(|step| *step != self.root)
             .all(|step| {
-                let is_link =
-                    fs::symlink_metadata(step).is_ok_and(|meta| meta.file_type().is_symlink());
-                if !is_link {
+                let Ok(meta) = fs::symlink_metadata(step) else {
+                    return true;
+                };
+                if is_system_folder(&meta) {
+                    return false;
+                }
+                if !meta.file_type().is_symlink() {
                     return true;
                 }
                 match super::resolved(step) {
@@ -716,6 +721,22 @@ fn home_dir() -> Option<PathBuf> {
 
 fn is_hidden(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().first() == Some(&b'.')
+}
+
+/// True for a folder that Windows keeps for itself on a drive, hidden and marked as
+/// the system's: the recycle bin, "System Volume Information". What lies in it is not
+/// the listener's music (in the bin, the files they threw away), and a scan passes it
+/// by as it does a hidden folder. (Elsewhere no folder is marked so.)
+#[cfg(windows)]
+fn is_system_folder(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_AND_SYSTEM: u32 = 0x2 | 0x4;
+    meta.is_dir() && meta.file_attributes() & HIDDEN_AND_SYSTEM == HIDDEN_AND_SYSTEM
+}
+
+#[cfg(not(windows))]
+fn is_system_folder(_meta: &fs::Metadata) -> bool {
+    false
 }
 
 /// True if a scan of the music folder `root` visits `path`: it lies under the folder and
@@ -1691,6 +1712,11 @@ fn walk(
                     return true;
                 }
                 if is_hidden(entry.file_name()) {
+                    return false;
+                }
+                // (Asked only where there are such folders: elsewhere it would cost a
+                // look at every entry for nothing.)
+                if cfg!(windows) && entry.metadata().is_ok_and(|meta| is_system_folder(&meta)) {
                     return false;
                 }
                 // A link out of the folder is followed, but not just anywhere.
