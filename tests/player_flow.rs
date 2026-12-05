@@ -245,17 +245,25 @@ impl Rig {
         stall_timeout: Duration,
         configure: impl FnOnce(&mut Engine) + Send + 'static,
     ) -> Self {
+        let config = PlayerConfig {
+            default_volume: 1.0,
+            stall_timeout,
+            ..Default::default()
+        };
+        Self::start_from(host, config, configure)
+    }
+
+    /// A rig whose player is set up as `config` says.
+    fn start_from(
+        host: TestHost,
+        config: PlayerConfig,
+        configure: impl FnOnce(&mut Engine) + Send + 'static,
+    ) -> Self {
         let host = Arc::new(host);
         let (renderer_tx, renderer_rx) =
             std::sync::mpsc::channel::<(Renderer, Arc<OutputSignals>)>();
-        let (player, player_thread) = player::spawn_with_engine(
-            host.clone(),
-            PlayerConfig {
-                default_volume: 1.0,
-                stall_timeout,
-                ..Default::default()
-            },
-            move |volume| {
+        let (player, player_thread) =
+            player::spawn_with_engine(host.clone(), config, move |volume| {
                 let (mut engine, renderer) =
                     Engine::new_offline(44_100, volume, ReplayGainSettings::default());
                 configure(&mut engine);
@@ -263,8 +271,7 @@ impl Rig {
                     .send((renderer, engine.output_signals()))
                     .expect("test is alive");
                 engine
-            },
-        );
+            });
         let (mut renderer, signals) = renderer_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("engine created");
@@ -1460,11 +1467,25 @@ fn an_invalidated_stream_or_a_device_change_continues_at_the_same_position() {
     assert_eq!(changed.notice, None);
 }
 
+/// How long the players of the rigs below keep a song silent after the system moved
+/// the sound (`PlayerConfig::reroute_settle`). Longer than a player's own second:
+/// the tests look at what happens "while the output settles" and do a few things in
+/// that time (wait for the output to come to rest, send a command, sleep a moment),
+/// which on a busy machine take longer than they should. With a second, a test that
+/// was held up found the song playing on already.
+const REROUTE_SETTLE: Duration = Duration::from_secs(3);
+
 /// A rig whose "output" is one the system routes by itself, as on Android: a stream
 /// that is reported lost there was ended for a change of the route, and the output is
 /// still there.
 fn rerouting_rig(host: TestHost) -> Rig {
-    Rig::start_configured(host, Duration::from_secs(15), |engine| {
+    let config = PlayerConfig {
+        default_volume: 1.0,
+        stall_timeout: Duration::from_secs(15),
+        reroute_settle: REROUTE_SETTLE,
+        ..Default::default()
+    };
+    Rig::start_from(host, config, |engine| {
         engine.set_offline_routed(Some(true));
     })
 }
@@ -1501,7 +1522,7 @@ fn a_song_plays_on_after_the_system_moved_the_sound_to_another_output() {
         s.state == PlayState::Playing
     });
     assert!(
-        moved.elapsed() >= Duration::from_millis(900),
+        moved.elapsed() >= REROUTE_SETTLE - Duration::from_millis(100),
         "not before the time a pause may take: {:?}",
         moved.elapsed()
     );
@@ -1540,7 +1561,7 @@ fn a_pause_that_follows_a_change_of_the_output_finds_the_song_silent() {
         let paused = rig.wait("paused", |s| s.state == PlayState::Paused);
         let frames = rig.frames_at_rest();
         // Well past the time the player waits for a pause: it stays one.
-        std::thread::sleep(Duration::from_millis(1_500));
+        std::thread::sleep(REROUTE_SETTLE + Duration::from_millis(500));
         let later = rig.player.snapshot();
         assert_eq!(later.state, PlayState::Paused, "pause first: {pause_first}");
         assert_eq!(rig.feeds(), 1, "no stream sounded on the new output");
