@@ -4,7 +4,7 @@
 //!
 //! Lyrics with time stamps (the LRC format, in a file or pasted into a tag) are kept
 //! with their times as well, so that the line being sung can be shown as it is sung.
-use lofty::file::{TaggedFile, TaggedFileExt};
+use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::tag::ItemKey;
 use std::path::Path;
 
@@ -37,7 +37,9 @@ pub struct Lyrics {
 }
 
 impl Lyrics {
-    fn from_raw(raw: &str) -> Option<Self> {
+    /// `length_ms` is how long the song is, where that is known: it tells how time
+    /// stamps are meant that can be read two ways (see [`timed_within`]).
+    fn from_raw(raw: &str, length_ms: Option<u64>) -> Option<Self> {
         // A tag can hold megabytes; no song's words do.
         let raw = match raw.char_indices().nth(MAX_RAW_CHARS) {
             Some((at, _)) => &raw[..at],
@@ -45,14 +47,14 @@ impl Lyrics {
         };
         Some(Self {
             plain: clean(raw)?,
-            timed: timed(raw),
+            timed: timed_within(raw, length_ms),
         })
     }
 
     /// Lyrics from a text as it comes (with or without time stamps): for those found
     /// on the internet. `None` when the text holds no words.
     pub fn from_text(raw: &str) -> Option<Self> {
-        Self::from_raw(raw)
+        Self::from_raw(raw, None)
     }
 
     /// Index of the line that is being sung at `position_ms`: the last one whose time
@@ -65,8 +67,19 @@ impl Lyrics {
     }
 }
 
+/// The lyrics of the song at `path`: from the tags of its file (`file`, where it
+/// could be read), else from a text file next to it.
+pub(crate) fn of_song(file: Option<&TaggedFile>, path: &Path) -> Option<Lyrics> {
+    let length_ms = file
+        .and_then(|file| u64::try_from(file.properties().duration().as_millis()).ok())
+        // (A file whose length could not be told says nothing about it.)
+        .filter(|length| *length > 0);
+    file.and_then(|file| from_tags(file, length_ms))
+        .or_else(|| sidecar(path, length_ms))
+}
+
 /// Lyrics from the tags of an opened file.
-pub(crate) fn from_tags(file: &TaggedFile) -> Option<Lyrics> {
+fn from_tags(file: &TaggedFile, length_ms: Option<u64>) -> Option<Lyrics> {
     let mut tags = Vec::new();
     tags.extend(file.primary_tag());
     tags.extend(file.tags());
@@ -78,18 +91,24 @@ pub(crate) fn from_tags(file: &TaggedFile) -> Option<Lyrics> {
         })
         // Korean from an old code page, declared as Latin-1 by the tag.
         .find_map(|raw| match super::legacy::repair(raw) {
-            Some(korean) => Lyrics::from_raw(&korean),
-            None => Lyrics::from_raw(raw),
+            Some(korean) => Lyrics::from_raw(&korean, length_ms),
+            None => Lyrics::from_raw(raw, length_ms),
         })
+}
+
+/// Lyrics from a text file next to a song of which nothing else is known.
+#[cfg(test)]
+pub(crate) fn from_sidecar(path: &Path) -> Option<Lyrics> {
+    sidecar(path, None)
 }
 
 /// Lyrics from a text file next to the song: a regular file (a pipe of that name would
 /// never deliver) no larger than any song's words.
-pub(crate) fn from_sidecar(path: &Path) -> Option<Lyrics> {
+fn sidecar(path: &Path, length_ms: Option<u64>) -> Option<Lyrics> {
     ["lrc", "txt"].into_iter().find_map(|extension| {
         let sidecar = path.with_extension(extension);
         let bytes = crate::storage::files::read_bounded(&sidecar, MAX_SIDECAR_BYTES).ok()??;
-        Lyrics::from_raw(&super::legacy::decode_file(&bytes)?)
+        Lyrics::from_raw(&super::legacy::decode_file(&bytes)?, length_ms)
     })
 }
 
@@ -120,8 +139,21 @@ fn without_time_stamps(line: &str) -> Option<&str> {
     Some(rest)
 }
 
-/// A time stamp's inside (`01:23.45`, `1:02:03`, `00:12`) in milliseconds.
-fn stamp_ms(tag: &str) -> Option<u32> {
+/// A time stamp's inside in milliseconds, read the ways it can be meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    /// Read by itself, the last part being seconds: `01:23.45`, `00:12`, and
+    /// `1:02:03` as an hour, two minutes and three seconds.
+    alone: Option<u32>,
+    /// Read as minutes, seconds and what follows them, written after a second colon
+    /// (`00:12:34` for `00:12.34`) as some programs do. Only three whole numbers can
+    /// be that.
+    with_colon: Option<u32>,
+}
+
+/// A time stamp's inside (`01:23.45`, `1:02:03`, `00:12`, `00:12:34`). `None` for
+/// what is no time either way.
+fn stamp(tag: &str) -> Option<Stamp> {
     let mut parts = tag.split(':');
     let (first, second, third) = (parts.next()?, parts.next()?, parts.next());
     if parts.next().is_some() {
@@ -132,22 +164,42 @@ fn stamp_ms(tag: &str) -> Option<u32> {
             .then(|| text.parse::<u32>().ok())
             .flatten()
     };
-    // The last part is seconds, with or without a fraction.
-    let seconds_text = third.unwrap_or(second);
-    let (seconds, fraction) = seconds_text.split_once('.').unwrap_or((seconds_text, ""));
-    let seconds = whole(seconds).filter(|s| *s < 60)?;
-    let millis = match fraction.len() {
-        0 => 0,
-        1..=3 if fraction.bytes().all(|b| b.is_ascii_digit()) => {
-            fraction.parse::<u32>().ok()? * 10u32.pow(3 - fraction.len() as u32)
+    // Up to three digits after the seconds: tenths, hundredths or thousandths.
+    let fraction_ms = |digits: &str| match digits.len() {
+        0 => Some(0),
+        1..=3 if digits.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(digits.parse::<u32>().ok()? * 10u32.pow(3 - digits.len() as u32))
         }
-        _ => return None,
+        _ => None,
     };
-    let minutes = match third {
-        Some(_) => whole(first)? * 60 + whole(second).filter(|m| *m < 60)?,
-        None => whole(first)?,
+    // The last part is seconds, with or without a fraction.
+    let last = third.unwrap_or(second);
+    let (seconds, fraction) = last.split_once('.').unwrap_or((last, ""));
+    // The third of three whole numbers: what a second colon may be the point of.
+    let after_colon = third.filter(|last| !last.is_empty() && !last.contains('.'));
+    let alone = || {
+        // (Three digits there are thousandths: no second is written so.)
+        if after_colon.is_some_and(|digits| digits.len() > 2) {
+            return None;
+        }
+        let seconds = whole(seconds).filter(|s| *s < 60)?;
+        let millis = fraction_ms(fraction)?;
+        let minutes = match third {
+            Some(_) => whole(first)? * 60 + whole(second).filter(|m| *m < 60)?,
+            None => whole(first)?,
+        };
+        Some((minutes * 60 + seconds) * 1000 + millis)
     };
-    Some((minutes * 60 + seconds) * 1000 + millis)
+    let with_colon = || {
+        let millis = fraction_ms(after_colon?)?;
+        let seconds = whole(second).filter(|s| *s < 60)?;
+        Some((whole(first)? * 60 + seconds) * 1000 + millis)
+    };
+    let stamp = Stamp {
+        alone: alone(),
+        with_colon: with_colon(),
+    };
+    (stamp.alone.is_some() || stamp.with_colon.is_some()).then_some(stamp)
 }
 
 /// The text without the per-word time stamps of "enhanced" LRC (`<00:12.34>`).
@@ -163,7 +215,7 @@ fn without_word_stamps(text: &str) -> String {
         // end once for each of them).
         let close = inner.bytes().take(MAX_STAMP_BYTES).position(|b| b == b'>');
         match close {
-            Some(close) if stamp_ms(&inner[..close]).is_some() => rest = &inner[close + 1..],
+            Some(close) if stamp(&inner[..close]).is_some() => rest = &inner[close + 1..],
             _ => {
                 out.push('<');
                 rest = inner;
@@ -189,22 +241,34 @@ const MAX_STAMP_BYTES: usize = 16;
 
 /// The lines of synchronised lyrics with their times, in the order they are sung.
 /// `None` when the text carries no time stamps.
+#[cfg(test)]
 pub(crate) fn timed(raw: &str) -> Option<Vec<TimedLine>> {
+    timed_within(raw, None)
+}
+
+/// [`timed`] for a song that is `length_ms` long, where that is known.
+///
+/// Three whole numbers in a stamp are hours, minutes and seconds in some files and
+/// minutes, seconds and hundredths in others (`[00:12:34]`). One text is written one
+/// way. It is the second way when a stamp says so itself (no minute has an 80th
+/// second), or when the words would otherwise go on long after the song is over.
+/// Else such stamps are hours, as a long recording has them.
+fn timed_within(raw: &str, length_ms: Option<u64>) -> Option<Vec<TimedLine>> {
     let raw = raw
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    let mut lines: Vec<TimedLine> = Vec::new();
+    let mut found: Vec<(Stamp, String)> = Vec::new();
     // "[offset:+250]": the whole text is 250 ms early, i.e. shown that much sooner.
     let mut offset_ms: i64 = 0;
     for line in raw.split('\n') {
         let mut rest = line.trim_start();
-        let mut stamps: Vec<u32> = Vec::new();
+        let mut stamps: Vec<Stamp> = Vec::new();
         while let Some(inner) = rest.strip_prefix('[') {
             let Some((tag, after)) = inner.split_once(']') else {
                 break;
             };
-            if let Some(at) = stamp_ms(tag) {
+            if let Some(at) = stamp(tag) {
                 if stamps.len() < MAX_STAMPS_PER_LINE {
                     stamps.push(at);
                 }
@@ -227,16 +291,39 @@ pub(crate) fn timed(raw: &str) -> Option<Vec<TimedLine>> {
             .chars()
             .take(MAX_LINE_CHARS)
             .collect();
-        for at_ms in stamps {
-            if lines.len() < MAX_TIMED_LINES {
-                lines.push(TimedLine {
-                    at_ms,
-                    text: text.clone(),
-                    also: Vec::new(),
-                });
+        for at in stamps {
+            if found.len() < MAX_TIMED_LINES {
+                found.push((at, text.clone()));
             }
         }
     }
+    let with_colon = found
+        .iter()
+        .any(|(at, _)| at.alone.is_none() && at.with_colon.is_some())
+        || length_ms.is_some_and(|length| {
+            // (Twice the length: a text written for a longer cut of the song, or a
+            // length that was only estimated, does not turn hours into hundredths.)
+            found
+                .iter()
+                .filter(|(at, _)| at.with_colon.is_some())
+                .filter_map(|(at, _)| at.alone)
+                .any(|as_hours| u64::from(as_hours) > length.saturating_mul(2))
+        });
+    let mut lines: Vec<TimedLine> = found
+        .into_iter()
+        .filter_map(|(at, text)| {
+            let at_ms = if with_colon {
+                at.with_colon.or(at.alone)
+            } else {
+                at.alone
+            }?;
+            Some(TimedLine {
+                at_ms,
+                text,
+                also: Vec::new(),
+            })
+        })
+        .collect();
     for line in &mut lines {
         line.at_ms = (i64::from(line.at_ms) - offset_ms).clamp(0, i64::from(u32::MAX)) as u32;
     }
@@ -348,7 +435,7 @@ mod tests {
         // A pause stamp followed by words at the same moment: the words.
         assert_eq!(lines[1].text, "두 번째 줄");
         assert!(lines[1].also.is_empty());
-        let lyrics = Lyrics::from_raw(raw).expect("lyrics");
+        let lyrics = Lyrics::from_text(raw).expect("lyrics");
         assert_eq!(lyrics.line_at(1_500), Some(0));
         assert_eq!(lyrics.line_at(6_000), Some(1));
         // Five credit lines stacked at the start: none is lost.
@@ -363,6 +450,11 @@ mod tests {
             shown,
             ["제목", "가수", "작사", "작곡", "편곡", "첫 줄", "둘째 줄"]
         );
+    }
+
+    /// A time stamp read by itself.
+    fn stamp_ms(tag: &str) -> Option<u32> {
+        stamp(tag).and_then(|stamp| stamp.alone)
     }
 
     #[test]
@@ -385,8 +477,103 @@ mod tests {
             ":",
             "1:",
         ] {
-            assert_eq!(stamp_ms(not_one), None, "{not_one:?}");
+            assert_eq!(stamp(not_one), None, "{not_one:?}");
         }
+    }
+
+    /// Some programs write the hundredths after a second colon (`[00:12:34]` for
+    /// `[00:12.34]`). A text written so says it itself, where a stamp could not be
+    /// hours, minutes and seconds: no minute has an 80th second.
+    #[test]
+    fn hundredths_after_a_colon_are_not_taken_for_seconds() {
+        assert_eq!(
+            lines("[00:10:50]a\n[00:15:80]b\n[00:20:00]c"),
+            [
+                (10_500, "a".to_string()),
+                (15_800, "b".to_string()),
+                (20_000, "c".to_string()),
+            ]
+        );
+        // Thousandths written so, and the stamps of single words.
+        assert_eq!(
+            lines("[00:10:500]<00:10:500>a <00:11:750>b\n[01:15:250]c"),
+            [(10_500, "a b".to_string()), (75_250, "c".to_string())]
+        );
+        assert_eq!(
+            clean("[00:10:50]a\n[00:15:80]b").as_deref(),
+            Some("a\nb"),
+            "the words alone"
+        );
+        // A stamp of such a text that could be hours is read as the others are.
+        let read = stamp("00:10:50").expect("a stamp");
+        assert_eq!((read.alone, read.with_colon), (Some(650_000), Some(10_500)));
+        assert_eq!(stamp("00:15:80").and_then(|s| s.alone), None);
+        assert_eq!(stamp("00:75:10"), None, "no minute has 75 seconds either");
+        // With a point the last part is seconds, whatever the text does elsewhere.
+        assert_eq!(
+            lines("[0:00:10.50]a\n[00:15:80]b"),
+            [(10_500, "a".to_string()), (15_800, "b".to_string())]
+        );
+    }
+
+    /// Hours, minutes and seconds stay what they are where nothing says otherwise: a
+    /// long recording has such stamps.
+    #[test]
+    fn stamps_that_are_plainly_hours_stay_hours() {
+        let long = "[0:59:58]a\n[1:00:02]b\n[1:02:03]c";
+        let hours = [
+            (3_598_000, "a".to_string()),
+            (3_602_000, "b".to_string()),
+            (3_723_000, "c".to_string()),
+        ];
+        assert_eq!(lines(long), hours);
+        let within = |raw: &str, length_ms: u64| -> Vec<(u32, String)> {
+            timed_within(raw, Some(length_ms))
+                .expect("synchronised lyrics")
+                .into_iter()
+                .map(|line| (line.at_ms, line.text))
+                .collect()
+        };
+        // In a recording of that length, and in one cut a little shorter.
+        assert_eq!(within(long, 4_000_000), hours);
+        assert_eq!(within(long, 3_000_000), hours);
+        // With a point a stamp is hours whatever the song is.
+        assert_eq!(
+            within("[1:02:03.5]a\n[1:02:04.0]b", 240_000),
+            [(3_723_500, "a".to_string()), (3_724_000, "b".to_string())]
+        );
+    }
+
+    /// A text whose stamps could all be hours, next to a song of four minutes: read
+    /// as hours its words would be sung for twenty minutes. They are hundredths.
+    #[test]
+    fn stamps_that_would_outlast_the_song_are_hundredths() {
+        let raw = "[00:10:50]a\n[00:15:20]b\n[00:20:00]c";
+        let at = |length_ms: Option<u64>| -> Vec<u32> {
+            timed_within(raw, length_ms)
+                .expect("synchronised lyrics")
+                .into_iter()
+                .map(|line| line.at_ms)
+                .collect()
+        };
+        assert_eq!(at(Some(240_000)), [10_500, 15_200, 20_000]);
+        // Nothing known of the song, or a recording long enough: hours as before.
+        assert_eq!(at(None), [650_000, 920_000, 1_200_000]);
+        assert_eq!(at(Some(3_600_000)), [650_000, 920_000, 1_200_000]);
+
+        // The same through a song's file: a second of sound, the words next to it.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gap_a.flac");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let song = dir.path().join("song.flac");
+        std::fs::copy(fixture, &song).expect("copy fixture");
+        std::fs::write(
+            dir.path().join("song.lrc"),
+            "[00:00:10]a\n[00:00:30]b\n[00:00:50]c",
+        )
+        .expect("write");
+        let lines = read(&song).and_then(|lyrics| lyrics.timed).expect("timed");
+        let times: Vec<u32> = lines.iter().map(|line| line.at_ms).collect();
+        assert_eq!(times, [100, 300, 500]);
     }
 
     #[test]
@@ -431,7 +618,7 @@ mod tests {
     #[test]
     fn the_line_being_sung() {
         let lyrics =
-            Lyrics::from_raw("[00:10.00]하나\n[00:20.00]둘\n[00:30.00]셋").expect("lyrics");
+            Lyrics::from_text("[00:10.00]하나\n[00:20.00]둘\n[00:30.00]셋").expect("lyrics");
         assert_eq!(lyrics.plain, "하나\n둘\n셋");
         assert_eq!(lyrics.line_at(0), None, "before the first line");
         assert_eq!(lyrics.line_at(9_999), None);
@@ -440,7 +627,7 @@ mod tests {
         assert_eq!(lyrics.line_at(20_000), Some(1));
         assert_eq!(lyrics.line_at(3_600_000), Some(2), "the last line stays");
         // Lyrics without times have no "line being sung".
-        let plain = Lyrics::from_raw("하나\n둘").expect("lyrics");
+        let plain = Lyrics::from_text("하나\n둘").expect("lyrics");
         assert_eq!(
             (plain.timed.is_some(), plain.line_at(15_000)),
             (false, None)
@@ -560,7 +747,7 @@ mod tests {
         let held: usize = lines.iter().map(|l| l.text.len()).sum();
         assert!(held <= (MAX_STAMPS_PER_LINE + 1) * MAX_LINE_CHARS, "{held}");
         // What is looked at of a tag is bounded as well.
-        let lyrics = Lyrics::from_raw(&"la\n".repeat(1_000_000)).expect("lyrics");
+        let lyrics = Lyrics::from_text(&"la\n".repeat(1_000_000)).expect("lyrics");
         assert!(lyrics.plain.len() <= MAX_RAW_CHARS);
     }
 

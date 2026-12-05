@@ -168,10 +168,7 @@ pub fn read(path: &Path) -> Details {
     let lyrics = if sheet_track {
         None
     } else {
-        tagged
-            .as_ref()
-            .and_then(lyrics::from_tags)
-            .or_else(|| lyrics::from_sidecar(path))
+        lyrics::of_song(tagged.as_ref(), path)
     };
     Details {
         credits,
