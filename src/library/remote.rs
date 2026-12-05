@@ -128,12 +128,15 @@ impl Library {
         id < 0
     }
 
-    /// Keeps tracks of a media server so that they can be queued, and returns their
-    /// ids in the same order (a track that is kept already keeps its id; one that
-    /// could not be kept is left out). Their covers are fetched in the background.
-    pub fn add_remote(self: &Arc<Self>, tracks: &[RemoteTrack]) -> Vec<TrackId> {
+    /// Keeps tracks of a media server so that they can be queued, and returns the id
+    /// of each, in their order: `None` for one that could not be kept (an address
+    /// the app does not follow, a row the database did not take), so that the one
+    /// at a place is the one that was given at that place. A track that is kept
+    /// already keeps its id. Their covers are fetched in the background. Blocking
+    /// (it writes to the database): not for a frame of the window.
+    pub fn add_remote(self: &Arc<Self>, tracks: &[RemoteTrack]) -> Vec<Option<TrackId>> {
         let now = unix_now();
-        let mut ids = Vec::with_capacity(tracks.len());
+        let mut ids: Vec<Option<TrackId>> = vec![None; tracks.len()];
         let mut wanted_art: Vec<String> = Vec::new();
         {
             let db = lock(&self.inner.db);
@@ -141,9 +144,8 @@ impl Library {
             // of which would otherwise be written to the disk by itself. (Without
             // one, should it not begin, they are written one by one as before.)
             let batch = db.batch();
-            let mut catalog = lock(&self.inner.remote);
-            let mut all = (*catalog.tracks).clone();
-            for track in tracks {
+            let mut written: Vec<(usize, RemoteRow)> = Vec::with_capacity(tracks.len());
+            for (place, track) in tracks.iter().enumerate() {
                 if crate::model::http_address(std::path::Path::new(&track.url)).is_none() {
                     continue;
                 }
@@ -174,6 +176,32 @@ impl Library {
                         continue;
                     }
                 }
+                written.push((place, row));
+            }
+            // Only once the rows are in the database for good are they kept here and
+            // told of. Where the transaction fails as it is finished, none of them
+            // is in it, and the numbers it gave out are given out again, to other
+            // tracks: an id told of now would name one of those later, in the queue.
+            let in_database = match batch {
+                Ok(batch) => match batch.commit() {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(%err, "could not keep a server's tracks");
+                        false
+                    }
+                },
+                Err(_) => true,
+            };
+            let mut catalog = lock(&self.inner.remote);
+            if !in_database {
+                // (What was kept before is as it was, in the database and here.)
+                for (place, row) in &written {
+                    ids[*place] = catalog.by_url.get(&row.url).copied();
+                }
+                return ids;
+            }
+            let mut all = (*catalog.tracks).clone();
+            for (place, mut row) in written {
                 let id = -row.id;
                 // A cover fetched before stays while the cover's address is the same.
                 let known = catalog.extra.get(&id).map(|(_, art)| art.clone());
@@ -197,14 +225,9 @@ impl Library {
                     .extra
                     .insert(id, (row.server.clone(), row.art_url.clone()));
                 all.insert(id, Arc::new(track_of(&row)));
-                ids.push(id);
+                ids[place] = Some(id);
             }
             catalog.tracks = Arc::new(all);
-            if let Ok(batch) = batch
-                && let Err(err) = batch.commit()
-            {
-                tracing::warn!(%err, "could not keep a server's tracks");
-            }
         }
         self.inner.remote_generation.fetch_add(1, Ordering::Release);
         self.inner.notify();

@@ -10,10 +10,13 @@
 use super::icons::{self, Icon};
 use super::{Action, OneumApp, theme, widgets};
 use crate::app::settings::SavedServer;
+use crate::library::LibraryError;
 use crate::library::remote::RemoteTrack;
+use crate::model::TrackId;
 use crate::net::folders::{self, Credentials, Folder};
 use crate::net::{NetError, dav, ssdp, upnp};
 use crate::platform::secrets::Secret;
+use crate::playback::Command;
 use eframe::egui::{self, Align2, RichText, Sense, Ui};
 use std::collections::VecDeque;
 use std::net::ToSocketAddrs;
@@ -770,6 +773,47 @@ fn length(ms: u64) -> String {
     }
 }
 
+/// What is done with tracks of a server once they are kept (see
+/// `OneumApp::keep_and_hand_on`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandOn {
+    /// The folder plays from the track at this place among those that were given.
+    PlayFrom(usize),
+    /// All of them play, from the first.
+    PlayAll,
+    PlayNext,
+    Enqueue,
+}
+
+impl HandOn {
+    /// The word for the player, given what `Library::add_remote` answered for the
+    /// tracks (the id of each, `None` for one that could not be kept). Those that
+    /// were kept go to the player, and a folder that plays from one song begins at
+    /// that song, wherever it stands among those that were kept. `None` where there
+    /// is nothing to do: none was kept, or the song to begin at was not.
+    fn command(self, kept: &[Option<TrackId>]) -> Option<Command> {
+        let tracks: Vec<TrackId> = kept.iter().flatten().copied().collect();
+        if tracks.is_empty() {
+            return None;
+        }
+        Some(match self {
+            HandOn::PlayFrom(place) => {
+                kept.get(place).copied().flatten()?;
+                Command::PlayTracks {
+                    tracks,
+                    start_index: kept[..place].iter().flatten().count(),
+                }
+            }
+            HandOn::PlayAll => Command::PlayTracks {
+                tracks,
+                start_index: 0,
+            },
+            HandOn::PlayNext => Command::PlayNext(tracks),
+            HandOn::Enqueue => Command::Enqueue(tracks),
+        })
+    }
+}
+
 impl OneumApp {
     /// Every frame: what the network threads brought, and a server added by its
     /// address into the settings.
@@ -798,8 +842,10 @@ impl OneumApp {
         }
     }
 
-    /// The network view: the servers, or the folder that is open on one.
-    pub(super) fn network_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    /// The network view: the servers, or the folder that is open on one. (Nothing
+    /// here is done through the frame's actions any more: a server's tracks are kept
+    /// first, on the edit thread, which then tells the player itself.)
+    pub(super) fn network_view(&mut self, ui: &mut Ui, _actions: &mut Vec<Action>) {
         let s = self.s();
         let touch = theme::touch(ui.ctx());
         if !self.network.searched {
@@ -813,7 +859,7 @@ impl OneumApp {
             }
             self.network_servers(ui);
         } else {
-            self.network_folder(ui, actions);
+            self.network_folder(ui);
         }
     }
 
@@ -939,7 +985,7 @@ impl OneumApp {
         }
     }
 
-    fn network_folder(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn network_folder(&mut self, ui: &mut Ui) {
         let s = self.s();
         let touch = theme::touch(ui.ctx());
         let playable = self.network.playable();
@@ -1096,18 +1142,43 @@ impl OneumApp {
                 Some((place, what)) if what != 0 => vec![playable[place].1.clone()],
                 _ => playable.iter().map(|(_, track)| track.clone()).collect(),
             };
-            let ids = self.core.library.add_remote(&tracks);
-            if ids.is_empty() {
-                return;
-            }
-            actions.push(match act {
-                Some((place, 0)) => Action::PlayTracks(ids, place),
-                Some((_, 1)) => Action::PlayNext(ids),
-                Some(_) => Action::Enqueue(ids),
-                None if play_all => Action::PlayTracks(ids, 0),
-                None => Action::Enqueue(ids),
-            });
+            self.keep_and_hand_on(
+                tracks,
+                match act {
+                    Some((place, 0)) => HandOn::PlayFrom(place),
+                    Some((_, 1)) => HandOn::PlayNext,
+                    Some(_) => HandOn::Enqueue,
+                    None if play_all => HandOn::PlayAll,
+                    None => HandOn::Enqueue,
+                },
+            );
         }
+    }
+
+    /// Keeps tracks of a server (`Library::add_remote`) and hands them to the player.
+    /// On the edit thread, like every write to the library's database: that may be
+    /// held for long (a scan, a folder being removed), and a frame must not wait for
+    /// it. What the player gets is what was kept: the song that was pressed is found
+    /// by itself, not by its place among those that were given, since one before it
+    /// may not have been kept; and where it was not kept itself, nothing is played in
+    /// its place and that is told.
+    fn keep_and_hand_on(&mut self, tracks: Vec<RemoteTrack>, then: HandOn) {
+        if tracks.is_empty() {
+            return;
+        }
+        let core = self.core.clone();
+        self.edit(move |_| {
+            let kept = core.library.add_remote(&tracks);
+            match then.command(&kept) {
+                Some(command) => {
+                    core.player.send(command);
+                    None
+                }
+                None => Some(super::AppEvent::EditFailed(LibraryError::Io(
+                    std::io::Error::other("a server's tracks could not be kept"),
+                ))),
+            }
+        });
     }
 
     /// The network view by words, for verification scripts (see `automation`).
@@ -1182,10 +1253,7 @@ impl OneumApp {
                     };
                     let tracks: Vec<RemoteTrack> =
                         playable.iter().map(|(_, track)| track.clone()).collect();
-                    let ids = self.core.library.add_remote(&tracks);
-                    if !ids.is_empty() {
-                        self.apply(Action::PlayTracks(ids, place));
-                    }
+                    self.keep_and_hand_on(tracks, HandOn::PlayFrom(place));
                 }
                 None => {}
             },
@@ -1269,6 +1337,46 @@ fn section(ui: &mut Ui, title: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The song of a server's folder that was pressed is the one the folder plays
+    /// from, though a track before it could not be kept (it was found by its place
+    /// among those that were given, and a later song played in its stead); where it
+    /// could not be kept itself, nothing plays in its place. The rest takes what
+    /// was kept.
+    #[test]
+    fn the_song_that_was_pressed_is_the_one_that_plays() {
+        let kept = [Some(-1), None, Some(-3), Some(-4)];
+        let play = |start_index| {
+            Some(Command::PlayTracks {
+                tracks: vec![-1, -3, -4],
+                start_index,
+            })
+        };
+        assert_eq!(HandOn::PlayFrom(0).command(&kept), play(0));
+        assert_eq!(HandOn::PlayFrom(2).command(&kept), play(1));
+        assert_eq!(HandOn::PlayFrom(3).command(&kept), play(2));
+        assert_eq!(HandOn::PlayFrom(1).command(&kept), None);
+        assert_eq!(HandOn::PlayFrom(9).command(&kept), None);
+        assert_eq!(HandOn::PlayAll.command(&kept), play(0));
+        assert_eq!(
+            HandOn::PlayNext.command(&kept),
+            Some(Command::PlayNext(vec![-1, -3, -4]))
+        );
+        assert_eq!(
+            HandOn::Enqueue.command(&[None, Some(-7)]),
+            Some(Command::Enqueue(vec![-7]))
+        );
+        // None of them was kept: nothing to tell the player.
+        for then in [
+            HandOn::PlayFrom(0),
+            HandOn::PlayAll,
+            HandOn::PlayNext,
+            HandOn::Enqueue,
+        ] {
+            assert_eq!(then.command(&[None, None]), None, "{then:?}");
+            assert_eq!(then.command(&[]), None, "{then:?}");
+        }
+    }
 
     fn resource(url: &str, mime: &str) -> upnp::Resource {
         upnp::Resource {

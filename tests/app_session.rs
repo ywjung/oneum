@@ -452,18 +452,22 @@ fn a_queue_with_tracks_of_a_media_server_survives_a_restart() {
     let library = open(dir.path());
     let local = library.import_files(&[music.join("하나.wav")])[0];
     let first = "http://127.0.0.1:9/media/1.flac";
-    let remote = library.add_remote(&[
+    let added = library.add_remote(&[
         server_track(first, "첫 곡"),
         server_track("http://127.0.0.1:9/media/2.flac", "둘째 곡"),
         // Not an address the app follows: left out.
         server_track("ftp://127.0.0.1/3.flac", "셋째"),
         server_track("http://127.0.0.1:9/media/4.flac", "대기열에 넣지 않은 곡"),
     ]);
+    // (Each is told of at its own place: the one that was left out has none.)
+    assert_eq!(added.len(), 4);
+    assert_eq!(added[2], None);
+    let remote: Vec<i64> = added.into_iter().flatten().collect();
     assert_eq!(remote.len(), 3);
     assert!(remote.iter().all(|id| *id < 0), "{remote:?}");
     assert_eq!(
         library.add_remote(&[server_track(first, "첫 곡 (새 제목)")]),
-        vec![remote[0]],
+        vec![Some(remote[0])],
         "the same address is the same track"
     );
     // Not part of the library: its lists do not have them, and what belongs to the
@@ -524,6 +528,64 @@ fn a_queue_with_tracks_of_a_media_server_survives_a_restart() {
     assert!(library.track(remote[2]).is_none());
 }
 
+/// Tracks of a server that the database did not take in the end (the write of all of
+/// them failed as it was finished) are not told of as kept. Their numbers are given
+/// out again, to the next tracks that are kept: told of, they would be in the queue,
+/// and the queue would play those other tracks in their places.
+#[test]
+fn a_servers_tracks_that_were_not_kept_in_the_end_are_not_told_of() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let library = open(dir.path());
+    let address = |n: u32| format!("http://127.0.0.1:9/media/{n}.flac");
+    let track = |n: u32| server_track(&address(n), &format!("곡 {n}"));
+    let known = library.add_remote(&[track(1)]);
+    let known: Vec<i64> = known.into_iter().flatten().collect();
+    assert_eq!(known.len(), 1);
+
+    // The database takes every row and refuses them together at the end (a rule
+    // that is looked at when the transaction is finished stands in for a full disk).
+    let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+    db.execute_batch(
+        "CREATE TABLE trap (x INTEGER REFERENCES remote_tracks(id) \
+             DEFERRABLE INITIALLY DEFERRED); \
+         CREATE TRIGGER spring AFTER INSERT ON remote_tracks \
+         BEGIN INSERT INTO trap VALUES (-1); END;",
+    )
+    .expect("trap");
+    let refused = library.add_remote(&[track(1), track(2), track(3)]);
+    db.execute_batch("DROP TRIGGER spring; DROP TABLE trap;")
+        .expect("no trap");
+    assert_eq!(
+        library.remote_tracks().len(),
+        1,
+        "only what the database holds is kept"
+    );
+
+    assert_eq!(
+        refused,
+        [Some(known[0]), None, None],
+        "what was kept before is kept still; the others are not told of"
+    );
+    let later: Vec<i64> = library
+        .add_remote(&[track(4), track(5)])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(later.len(), 2);
+    // Whatever was told of a track is that track, then and afterwards.
+    let names = |ids: &[i64], numbers: &[u32]| {
+        for (id, n) in ids.iter().zip(numbers) {
+            let track = library
+                .track(*id)
+                .expect("a track that was told of is kept");
+            assert_eq!(track.path, Path::new(&address(*n)), "id {id}");
+        }
+    };
+    names(&known, &[1]);
+    names(&later, &[4, 5]);
+    assert!(!later.contains(&known[0]));
+}
+
 /// A cover is asked for once per address, however often its tracks are added while
 /// it is on its way, and every track that waited for it gets it.
 #[test]
@@ -563,6 +625,8 @@ fn a_servers_cover_is_fetched_once_for_all_who_wait_for_it() {
     let first = library.add_remote(&[track(1), track(2)]);
     let again = library.add_remote(&[track(1), track(2), track(3)]);
     assert_eq!(first, again[..2]);
+    let again: Vec<i64> = again.into_iter().flatten().collect();
+    assert_eq!(again.len(), 3);
     let started = std::time::Instant::now();
     let with_cover = || {
         again
