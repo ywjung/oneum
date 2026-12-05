@@ -3,6 +3,7 @@
 //! [`MenuAction`]s, so both go through one code path. The keyboard shortcuts that a
 //! system menu would handle are handled here too, with Ctrl in the place of ⌘.
 use super::OneumApp;
+use super::keys::KeyPresses;
 use crate::i18n::Strings;
 use crate::platform::MenuAction;
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
@@ -174,6 +175,40 @@ fn is_text_editing_key(key: Key) -> bool {
     )
 }
 
+/// Whether a command goes on being done while the key of its shortcut is held: the
+/// steps do (the next song, a little further in the song, a little louder). Every
+/// other command is done once per press: held a moment too long, a shortcut flipped
+/// the song's heart on and on, queued the song again and again, asked its question
+/// anew at every press the held key sent.
+fn repeats_while_held(action: MenuAction) -> bool {
+    matches!(
+        action,
+        MenuAction::Next
+            | MenuAction::Previous
+            | MenuAction::SeekForward
+            | MenuAction::SeekBack
+            | MenuAction::VolumeUp
+            | MenuAction::VolumeDown
+    )
+}
+
+/// Takes the presses of `shortcut` out of the pass's input (a held key's too: nothing
+/// drawn after the menus takes them for its own), and says whether its command is to
+/// be carried out: when the key was pressed for it, or is held for a step.
+fn take_shortcut(
+    ctx: &egui::Context,
+    presses: &KeyPresses,
+    shortcut: &KeyboardShortcut,
+    action: MenuAction,
+) -> bool {
+    let (taken, pressed) = ctx.input_mut(|input| {
+        // (Asked first: a press that was taken is pressed no more.)
+        let pressed = presses.pressed(input, shortcut.logical_key);
+        (input.consume_shortcut(shortcut), pressed)
+    });
+    taken && (pressed || repeats_while_held(action))
+}
+
 impl OneumApp {
     /// The menu bar itself, as the topmost strip of the window.
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -253,7 +288,7 @@ impl OneumApp {
             if self.phone_mode && !on_phone(action) {
                 continue;
             }
-            if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            if take_shortcut(ctx, &self.key_presses, &shortcut, action) {
                 dispatch(action);
             }
         }
@@ -383,6 +418,73 @@ mod tests {
         assert_eq!(action_of(CMD, Key::O), Some(MenuAction::OpenFiles));
         assert_eq!(action_of(CMD_ALT, Key::I), Some(MenuAction::SongInfo));
         assert_eq!(action_of(CMD, Key::I), Some(MenuAction::ToggleInfo));
+    }
+
+    /// A shortcut that is held down does its command once, like the key of a press
+    /// (the heart of the song flipped on and on, the song was queued again and again,
+    /// a question was asked anew at every press the held key sent); let go of and
+    /// pressed again, once more. The steps go on while their key is held: the next
+    /// song, a little further in the song, a little louder. The presses a held key
+    /// sends are taken out of the input all the same: nothing behind takes them.
+    #[test]
+    fn a_held_shortcut_does_its_command_once_unless_it_is_a_step() {
+        let list = shortcuts(&KO);
+        let shortcut_of = |action: MenuAction| {
+            list.iter()
+                .find(|(_, a)| *a == action)
+                .map(|(shortcut, _)| *shortcut)
+                .unwrap_or_else(|| panic!("{action:?} has no shortcut"))
+        };
+        let steps = [
+            MenuAction::Next,
+            MenuAction::Previous,
+            MenuAction::SeekForward,
+            MenuAction::SeekBack,
+            MenuAction::VolumeUp,
+            MenuAction::VolumeDown,
+        ];
+        for (_, action) in &list {
+            let action = *action;
+            let shortcut = shortcut_of(action);
+            let ctx = egui::Context::default();
+            let mut presses = KeyPresses::default();
+            // One pass: whether the command is done, and whether the key is still
+            // there for what is drawn after the menus' shortcuts.
+            let mut pass = |time: f64, pressed: &[bool]| {
+                let events = pressed
+                    .iter()
+                    .map(|&pressed| egui::Event::Key {
+                        key: shortcut.logical_key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: shortcut.modifiers,
+                    })
+                    .collect();
+                let input = egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut seen = (false, false);
+                let mut output = ctx.run_ui(input, |ui| {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    ui.ctx().input_mut(|input| presses.begin_pass(frame, input));
+                    let done = take_shortcut(ui.ctx(), &presses, &shortcut, action);
+                    let left = ui.ctx().input(|i| i.key_pressed(shortcut.logical_key));
+                    seen = (done, left);
+                });
+                output.textures_delta.clear();
+                seen
+            };
+            let step = steps.contains(&action);
+            assert_eq!(pass(1.0, &[true]), (true, false), "{action:?} pressed");
+            assert_eq!(pass(1.5, &[true]), (step, false), "{action:?} held");
+            assert_eq!(pass(1.55, &[true, true]), (step, false), "{action:?} held");
+            assert_eq!(pass(1.6, &[false]), (false, false));
+            assert_eq!(pass(1.7, &[true]), (true, false), "{action:?} again");
+            assert_eq!(pass(1.8, &[false, true]), (true, false));
+        }
     }
 
     #[test]
