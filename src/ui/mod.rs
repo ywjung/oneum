@@ -481,7 +481,7 @@ enum PickFor {
 }
 
 /// Requests from the menu bar that need the window.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UiRequest {
     Settings,
     OpenFiles,
@@ -508,6 +508,55 @@ enum UiRequest {
     SongToggleFavorite,
     SongShowInFinder,
     SongInfo,
+}
+
+impl UiRequest {
+    /// Whether the request is about the window: it opens something in it or changes
+    /// what it shows. The others act on songs or on the volume and do their work
+    /// without it. (Every request is named: one that is added has to be decided.)
+    fn needs_window(self) -> bool {
+        match self {
+            Self::Settings
+            | Self::OpenFiles
+            | Self::AddFolder
+            | Self::NewPlaylist
+            | Self::NewSmartPlaylist
+            | Self::RelinkMissing
+            | Self::ImportPlaylist
+            | Self::Find
+            | Self::GoToCurrent
+            | Self::ToggleQueue
+            | Self::ToggleInfo
+            | Self::ToggleMeter
+            | Self::MiniPlayer
+            | Self::Equalizer
+            | Self::UserGuide
+            | Self::PlaylistRename
+            | Self::PlaylistExport
+            | Self::PlaylistDelete
+            | Self::SongInfo => true,
+            Self::ToggleMute
+            | Self::SongPlay
+            | Self::SongPlayNext
+            | Self::SongAddToQueue
+            | Self::SongToggleFavorite
+            | Self::SongShowInFinder => false,
+        }
+    }
+
+    /// Whether the request is carried out, with a question or a form open over the
+    /// window (`question_open`) or not. While one is open, what is about the window
+    /// is not: it would open a second window over the question, replace it, or
+    /// change what lies behind it, and the keys typed into the upper window were the
+    /// answer to the one under it ("New Smart Playlist" over "Delete this
+    /// playlist?": Return in the form's name deleted the playlist). What acts on
+    /// songs or the volume goes on working.
+    ///
+    /// The one rule for every request, on a desk and on a phone: a request that is
+    /// added is decided in [`Self::needs_window`].
+    fn goes_ahead(self, question_open: bool) -> bool {
+        !(question_open && self.needs_window())
+    }
 }
 
 /// Timings reported by verification dumps (cost: a few `Instant` reads per frame).
@@ -1092,15 +1141,7 @@ impl OneumApp {
             };
             // Commands that act on songs or the volume do their work without the window;
             // bringing a hidden window back for them would be an unwanted side effect.
-            let needs_window = !matches!(
-                request,
-                UiRequest::ToggleMute
-                    | UiRequest::SongPlay
-                    | UiRequest::SongPlayNext
-                    | UiRequest::SongAddToQueue
-                    | UiRequest::SongToggleFavorite
-                    | UiRequest::SongShowInFinder
-            );
+            let needs_window = request.needs_window();
             if let Ok(mut queue) = requests.lock() {
                 queue.push(request);
             }
@@ -1581,6 +1622,12 @@ impl OneumApp {
     }
 
     fn handle_request(&mut self, request: UiRequest) {
+        // A question or a form is open over the window (on a desk and on a phone
+        // alike): what is about the window is not done behind it or over it. See
+        // `UiRequest::goes_ahead`.
+        if !request.goes_ahead(self.dialog.is_some() || self.form_open()) {
+            return;
+        }
         if self.phone_mode {
             return self.phone_request(request);
         }
@@ -1594,10 +1641,11 @@ impl OneumApp {
             UiRequest::NewSmartPlaylist => self.open_smart_editor(None),
             UiRequest::RelinkMissing => self.open_relink(None),
             UiRequest::ImportPlaylist => self.pick_playlist_to_import(),
-            // (Not behind what is open over the window: the keyboard would go to the
-            // search field under it, and what is typed with it.)
+            // (Not behind a sheet that is open over the window, as not behind a question
+            // or a form: the keyboard would go to the search field under it, and what
+            // is typed with it.)
             UiRequest::Find => {
-                if self.dialog.is_none() && !self.form_open() && !self.sheet_open() {
+                if !self.sheet_open() {
                     self.focus_search = true;
                 }
             }
@@ -5000,6 +5048,57 @@ t8  INFO memory: mappings=3100 this run\n";
         let mut history = vec![Nav::Playlist(6)];
         assert_eq!(back_from(&mut history, &smarts, &playlists), None);
         assert!(history.is_empty());
+    }
+
+    /// While a question or a form is open over the window, a command of the menus (or
+    /// its shortcut) that is about the window is not carried out: it opens nothing
+    /// over the question and changes nothing behind it. ("New Smart Playlist" once
+    /// opened its form over "Delete this playlist?", and Return typed into the form's
+    /// name answered the question under it; "New Playlist" replaced a name that was
+    /// being typed; the mini player threw the question away.) What acts on songs or
+    /// on the volume is carried out as ever. With nothing open, everything is.
+    #[test]
+    fn a_command_for_the_window_is_not_carried_out_over_a_question() {
+        use UiRequest as R;
+        let for_the_window = [
+            R::Settings,
+            R::OpenFiles,
+            R::AddFolder,
+            R::NewPlaylist,
+            R::NewSmartPlaylist,
+            R::RelinkMissing,
+            R::ImportPlaylist,
+            R::Find,
+            R::GoToCurrent,
+            R::ToggleQueue,
+            R::ToggleInfo,
+            R::ToggleMeter,
+            R::MiniPlayer,
+            R::Equalizer,
+            R::UserGuide,
+            R::PlaylistRename,
+            R::PlaylistExport,
+            R::PlaylistDelete,
+            R::SongInfo,
+        ];
+        let for_songs = [
+            R::ToggleMute,
+            R::SongPlay,
+            R::SongPlayNext,
+            R::SongAddToQueue,
+            R::SongToggleFavorite,
+            R::SongShowInFinder,
+        ];
+        for request in for_the_window {
+            assert!(request.needs_window(), "{request:?}");
+            assert!(request.goes_ahead(false), "{request:?} with nothing open");
+            assert!(!request.goes_ahead(true), "{request:?} over a question");
+        }
+        for request in for_songs {
+            assert!(!request.needs_window(), "{request:?}");
+            assert!(request.goes_ahead(false), "{request:?} with nothing open");
+            assert!(request.goes_ahead(true), "{request:?} over a question");
+        }
     }
 
     /// A library in a temporary folder with three songs, and their ids.

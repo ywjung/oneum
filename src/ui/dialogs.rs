@@ -1,4 +1,5 @@
 //! Modal dialogs. Only destructive actions and name entry use a modal (docs/UX.md).
+use super::keys::KeyPresses;
 use super::{AppEvent, Nav, OneumApp};
 use crate::model::TrackId;
 use eframe::egui::{self, RichText};
@@ -91,6 +92,28 @@ pub(super) fn phone_dialog_room(ctx: &egui::Context, gap: f32) -> f32 {
     bottom - content.top() - gap
 }
 
+/// Whether Return, pressed in this pass, is the answer to the question (`fresh`: the
+/// question was not on screen in the pass before; `beside_a_form`: a form is open as
+/// well).
+///
+/// Not while a form is open too: Return may have been typed into the form (its
+/// name), and a question that lies under it is not what the key answers ("Delete
+/// this playlist?" under the form of a new smart playlist: Return in the form's name
+/// deleted the playlist). Which of the two lies on top is the UI library's to know,
+/// and it says so only a pass or two late; so with both open the question is
+/// answered with its buttons, whichever is on top. Nothing opens the one over the
+/// other as it is (the menus' commands do not: `UiRequest::goes_ahead`; the keys of
+/// the lists and what is behind a window do not answer while one is open): this
+/// holds whatever may come to.
+fn return_answers(
+    ctx: &egui::Context,
+    presses: &KeyPresses,
+    fresh: bool,
+    beside_a_form: bool,
+) -> bool {
+    !fresh && !beside_a_form && ctx.input(|input| presses.pressed(input, egui::Key::Enter))
+}
+
 impl OneumApp {
     /// The shell of a dialog: on a phone in the upper part of the screen, with the
     /// strips around the content dimmed like the rest.
@@ -149,7 +172,7 @@ impl OneumApp {
         // it does not answer it. Nor do the presses that key sends while it is still
         // held down: the answer is a key that was pressed for it.
         let fresh = !std::mem::replace(&mut self.dialog_shown, true);
-        let enter = !fresh && ctx.input(|i| self.key_presses.pressed(i, egui::Key::Enter));
+        let enter = return_answers(ctx, &self.key_presses, fresh, self.form_open());
         let s = self.s();
         let mut outcome = Outcome::Open;
         let modal = self.modal(ctx, egui::Id::unique("oneum-dialog"));
@@ -466,5 +489,64 @@ impl OneumApp {
         if let Err(error) = result {
             self.library_error_toast(&error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, Key, Modifiers, RawInput};
+
+    /// A question that lies under another window is not answered by Return typed into
+    /// the window above it. ("Delete this playlist?" lay under the form of a new
+    /// smart playlist, and Return in the form's name deleted the playlist.) Alone on
+    /// screen it is answered by Return as ever, from the first pass in which the form
+    /// is gone again; and never by the Return that is pressed in the pass that opens
+    /// it.
+    #[test]
+    fn return_typed_into_a_window_above_does_not_answer_the_question_under_it() {
+        let ctx = egui::Context::default();
+        let mut presses = KeyPresses::default();
+        let key = |pressed| Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        // One pass with the question on screen, and the form too if `form_open`:
+        // whether Return (pressed and let go of in it, if `enter`) answers the question.
+        let mut pass = |time: f64, enter: bool, form_open: bool, fresh: bool| {
+            let input = RawInput {
+                time: Some(time),
+                events: if enter {
+                    vec![key(true), key(false)]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let mut answered = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                ui.ctx().input_mut(|input| presses.begin_pass(frame, input));
+                answered = return_answers(ui.ctx(), &presses, fresh, form_open);
+            });
+            output.textures_delta.clear();
+            answered
+        };
+        // The pass that opens the question: Return asked for it, and is no answer.
+        assert!(!pass(1.0, true, false, true));
+        // Alone on screen: Return answers.
+        assert!(pass(1.1, true, false, false));
+        // A form opens over it (Return in that very pass is the form's already), and
+        // Return is typed into the form.
+        assert!(!pass(1.2, true, true, false), "the form opens");
+        assert!(!pass(1.3, true, true, false), "under a form");
+        assert!(!pass(1.4, false, true, false));
+        assert!(!pass(1.5, true, true, false), "under a form, again");
+        // The form is gone: Return answers the question again.
+        assert!(pass(1.6, true, false, false), "alone again");
+        assert!(!pass(1.7, false, false, false), "nothing pressed");
     }
 }
