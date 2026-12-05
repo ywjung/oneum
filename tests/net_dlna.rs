@@ -5,7 +5,7 @@ mod net_support;
 
 use net_support::{FakeServer, HttpServer, Node, Reply, Request, Track, folder, response};
 use oneum::net::http::{self, Limits, Url};
-use oneum::net::upnp::{self, Entry, Folder, Item, Resource, Server};
+use oneum::net::upnp::{self, Entry, Folder, Item, Resource, Rest, Server};
 use oneum::net::xml::{self, Event, Reader, XmlError};
 use oneum::net::{NetError, ssdp};
 use std::io::{ErrorKind, Read};
@@ -1584,6 +1584,8 @@ struct LongFolder {
     without_id: Vec<usize>,
     /// The songs it writes with a closing tag that does not match.
     damaged: Vec<usize>,
+    /// The songs whose own tag it writes in a way that is not XML.
+    bad_tag: Vec<usize>,
     /// A list of more songs than this ends after them, in the middle of the next.
     cut_after: Option<usize>,
 }
@@ -1598,6 +1600,7 @@ impl LongFolder {
             total: Says::Truly,
             without_id: Vec::new(),
             damaged: Vec::new(),
+            bad_tag: Vec::new(),
             cut_after: None,
         }
     }
@@ -1622,6 +1625,8 @@ impl LongFolder {
             }
             let id = if self.without_id.contains(&n) {
                 String::new()
+            } else if self.bad_tag.contains(&n) {
+                format!(" id=\"s{n}\" restricted")
             } else {
                 format!(" id=\"s{n}\"")
             };
@@ -1661,10 +1666,22 @@ fn songs(range: std::ops::Range<usize>, left_out: &[usize]) -> Vec<String> {
         .collect()
 }
 
-/// Reads the folder the way the network view does, no further than `most` entries:
-/// the ids that came, in their order; what the reading failed with, if it did; and
-/// how many pages the server was asked for.
-fn read_whole(folder: LongFolder, most: usize) -> (Vec<String>, Option<NetError>, usize) {
+/// What the reading of a folder brought.
+struct Reading {
+    /// The ids that came, in their order.
+    ids: Vec<String>,
+    /// What the reading failed with, if it did.
+    failed: Option<NetError>,
+    /// How many pages the server was asked for.
+    asked: usize,
+    /// How many entries were passed over because they could not be read.
+    unread: usize,
+    /// What the last page said of what follows it.
+    rest: Rest,
+}
+
+/// Reads the folder the way the network view does, no further than `most` entries.
+fn read_folder(folder: LongFolder, most: usize) -> Reading {
     let (server, seen) = recording(move |request| folder.answer(request));
     let described = Server {
         name: "Test".into(),
@@ -1674,25 +1691,50 @@ fn read_whole(folder: LongFolder, most: usize) -> (Vec<String>, Option<NetError>
     };
     let mut ids = Vec::new();
     let mut failed = None;
-    let (mut pages, mut follows) = (0, true);
-    upnp::browse_all(&described, "0", most, |page, more| {
+    let (mut pages, mut unread, mut last) = (0, 0, Rest::Follows);
+    upnp::browse_all(&described, "0", most, |page, rest| {
         pages += 1;
-        follows = more;
+        last = rest;
         match page {
-            Ok(page) => ids.extend(page.entries.iter().map(|entry| match entry {
-                Entry::Item(item) => item.id.clone(),
-                Entry::Folder(folder) => folder.id.clone(),
-            })),
+            Ok(page) => {
+                if page.unread {
+                    unread += 1;
+                    assert!(
+                        page.entries.is_empty(),
+                        "a page of an entry that was not read"
+                    );
+                    assert_eq!(page.returned, 1, "one entry is passed over, and no more");
+                }
+                ids.extend(page.entries.iter().map(|entry| match entry {
+                    Entry::Item(item) => item.id.clone(),
+                    Entry::Folder(folder) => folder.id.clone(),
+                }));
+            }
             Err(error) => failed = Some(error),
         }
         // (A reading that does not end fails the test; it does not keep it running.)
         pages < 100
     });
     assert!(pages < 100, "the reading does not end");
-    assert!(!follows, "the last page says that more follows");
+    assert_ne!(last, Rest::Follows, "the last page says that more follows");
     let asked = seen.lock().unwrap().len();
     assert_eq!(asked, pages, "a page was asked for and not handed over");
-    (ids, failed, asked)
+    Reading {
+        ids,
+        failed,
+        asked,
+        unread,
+        rest: last,
+    }
+}
+
+/// [`read_folder`], for a folder of which nothing is to be passed over: the ids
+/// that came, in their order; what the reading failed with, if it did; and how many
+/// pages the server was asked for.
+fn read_whole(folder: LongFolder, most: usize) -> (Vec<String>, Option<NetError>, usize) {
+    let reading = read_folder(folder, most);
+    assert_eq!(reading.unread, 0, "an entry was passed over");
+    (reading.ids, reading.failed, reading.asked)
 }
 
 /// A folder is read whole and each of its entries once, however its server counts.
@@ -1819,8 +1861,10 @@ fn the_reading_of_a_folder_ends() {
 }
 
 /// A list that ends in the middle of an entry is asked for again from that entry:
-/// the folder is read whole all the same. An entry that cannot be read at all ends
-/// the reading with an error: what came before it is not taken for the folder.
+/// the folder is read whole all the same. An entry that cannot be read at all is
+/// passed over, alone, and the folder is read on behind it: what came before it is
+/// not taken for the folder, and neither is the folder taken for whole (the page
+/// that stands for the entry says that it could not be read).
 #[test]
 fn a_damaged_list_is_asked_for_again_and_is_not_taken_for_the_folder() {
     let cut = LongFolder {
@@ -1844,16 +1888,223 @@ fn a_damaged_list_is_asked_for_again_and_is_not_taken_for_the_folder() {
     assert_is!(failed, None);
     assert_eq!(asked, 4);
 
-    let (ids, failed, asked) = read_whole(
+    let reading = read_folder(
         LongFolder {
             damaged: vec![210],
             ..LongFolder::of(300)
         },
         5000,
     );
-    assert_eq!(ids, songs(0..210, &[]));
-    assert_is!(failed, Some(NetError::BadResponse(_)));
+    assert_eq!(reading.ids, songs(0..300, &[210]));
+    assert_is!(reading.failed, None);
+    assert_eq!(reading.unread, 1);
+    assert_eq!(reading.rest, Rest::Nothing);
+    assert_eq!(
+        reading.asked, 4,
+        "two pages, the entry by itself, and what is behind it"
+    );
+}
+
+/// One entry that cannot be read does not cost a folder its other entries, wherever
+/// it stands: at the start, at the seam of two pages, at the end, beside others of
+/// its kind, written with a tag that is not XML, and in the folder of a server that
+/// gives no numbers. Each such entry is passed over and counted as not read.
+#[test]
+fn an_entry_that_cannot_be_read_does_not_cost_the_folder_the_rest() {
+    for damaged in [
+        vec![0],
+        vec![199],
+        vec![200],
+        vec![299],
+        vec![0, 1, 2, 150, 199, 200, 201, 298, 299],
+    ] {
+        let reading = read_folder(
+            LongFolder {
+                damaged: damaged.clone(),
+                ..LongFolder::of(300)
+            },
+            5000,
+        );
+        assert_eq!(reading.ids, songs(0..300, &damaged), "{damaged:?}");
+        assert_is!(reading.failed, None);
+        assert_eq!(reading.unread, damaged.len(), "{damaged:?}");
+        assert_eq!(reading.rest, Rest::Nothing, "{damaged:?}");
+    }
+
+    // The same from a server that says neither how many it sent nor how many there
+    // are: the page that brings nothing is the end.
+    let reading = read_folder(
+        LongFolder {
+            damaged: vec![210],
+            returned: Says::Nothing,
+            total: Says::Nothing,
+            ..LongFolder::of(300)
+        },
+        5000,
+    );
+    assert_eq!(reading.ids, songs(0..300, &[210]));
+    assert_is!(reading.failed, None);
+    assert_eq!((reading.unread, reading.asked), (1, 5));
+
+    // An entry whose own tag is not XML: the list ends before it, and the server's
+    // word that it sent entries says that one stands there.
+    let reading = read_folder(
+        LongFolder {
+            bad_tag: vec![3, 210],
+            ..LongFolder::of(300)
+        },
+        5000,
+    );
+    assert_eq!(reading.ids, songs(0..300, &[3, 210]));
+    assert_is!(reading.failed, None);
+    assert_eq!(reading.unread, 2);
+
+    // A folder that holds nothing else is not an empty one.
+    let reading = read_folder(
+        LongFolder {
+            damaged: vec![0],
+            ..LongFolder::of(1)
+        },
+        5000,
+    );
+    assert!(reading.ids.is_empty());
+    assert_is!(reading.failed, None);
+    assert_eq!((reading.unread, reading.asked), (1, 1));
+}
+
+/// A server of whose lists nothing can be read is not asked for every entry of its
+/// folder, one by one: after a few dozen in a row that could not be read the
+/// reading ends with an error. What was read before them was handed over.
+#[test]
+fn a_folder_of_which_nothing_can_be_read_is_given_up() {
+    let reading = read_folder(
+        LongFolder {
+            damaged: (0..5000).collect(),
+            ..LongFolder::of(5000)
+        },
+        5000,
+    );
+    assert!(reading.ids.is_empty());
+    assert_is!(reading.failed, Some(NetError::BadResponse(_)));
+    assert_eq!(reading.asked, 32);
+    // A server that cuts every list off in its first entry.
+    let reading = read_folder(
+        LongFolder {
+            cut_after: Some(0),
+            ..LongFolder::of(5000)
+        },
+        5000,
+    );
+    assert!(reading.ids.is_empty());
+    assert_is!(reading.failed, Some(NetError::BadResponse(_)));
+    assert_eq!(reading.asked, 32);
+    // The same after entries that were read well: those were handed over.
+    let reading = read_folder(
+        LongFolder {
+            damaged: (250..5000).collect(),
+            ..LongFolder::of(5000)
+        },
+        5000,
+    );
+    assert_eq!(reading.ids, songs(0..250, &[]));
+    assert_is!(reading.failed, Some(NetError::BadResponse(_)));
+    assert_eq!(reading.asked, 2 + 32);
+}
+
+/// The page after one begins where the list of that one ended, whatever number came
+/// with it. A server that says it sent as many entries as it was asked for (and
+/// wrote fewer) does not have the entries between skipped, and is not asked on and
+/// on behind the folder's end for the entries it goes on saying it sent.
+#[test]
+fn the_number_a_server_says_it_sent_does_not_move_the_next_page() {
+    // A hundred at once, called two hundred each time.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            at_once: Some(100),
+            returned: Says::Always(200),
+            ..LongFolder::of(450)
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..450, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 5);
+    // As many as were asked for, by its word, also on the last page and behind it.
+    let echoing = LongFolder {
+        returned: Says::Always(200),
+        ..LongFolder::of(450)
+    };
+    let (ids, failed, asked) = read_whole(echoing.clone(), 5000);
+    assert_eq!(ids, songs(0..450, &[]));
+    assert_is!(failed, None);
     assert_eq!(asked, 3);
+    // Without a word of how many there are, the list that holds nothing is the end.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            total: Says::Nothing,
+            ..echoing
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..450, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 4);
+    // Fewer than it wrote, by its word: what it wrote is read.
+    let (ids, failed, asked) = read_whole(
+        LongFolder {
+            returned: Says::Always(1),
+            ..LongFolder::of(450)
+        },
+        5000,
+    );
+    assert_eq!(ids, songs(0..450, &[]));
+    assert_is!(failed, None);
+    assert_eq!(asked, 3);
+}
+
+/// A folder that holds more than is read of one says so with its last page: how
+/// far it was read, and how many it holds where the server's word of that can be
+/// gone by. A folder that ends where the reading does was read whole.
+#[test]
+fn a_folder_longer_than_is_read_says_how_far_it_was_read() {
+    let reading = read_folder(LongFolder::of(1200), 500);
+    assert_eq!(reading.ids, songs(0..600, &[]));
+    assert_is!(reading.failed, None);
+    assert_eq!(
+        reading.rest,
+        Rest::NotRead {
+            read: 600,
+            of: Some(1200)
+        }
+    );
+    assert_eq!(reading.asked, 3);
+    // A server that does not say how many there are, and one whose word is less
+    // than it has sent already.
+    for total in [Says::Nothing, Says::Always(0), Says::Always(100)] {
+        let reading = read_folder(
+            LongFolder {
+                total,
+                ..LongFolder::of(1200)
+            },
+            500,
+        );
+        assert_eq!(reading.ids, songs(0..600, &[]));
+        assert_eq!(
+            reading.rest,
+            Rest::NotRead {
+                read: 600,
+                of: None
+            }
+        );
+    }
+    // Read to its end, by the server's word, just where the reading would stop.
+    let reading = read_folder(LongFolder::of(600), 600);
+    assert_eq!(reading.ids, songs(0..600, &[]));
+    assert_eq!(reading.rest, Rest::Nothing);
+    // A bound beyond every folder is none.
+    let reading = read_folder(LongFolder::of(450), usize::MAX);
+    assert_eq!(reading.ids, songs(0..450, &[]));
+    assert_eq!((reading.rest, reading.asked), (Rest::Nothing, 3));
 }
 
 // ---------------------------------------------------------------------------------

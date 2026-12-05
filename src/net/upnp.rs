@@ -21,6 +21,10 @@ const MAX_ANSWER_BYTES: u64 = 8 << 20;
 const MAX_PAGE: u32 = 200;
 /// The most entries taken from one document (a server may send more than asked for).
 const MAX_ENTRIES: usize = 1000;
+/// The most entries in a row that are passed over because they cannot be read (see
+/// [`browse_all`]). Each costs a question of its own, and a server of whose lists
+/// nothing can be read is not asked for every entry of a long folder.
+const MAX_UNREADABLE_IN_A_ROW: u32 = 32;
 /// Titles, ids and the other texts of an entry are cut to this many characters.
 const MAX_TEXT_CHARS: usize = 1024;
 /// The most addresses kept per song: the file itself and a handful of conversions.
@@ -196,9 +200,35 @@ pub struct Page {
     /// How many the folder holds in all (0 when the server does not say).
     pub total: u32,
     /// How many of the folder's entries the page stands for, from where it was asked
-    /// for: those in `entries` and those that were left out of them (an entry
-    /// without an id). The page after this one begins that many further on.
+    /// for: those in `entries`, those that were left out of them (an entry without
+    /// an id), and the one that could not be read (`unread`). The page after this
+    /// one begins that many further on. It is counted from the list as it was read,
+    /// never taken from the server's word (NumberReturned): a server that says more
+    /// than it wrote would have the entries between skipped.
     pub returned: u32,
+    /// The entry the page was asked from cannot be read: the list stops being XML
+    /// in it. The page then stands for that entry alone and holds nothing, so that
+    /// the one after it begins behind the entry; whoever shows the folder says that
+    /// something of it is missing.
+    pub unread: bool,
+}
+
+/// What follows a page of a folder that is read page by page (see [`browse_all`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    /// The next page, which is asked for now.
+    Follows,
+    /// Nothing: the folder was read to its end, or the reading failed with this
+    /// page.
+    Nothing,
+    /// More, which is not read: the reading went as far into the folder as it goes.
+    NotRead {
+        /// How many of the folder's entries were read.
+        read: u32,
+        /// How many the folder holds, where its server says so (and says more than
+        /// were read).
+        of: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +280,11 @@ pub struct Resource {
 ///
 /// At most 200 are asked for at once, and never 0 (which a server reads as "all of
 /// them"): a folder is read page by page (see [`browse_all`]).
+///
+/// The page holds what could be read of the server's list and says how many of the
+/// folder's entries that was (`Page::returned`): fewer than the server sent where
+/// its list stops being XML on the way. Where it does so in the very entry at
+/// `start`, the page holds nothing and stands for that entry (`Page::unread`).
 pub fn browse(server: &Server, id: &str, start: u32, count: u32) -> Result<Page, NetError> {
     let base = Url::parse(&server.control_url)?;
     let count = count.clamp(1, MAX_PAGE);
@@ -294,65 +329,91 @@ pub fn browse(server: &Server, id: &str, start: u32, count: u32) -> Result<Page,
         .result
         .ok_or(NetError::BadResponse("the answer holds no Result"))?;
     let list = read_didl(&didl, &base);
-    let returned = match list.ended {
-        // Not one entry could be read, and the list held one: where the page after
-        // it begins cannot be told, and nothing says that this is all.
-        Ended::InAnEntry if list.read == 0 => {
-            return Err(NetError::BadResponse("the list of a folder cannot be read"));
-        }
-        // What was not read of the list is asked for again, from there: the entry a
-        // server cut its list off in comes whole with the next page.
-        Ended::InAnEntry | Ended::Full => list.read,
-        // A list read to its end holds what the server sent. Where the server says
-        // it sent more (of what was asked for), it counts entries it did not write,
-        // and counts on from there.
-        Ended::Whole => match answer.returned {
-            Some(said) if said > list.read && said <= count => said,
-            _ => list.read,
-        },
-    };
+    // The page stands for what was read of the list, whatever it ended with: what
+    // was not read of it is asked for again, from there (the entry a server cut its
+    // list off in comes whole with the next page).
+    let unread = list.read == 0
+        && match list.ended {
+            // The very entry that was asked from cannot be read. It is passed
+            // over, alone: the entries behind it may be read well.
+            Ended::Broken { in_an_entry: true } => true,
+            // The list cannot be read from its start, and the server says that it
+            // sent entries: the first of them is one that cannot be read (its tag
+            // is not XML). Without that word the list is taken for an empty one
+            // that is not closed as it should be.
+            Ended::Broken { in_an_entry: false } => answer.returned.is_some_and(|said| said > 0),
+            // (A list that holds nothing is the folder's end, whatever number
+            // comes with it.)
+            Ended::Whole | Ended::Full => false,
+        };
     Ok(Page {
         entries: list.entries,
         total: answer.total.unwrap_or(0),
-        returned,
+        returned: if unread { 1 } else { list.read },
+        unread,
     })
 }
 
 /// Reads folder `id` from its start, page by page, and hands each page to `take`
-/// with whether more of the folder follows; `take` says whether to go on (the
-/// listener may have gone elsewhere). A page that could not be read is handed over
-/// as its error, and is the last: a folder that was not read whole is not taken for
-/// one that was.
+/// with what follows it ([`Rest`]); `take` says whether to go on (the listener may
+/// have gone elsewhere). A page that could not be asked for is handed over as its
+/// error, and is the last: a folder that was not read whole is not taken for one
+/// that was.
 ///
 /// The page after one begins where that one ended on the server (`Page::returned`),
 /// not as many entries further as were kept of it: one that was left out would be
 /// asked for again, and with it the entry after it a second time. The folder is read
 /// until its server sends nothing more, or has sent as many entries as it says there
 /// are; a server that sends fewer at once than it was asked for, or does not say how
-/// many there are, is so read to the end too. No further than `most` entries into
-/// the folder are asked for, which is also what ends the reading of a server that
-/// never sends nothing.
+/// many there are, is so read to the end too.
+///
+/// An entry that cannot be read is passed over (`Page::unread`) and the reading
+/// goes on behind it: one such entry does not cost the folder the rest. More than
+/// [`MAX_UNREADABLE_IN_A_ROW`] of them one after the other end the reading with an
+/// error.
+///
+/// Every page but the last stands for one entry at least, and no page is asked for
+/// further than `most` entries into the folder: that ends the reading whatever the
+/// server sends, and where it does, the last page says that more was not read
+/// ([`Rest::NotRead`]).
 pub fn browse_all(
     server: &Server,
     id: &str,
     most: usize,
-    mut take: impl FnMut(Result<Page, NetError>, bool) -> bool,
+    mut take: impl FnMut(Result<Page, NetError>, Rest) -> bool,
 ) {
+    // (Places in a folder are counted in 32 bits; a count that has run to its end
+    // is not one to ask on from.)
+    let most = u32::try_from(most).unwrap_or(u32::MAX);
     let mut start = 0u32;
+    let mut unreadable = 0u32;
     loop {
-        let result = browse(server, id, start, MAX_PAGE);
-        let more = match &result {
+        let mut result = browse(server, id, start, MAX_PAGE);
+        if let Ok(page) = &result {
+            unreadable = if page.unread { unreadable + 1 } else { 0 };
+            if unreadable >= MAX_UNREADABLE_IN_A_ROW {
+                result = Err(NetError::BadResponse("the list of a folder cannot be read"));
+            }
+        }
+        let rest = match &result {
             Ok(page) => {
                 start = start.saturating_add(page.returned);
-                // (A server that has sent more than it says there are is not gone
-                // by: it is asked until it sends nothing.)
-                page.returned > 0
-                    && (start as usize) < most
-                    && (page.total == 0 || start != page.total)
+                if page.returned == 0 || (page.total != 0 && start == page.total) {
+                    Rest::Nothing
+                } else if start < most {
+                    // (A server that has sent more than it says there are is not
+                    // gone by: it is asked until it sends nothing.)
+                    Rest::Follows
+                } else {
+                    Rest::NotRead {
+                        read: start,
+                        of: Some(page.total).filter(|total| *total > start),
+                    }
+                }
             }
-            Err(_) => false,
+            Err(_) => Rest::Nothing,
         };
-        if !take(result, more) || !more {
+        if !take(result, rest) || rest != Rest::Follows {
             return;
         }
     }
@@ -452,14 +513,15 @@ struct Didl {
 /// Where the reading of a DIDL-Lite document ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Ended {
-    /// At the document's end, or where it stopped being XML between two entries
-    /// (a list that is not closed as it should be): all its entries were read.
+    /// At the document's end: all its entries were read.
     Whole,
     /// With as many entries kept as are taken from one document: it may hold more.
     Full,
-    /// Inside an entry, where the document stopped being XML: that entry, and what
-    /// came after it, was not read.
-    InAnEntry,
+    /// Where the document stopped being XML: what came after that place was not
+    /// read. Inside an entry, that entry is among what was not read; between two
+    /// entries it may be the list that is not closed as it should be (all its
+    /// entries were read), or the tag of the next entry that cannot be read.
+    Broken { in_an_entry: bool },
 }
 
 fn read_didl(didl: &str, base: &Url) -> Didl {
@@ -476,8 +538,12 @@ fn read_didl(didl: &str, base: &Url) -> Didl {
         }
         let event = match reader.next_event() {
             Some(Ok(event)) => event,
-            Some(Err(_)) if draft.is_some() => break Ended::InAnEntry,
-            Some(Err(_)) | None => break Ended::Whole,
+            Some(Err(_)) => {
+                break Ended::Broken {
+                    in_an_entry: draft.is_some(),
+                };
+            }
+            None => break Ended::Whole,
         };
         match event {
             Event::Start { name, attrs } => {
@@ -1045,31 +1111,39 @@ mod tests {
     }
 
     /// A list tells how far it was read: how many of its entries to their end,
-    /// those that were left out too, and whether it ended inside one. The page
-    /// after it is asked for by that.
+    /// those that were left out too, and whether it ended where it should, inside
+    /// an entry, or between two. The page after it is asked for by that.
     #[test]
     fn a_list_tells_how_far_it_was_read() {
         let read = |list: &str| {
             let list = read_didl(list, &base());
             (list.entries.len(), list.read, list.ended)
         };
+        let broken = |in_an_entry: bool| Ended::Broken { in_an_entry };
         // An entry without an id is left out, and was read all the same.
         assert_eq!(
             read("<DIDL-Lite><item id=\"1\"/><item/><container id=\"3\"/></DIDL-Lite>"),
             (2, 3, Ended::Whole)
         );
-        // A list that is not closed, and none at all: nothing of them is missing.
-        assert_eq!(read("<DIDL-Lite><item id=\"1\"/>"), (1, 1, Ended::Whole));
-        assert_eq!(read("<DIDL-Lite>"), (0, 0, Ended::Whole));
+        // A list that holds nothing, and none at all.
+        assert_eq!(read("<DIDL-Lite></DIDL-Lite>"), (0, 0, Ended::Whole));
         assert_eq!(read(""), (0, 0, Ended::Whole));
+        // A list that is not closed: its entries were read, none was cut.
+        assert_eq!(read("<DIDL-Lite><item id=\"1\"/>"), (1, 1, broken(false)));
+        assert_eq!(read("<DIDL-Lite>"), (0, 0, broken(false)));
+        // One whose next entry has a tag that is not XML: not read from there.
+        assert_eq!(
+            read("<DIDL-Lite><item id=\"1\"/><item id=\"2\" restricted><dc:title>Two"),
+            (1, 1, broken(false))
+        );
         // One that ends in an entry, or whose entry is not XML.
         assert_eq!(
             read("<DIDL-Lite><item id=\"1\"/><item id=\"2\"><dc:ti"),
-            (1, 1, Ended::InAnEntry)
+            (1, 1, broken(true))
         );
         assert_eq!(
             read("<DIDL-Lite><item id=\"1\"><dc:title>One</dc:creator></item></DIDL-Lite>"),
-            (0, 0, Ended::InAnEntry)
+            (0, 0, broken(true))
         );
         // More entries than are taken from one list.
         let long = format!(

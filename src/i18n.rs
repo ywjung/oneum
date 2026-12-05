@@ -210,6 +210,7 @@ strings! {
     network_reload: "다시 읽기", "Reload";
     network_failed: "서버에서 읽지 못했습니다.", "Could not read from the server.";
     network_empty: "비어 있습니다.", "Nothing here.";
+    network_partly_read: "이 폴더의 일부 항목은 읽지 못했습니다.", "Some entries of this folder could not be read.";
     notice_not_for_network: "네트워크 서버의 곡에는 쓸 수 없는 기능입니다.", "Not available for songs of a media server.";
     repeat_off: "반복 끔", "Repeat Off";
     repeat_all: "전체 반복", "Repeat All";
@@ -1533,6 +1534,22 @@ impl Lang {
         match self {
             Lang::Ko => format!("파일이 없어진 곡 {}개", group_digits(count)),
             Lang::En => en_count(count, "song without its file", "songs without their files"),
+        }
+    }
+
+    /// Under a media server's folder that is longer than is read of one: how many
+    /// of its entries were read, and of how many where the server says so.
+    pub fn network_read_so_far(self, read: usize, of: Option<usize>) -> String {
+        let read = group_digits(read);
+        match (self, of.map(group_digits)) {
+            (Lang::Ko, Some(of)) => format!("전체 {of}개 중 처음 {read}개만 표시합니다."),
+            (Lang::Ko, None) => {
+                format!("처음 {read}개만 표시합니다. 폴더에 항목이 더 있을 수 있습니다.")
+            }
+            (Lang::En, Some(of)) => format!("Showing the first {read} of {of}."),
+            (Lang::En, None) => {
+                format!("Showing only the first {read}. The folder may hold more.")
+            }
         }
     }
 

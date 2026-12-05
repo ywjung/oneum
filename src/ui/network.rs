@@ -10,6 +10,7 @@
 use super::icons::{self, Icon};
 use super::{Action, OneumApp, theme, widgets};
 use crate::app::settings::SavedServer;
+use crate::i18n::Lang;
 use crate::library::LibraryError;
 use crate::library::remote::RemoteTrack;
 use crate::model::TrackId;
@@ -32,7 +33,8 @@ const DESCRIBE_WAIT: Duration = Duration::from_secs(6);
 /// How long one address is given to answer.
 const ADDRESS_WAIT: Duration = Duration::from_secs(2);
 /// A server's folder is read page by page (see `upnp::browse_all`), and no further
-/// than this many entries (a server's "all songs" can be very long).
+/// than this many entries (a server's "all songs" can be very long). A folder that
+/// holds more says so under its entries (see `Browser::note`).
 const MAX_ENTRIES: usize = 5000;
 
 /// Why a network folder could not be read or added.
@@ -128,6 +130,7 @@ fn folder_page(entries: Vec<dav::Entry>) -> upnp::Page {
         entries,
         total,
         returned: total,
+        unread: false,
     }
 }
 
@@ -152,8 +155,8 @@ enum Event {
     Page {
         ticket: u64,
         result: Result<upnp::Page, String>,
-        /// Whether more of the folder follows.
-        more: bool,
+        /// What follows the page: the next one, nothing, or more than is read.
+        rest: upnp::Rest,
     },
     /// A media server was looked for at an address the listener gave.
     Added {
@@ -161,6 +164,18 @@ enum Event {
         ticket: u64,
         server: Option<upnp::Server>,
     },
+}
+
+/// What the view shows of the folder that is open, under the folder's bar.
+#[derive(Debug, Clone, PartialEq)]
+enum Shown {
+    /// Why it could not be read, in its entries' place: nothing of it was read.
+    Failure,
+    /// It has no entries to show: these words in their place.
+    Words(String),
+    /// Its entries (those read so far, while it is being read), and in a line
+    /// under them what is missing of the folder, where something is.
+    Entries(Option<String>),
 }
 
 pub(super) struct Browser {
@@ -182,7 +197,15 @@ pub(super) struct Browser {
     /// every frame), and handed out by its handle.
     playable: Arc<Vec<(usize, RemoteTrack)>>,
     loading: bool,
+    /// The folder could not be read, or not to its end: what was read of it by
+    /// then is in `entries` all the same.
     failed: bool,
+    /// An entry of the open folder could not be read and was passed over (see
+    /// `upnp::Page::unread`): the folder is not whole without it.
+    unread: bool,
+    /// The open folder holds more than is read of it: how many of its entries were
+    /// read, and how many it holds where its server says so.
+    not_read: Option<(u32, Option<u32>)>,
     /// Which listing is awaited. An answer to an earlier one is dropped, and the
     /// thread that reads a long folder stops when it sees another number here.
     ticket: Arc<AtomicU64>,
@@ -222,6 +245,8 @@ impl Browser {
             playable: Arc::default(),
             loading: false,
             failed: false,
+            unread: false,
+            not_read: None,
             ticket: Arc::new(AtomicU64::new(0)),
             adding: 0,
             add_failed: false,
@@ -271,20 +296,27 @@ impl Browser {
                 Event::Page {
                     ticket,
                     result,
-                    more,
+                    rest,
                 } => {
                     if ticket != self.ticket.load(Ordering::Acquire) {
                         continue;
                     }
+                    self.loading = rest == upnp::Rest::Follows;
+                    if let upnp::Rest::NotRead { read, of } = rest {
+                        self.not_read = Some((read, of));
+                    }
                     match result {
                         Ok(page) => {
-                            self.entries.extend(page.entries);
-                            self.note_entries();
-                            self.loading = more;
+                            self.unread |= page.unread;
+                            if !page.entries.is_empty() {
+                                self.entries.extend(page.entries);
+                                self.note_entries();
+                            }
                         }
+                        // (The pages that came before this one stay: what was read
+                        // of the folder is shown, and that it is not all of it.)
                         Err(error) => {
                             tracing::info!(%error, "could not read a folder of the server");
-                            self.loading = false;
                             self.failed = true;
                         }
                     }
@@ -471,6 +503,8 @@ impl Browser {
         self.entries.clear();
         self.note_entries();
         self.failed = false;
+        self.unread = false;
+        self.not_read = None;
         let location = saved.location.clone();
         self.loading = self.run("oneum-net-open", move |tx| {
             let result = upnp::describe(&location).map_err(|e| e.to_string());
@@ -513,6 +547,8 @@ impl Browser {
         self.note_entries();
         self.loading = false;
         self.failed = false;
+        self.unread = false;
+        self.not_read = None;
     }
 
     /// Reads the folder that is open, from its start.
@@ -524,6 +560,8 @@ impl Browser {
         self.entries.clear();
         self.note_entries();
         self.failed = false;
+        self.unread = false;
+        self.not_read = None;
         self.why = None;
         if let Some(folder) = &self.folder {
             // A network folder: one question gives all it holds. It is asked as the
@@ -562,14 +600,14 @@ impl Browser {
             .to_owned();
         let current = Arc::clone(&self.ticket);
         self.loading = self.run("oneum-net-browse", move |tx| {
-            upnp::browse_all(&server, &id, MAX_ENTRIES, |result, more| {
+            upnp::browse_all(&server, &id, MAX_ENTRIES, |result, rest| {
                 // (The listener has gone elsewhere: the rest is not asked for.)
                 current.load(Ordering::Acquire) == ticket
                     && tx
                         .send(Event::Page {
                             ticket,
                             result: result.map_err(|e| e.to_string()),
-                            more,
+                            rest,
                         })
                         .is_ok()
             });
@@ -585,6 +623,37 @@ impl Browser {
         names.extend(self.path.iter().map(|(_, title)| title.as_str()));
         let here = names.pop().unwrap_or_default().to_owned();
         Some((here, names.join(" › ")))
+    }
+
+    /// What is said of the open folder when its entries are not all it holds: that
+    /// some of it could not be read (an entry that was passed over, or a reading
+    /// that failed after its first pages), and how far a folder was read that is
+    /// longer than is read of one. `None` for a folder that is shown whole.
+    fn note(&self, lang: Lang) -> Option<String> {
+        let mut lines = Vec::new();
+        if self.unread || (self.failed && !self.entries.is_empty()) {
+            lines.push(lang.strings().network_partly_read.to_string());
+        }
+        if let Some((read, of)) = self.not_read {
+            lines.push(lang.network_read_so_far(read as usize, of.map(|of| of as usize)));
+        }
+        (!lines.is_empty()).then(|| lines.join(" "))
+    }
+
+    /// What the view shows of the open folder. Entries that were read are shown,
+    /// whatever became of the reading after them: a failure takes their place only
+    /// when there are none (the buttons above them play and queue what `entries`
+    /// holds, so what they act on is what is seen). A folder without entries is
+    /// called empty unless something of it could not be read.
+    fn shown(&self, lang: Lang) -> Shown {
+        if self.entries.is_empty() && self.failed {
+            Shown::Failure
+        } else if self.entries.is_empty() && !self.loading {
+            let empty = lang.strings().network_empty;
+            Shown::Words(self.note(lang).unwrap_or_else(|| empty.to_string()))
+        } else {
+            Shown::Entries(self.note(lang))
+        }
     }
 
     /// The tracks of the open folder that can be played, each with its place among
@@ -693,6 +762,56 @@ fn remote_track(server: &str, item: &upnp::Item) -> Option<RemoteTrack> {
         file_size: resource.size.unwrap_or(0),
         art_url: item.art_url.clone(),
     })
+}
+
+/// The room around the line under a folder's entries (see `Browser::note`).
+const NOTE_MARGIN: f32 = 8.0;
+
+/// A list of `rows` rows that fills the room the view has left, each `row_height`
+/// high and made by `add_rows` when it is in sight, and under the list `note`, in a
+/// line that is in sight however far the list is scrolled. Without a note the list
+/// has all the room.
+///
+/// Returns where the list is, and where the note is when there is one.
+fn rows_with_note(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    row_height: f32,
+    rows: usize,
+    note: Option<String>,
+    add_rows: impl FnOnce(&mut Ui, std::ops::Range<usize>),
+) -> (egui::Rect, Option<egui::Rect>) {
+    let room = ui.available_rect_before_wrap();
+    // (As wide as the room lets it be: on a phone the line takes two rows or three.)
+    let note = note.map(|words| {
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        let width = (room.width() - 2.0 * NOTE_MARGIN).max(0.0);
+        ui.painter().layout(words, small, theme::dim(ui), width)
+    });
+    let mut list = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .auto_shrink(false);
+    if let Some(note) = &note {
+        // (The list leaves the line its room at the foot of the view.)
+        let below = note.size().y + 2.0 * NOTE_MARGIN;
+        list = list.max_height((room.height() - below).max(row_height));
+    }
+    let list = list.show_rows(ui, row_height, rows, add_rows).inner_rect;
+    let note = note.map(|note| {
+        // At the foot of the room, by the room's own measure: the line is in sight
+        // whatever the spacing between the widgets is.
+        let foot = egui::Rect::from_min_max(
+            egui::pos2(
+                room.left() + NOTE_MARGIN,
+                room.bottom() - note.size().y - NOTE_MARGIN,
+            ),
+            room.right_bottom(),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(foot), |ui| ui.label(note))
+            .inner
+            .rect
+    });
+    (list, note)
 }
 
 /// One line of the view: an icon, a title with a second line under it, and something
@@ -1037,7 +1156,8 @@ impl OneumApp {
         // What to do with the track at this place among the playable ones.
         let mut act: Option<(usize, u8)> = None;
         let entries = &self.network.entries;
-        if self.network.failed {
+        let shown = self.network.shown(self.lang);
+        if shown == Shown::Failure {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
                 // A network folder says why.
@@ -1057,78 +1177,74 @@ impl OneumApp {
                 };
                 ui.label(RichText::new(words).color(theme::dim(ui)));
             });
-        } else if entries.is_empty() && !self.network.loading {
+        } else if let Shown::Words(words) = &shown {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(s.network_empty).color(theme::dim(ui)));
+                ui.label(RichText::new(words).color(theme::dim(ui)));
             });
         } else {
+            // What is missing of the folder is said in a line under its entries,
+            // which stays in sight however far they are scrolled.
+            let note = match shown {
+                Shown::Entries(note) => note,
+                Shown::Failure | Shown::Words(_) => None,
+            };
             // Only the rows that are seen are made (a folder may hold thousands).
             let row_height = if touch { 56.0 } else { 34.0 };
-            egui::ScrollArea::vertical()
-                // (By the folder, not its depth: a folder beside the one that was left
-                // opens at its own top, not where that one was scrolled to.)
-                .id_salt(("network-folder", &self.network.path))
-                .auto_shrink(false)
-                .show_rows(ui, row_height, entries.len(), |ui, range| {
-                    for index in range {
-                        let Some(entry) = entries.get(index) else {
-                            break;
-                        };
-                        match entry {
-                            upnp::Entry::Folder(folder) => {
-                                let count = folder
-                                    .child_count
-                                    .map(|n| n.to_string())
-                                    .unwrap_or_default();
-                                if row(ui, Icon::Folder, &folder.title, "", &count, false).clicked()
-                                {
-                                    open = Some((folder.id.clone(), folder.title.clone()));
-                                }
-                            }
-                            upnp::Entry::Item(item) => {
-                                // (Its place among the playable ones, which are in the
-                                // order of the entries.)
-                                let place =
-                                    playable.binary_search_by_key(&index, |(at, _)| *at).ok();
-                                let detail = match (&item.artist, &item.album) {
-                                    (Some(artist), Some(album)) => format!("{artist} — {album}"),
-                                    (Some(one), None) | (None, Some(one)) => one.clone(),
-                                    (None, None) => String::new(),
-                                };
-                                let time = place
-                                    .map(|p| length(playable[p].1.duration_ms))
-                                    .unwrap_or_default();
-                                let response = row(
-                                    ui,
-                                    Icon::Note,
-                                    &item.title,
-                                    &detail,
-                                    &time,
-                                    place.is_none(),
-                                );
-                                let Some(place) = place else {
-                                    continue;
-                                };
-                                // A finger plays with a tap; a pointer with two clicks,
-                                // as in the song lists.
-                                if (touch && response.clicked()) || response.double_clicked() {
-                                    act = Some((place, 0));
-                                }
-                                response.context_menu(|ui| {
-                                    for (what, label) in
-                                        [(0u8, s.play), (1, s.play_next), (2, s.add_to_queue)]
-                                    {
-                                        if ui.button(label).clicked() {
-                                            act = Some((place, what));
-                                            ui.close();
-                                        }
-                                    }
-                                });
+            // (By the folder, not its depth: a folder beside the one that was left
+            // opens at its own top, not where that one was scrolled to.)
+            let salt = ("network-folder", &self.network.path);
+            rows_with_note(ui, salt, row_height, entries.len(), note, |ui, range| {
+                for index in range {
+                    let Some(entry) = entries.get(index) else {
+                        break;
+                    };
+                    match entry {
+                        upnp::Entry::Folder(folder) => {
+                            let count = folder
+                                .child_count
+                                .map(|n| n.to_string())
+                                .unwrap_or_default();
+                            if row(ui, Icon::Folder, &folder.title, "", &count, false).clicked() {
+                                open = Some((folder.id.clone(), folder.title.clone()));
                             }
                         }
+                        upnp::Entry::Item(item) => {
+                            // (Its place among the playable ones, which are in the
+                            // order of the entries.)
+                            let place = playable.binary_search_by_key(&index, |(at, _)| *at).ok();
+                            let detail = match (&item.artist, &item.album) {
+                                (Some(artist), Some(album)) => format!("{artist} — {album}"),
+                                (Some(one), None) | (None, Some(one)) => one.clone(),
+                                (None, None) => String::new(),
+                            };
+                            let time = place
+                                .map(|p| length(playable[p].1.duration_ms))
+                                .unwrap_or_default();
+                            let response =
+                                row(ui, Icon::Note, &item.title, &detail, &time, place.is_none());
+                            let Some(place) = place else {
+                                continue;
+                            };
+                            // A finger plays with a tap; a pointer with two clicks,
+                            // as in the song lists.
+                            if (touch && response.clicked()) || response.double_clicked() {
+                                act = Some((place, 0));
+                            }
+                            response.context_menu(|ui| {
+                                for (what, label) in
+                                    [(0u8, s.play), (1, s.play_next), (2, s.add_to_queue)]
+                                {
+                                    if ui.button(label).clicked() {
+                                        act = Some((place, what));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                     }
-                });
+                }
+            });
         }
         if up {
             self.network.up();
@@ -1281,6 +1397,7 @@ impl OneumApp {
             "titles": network.entries.iter().take(8).map(title).collect::<Vec<_>>(),
             "loading": network.loading,
             "failed": network.failed,
+            "note": network.note(self.lang),
             "searching": network.searching,
             "found": network.found.len(),
             "adding": network.adding > 0,
@@ -1588,6 +1705,295 @@ mod add_tests {
         browser.add_by_address("http://no address");
         poll_until(&mut browser, |browser| browser.add_failed);
         assert!(browser.take_added().is_none());
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use crate::i18n::{EN, KO};
+
+    fn song(n: usize) -> upnp::Entry {
+        upnp::Entry::Item(upnp::Item {
+            id: format!("s{n}"),
+            title: format!("Song {n}"),
+            artist: None,
+            album: None,
+            album_artist: None,
+            genre: None,
+            track_number: None,
+            art_url: None,
+            audio: true,
+            resources: vec![upnp::Resource {
+                url: format!("http://h/{n}.flac"),
+                mime: "audio/flac".into(),
+                size: None,
+                duration_ms: None,
+                sample_rate: None,
+                bit_depth: None,
+                channels: None,
+                converted: false,
+            }],
+        })
+    }
+
+    /// A browser with a folder of a media server open, which waits for the folder's
+    /// pages (nothing is asked over the network: the pages are those of the test).
+    fn waiting() -> (Browser, u64) {
+        let mut browser = Browser::new(egui::Context::default());
+        browser.server = Some(upnp::Server {
+            name: "Test".into(),
+            udn: "uuid:test".into(),
+            location: "test".into(),
+            control_url: "test".into(),
+        });
+        let ticket = browser.next_ticket();
+        browser.loading = true;
+        (browser, ticket)
+    }
+
+    /// Hands the browser a page of these songs, as the thread that reads a folder
+    /// does; `unread`: the page stands for an entry that could not be read.
+    fn page(
+        browser: &mut Browser,
+        ticket: u64,
+        songs: std::ops::Range<usize>,
+        unread: bool,
+        rest: upnp::Rest,
+    ) {
+        let entries: Vec<upnp::Entry> = songs.map(song).collect();
+        let returned = entries.len() as u32 + u32::from(unread);
+        let result = Ok(upnp::Page {
+            entries,
+            total: 0,
+            returned,
+            unread,
+        });
+        let sent = browser.tx.send(Event::Page {
+            ticket,
+            result,
+            rest,
+        });
+        assert!(sent.is_ok());
+        browser.poll();
+    }
+
+    fn failure(browser: &mut Browser, ticket: u64) {
+        let sent = browser.tx.send(Event::Page {
+            ticket,
+            result: Err("the server went away".into()),
+            rest: upnp::Rest::Nothing,
+        });
+        assert!(sent.is_ok());
+        browser.poll();
+    }
+
+    /// The pages of a folder that came before its reading failed are shown: the
+    /// entries stay, with a line under them saying that not all could be read. (The
+    /// buttons above them play and queue those entries; with the failure drawn in
+    /// their place they acted on songs nobody saw.) A folder of which nothing was
+    /// read shows the failure, and one that is read anew starts without the line.
+    #[test]
+    fn what_was_read_of_a_folder_stays_when_the_rest_could_not_be_read() {
+        let (mut browser, ticket) = waiting();
+        page(&mut browser, ticket, 0..3, false, upnp::Rest::Follows);
+        assert_eq!(browser.shown(Lang::En), Shown::Entries(None));
+        failure(&mut browser, ticket);
+        assert_eq!(browser.entries.len(), 3);
+        assert_eq!(browser.playable().len(), 3);
+        assert!(!browser.loading);
+        assert_eq!(
+            browser.shown(Lang::En),
+            Shown::Entries(Some(EN.network_partly_read.to_string()))
+        );
+        assert_eq!(
+            browser.shown(Lang::Ko),
+            Shown::Entries(Some(KO.network_partly_read.to_string()))
+        );
+
+        // Nothing was read: the failure, in the entries' place.
+        let (mut browser, ticket) = waiting();
+        assert_eq!(browser.shown(Lang::En), Shown::Entries(None));
+        failure(&mut browser, ticket);
+        assert_eq!(browser.shown(Lang::En), Shown::Failure);
+
+        // Read anew (from a server whose address is none: the reading fails
+        // without asking the network), the folder says nothing of the last time.
+        let (mut browser, ticket) = waiting();
+        page(&mut browser, ticket, 0..3, true, upnp::Rest::Follows);
+        page(
+            &mut browser,
+            ticket,
+            3..5,
+            false,
+            upnp::Rest::NotRead {
+                read: 5000,
+                of: None,
+            },
+        );
+        assert!(browser.note(Lang::En).is_some());
+        browser.browse();
+        assert!(browser.entries.is_empty());
+        assert_eq!(browser.note(Lang::En), None);
+        browser.close();
+        assert_eq!(browser.note(Lang::En), None);
+    }
+
+    /// An entry that could not be read is passed over, and the folder says so under
+    /// the entries that were read. A folder that holds nothing else is not called
+    /// empty; one that holds nothing at all is.
+    #[test]
+    fn an_entry_that_was_passed_over_is_told_under_the_folder() {
+        let (mut browser, ticket) = waiting();
+        page(&mut browser, ticket, 0..2, false, upnp::Rest::Follows);
+        page(&mut browser, ticket, 0..0, true, upnp::Rest::Follows);
+        assert!(browser.loading);
+        page(&mut browser, ticket, 3..5, false, upnp::Rest::Nothing);
+        assert_eq!(browser.entries.len(), 4);
+        assert!(!browser.loading);
+        assert_eq!(
+            browser.shown(Lang::En),
+            Shown::Entries(Some(EN.network_partly_read.to_string()))
+        );
+
+        let (mut browser, ticket) = waiting();
+        page(&mut browser, ticket, 0..0, true, upnp::Rest::Nothing);
+        assert_eq!(
+            browser.shown(Lang::En),
+            Shown::Words(EN.network_partly_read.to_string())
+        );
+
+        let (mut browser, ticket) = waiting();
+        page(&mut browser, ticket, 0..0, false, upnp::Rest::Nothing);
+        assert_eq!(
+            browser.shown(Lang::En),
+            Shown::Words(EN.network_empty.to_string())
+        );
+        assert_eq!(
+            browser.shown(Lang::Ko),
+            Shown::Words(KO.network_empty.to_string())
+        );
+    }
+
+    /// One pass of a view of this size that holds nothing but a list of 500 rows
+    /// with `note` under it: where the view's room, the list and the note are.
+    fn drawn(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        note: Option<&str>,
+    ) -> (egui::Rect, egui::Rect, Option<egui::Rect>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut seen = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let room = ui.available_rect_before_wrap();
+            let note = note.map(str::to_string);
+            let (list, note) = rows_with_note(ui, "test", 34.0, 500, note, |ui, range| {
+                for _ in range {
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+                }
+            });
+            seen = Some((room, list, note));
+        });
+        // (The font texture is not drawn anywhere here.)
+        output.textures_delta.clear();
+        seen.expect("the view was drawn")
+    }
+
+    /// The line that says what is missing of a folder is in sight under the list:
+    /// inside the view's room, below the list (which is scrolled above it, not
+    /// behind it), in as many rows as its words take in a narrow view. A folder
+    /// with nothing to say gives its list all the room.
+    #[test]
+    fn the_line_under_a_folders_entries_is_in_sight_below_the_list() {
+        let words = format!(
+            "{} {}",
+            EN.network_partly_read,
+            Lang::En.network_read_so_far(5000, None)
+        );
+        let mut heights = Vec::new();
+        for size in [egui::vec2(900.0, 600.0), egui::vec2(220.0, 480.0)] {
+            let ctx = egui::Context::default();
+            for pass in 0..3 {
+                let (room, list, note) = drawn(&ctx, size, Some(&words));
+                let note = note.expect("a note was given");
+                assert!(note.height() > 0.0 && note.width() > 0.0, "{note:?}");
+                assert!(
+                    room.contains_rect(note),
+                    "pass {pass}: {note:?} in {room:?}"
+                );
+                assert!(
+                    room.contains_rect(list),
+                    "pass {pass}: {list:?} in {room:?}"
+                );
+                assert!(
+                    list.bottom() <= note.top(),
+                    "pass {pass}: the list ({list:?}) runs into the note ({note:?})"
+                );
+                assert!(list.height() >= 34.0, "pass {pass}: {list:?}");
+                if pass == 2 {
+                    heights.push(note.height());
+                }
+            }
+            let (room, list, note) = drawn(&ctx, size, None);
+            assert_eq!(note, None);
+            assert_eq!((list.top(), list.bottom()), (room.top(), room.bottom()));
+        }
+        assert!(
+            heights[1] > heights[0],
+            "the words are wrapped in the narrow view: {heights:?}"
+        );
+    }
+
+    /// A folder that holds more than is read of one says how far it was read, and
+    /// of how many where its server says so. A page of another listing than the
+    /// one that is awaited says nothing.
+    #[test]
+    fn a_folder_that_is_longer_than_is_read_says_so() {
+        let (mut browser, ticket) = waiting();
+        page(&mut browser, ticket, 0..3, false, upnp::Rest::Follows);
+        let rest = upnp::Rest::NotRead {
+            read: 5000,
+            of: Some(12_345),
+        };
+        page(&mut browser, ticket, 3..6, false, rest);
+        assert!(!browser.loading);
+        assert_eq!(
+            browser.shown(Lang::En),
+            Shown::Entries(Some("Showing the first 5,000 of 12,345.".into()))
+        );
+        assert_eq!(
+            browser.shown(Lang::Ko),
+            Shown::Entries(Some("전체 12,345개 중 처음 5,000개만 표시합니다.".into()))
+        );
+
+        // The server does not say how many there are; and an entry was passed over.
+        let (mut browser, ticket) = waiting();
+        page(&mut browser, ticket, 0..0, true, upnp::Rest::Follows);
+        let rest = upnp::Rest::NotRead {
+            read: 5000,
+            of: None,
+        };
+        page(&mut browser, ticket - 1, 0..3, false, rest);
+        assert!(browser.entries.is_empty(), "a page of an earlier listing");
+        assert!(browser.loading);
+        page(&mut browser, ticket, 0..3, false, rest);
+        assert_eq!(
+            browser.shown(Lang::En),
+            Shown::Entries(Some(format!(
+                "{} Showing only the first 5,000. The folder may hold more.",
+                EN.network_partly_read
+            )))
+        );
+        assert_eq!(
+            browser.shown(Lang::Ko),
+            Shown::Entries(Some(format!(
+                "{} 처음 5,000개만 표시합니다. 폴더에 항목이 더 있을 수 있습니다.",
+                KO.network_partly_read
+            )))
+        );
     }
 }
 
