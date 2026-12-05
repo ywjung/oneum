@@ -12,6 +12,10 @@
 //!
 //! Tests and verification runs keep them in memory instead ([`use_memory`]): nothing
 //! of such a run gets into the keychain of the person at the machine.
+//!
+//! What is kept under a name is the text the caller gives, as it is. `net::folders`
+//! writes, in the lines before a folder's password, which server the password is
+//! for: whoever looks at an entry in the system's own tool sees those lines too.
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroize;

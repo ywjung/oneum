@@ -748,11 +748,70 @@ fn an_https_address_does_not_lead_to_an_http_one() {
     );
 }
 
+/// The folders that are known are one list for the whole process: the tests that
+/// set it take turns.
+fn folders_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A folder's password is for the server it was kept for. A settings file that gives
+/// the folder the address of another server (the same folder otherwise: its id, its
+/// name to sign in with) has that server asked as nobody: no answer made with the
+/// password reaches it, not even one that only proves the password (a hash of it,
+/// which a short password can be guessed back from). Back at its own address, the
+/// folder is read as before.
+#[test]
+fn a_folders_password_does_not_follow_its_address_to_another_server() {
+    let _turn = folders_turn();
+    secrets::use_memory();
+    let (own, own_seen) = serve(Asks::Digest);
+    let (other, other_seen) = serve(Asks::Digest);
+    let folder = Folder {
+        id: "folder-moved".into(),
+        name: "Test".into(),
+        url: own.url("/dav/"),
+        user: USER.into(),
+        pinned: None,
+    }
+    .sanitized()
+    .expect("a folder");
+    let list = |url: &str| dav::list(url, &folders::credentials_for(url).access());
+    folders::set_known(std::slice::from_ref(&folder));
+    folders::keep_password(&folder.id, &Secret::new(WORD)).unwrap();
+    assert_eq!(list(&own.url("/dav/")).expect("listed").len(), 3);
+    let answered = |seen: &Arc<Mutex<Vec<Request>>>| {
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        seen.iter().any(|r| r.header("authorization").is_some())
+    };
+    assert!(answered(&own_seen));
+
+    let moved = Folder {
+        url: other.url("/dav/"),
+        ..folder.clone()
+    };
+    folders::set_known(std::slice::from_ref(&moved));
+    let elsewhere = other.url("/dav/");
+    assert!(folders::credentials_for(&elsewhere).lacks_password());
+    assert!(matches!(list(&elsewhere), Err(NetError::Status(401))));
+    assert!(
+        !answered(&other_seen),
+        "the other server was given an answer made with the password"
+    );
+
+    folders::set_known(std::slice::from_ref(&folder));
+    assert_eq!(list(&own.url("/dav/")).expect("listed").len(), 3);
+    folders::forget_password(&folder.id).unwrap();
+    folders::set_known(&[]);
+}
+
 /// A song of a network folder is played as the folder's account: the address of the
 /// song carries neither name nor password, and the decoder gets the same samples as
 /// from the file. With the password forgotten the song cannot be opened.
 #[test]
 fn a_song_of_a_folder_plays_with_the_folders_account() {
+    let _turn = folders_turn();
     secrets::use_memory();
     let server = SecureServer::start(Asks::Digest, None);
     let folder = Folder {
