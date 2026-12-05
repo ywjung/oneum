@@ -913,8 +913,15 @@ mod tests {
         {
             assert_eq!(clean("°¡»ç"), "가사");
             assert!(would_read_differently("¾ÆÀÌÀ¯") && !would_read_differently("아이유"));
+            // So is a syllable joined to a Latin name, the only Korean of the tag.
+            assert_eq!(clean("IUÀÇ Palette"), "IU의 Palette");
+            assert_eq!(clean("XÆÄÀÏ"), "X파일");
+            assert_eq!(clean("Love´Â"), "Love는");
+            assert_eq!(clean("TV¿¡"), "TV에");
         }
         assert_eq!(clean("Motörhead"), "Motörhead");
+        assert_eq!(clean("CORAÇÃO"), "CORAÇÃO");
+        assert_eq!(clean("L´École"), "L´École");
         let long = "가".repeat(50_000);
         let cut = clean(&long);
         assert_eq!(cut.chars().count(), MAX_TAG_CHARS);

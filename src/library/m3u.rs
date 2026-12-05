@@ -656,6 +656,20 @@ mod tests {
         );
     }
 
+    /// A list from Korean Windows whose only Korean is a syllable or two joined to
+    /// Latin names ("IU의", "X파일", "Love는") is read as Korean all the same.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn korean_joined_to_latin_names_in_a_playlist_is_read() {
+        let bytes = b"#EXTM3U\nIU\xC0\xC7 Palette.mp3\nX\xC6\xC4\xC0\xCF/Love\xB4\xC2.mp3\n";
+        let entries = parse(&decode(bytes), Path::new("/lists"));
+        let raw: Vec<&str> = entries.iter().map(|e| e.raw.as_str()).collect();
+        assert_eq!(raw, ["IU의 Palette.mp3", "X파일/Love는.mp3"]);
+        // One such line among Western ones, in a file that is neither as a whole.
+        let mixed = b"Bj\xF6rk/a.flac\nTV\xBF\xA1.mp3\nCORA\xC7\xC3O.mp3\n";
+        assert_eq!(decode(mixed), "Björk/a.flac\nTV에.mp3\nCORAÇÃO.mp3\n");
+    }
+
     #[test]
     fn entries_in_another_code_page_are_kept_as_entries() {
         // Bytes that are neither UTF-8 nor Korean: read in the Western code page of
