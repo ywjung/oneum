@@ -225,6 +225,31 @@ CREATE TABLE remote_queue (
 CREATE INDEX remote_queue_track ON remote_queue(remote_id);
 ";
 
+/// The place left off in track `from` becomes that of track `to`, unless `to` has one
+/// that was saved later: for a row that is about to go into another. The place is the
+/// listener's, like the plays, and would go with the row otherwise.
+fn hand_resume_point(conn: &Connection, to: TrackId, from: TrackId) -> SqlResult<()> {
+    conn.execute(
+        "INSERT INTO resume_points (track_id, position_ms, saved_at) \
+         SELECT ?1, position_ms, saved_at FROM resume_points WHERE track_id = ?2 \
+         ON CONFLICT(track_id) DO UPDATE SET position_ms = excluded.position_ms, \
+           saved_at = excluded.saved_at \
+         WHERE excluded.saved_at > resume_points.saved_at",
+        params![to, from],
+    )?;
+    Ok(())
+}
+
+/// The place left off in a track as it is stored: the position and when it was saved.
+fn resume_row(conn: &Connection, track: TrackId) -> SqlResult<Option<(i64, i64)>> {
+    conn.query_row(
+        "SELECT position_ms, saved_at FROM resume_points WHERE track_id = ?1",
+        params![track],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
 /// What the listener did with a track, as [`Db::absorb_track`] merges it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KeptState {
@@ -251,6 +276,10 @@ pub struct AbsorbUndo {
     history: Vec<i64>,
     /// The print of the file that went (with the state of the file it is of).
     print: Option<(i64, u64, [u8; 16])>,
+    /// The place left off in the row that went and in the row that took over, as
+    /// they were (position and when it was saved).
+    gone_resume: Option<(i64, i64)>,
+    keep_resume: Option<(i64, i64)>,
 }
 
 /// A track of a media server on the network, as stored (see `library::remote`).
@@ -902,6 +931,7 @@ impl Db {
                 params![keep, take],
             )?;
         }
+        hand_resume_point(&tx, keep, take)?;
         tx.execute("DELETE FROM tracks WHERE id = ?1", params![take])?;
         let s = &source.track;
         tx.execute(
@@ -960,7 +990,8 @@ impl Db {
 
     /// Row `keep` takes over what the listener did with row `gone` (favourite, rating,
     /// plays, the earlier of the two dates added, its places in playlists, in the
-    /// queue and in the history), and row `gone` is deleted. `keep` stays the file it
+    /// queue and in the history, the place left off in it where that is the later
+    /// one), and row `gone` is deleted. `keep` stays the file it
     /// is, under its own id: for a track whose file is gone while the same file is in
     /// the library as another track, which may be the one that is playing. Returns
     /// the row that is kept.
@@ -978,6 +1009,7 @@ impl Db {
                 params![keep, gone],
             )?;
         }
+        hand_resume_point(&tx, keep, gone)?;
         tx.execute("DELETE FROM tracks WHERE id = ?1", params![gone])?;
         let s = &source.track;
         let last_played = match (target.track.last_played_at, s.last_played_at) {
@@ -1030,6 +1062,8 @@ impl Db {
         let playlist_items = ids(&self.conn, "playlist_items")?;
         let history = ids(&self.conn, "history")?;
         let print = self.print_of(gone)?;
+        let (gone_resume, keep_resume) =
+            (resume_row(&self.conn, gone)?, resume_row(&self.conn, keep)?);
         let state_of = |row: &StoredTrack| KeptState {
             favorite: row.track.favorite,
             play_count: row.track.play_count,
@@ -1050,6 +1084,8 @@ impl Db {
             playlist_items,
             history,
             print: print.map(|print| (source.track.mtime_ns, source.track.file_size, print)),
+            gone_resume,
+            keep_resume,
         };
         Ok(Some((kept, undo)))
     }
@@ -1197,6 +1233,33 @@ impl Db {
                 },
             ],
         )?;
+        // The place left off in the song is the song's again (a row that came with a
+        // place of its own keeps that one); the row that stays has the one it had,
+        // unless the listener left off in it anew since.
+        if let Some((position_ms, saved_at)) = undo.gone_resume {
+            tx.execute(
+                "INSERT OR IGNORE INTO resume_points (track_id, position_ms, saved_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![back, position_ms, saved_at],
+            )?;
+        }
+        let merged_resume = match (undo.gone_resume, undo.keep_resume) {
+            (Some(gone), Some(keep)) => Some(if gone.1 > keep.1 { gone } else { keep }),
+            (gone, keep) => gone.or(keep),
+        };
+        if resume_row(&tx, keep)? == merged_resume && merged_resume != undo.keep_resume {
+            match undo.keep_resume {
+                Some((position_ms, saved_at)) => tx.execute(
+                    "UPDATE resume_points SET position_ms = ?2, saved_at = ?3 \
+                     WHERE track_id = ?1",
+                    params![keep, position_ms, saved_at],
+                )?,
+                None => tx.execute(
+                    "DELETE FROM resume_points WHERE track_id = ?1",
+                    params![keep],
+                )?,
+            };
+        }
         // (The row that came has a print of its own file, made when it is due.)
         if let (Some((mtime_ns, file_size, print)), None) = (&undo.print, returned) {
             tx.execute(
@@ -2621,6 +2684,62 @@ mod tests {
             compilation: true,
             art_from_folder: false,
         }
+    }
+
+    /// The place the listener left off in a long track goes with what else was done
+    /// with it when its row is taken into another (the file was copied elsewhere and
+    /// the old one removed, or linked by hand), the later of two places stays, and a
+    /// link taken back gives each row the place it had.
+    #[test]
+    fn the_place_left_off_goes_with_a_row_taken_into_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let ids = db
+            .upsert_tracks(&[
+                sample_track("/music/new/book.m4b", None),
+                sample_track("/music/old/book.m4b", None),
+                sample_track("/music/new/mix.flac", None),
+                sample_track("/music/old/mix.flac", None),
+                sample_track("/music/new/talk.flac", None),
+                sample_track("/music/old/talk.flac", None),
+            ])
+            .unwrap();
+        // Only the old row has a place.
+        db.set_resume_point(ids[1], Some(2_400_000), 100).unwrap();
+        db.absorb_track(ids[0], ids[1]).unwrap().unwrap();
+        assert_eq!(db.resume_point(ids[0]).unwrap(), Some(2_400_000));
+        // Both have one: the later one stays, whichever row it was in.
+        db.set_resume_point(ids[2], Some(60_000), 200).unwrap();
+        db.set_resume_point(ids[3], Some(90_000), 100).unwrap();
+        db.absorb_track(ids[2], ids[3]).unwrap().unwrap();
+        assert_eq!(db.resume_point(ids[2]).unwrap(), Some(60_000));
+        db.set_resume_point(ids[5], Some(90_000), 300).unwrap();
+        db.set_resume_point(ids[4], Some(60_000), 200).unwrap();
+        // (The other way of putting two rows together: the old row stays.)
+        db.relink_track(ids[5], ids[4]).unwrap().unwrap();
+        assert_eq!(db.resume_point(ids[5]).unwrap(), Some(90_000));
+        assert_eq!(db.resume_points().unwrap().len(), 3);
+
+        // A link made by hand and taken back: each row has its place again.
+        let more = db
+            .upsert_tracks(&[
+                sample_track("/music/new/opera.flac", None),
+                sample_track("/music/old/opera.flac", None),
+            ])
+            .unwrap();
+        let (keep, gone) = (more[0], more[1]);
+        db.set_resume_point(gone, Some(3_000_000), 400).unwrap();
+        let (_, undo) = db.absorb_track_undoable(keep, gone).unwrap().unwrap();
+        assert_eq!(db.resume_point(keep).unwrap(), Some(3_000_000));
+        db.undo_absorb(&undo).unwrap().unwrap();
+        assert_eq!(db.resume_point(gone).unwrap(), Some(3_000_000));
+        assert_eq!(db.resume_point(keep).unwrap(), None);
+        // Left off anew in the row that stays, after the link: that stays there.
+        let (_, undo) = db.absorb_track_undoable(keep, gone).unwrap().unwrap();
+        db.set_resume_point(keep, Some(3_100_000), 500).unwrap();
+        db.undo_absorb(&undo).unwrap().unwrap();
+        assert_eq!(db.resume_point(gone).unwrap(), Some(3_000_000));
+        assert_eq!(db.resume_point(keep).unwrap(), Some(3_100_000));
     }
 
     /// A song that is removed is written down as removed in the same step, and the

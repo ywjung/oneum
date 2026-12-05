@@ -152,7 +152,10 @@ fn a_session_is_saved_whole_or_not_at_all() {
          BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
     )
     .expect("trigger");
-    let second = session(&[ids[1]], 0, 5000);
+    // (A shuffled queue: the order before shuffling is saved with the queue only.)
+    let mut second = session(&[ids[1], ids[0]], 0, 5000);
+    second.queue.shuffle = true;
+    second.queue.unshuffled = vec![2, 1];
     host.save_session(&second, true);
     // Not "the new current item of the old queue": the old session, unchanged.
     assert_eq!(host.load_session(), Some(first));
@@ -160,7 +163,8 @@ fn a_session_is_saved_whole_or_not_at_all() {
     db.execute_batch("DROP TRIGGER fail_queue")
         .expect("drop trigger");
     // The queue that could not be written is kept, and written with the next save
-    // that comes, though that one is only of the position.
+    // that comes, though that one is only of the position: with the order that
+    // belongs to it, which that save does not bring.
     assert!(host.save_session(&second, false));
     assert_eq!(host.load_session(), Some(second));
     library.shutdown();

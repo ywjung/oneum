@@ -145,11 +145,13 @@ impl Drop for LibraryHost {
 }
 
 /// What the writing thread keeps between jobs: a queue that could not be written
-/// (written with the next save that comes, the queue's own or not), and whether the
-/// failure has been told already.
+/// (written with the next save that comes, the queue's own or not) with what was to
+/// be saved along with it (the order before shuffling is that queue's), and whether
+/// the failure has been told already.
 #[derive(Default)]
 struct Pending {
     queue: Option<Vec<(u64, TrackId)>>,
+    with_queue: Vec<(&'static str, String)>,
     failing: bool,
 }
 
@@ -168,10 +170,26 @@ fn write_one(library: &Library, job: Job, pending: &mut Pending) {
         Job::Session { queue, values } => {
             if queue.is_some() {
                 pending.queue = queue;
+                pending.with_queue = values
+                    .iter()
+                    .filter(|(key, _)| *key != SESSION_KEY)
+                    .cloned()
+                    .collect();
             }
-            let values: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            // (A save of the position alone, after one of the queue that failed,
+            // takes along what that one had: the queue is not written without it.)
+            let kept = pending
+                .with_queue
+                .iter()
+                .filter(|(key, _)| !values.iter().any(|(own, _)| own == key));
+            let values: Vec<(&str, &str)> = values
+                .iter()
+                .chain(kept)
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
             if library.save_session_quietly(pending.queue.as_deref(), &values) {
                 pending.queue = None;
+                pending.with_queue.clear();
                 if std::mem::take(&mut pending.failing) {
                     tracing::info!("the playback session is saved again");
                 }
@@ -234,14 +252,26 @@ impl PlayerHost for LibraryHost {
     }
 
     fn resume_point(&self, id: TrackId) -> Option<u64> {
-        held(&self.resume).get(&id).copied()
+        let resume = held(&self.resume);
+        // (The places were read once: one of a track that was taken into this one
+        // since, as the database has handed it over, is still under that track.)
+        resume.get(&id).copied().or_else(|| {
+            resume
+                .iter()
+                .find(|(was, _)| self.library.merged_into(**was) == Some(id))
+                .map(|(_, at)| *at)
+        })
     }
 
     fn set_resume_point(&self, id: TrackId, position_ms: Option<u64>) {
-        match position_ms {
-            Some(ms) => held(&self.resume).insert(id, ms),
-            None => held(&self.resume).remove(&id),
-        };
+        {
+            let mut resume = held(&self.resume);
+            resume.retain(|was, _| self.library.merged_into(*was) != Some(id));
+            match position_ms {
+                Some(ms) => resume.insert(id, ms),
+                None => resume.remove(&id),
+            };
+        }
         self.write(Job::Resume(id, position_ms));
     }
 

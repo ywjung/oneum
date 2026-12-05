@@ -41,7 +41,7 @@ pub use snapshot::{Album, Artist, LibrarySnapshot, SortKey};
 
 use crate::model::{Track, TrackId};
 use crate::storage::db::{DB_FILE_NAME, Db, DbError, StoredTrack};
-use crate::storage::settings::write_atomic;
+use crate::storage::settings::write_chosen;
 use art::ArtCache;
 use scan::{Counters, FolderArt, ScanQueue, ScannedFile};
 use snapshot::TrackIndex;
@@ -2747,7 +2747,7 @@ impl Library {
                 .collect()
         };
         let (text, count) = m3u::render(tracks.iter().map(|t| &**t));
-        write_atomic(dest, text.as_bytes())?;
+        write_chosen(dest, text.as_bytes())?;
         Ok(count)
     }
 

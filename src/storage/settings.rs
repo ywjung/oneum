@@ -168,11 +168,39 @@ pub(crate) fn write_atomic_in_turn(path: &Path, bytes: &[u8], turn: u64) -> io::
 
 /// Writes `bytes` to a temporary sibling of `path`, syncs it and renames it into place.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (dir, temp_path) = temp_beside(path)?;
+    fs::create_dir_all(&dir)?;
+    let file = File::create(&temp_path)?;
+    replace_through(file, &temp_path, path, &dir, bytes)
+}
+
+/// Writes `bytes` to a file the user named in a save panel. Like [`write_atomic`]
+/// where a file can be made beside it, so that what was there is whole until the new
+/// one is. Where none can be made, the file itself is written: a sandboxed program is
+/// given the one file the user named and nothing else of its folder, a folder may let
+/// its files be changed but none added, and a name near the longest a volume takes
+/// leaves no room for the temporary one.
+pub(crate) fn write_chosen(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (dir, temp_path) = temp_beside(path)?;
+    // (The folder is there: the user chose in it. Where it cannot even be asked
+    // about, the file's own error is the one to tell.)
+    let _ = fs::create_dir_all(&dir);
+    match File::create(&temp_path) {
+        Ok(file) => replace_through(file, &temp_path, path, &dir, bytes),
+        Err(_) => {
+            let mut file = File::create(path)?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        }
+    }
+}
+
+/// The folder of `path` and the name of a temporary file in it, for [`replace_through`].
+fn temp_beside(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    fs::create_dir_all(&dir)?;
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -184,20 +212,29 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let temp_path = dir.join(temp_name);
+    Ok((dir, temp_path))
+}
 
+/// Fills the temporary `file` (at `temp_path`) and puts it in the place of `path`.
+fn replace_through(
+    mut file: File,
+    temp_path: &Path,
+    path: &Path,
+    dir: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
     let result = (|| {
-        let mut file = File::create(&temp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp_path, path)
+        fs::rename(temp_path, path)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(temp_path);
         return result;
     }
     // Persist the rename itself; failure here is not fatal for the caller.
-    if let Ok(dir_handle) = File::open(&dir) {
+    if let Ok(dir_handle) = File::open(dir) {
         let _ = dir_handle.sync_all();
     }
     Ok(())
@@ -386,6 +423,41 @@ mod tests {
         assert_eq!(read(".corrupt"), b"{ first");
         assert_eq!(read(".corrupt-2"), b"{ second");
         assert_eq!(read(".corrupt-3"), b"{ third");
+    }
+
+    /// A file the user named where no other file can be made (what a sandboxed program
+    /// has of a folder: the one file the save panel gave it) is written itself; where a
+    /// file can be made beside it, it is replaced whole and nothing is left beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_file_is_written_where_nothing_can_be_made_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Desktop");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("list.m3u8");
+        fs::write(&path, b"what was there, and longer than what comes").unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = (
+            write_atomic(&path, b"new").map_err(|err| err.kind()),
+            write_chosen(&path, b"new"),
+        );
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        // (Someone who may do anything, as in a container, can make the file anyway.)
+        if outcome.0.is_ok() {
+            return;
+        }
+        assert_eq!(outcome.0, Err(io::ErrorKind::PermissionDenied));
+        outcome.1.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        write_chosen(&path, b"newer").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"newer");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        // A file that is not there yet, in a folder where files can be made.
+        let fresh = folder.join("other.m3u8");
+        write_chosen(&fresh, b"first").unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"first");
     }
 
     /// Versions of a file reach it in the order of their turns: one that was decided

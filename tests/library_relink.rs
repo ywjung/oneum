@@ -356,6 +356,68 @@ fn a_link_made_by_hand_moves_the_marks_and_can_be_taken_back() {
     );
 }
 
+/// The place the listener left off in a long song goes with a link like the plays: the
+/// player's host, which read the places once at the start, has it under the file's
+/// track at once, and so has the database. Taken back, it is the song's again.
+#[test]
+fn the_place_left_off_in_a_song_follows_a_link() {
+    use oneum::app::host::LibraryHost;
+    use oneum::playback::PlayerHost;
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(
+        &music.join("old/book.wav"),
+        12_000,
+        "The Book",
+        "Reader",
+        "Album",
+    );
+    write_wav_of(
+        &music.join("new/book.wav"),
+        14_000,
+        30,
+        &[("INAM", "The Book"), ("IART", "Reader"), ("IPRD", "Again")],
+    );
+    let (library, _) = env.open_scanned();
+    library.fill_sound_prints();
+    let (old, new) = {
+        let snapshot = library.snapshot();
+        let of = |album: &str| {
+            snapshot
+                .tracks
+                .iter()
+                .find(|t| t.title == "The Book" && t.album == album)
+                .cloned()
+                .unwrap()
+        };
+        (of("Album"), of("Again"))
+    };
+    library.set_favorite(&[old.id], true).unwrap();
+    library.set_resume_point(old.id, Some(2_400_000));
+    let host = LibraryHost::new(library.clone(), || {});
+    assert_eq!(host.resume_point(old.id), Some(2_400_000));
+    fs::remove_file(music.join("old/book.wav")).unwrap();
+    rescan(&library);
+
+    let linked = library.link_missing(old.id, new.id).unwrap();
+    assert_eq!(library.resume_point(new.id), Some(2_400_000));
+    assert_eq!(host.resume_point(new.id), Some(2_400_000));
+    // Left off further on in the file: one place, the file's.
+    host.set_resume_point(new.id, Some(2_500_000));
+    host.flush();
+    assert_eq!(host.resume_point(new.id), Some(2_500_000));
+    assert_eq!(library.resume_point(new.id), Some(2_500_000));
+    // Heard to its end: no place is left, and the old one does not come back.
+    host.set_resume_point(new.id, None);
+    host.flush();
+    assert_eq!(host.resume_point(new.id), None);
+    assert_eq!(library.resume_point(new.id), None);
+
+    library.unlink(&linked).unwrap();
+    assert_eq!(library.resume_point(old.id), Some(2_400_000));
+    assert_eq!(library.resume_point(new.id), None);
+}
+
 /// A file chosen in the window that is gone by the time the link is asked for (taken
 /// away after the window listed it) is not linked: the song stays missing with what
 /// was done with it, and the scan that is asked for finds the file gone.

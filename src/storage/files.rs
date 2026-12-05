@@ -184,10 +184,15 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
         }
         let to = free_name(into, name, Some(from))?;
         if !to.exists() {
-            // (What a copy that failed half-way left is not a song.)
-            std::fs::copy(from, &to).inspect_err(|_| {
-                let _ = std::fs::remove_file(&to);
-            })?;
+            // Copied under a name the scan does not read and named only when it is
+            // whole: what a copy that stopped half-way left (it failed, or the app
+            // was ended while it copied) is not a song, and not a name taken either.
+            let part = unfinished(&to);
+            std::fs::copy(from, &part)
+                .and_then(|_| std::fs::rename(&part, &to))
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&part);
+                })?;
         }
         told.files += 1;
         Ok(to)
@@ -197,6 +202,17 @@ fn bring_in(from: &Path, into: &Path, top: &Path, told: &mut BroughtIn) -> io::R
             "neither a file nor a folder",
         ))
     }
+}
+
+/// Where the file that will be `to` is while it is being copied: a hidden name beside
+/// it (the scan and the watcher pass those over), made from its own, so that the next
+/// copy to the same place writes over what an earlier one left. Short whatever the
+/// file is called: a name near the longest a volume takes has no room for more.
+fn unfinished(to: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    to.file_name().hash(&mut hasher);
+    to.with_file_name(format!(".oneum-{:016x}.part", hasher.finish()))
 }
 
 /// The name of the file that `name` stands for, if `name` is the stub iCloud Drive
@@ -379,6 +395,38 @@ mod tests {
         );
         assert!(same_content(&album.join("one.flac"), &folder.join("one.flac")).unwrap());
         assert!(!same_content(&first, &second).unwrap());
+    }
+
+    /// A copy that was cut off (the app was ended while it copied) leaves nothing that
+    /// is a song or that takes the song's name: the file has its name only once it is
+    /// whole, and the next copy writes over what the earlier one left.
+    #[test]
+    fn what_a_copy_that_was_cut_off_left_is_no_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, inside) = (dir.path().join("outside"), dir.path().join("inside"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        let song = outside.join("03 노래.flac");
+        std::fs::write(&song, b"the whole song").unwrap();
+        // What the copy that was cut off left: under a name the scan passes over.
+        let part = unfinished(&inside.join("03 노래.flac"));
+        assert!(
+            part.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        );
+        assert_eq!(part.parent(), Some(inside.as_path()));
+        std::fs::write(&part, b"the wh").unwrap();
+
+        let to = take_in(&song, &inside).unwrap();
+        assert_eq!(to, inside.join("03 노래.flac"), "the name was not taken");
+        assert_eq!(std::fs::read(&to).unwrap(), b"the whole song");
+        let names: Vec<String> = std::fs::read_dir(&inside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["03 노래.flac"], "nothing is left beside it");
+        // Another file gets another name for its copy.
+        assert_ne!(unfinished(&inside.join("04 노래.flac")), part);
     }
 
     /// A folder of which a file cannot be read: the rest comes, and what was left

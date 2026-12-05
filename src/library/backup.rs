@@ -327,7 +327,7 @@ impl Library {
         };
         let bytes = serde_json::to_vec(&data)
             .map_err(|error| LibraryError::Io(std::io::Error::other(error)))?;
-        super::write_atomic(dest, &bytes)?;
+        super::write_chosen(dest, &bytes)?;
         let written = DataExport {
             songs: data.songs.len(),
             playlists: data.playlists.len(),
