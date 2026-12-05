@@ -3,7 +3,8 @@
 //! Loading never fails: a missing file yields `T::default()`, and a file that does not
 //! parse (`<name>.corrupt`) or cannot be read even after a few tries (`<name>.unreadable`)
 //! is renamed aside first, so the user's data is not silently overwritten by the next
-//! save. Saving is atomic: the content is written to a temporary
+//! save; one that cannot even be renamed then is renamed before the first save that
+//! would replace it. Saving is atomic: the content is written to a temporary
 //! file in the same directory, synced, and renamed over the destination.
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -48,16 +49,23 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
                         aside = %aside.file_name().unwrap_or_default().to_string_lossy(),
                         "could not read the settings file; moved it aside and using defaults"
                     ),
-                    Err(rename_err) => tracing::warn!(
-                        error = %err,
-                        rename_error = %rename_err,
-                        "could not read the settings file nor move it aside; using defaults"
-                    ),
+                    Err(rename_err) => {
+                        // Still in its place, with what it holds: the first save
+                        // must not put the defaults over it (see `set_unread_aside`).
+                        unread().push(path.to_path_buf());
+                        tracing::warn!(
+                            error = %err,
+                            rename_error = %rename_err,
+                            "could not read the settings file nor move it aside; using defaults"
+                        );
+                    }
                 }
                 return T::default();
             }
         }
     };
+    // (Read now: whatever was said of it at an earlier try, it is the app's own.)
+    unread().retain(|file| file != path);
     let parsed: Result<T, String> = match &bytes {
         Some(bytes) => serde_json::from_slice(bytes).map_err(|err| err.to_string()),
         None => Err(format!(
@@ -166,8 +174,47 @@ pub(crate) fn write_atomic_in_turn(path: &Path, bytes: &[u8], turn: u64) -> io::
     Ok(())
 }
 
+/// The files [`load_json`] found in their place but could neither read nor move aside
+/// (held by another program for longer than its tries take: an antivirus or backup
+/// scan on Windows): the app runs on the defaults, and what such a file holds is
+/// still the listener's.
+fn unread() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    static UNREAD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    UNREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Before `path` is replaced: if it is a file that could not be read when it was
+/// loaded, what it holds is moved aside now (`<name>.unreadable`), as it would have
+/// been then. The program that held it has let go by the time it can be replaced, and
+/// replacing it would put the defaults the app has run on since over the listener's
+/// settings, for good. Where it still cannot be moved, that is the error: nothing is
+/// written in its place, and the next save tries again.
+fn set_unread_aside(path: &Path) -> io::Result<()> {
+    let mut unread = unread();
+    let Some(at) = unread.iter().position(|file| file == path) else {
+        return Ok(());
+    };
+    let aside = free_aside_name(path, "unreadable");
+    match fs::rename(path, &aside) {
+        Ok(()) => tracing::warn!(
+            aside = %aside.file_name().unwrap_or_default().to_string_lossy(),
+            "the settings file that could not be read at the start is moved aside before it is replaced"
+        ),
+        // (Gone meanwhile: there is nothing to keep.)
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    unread.swap_remove(at);
+    Ok(())
+}
+
 /// Writes `bytes` to a temporary sibling of `path`, syncs it and renames it into place.
+/// A file in that place that could not be read when it was loaded is moved aside
+/// first (see [`set_unread_aside`]).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    set_unread_aside(path)?;
     let (dir, temp_path) = temp_beside(path)?;
     fs::create_dir_all(&dir)?;
     let file = File::create(&temp_path)?;
@@ -406,6 +453,57 @@ mod tests {
             fs::read(&aside).unwrap(),
             br#"{"volume":0.25,"name":"mine"}"#
         );
+    }
+
+    /// A settings file that could neither be read nor be moved aside at the start
+    /// (another program held it for longer than the tries take) is not written over
+    /// by the first save once that program has let go: what it holds is moved aside
+    /// first, as it would have been at the start. While it cannot be, nothing is
+    /// saved in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_could_be_neither_read_nor_moved_aside_is_not_written_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("config");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("settings.json");
+        let mine = br#"{"volume":0.25,"name":"mine"}"#;
+        fs::write(&path, mine).unwrap();
+        let allow = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Not to be read, and in a folder where nothing can be renamed.
+        allow(&path, 0o000);
+        allow(&folder, 0o555);
+        if fs::read(&path).is_ok() {
+            allow(&folder, 0o755);
+            eprintln!("skipped: permissions do not apply to this user");
+            return;
+        }
+        assert_eq!(load_json::<Sample>(&path), Sample::default());
+        assert!(path.exists(), "it could not be moved aside");
+        let held = save_json_atomic(&path, &Sample::default());
+        // The other program lets go of it.
+        allow(&folder, 0o755);
+        assert!(
+            held.is_err(),
+            "nothing is saved while it cannot be set aside"
+        );
+        let new = Sample {
+            volume: 0.5,
+            name: "new".into(),
+        };
+        save_json_atomic(&path, &new).unwrap();
+        let aside = with_suffix(&path, ".unreadable");
+        assert!(aside.exists(), "what the file held is kept beside it");
+        allow(&aside, 0o600);
+        assert_eq!(fs::read(&aside).unwrap(), mine);
+        assert_eq!(load_json::<Sample>(&path), new);
+        // From then on the file is the app's own again: saved over as always.
+        save_json_atomic(&path, &Sample::default()).unwrap();
+        assert_eq!(load_json::<Sample>(&path), Sample::default());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
     }
 
     /// A file damaged a second time does not take the place of the first one put aside.
