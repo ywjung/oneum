@@ -759,22 +759,6 @@ impl Library {
     }
 }
 
-impl Library {
-    /// Every remembered place in a track with the moment it was saved (Unix
-    /// seconds), `(position, saved at)`: read once by the player's host, which keeps
-    /// them and has to tell which of two is the later where two rows become one
-    /// (the database keeps that one).
-    pub fn resume_points_dated(&self) -> HashMap<TrackId, (u64, i64)> {
-        lock(&self.inner.db)
-            .resume_points_dated()
-            .map(|points| points.into_iter().collect())
-            .unwrap_or_else(|err| {
-                tracing::warn!(%err, "could not read the resume points");
-                HashMap::new()
-            })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

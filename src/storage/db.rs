@@ -909,10 +909,12 @@ impl Db {
     }
 
     /// The tracks of a music folder that hold something of the listener's: a
-    /// favourite, a rating, plays, a place in a playlist or in the queue.
+    /// favourite, a rating, plays, a place in a playlist or in the queue, the place
+    /// left off in a long track.
     pub fn marked_tracks_of_root(&self, root_id: i64) -> SqlResult<Vec<TrackId>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id FROM tracks WHERE root_id = ?1 AND (favorite != 0 OR rating != 0                  OR play_count > 0                  OR EXISTS (SELECT 1 FROM playlist_items WHERE track_id = tracks.id)                  OR EXISTS (SELECT 1 FROM queue WHERE track_id = tracks.id))",
+            "SELECT id FROM tracks WHERE root_id = ?1 AND (favorite != 0 OR rating != 0                  OR play_count > 0                  OR EXISTS (SELECT 1 FROM playlist_items WHERE track_id = tracks.id)                  OR EXISTS (SELECT 1 FROM queue WHERE track_id = tracks.id) \
+                 OR EXISTS (SELECT 1 FROM resume_points WHERE track_id = tracks.id))",
         )?;
         let ids = stmt.query_map(params![root_id], |row| row.get(0))?;
         ids.collect()

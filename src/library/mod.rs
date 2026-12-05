@@ -3650,11 +3650,13 @@ impl Library {
         Some(at)
     }
 
-    /// Every remembered place in a track (read once, by the player's host, which
-    /// keeps them).
-    pub fn resume_points(&self) -> std::collections::HashMap<TrackId, u64> {
+    /// Every remembered place in a track with the moment it was saved (Unix
+    /// seconds), `(position, saved at)`: read once by the player's host, which keeps
+    /// them and has to tell which of two is the later where two rows become one
+    /// (the database keeps that one).
+    pub fn resume_points_dated(&self) -> std::collections::HashMap<TrackId, (u64, i64)> {
         lock(&self.inner.db)
-            .resume_points()
+            .resume_points_dated()
             .map(|points| points.into_iter().collect())
             .unwrap_or_else(|err| {
                 tracing::warn!(%err, "could not read the resume points");
