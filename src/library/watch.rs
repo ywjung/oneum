@@ -3,7 +3,9 @@
 //! One thread owns the FSEvents watcher. File events are collected for a short while and
 //! then turned into incremental scans of just the affected directories; if the system
 //! reports that events were dropped, the whole folder is rescanned. Every few seconds the
-//! thread also checks whether folders appeared or disappeared (external drives).
+//! thread also checks whether folders appeared or disappeared (external drives), and
+//! likewise the places that links in the folders lead to (part of a collection on
+//! another drive).
 //!
 //! Where file events cannot be had, folders are rescanned now and then instead: when
 //! the watcher itself could not be created (it is tried again), when the system refused
@@ -117,6 +119,8 @@ fn run(
     // Folders whose watch could not be established (logged once, retried every check).
     let mut unwatchable: HashSet<i64> = HashSet::new();
     let mut polled = Polled::default();
+    // Whether each followed link led to a folder when it was last asked.
+    let mut links_there: HashMap<PathBuf, bool> = HashMap::new();
     let mut dirty: HashMap<i64, Dirty> = HashMap::new();
     let mut dirty_since: Option<Instant> = None;
     let mut last_check: Option<Instant> = None;
@@ -163,6 +167,19 @@ fn run(
                 }
             }
             let newly = reconcile(inner, watcher.as_mut(), &mut watched, &mut unwatchable);
+            // A drive that a link leads to came or went: the link is scanned, as a
+            // folder is when it comes or goes. (Its songs are there again, or away.)
+            let followed: Vec<(i64, PathBuf)> = lock(&inner.state)
+                .links
+                .iter()
+                .map(|link| (link.root_id, link.link.clone()))
+                .collect();
+            for (root_id, link) in links_that_came_or_went(followed, &mut links_there) {
+                tracing::info!("the place a link in a music folder leads to came or went");
+                inner
+                    .scan
+                    .request_root(&inner.counters, root_id, Some(BTreeSet::from([link])));
+            }
             polled.watch_began(&newly);
             polled.check(inner, &watched, &timing);
             last_check = Some(Instant::now());
@@ -378,6 +395,33 @@ fn reconcile(
     newly_watched
 }
 
+/// Of the links the scans followed (`followed`: the music folder, the link), those
+/// that lead to a folder now and did not when last asked, or the other way round.
+/// `there` is what was found then, and is brought up to date. A link asked about for
+/// the first time has not changed: the scan it is known from covers the present.
+///
+/// The folder a link is in does not come or go with the drive the link leads to, and
+/// nothing reports a change in a place that is not there to be watched: without this
+/// the songs behind a link stayed unavailable when their drive came back, until the
+/// whole folder was scanned for another reason.
+fn links_that_came_or_went(
+    followed: Vec<(i64, PathBuf)>,
+    there: &mut HashMap<PathBuf, bool>,
+) -> Vec<(i64, PathBuf)> {
+    there.retain(|known, _| followed.iter().any(|(_, link)| link == known));
+    let mut changed = Vec::new();
+    for (root_id, link) in followed {
+        let now = link.is_dir();
+        if there
+            .insert(link.clone(), now)
+            .is_some_and(|before| before != now)
+        {
+            changed.push((root_id, link));
+        }
+    }
+    changed
+}
+
 /// Records which directories an event touches. Returns true if anything was recorded.
 fn note_event(
     event: &notify::Event,
@@ -479,6 +523,52 @@ mod tests {
             },
         );
         map
+    }
+
+    /// A link whose drive goes or comes back is told, once for each change; one seen
+    /// for the first time is not, whatever it leads to; and one that is no longer
+    /// followed is forgotten (it is new again if it is followed again).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_whose_drive_comes_or_goes_is_told() {
+        let temp = tempfile::tempdir().unwrap();
+        let drive = temp.path().join("drive");
+        let away = temp.path().join("away");
+        let music = temp.path().join("music");
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::create_dir_all(&music).unwrap();
+        let link = music.join("ext");
+        let other = music.join("other");
+        std::os::unix::fs::symlink(&drive, &link).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("never there"), &other).unwrap();
+        let followed = || vec![(7, link.clone()), (7, other.clone())];
+        let mut there = HashMap::new();
+        assert!(links_that_came_or_went(followed(), &mut there).is_empty());
+        assert!(links_that_came_or_went(followed(), &mut there).is_empty());
+
+        std::fs::rename(&drive, &away).unwrap();
+        assert_eq!(
+            links_that_came_or_went(followed(), &mut there),
+            [(7, link.clone())],
+            "the drive went"
+        );
+        assert!(links_that_came_or_went(followed(), &mut there).is_empty());
+        std::fs::rename(&away, &drive).unwrap();
+        assert_eq!(
+            links_that_came_or_went(followed(), &mut there),
+            [(7, link.clone())],
+            "the drive is back"
+        );
+
+        // Not followed any more, and followed again while its drive is away: new.
+        assert!(links_that_came_or_went(vec![(7, other.clone())], &mut there).is_empty());
+        std::fs::rename(&drive, &away).unwrap();
+        assert!(links_that_came_or_went(followed(), &mut there).is_empty());
+        std::fs::rename(&away, &drive).unwrap();
+        assert_eq!(
+            links_that_came_or_went(followed(), &mut there),
+            [(7, link.clone())]
+        );
     }
 
     #[test]

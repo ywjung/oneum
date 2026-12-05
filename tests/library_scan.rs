@@ -2302,6 +2302,169 @@ fn a_followed_link_scanned_alone_is_still_known() {
     assert_eq!(titles(&library), ["Far", "Far", "Here", "New"]);
 }
 
+/// The links a scan followed are kept from one run to the next: a file opened where
+/// such a link leads, before the folder's first scan of the run has been through, is
+/// the song under the link. (The links were known only from a walk of the run that
+/// had finished: until then such a file went in a second time, by itself, and no
+/// scan took it out again.)
+#[test]
+fn a_followed_link_is_known_from_the_start_of_the_next_run() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("here.wav"), 300, "Here", "A", "B");
+    let external = env.dir.path().join("external");
+    write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
+    symlink(&external, music.join("ext")).unwrap();
+    let (library, _) = env.open_scanned();
+    let far = by_title(&library, "Far");
+    assert_eq!(far.path, music.join("ext/far.wav"));
+    drop(library);
+
+    // Opened again, and nothing scanned yet.
+    let library = env.open();
+    assert_eq!(library.import_files(&[external.join("far.wav")]), [far.id]);
+    assert_eq!(titles(&library), ["Far", "Here"]);
+}
+
+/// A link whose drive is away leads nowhere, and is a followed link all the same: it
+/// stays known through the scans that find it so (and through a restart), and a file
+/// opened where it led, once the drive is back, is the song under the link. (A scan
+/// that did not get through the link forgot it.)
+#[test]
+fn a_followed_link_whose_drive_is_away_stays_known() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("here.wav"), 300, "Here", "A", "B");
+    let external = env.dir.path().join("external");
+    let away = env.dir.path().join("away");
+    write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
+    symlink(&external, music.join("ext")).unwrap();
+    let (library, _) = env.open_scanned();
+    let far = by_title(&library, "Far");
+
+    fs::rename(&external, &away).unwrap();
+    rescan(&library);
+    assert!(
+        library.track(far.id).is_some_and(|t| !t.available),
+        "away with its drive"
+    );
+    fs::rename(&away, &external).unwrap();
+    assert_eq!(library.import_files(&[external.join("far.wav")]), [far.id]);
+    assert!(library.track(far.id).is_some_and(|t| t.available));
+    assert_eq!(titles(&library), ["Far", "Here"]);
+
+    // The same when the app was closed and opened meanwhile.
+    fs::rename(&external, &away).unwrap();
+    rescan(&library);
+    drop(library);
+    let library = env.open();
+    rescan(&library);
+    assert!(library.track(far.id).is_some_and(|t| !t.available));
+    fs::rename(&away, &external).unwrap();
+    assert_eq!(library.import_files(&[external.join("far.wav")]), [far.id]);
+    assert_eq!(titles(&library), ["Far", "Here"]);
+}
+
+/// A drive that a link in a music folder leads to was away when the app started and
+/// comes back while it runs, and goes again: the songs behind the link are there
+/// again, and away again, without anything else happening in the folder. (Nothing
+/// looked: the folder itself neither came nor went, and a place that is not there
+/// is not watched. The songs stayed unavailable until the app was started again.)
+#[test]
+fn a_linked_drive_that_comes_back_is_noticed() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("here.wav"), 300, "Here", "A", "B");
+    let external = env.dir.path().join("external");
+    let away = env.dir.path().join("away");
+    write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
+    symlink(&external, music.join("ext")).unwrap();
+    let (library, _) = env.open_scanned();
+    let far = by_title(&library, "Far");
+    drop(library);
+
+    fs::rename(&external, &away).unwrap();
+    let library = env.open();
+    rescan(&library);
+    assert!(library.track(far.id).is_some_and(|t| !t.available));
+    library.start_watching();
+    // (Past the scan that follows the beginning of a watch, which would find the
+    // drive too.)
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(library.track(far.id).is_some_and(|t| !t.available));
+
+    fs::rename(&away, &external).unwrap();
+    wait_until("the songs behind the link to be back", TIMEOUT, || {
+        library.track(far.id).is_some_and(|t| t.available)
+    });
+    fs::rename(&external, &away).unwrap();
+    wait_until("the songs behind the link to be away", TIMEOUT, || {
+        library.track(far.id).is_some_and(|t| !t.available)
+    });
+    assert_eq!(titles(&library), ["Far", "Here"]);
+}
+
+/// What is kept of the followed links is not trusted blindly when the library is
+/// opened: a link that is no link any more (a folder in its place), or that says
+/// another place now, is none, and a record that cannot be read is no record. A file
+/// opened where such a link led is then a file of its own.
+#[test]
+fn a_recorded_link_that_is_not_that_link_any_more_is_not_trusted() {
+    for change in ["a folder in its place", "leads elsewhere", "record damaged"] {
+        let env = TestEnv::new();
+        let music = env.music();
+        write_tagged_wav(&music.join("here.wav"), 300, "Here", "A", "B");
+        let external = env.dir.path().join("external");
+        write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
+        symlink(&external, music.join("ext")).unwrap();
+        let (library, _) = env.open_scanned();
+        let far = by_title(&library, "Far");
+        drop(library);
+
+        match change {
+            "a folder in its place" => {
+                fs::remove_file(music.join("ext")).unwrap();
+                write_tagged_wav(&music.join("ext/far.wav"), 320, "Far", "A", "B");
+            }
+            "leads elsewhere" => {
+                let other = env.dir.path().join("other");
+                write_tagged_wav(&other.join("far.wav"), 320, "Far", "A", "B");
+                fs::remove_file(music.join("ext")).unwrap();
+                symlink(&other, music.join("ext")).unwrap();
+            }
+            _ => {
+                let database =
+                    rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+                let changed = database
+                    .execute(
+                        "UPDATE kv SET value = '[{\"root\": \"x\"' WHERE key = 'followed_links'",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1, "the links are kept");
+            }
+        }
+        let library = env.open();
+        let opened = library.import_files(&[external.join("far.wav")]);
+        assert_eq!(opened.len(), 1, "{change}");
+        assert_ne!(opened, [far.id], "{change}");
+        // The scan that follows writes the record anew.
+        rescan(&library);
+        drop(library);
+        let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+        let record: String = database
+            .query_row(
+                "SELECT value FROM kv WHERE key = 'followed_links'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let links: Vec<serde_json::Value> = serde_json::from_str(&record).expect(change);
+        let expected = usize::from(change != "a folder in its place");
+        assert_eq!(links.len(), expected, "{change}: {record}");
+    }
+}
+
 /// A file that could not be read once (no right to read it; a network share that did
 /// not answer) is read again when the library is scanned again: fixing what was wrong
 /// does not change the file's time, and the song stayed out until the app restarted.

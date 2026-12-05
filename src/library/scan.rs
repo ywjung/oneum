@@ -599,8 +599,9 @@ struct WalkResult {
     reread: HashSet<PathBuf>,
     /// Best cover image candidate per visited directory: `(priority, path)`.
     covers: HashMap<PathBuf, (usize, PathBuf)>,
-    /// Directory links that were followed: `(link path, resolved target)`.
-    links: Vec<(PathBuf, PathBuf)>,
+    /// Directory links that were followed: `(link path, resolved target, what the
+    /// link itself says)`.
+    links: Vec<(PathBuf, PathBuf, PathBuf)>,
     /// Directories (or entries) the scan was not let into: "permission denied". What
     /// the library has below them was not seen and is left exactly as it is, like what
     /// lies where a scan does not go; the rest of the scanned area is concluded as
@@ -1664,6 +1665,7 @@ fn scan_root(
             lock(&inner.state).links.retain(|link| {
                 link.root_id != root_id || !passed_by.iter().any(|dir| link.link.starts_with(dir))
             });
+            inner.save_links();
         }
         reached
     };
@@ -1844,7 +1846,7 @@ fn scan_root(
     });
 
     if walk.finished && !cancel.load(Ordering::Relaxed) {
-        remember_links(inner, root_id, full, &scan_dirs, &walk);
+        remember_links(inner, root_id, root_path, full, &scan_dirs, &walk);
         if walk.complete() {
             let shown = finish_scan(
                 inner,
@@ -1887,25 +1889,63 @@ fn scan_root(
 
 /// Records the directory links the walk followed, replacing what was known about the
 /// scanned area (a scanned directory that is itself a link included: the walk gives
-/// it again if it still is one).
+/// it again if it still is one), and keeps the record for the next run.
+///
+/// A link the walk did not give again is forgotten: it is no link any more, leads
+/// elsewhere, or is not followed any more. Unless the walk could not have given it
+/// though it is the link that was followed:
+/// - it leads nowhere just now, its drive being away (or lies behind such a link).
+///   The songs behind it are kept as unavailable, and it is a followed link like them:
+///   a file opened where it led, once the drive is back, is the song under the link,
+///   and the watcher asks about it to see the drive come back (`watch`);
+/// - the walk did not see the place it lies in (it was not let in, or could not read
+///   part of the folder), and what is there is still that link.
 fn remember_links(
     inner: &Inner,
     root_id: i64,
+    root_path: &Path,
     full: bool,
     scan_dirs: &[PathBuf],
     walk: &WalkResult,
 ) {
-    let mut state = lock(&inner.state);
-    state.links.retain(|link| {
-        link.root_id != root_id || !(full || scan_dirs.iter().any(|dir| link.link.starts_with(dir)))
-    });
-    for (link, target) in &walk.links {
-        state.links.push(FollowedLink {
-            root_id,
-            link: link.clone(),
-            target: target.clone(),
-        });
+    let in_area = |link: &FollowedLink| {
+        link.root_id == root_id && (full || scan_dirs.iter().any(|dir| link.link.starts_with(dir)))
+    };
+    let given: HashSet<&Path> = walk.links.iter().map(|(link, ..)| link.as_path()).collect();
+    // (The disk is asked with the library's state let go.)
+    let not_given: Vec<FollowedLink> = lock(&inner.state)
+        .links
+        .iter()
+        .filter(|link| in_area(link) && !given.contains(link.link.as_path()))
+        .cloned()
+        .collect();
+    let kept: Vec<FollowedLink> = not_given
+        .into_iter()
+        .filter(|link| {
+            let away = link.leads_nowhere_now()
+                || (fs::symlink_metadata(&link.link).is_err()
+                    && behind_broken_symlink(&link.link, root_path));
+            let not_seen = walk.unreadable > 0 || walk.is_closed(&link.link);
+            away || (not_seen && link.is_still_that_link())
+        })
+        .collect();
+    {
+        let mut state = lock(&inner.state);
+        state.links.retain(|link| !in_area(link));
+        // (Not for a folder that left the library meanwhile.)
+        if state.root(root_id).is_some() {
+            state.links.extend(kept);
+            for (link, target, text) in &walk.links {
+                state.links.push(FollowedLink {
+                    root_id,
+                    link: link.clone(),
+                    target: target.clone(),
+                    text: text.clone(),
+                });
+            }
+        }
     }
+    inner.save_links();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2018,7 +2058,10 @@ fn walk(
                     && entry.path_is_symlink()
                     && let Ok(target) = super::resolved(path)
                 {
-                    result.links.push((path.to_path_buf(), target));
+                    // (With what the link says: by that it is known again as this
+                    // link, see `FollowedLink`.)
+                    let text = fs::read_link(path).unwrap_or_default();
+                    result.links.push((path.to_path_buf(), target, text));
                 }
                 continue;
             }

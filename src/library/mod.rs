@@ -301,12 +301,121 @@ pub(crate) struct RootState {
 }
 
 /// A symbolic link to a directory that a scan followed inside a music folder.
+///
+/// Kept from run to run (the `kv` table, see [`Inner::save_links`]): the songs behind
+/// a link are in the library under the link's path from one run to the next, and a
+/// file opened where the link leads has to be known as one of them before the
+/// folder's first scan of a run has been through, too.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FollowedLink {
     pub(crate) root_id: i64,
     /// Path of the link itself, in library spelling.
     pub(crate) link: PathBuf,
     /// Resolved directory the link points to.
     pub(crate) target: PathBuf,
+    /// What the link itself said when it was followed (as `fs::read_link` gives it):
+    /// a link that says something else now is another link.
+    pub(crate) text: PathBuf,
+}
+
+impl FollowedLink {
+    /// Whether what is at the link's path is still that link: a link (not a folder
+    /// or a file in its place, not nothing) that says what it said. Asks only about
+    /// the link itself, not about where it leads.
+    pub(crate) fn is_still_that_link(&self) -> bool {
+        fs::symlink_metadata(&self.link).is_ok_and(|meta| meta.file_type().is_symlink())
+            && fs::read_link(&self.link).is_ok_and(|text| text == self.text)
+    }
+
+    /// Whether the link, still the one that was followed, leads nowhere at the
+    /// moment: the drive it leads to is away. It is a followed link all the same, as
+    /// the songs behind it are still the library's (kept as unavailable). `false`
+    /// also when that cannot be told (it may not be looked at just now).
+    pub(crate) fn leads_nowhere_now(&self) -> bool {
+        self.is_still_that_link()
+            && fs::metadata(&self.link).is_err_and(|err| {
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+            })
+    }
+}
+
+/// The `kv` key under which the followed links are kept (see [`FollowedLink`]).
+const FOLLOWED_LINKS_KEY: &str = "followed_links";
+
+/// A followed link as it is kept: its paths as text. (A link with a path that is no
+/// text is not kept, and is known from the scans of the run alone, as all were.)
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct LinkRecord {
+    root: i64,
+    link: String,
+    target: String,
+    text: String,
+}
+
+impl LinkRecord {
+    fn of(link: &FollowedLink) -> Option<Self> {
+        Some(LinkRecord {
+            root: link.root_id,
+            link: link.link.to_str()?.to_string(),
+            target: link.target.to_str()?.to_string(),
+            text: link.text.to_str()?.to_string(),
+        })
+    }
+
+    fn into_link(self) -> FollowedLink {
+        FollowedLink {
+            root_id: self.root,
+            link: PathBuf::from(self.link),
+            target: PathBuf::from(self.target),
+            text: PathBuf::from(self.text),
+        }
+    }
+}
+
+/// The followed links as they are written to the `kv` table: in one order, so that
+/// the same links are the same text.
+fn links_as_kept(links: &[FollowedLink]) -> Option<String> {
+    let mut records: Vec<LinkRecord> = links.iter().filter_map(LinkRecord::of).collect();
+    records.sort();
+    records.dedup();
+    serde_json::to_string(&records).ok()
+}
+
+/// The followed links kept by an earlier run (`kept`: the `kv` value, if there is
+/// one), as far as they can be trusted now. Nothing of a record that cannot be read.
+/// Of the others, a link counts only if it lies in a music folder of the library,
+/// and, where that folder is there to be asked, if it is still the link that was
+/// followed: what was a link when the app closed may be a folder now, or lead
+/// elsewhere, and paths mapped by it would be wrong ones. Where it leads is not
+/// asked here (the library is being opened, and a place on a share that is gone
+/// would keep it waiting): the scans do, see `scan::remember_links`.
+fn links_kept(kept: Option<&str>, roots: &[RootState]) -> Vec<FollowedLink> {
+    let Some(kept) = kept else {
+        return Vec::new();
+    };
+    let records: Vec<LinkRecord> = match serde_json::from_str(kept) {
+        Ok(records) => records,
+        Err(err) => {
+            tracing::warn!(%err, "the record of followed links cannot be read; the scans make it anew");
+            return Vec::new();
+        }
+    };
+    records
+        .into_iter()
+        .map(LinkRecord::into_link)
+        .filter(|link| {
+            let Some(root) = roots.iter().find(|root| root.id == link.root_id) else {
+                return false;
+            };
+            link.link != root.path
+                && link.link.starts_with(&root.path)
+                && link.target.is_absolute()
+                && (!root.online || link.is_still_that_link())
+        })
+        .collect()
 }
 
 /// In-memory mirror of the `roots` and `tracks` tables.
@@ -315,8 +424,9 @@ pub(crate) struct State {
     pub(crate) tracks: HashMap<TrackId, Entry>,
     by_path: HashMap<PathBuf, TrackId>,
     pub(crate) roots: Vec<RootState>,
-    /// Directory links seen by scans (this session); lets a resolved path be mapped
-    /// back to the spelling under which the scanner stored the file.
+    /// Directory links followed by scans (those of earlier runs too, see
+    /// [`FollowedLink`]); lets a resolved path be mapped back to the spelling under
+    /// which the scanner stored the file.
     pub(crate) links: Vec<FollowedLink>,
     /// Bumped by every change to `tracks`; lets `publish` skip redundant rebuilds.
     revision: u64,
@@ -513,6 +623,9 @@ pub(crate) struct Inner {
     sheets_read: Mutex<HashMap<String, SheetRecord>>,
     /// `sheets_read` changed since it was last saved.
     sheets_dirty: AtomicBool,
+    /// The followed links as they were last written to (or read from) the `kv`
+    /// table: they are written again only when they have changed.
+    links_saved: Mutex<Option<String>>,
     /// There may be files without a print of their sound (see `scan::fill_prints`):
     /// when the library is opened, and whenever files came, changed or are there
     /// again (`commit_scanned`, `revive`), whoever wrote them. The scan thread takes
@@ -1533,6 +1646,25 @@ impl Inner {
         }
     }
 
+    /// Writes the followed links to the `kv` table if they are not the ones written
+    /// there (see [`FollowedLink`]). Called whenever a scan or a folder's removal may
+    /// have changed them.
+    pub(crate) fn save_links(&self) {
+        let Some(now) = links_as_kept(&lock(&self.state).links) else {
+            return;
+        };
+        let mut saved = lock(&self.links_saved);
+        if saved.as_deref() == Some(now.as_str()) {
+            return;
+        }
+        match lock(&self.db).kv_set(FOLLOWED_LINKS_KEY, &now) {
+            Ok(()) => *saved = Some(now),
+            // (Tried again by the next scan; meanwhile the links are known for this
+            // run, as they always were.)
+            Err(err) => tracing::warn!(%err, "could not save the followed links"),
+        }
+    }
+
     /// Recreates one artwork cache file from any track that uses it.
     fn regenerate_art(&self, art_id: &str) -> bool {
         let track = lock(&self.state)
@@ -1790,6 +1922,11 @@ impl Library {
         for root_id in stale_offline {
             db.set_root_available(root_id, false)?;
         }
+        let links_saved = db.kv_get(FOLLOWED_LINKS_KEY).unwrap_or_else(|err| {
+            tracing::warn!(%err, "could not read the record of followed links");
+            None
+        });
+        state.links = links_kept(links_saved.as_deref(), &state.roots);
 
         let sheets_read: HashMap<String, SheetRecord> = db
             .kv_get(SHEETS_READ_KEY)
@@ -1846,6 +1983,7 @@ impl Library {
             removed: Mutex::new(removed),
             sheets_read: Mutex::new(sheets_read),
             sheets_dirty: AtomicBool::new(false),
+            links_saved: Mutex::new(links_saved),
             prints_due: AtomicBool::new(true),
             #[cfg(test)]
             panic_in_next_scan: AtomicBool::new(false),
@@ -2020,6 +2158,7 @@ impl Library {
                 state.roots.insert(at, root);
                 state.links.extend(links);
             }
+            self.inner.save_links();
             self.inner
                 .scan
                 .request_root(&self.inner.counters, root_id, None);
@@ -2029,6 +2168,7 @@ impl Library {
             return Err(error);
         }
         self.inner.forget_sheets_under(&root.path);
+        self.inner.save_links();
         // What was removed from this folder song by song: with the folder gone nothing
         // scans it, and added again it is taken in whole.
         self.inner
@@ -3952,11 +4092,13 @@ mod tests {
             root_id: 3,
             link: PathBuf::from("/Volumes/Link/Music/more"),
             target: PathBuf::from("/Volumes/Other"),
+            text: PathBuf::from("/Volumes/Other"),
         });
         state.links.push(FollowedLink {
             root_id: 3,
             link: PathBuf::from("/Volumes/Link/Music/more/deep"),
             target: PathBuf::from("/Volumes/Other/Deep"),
+            text: PathBuf::from("/Volumes/Other/Deep"),
         });
         let map = |path: &str| state.library_path(Path::new(path));
         assert_eq!(
