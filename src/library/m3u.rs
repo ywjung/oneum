@@ -657,6 +657,17 @@ mod tests {
         assert_eq!(entries[1].path.as_deref(), Some(Path::new("/music/ok.mp3")));
     }
 
+    /// A Western name in capitals whose two accented letters are the bytes of a
+    /// Hangul syllable ("ÇÕ" is "합") names the folder it names, not a Korean one.
+    #[test]
+    fn a_western_name_in_capitals_is_not_read_as_korean() {
+        assert_eq!(decode(b"CAN\xC7\xD5ES/01.mp3\n"), "CANÇÕES/01.mp3\n");
+        let bytes = b"#EXTM3U\nCORA\xC7\xC3O/A\xC7\xC3O.mp3\n\xC4\xE4ni/P\xC4\xC4.mp3\n";
+        let entries = parse(&decode(bytes), Path::new("/lists"));
+        let raw: Vec<&str> = entries.iter().map(|e| e.raw.as_str()).collect();
+        assert_eq!(raw, ["CORAÇÃO/AÇÃO.mp3", "Ääni/PÄÄ.mp3"]);
+    }
+
     #[test]
     fn percent_sign_without_hex_is_kept() {
         assert_eq!(percent_decode("/a/100%.mp3"), b"/a/100%.mp3");

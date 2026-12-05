@@ -8,20 +8,25 @@
 //!
 //! Recognising is strict, so that Western text with accents is left alone: every byte
 //! above ASCII must be part of a well-formed two-byte character, and at least one of
-//! those must be a Hangul syllable of the basic set (which takes two accented letters
-//! in a row of a kind no Western word has: "°¡", "¾Æ"). The conversion itself is the
-//! operating system's.
+//! those must be a Hangul syllable of the basic set that no Western word would hold.
+//! Such a syllable takes two accented letters or signs in a row, which most Western
+//! words do not have ("°¡", "¾Æ"); the words that do ("CORAÇÃO", "Ääni") are told by
+//! their shape (see [`western_word`]). The conversion itself is the operating system's.
 
-/// True if `bytes` are well-formed CP949 with at least one common Hangul syllable.
+/// True if `bytes` are well-formed CP949 with at least one common Hangul syllable
+/// that is not part of what reads as a Western word.
 pub(crate) fn is_korean_cp949(bytes: &[u8]) -> bool {
     let mut hangul = false;
-    let mut rest = bytes;
-    while let [first, tail @ ..] = rest {
+    // Where the word that was judged last ends, and whether it reads as a Western
+    // one: a word is judged once, however many syllables it holds.
+    let mut judged = (0, false);
+    let mut at = 0;
+    while let Some(first) = bytes.get(at) {
         if first.is_ascii() {
-            rest = tail;
+            at += 1;
             continue;
         }
-        let [second, tail @ ..] = tail else {
+        let Some(second) = bytes.get(at + 1) else {
             return false; // a lead byte with nothing after it
         };
         let well_formed = match first {
@@ -35,10 +40,69 @@ pub(crate) fn is_korean_cp949(bytes: &[u8]) -> bool {
             return false;
         }
         // The 2,350 syllables of KS X 1001: rows 0xB0 to 0xC8.
-        hangul |= matches!(first, 0xB0..=0xC8) && *second >= 0xA1;
-        rest = tail;
+        if !hangul && matches!(first, 0xB0..=0xC8) && *second >= 0xA1 {
+            if at >= judged.0 {
+                judged = western_word(bytes, at);
+            }
+            hangul = !judged.1;
+        }
+        at += 2;
     }
     hangul
+}
+
+/// Where the word around the byte at `at` ends, and whether it reads as a Western
+/// word when every byte is taken for the Latin-1 character of its value.
+///
+/// Two accented letters in a row are the bytes of a Hangul syllable: "ÇÃ" is "플",
+/// "Ää" is "콴". A Western word with such a pair is told from Korean by the rest of
+/// it: it has plain letters too ("CORAÇÃO", "Ääni"), it is made of letters only, and
+/// it is written as words are, all in capitals or in small letters after the first.
+/// The marks that Western writing sets against a word may stand at its ends ("¿Él",
+/// "«VOILÀ»", "1ºÁlbum"), and "´" inside it where an apostrophe was meant
+/// ("L´École"). Korean read as Latin-1 hardly ever looks like that: a syllable is
+/// mostly a sign and a letter ("°¡", "¸ù"), stands apart from Latin letters, or mixes
+/// capitals and small letters as no word does ("DJÄí" for "DJ쿠").
+///
+/// What does look like it ("IUÀÇ" for "IU의", when nothing else in the text is
+/// Korean) stays as it is: text that may be Western is not made Korean.
+fn western_word(bytes: &[u8], at: usize) -> (usize, bool) {
+    /// ¡ ª « º » ¿
+    const MARKS: [u8; 6] = [0xA1, 0xAA, 0xAB, 0xBA, 0xBB, 0xBF];
+    /// ´
+    const ACUTE: u8 = 0xB4;
+    // Letters, and everything that can be half of a syllable.
+    let of_a_word = |b: &u8| b.is_ascii_alphabetic() || *b >= 0xA1;
+    // (× and ÷ lie among the letters.)
+    let capital = |b: &u8| b.is_ascii_uppercase() || (matches!(b, 0xC0..=0xDE) && *b != 0xD7);
+    let small = |b: &u8| b.is_ascii_lowercase() || (matches!(b, 0xDF..=0xFF) && *b != 0xF7);
+
+    let start = bytes[..at]
+        .iter()
+        .rposition(|b| !of_a_word(b))
+        .map_or(0, |before| before + 1);
+    let end = bytes[at..]
+        .iter()
+        .position(|b| !of_a_word(b))
+        .map_or(bytes.len(), |after| at + after);
+    let mut word = &bytes[start..end];
+    while let [first, rest @ ..] = word
+        && MARKS.contains(first)
+    {
+        word = rest;
+    }
+    while let [rest @ .., last] = word
+        && MARKS.contains(last)
+    {
+        word = rest;
+    }
+    let western = word.iter().any(u8::is_ascii_alphabetic)
+        && word.split(|b| *b == ACUTE).all(|part| {
+            part.iter().all(capital)
+                || (part.first().is_none_or(|b| capital(b) || small(b))
+                    && part.iter().skip(1).all(small))
+        });
+    (end, western)
 }
 
 /// `bytes` read as CP949, if that is what they are.
@@ -184,6 +248,111 @@ mod tests {
         assert_eq!(repair("아이유 — 밤편지"), None);
         assert_eq!(repair("Plain title"), None);
         assert_eq!(repair(""), None);
+    }
+
+    /// Two accented letters in a row are the bytes of a Hangul syllable ("ÇÃ" is
+    /// "플", "Ää" is "콴"). A Western word that holds such a pair stays the word it is:
+    /// in capitals, with a capital first, with the marks Western writing sets against
+    /// a word, and with "´" typed for an apostrophe.
+    #[test]
+    fn western_words_with_two_accents_in_a_row_are_left_alone() {
+        for title in [
+            "CORAÇÃO",
+            "CANÇÕES DE AMOR",
+            "AÇÃO",
+            "EDIÇÃO LIMITADA",
+            "AÇÚCAR",
+            "MAÇÃ",
+            "Ääni",
+            "Äänet",
+            "ÄÄNI",
+            "PÄÄ",
+            "SÄÄ",
+            "BÄÄ BÄÄ",
+            "JÄÄÄÄR",
+            "ÁÐUR",
+            "Æði",
+            "¿Él o yo?",
+            "¿África?",
+            "«VOILÀ»",
+            "«ALLÁ»",
+            "L´ÂME",
+            "L´École",
+            "D´Ávila",
+            "1ºÁlbum",
+        ] {
+            let bytes: Vec<u8> = title.chars().map(|c| c as u8).collect();
+            assert!(!is_korean_cp949(&bytes), "{title}");
+            assert_eq!(repair(title), None, "{title}");
+            assert_eq!(from_cp949(&bytes), None, "{title}");
+        }
+        // A whole sheet or list in capitals is no more Korean than one word of it.
+        let sheet =
+            b"PERFORMER \"JO\xC3O\"\r\nTITLE \"CORA\xC7\xC3O\"\r\nTITLE \"CAN\xC7\xD5ES\"\r\n";
+        assert_eq!(decode_file(sheet), None);
+    }
+
+    /// What Korean users have: short names, and names next to Latin letters. A
+    /// syllable read as Latin-1 is mostly a sign and a letter ("¸ù"), stands apart
+    /// from the Latin letters, or mixes capitals and small letters as no word does.
+    #[test]
+    fn short_korean_names_next_to_latin_letters_are_recognised() {
+        for (name, bytes) in [
+            ("꽃", &b"\xB2\xC9"[..]),
+            ("한", b"\xC7\xD1"),
+            ("눈", b"\xB4\xAB"),
+            ("해", b"\xC7\xD8"),
+            ("플", b"\xC7\xC3"),
+            ("이하이", b"\xC0\xCC\xC7\xCF\xC0\xCC"),
+            ("MC몽", b"MC\xB8\xF9"),
+            ("김C", b"\xB1\xE8C"),
+            ("비 (Rain)", b"\xBA\xF1 (Rain)"),
+            ("DJ 쿠", b"DJ \xC4\xED"),
+            ("DJ쿠", b"DJ\xC4\xED"),
+            ("A형", b"A\xC7\xFC"),
+            ("MC한새", b"MC\xC7\xD1\xBB\xF5"),
+            ("god의 길", b"god\xC0\xC7 \xB1\xE6"),
+            ("IU의 밤", b"IU\xC0\xC7 \xB9\xE3"),
+            ("꽃.mp3", b"\xB2\xC9.mp3"),
+        ] {
+            assert!(is_korean_cp949(bytes), "{name}");
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                assert_eq!(from_cp949(bytes).as_deref(), Some(name));
+                assert_eq!(repair(&as_latin1(bytes)).as_deref(), Some(name));
+            }
+        }
+    }
+
+    /// Given up, so that no Western word is made Korean: syllables that read as
+    /// accented capitals and stand right against Latin capitals ("IUÀÇ" for "IU의"),
+    /// or after a "´" that may be an apostrophe, with nothing else Korean in the text.
+    #[test]
+    fn what_may_be_a_western_word_is_not_made_korean() {
+        for (name, bytes) in [
+            ("IU의", &b"IU\xC0\xC7"[..]),
+            ("K팝", b"K\xC6\xCB"),
+            ("Love는", b"Love\xB4\xC2"),
+        ] {
+            assert!(!is_korean_cp949(bytes), "{name}");
+        }
+    }
+
+    /// Each word is looked at once, however many syllables it holds: a megabyte
+    /// without a space is told in the time it takes to read it.
+    #[test]
+    fn a_long_word_is_judged_once() {
+        let mut western = b"A".to_vec();
+        western.extend(b"\xC7\xC3".repeat(500_000));
+        let mut korean = b"\xB0\xA1".to_vec();
+        korean.extend(b"\xC7\xC3".repeat(500_000));
+        let started = std::time::Instant::now();
+        assert!(!is_korean_cp949(&western));
+        assert!(is_korean_cp949(&korean));
+        // Western words by the hundred thousand, each with its pair.
+        let many = b"CORA\xC7\xC3O ".repeat(100_000);
+        assert!(!is_korean_cp949(&many));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[cfg(any(target_os = "macos", windows))]
