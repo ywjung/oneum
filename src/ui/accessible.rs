@@ -236,8 +236,8 @@ fn flat_node(number: i32, parent: i32, node: &Node, transform: &Affine, focused:
     let label = node.label().unwrap_or_default().trim();
     let value = node.value().unwrap_or_default().trim();
     let (text, hint) = if editable {
-        let hint = node.placeholder().unwrap_or(label);
-        (value.to_string(), hint.trim().to_string())
+        let shown = node.placeholder().unwrap_or_default().trim();
+        (value.to_string(), purpose(label, shown))
     } else if label.is_empty() {
         (value.to_string(), String::new())
     } else if value.is_empty() || role == Role::Slider {
@@ -293,6 +293,26 @@ fn flat_node(number: i32, parent: i32, node: &Node, transform: &Affine, focused:
         flags,
         range,
         encloses: false,
+    }
+}
+
+/// What a field is for, as TalkBack is told it: the name the app gives it, and the
+/// words shown in it while it is empty where they say more (an example of what to
+/// type). The UI library tells such words for every field, empty ones where it shows
+/// none, so they do not stand for the name: two fields that show "From" are the
+/// year's and the length's by their names only. One of the two is told alone where
+/// it says what the other does (a field named "Search" that shows "Search title,
+/// artist, album").
+fn purpose(name: &str, shown: &str) -> String {
+    let (name_said, shown_said) = (name.to_lowercase(), shown.to_lowercase());
+    // (Nothing is in everything: a field without a name is told by what it shows,
+    // one that shows nothing by its name.)
+    if shown_said.contains(&name_said) {
+        shown.to_string()
+    } else if name_said.contains(&shown_said) {
+        name.to_string()
+    } else {
+        format!("{name}, {shown}")
     }
 }
 
@@ -368,8 +388,11 @@ mod tests {
         play.add_action(Action::Focus);
         let mut song = node(Role::Label, "", [0.0, 100.0, 400.0, 140.0], &[]);
         song.set_value("Song 하나");
+        // (A field as the UI library tells it: with the words it shows while it is
+        // empty, which are none here, beside the name the app gives it.)
         let mut search = node(Role::TextInput, "Search", [0.0, 700.0, 400.0, 740.0], &[]);
         search.set_value("iu");
+        search.set_placeholder("");
         search.add_action(Action::Focus);
         let mut mirror = Mirror::default();
         mirror.apply(&update(
@@ -480,6 +503,70 @@ mod tests {
             [10, 10, 20, 20],
             "a button keeps its own"
         );
+    }
+
+    /// A field as the UI library tells it, flattened: one that shows `shown` while it
+    /// is empty, and that the app names `name` for a screen reader (with an empty
+    /// `name`, one it does not name).
+    fn told_field(shown: &str, name: &str) -> FlatNode {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut typed = String::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let response = ui.add(egui::TextEdit::singleline(&mut typed).hint_text(shown));
+            if !name.is_empty() {
+                response
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+            }
+        });
+        // (The font texture is not drawn anywhere here.)
+        output.textures_delta.clear();
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("an accessibility tree");
+        let mut mirror = Mirror::default();
+        mirror.apply(&update);
+        mirror
+            .flatten()
+            .nodes
+            .into_iter()
+            .find(|node| node.flags & EDITABLE != 0)
+            .expect("the field")
+    }
+
+    /// TalkBack is told what a field is for by the name the app gives it. The words
+    /// shown in the empty field are told with it where they say more, and alone
+    /// where the field has no name; the UI library tells such words for every
+    /// field, empty ones where it shows none, and they must not stand for the name.
+    #[test]
+    fn a_field_is_told_by_its_name() {
+        // Two fields of a span share the words they show: the name tells them apart.
+        assert_eq!(told_field("From", "Year: From").hint, "Year: From");
+        // A field that shows nothing while it is empty.
+        assert_eq!(
+            told_field("", "Rename: Road Songs").hint,
+            "Rename: Road Songs"
+        );
+        // The words shown say the name and more, or the same: said once.
+        assert_eq!(
+            told_field("Search title, artist, album", "Search").hint,
+            "Search title, artist, album"
+        );
+        assert_eq!(told_field("Password", "Password").hint, "Password");
+        // An example of what to type is told after the name.
+        assert_eq!(
+            told_field("192.168.0.10 or http://…", "Server address").hint,
+            "Server address, 192.168.0.10 or http://…"
+        );
+        // A field the app does not name.
+        assert_eq!(
+            told_field("Find in this list", "").hint,
+            "Find in this list"
+        );
+        assert_eq!(told_field("", "").hint, "");
     }
 
     #[test]
