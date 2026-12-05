@@ -218,6 +218,8 @@ struct Index {
     albums: Vec<Album>,
     artists: Vec<Artist>,
     album_by_key: HashMap<u64, u32>,
+    /// Position in `artists` by the normalised name tracks are grouped under.
+    artist_by_name: HashMap<String, u32>,
     root_counts: HashMap<i64, usize>,
     /// Per-track normalised text, parallel to `tracks` (kept for cheap rebuilds).
     per_track: Vec<Arc<TrackIndex>>,
@@ -321,7 +323,7 @@ impl LibrarySnapshot {
         }
 
         let (albums, album_by_key, album_of_track) = build_albums(&tracks, &indexes, &title_rank);
-        let artists = build_artists(&tracks, &indexes, &album_of_track);
+        let (artists, artist_by_name) = build_artists(&tracks, &indexes, &album_of_track);
 
         LibrarySnapshot {
             tracks,
@@ -335,6 +337,7 @@ impl LibrarySnapshot {
                 albums,
                 artists,
                 album_by_key,
+                artist_by_name,
                 root_counts,
                 per_track: indexes,
             }),
@@ -573,6 +576,18 @@ impl LibrarySnapshot {
         &self.index.artists
     }
 
+    /// The artist that `name` is a spelling of, found the way tracks are grouped under
+    /// an artist: by the normalised name ("IU" and "iu", a name in two Unicode forms,
+    /// are one artist, shown under one of the spellings).
+    ///
+    /// Every way to an artist's page asks here: a name taken from a track, from an
+    /// album or from the statistics need not be the spelling the artist is shown
+    /// under, and compared letter by letter it would lead to an empty page.
+    pub fn artist_named(&self, name: &str) -> Option<&Artist> {
+        let position = *self.index.artist_by_name.get(normalize(name).as_str())?;
+        self.artists().get(position as usize)
+    }
+
     /// Position of the album with the given key in [`LibrarySnapshot::albums`].
     pub fn album_index(&self, key: u64) -> Option<u32> {
         self.index.album_by_key.get(&key).copied()
@@ -654,6 +669,11 @@ impl LibrarySnapshot {
             + (ix.title_rank.capacity() + ix.artist_rank.capacity() + ix.album_rank.capacity()) * 4
             + ix.by_id.capacity() * (size_of::<TrackId>() + size_of::<u32>() + 8)
             + ix.album_by_key.capacity() * 24
+            + ix.artist_by_name.capacity() * (size_of::<String>() + size_of::<u32>() + 8)
+            + ix.artist_by_name
+                .keys()
+                .map(String::capacity)
+                .sum::<usize>()
             + albums
             + artists
     }
@@ -935,11 +955,13 @@ fn album_aliases(tracks: &[Arc<Track>], indexes: &[Arc<TrackIndex>]) -> HashMap<
     aliases
 }
 
+/// The artists in the order they are shown, and where each is in that order by the
+/// normalised name its tracks are grouped under.
 fn build_artists(
     tracks: &[Arc<Track>],
     indexes: &[Arc<TrackIndex>],
     album_of_track: &[u32],
-) -> Vec<Artist> {
+) -> (Vec<Artist>, HashMap<String, u32>) {
     let mut slot_by_name: HashMap<&str, usize> = HashMap::new();
     let mut artists: Vec<(Artist, &str)> = Vec::new();
     for (i, track) in tracks.iter().enumerate() {
@@ -972,7 +994,13 @@ fn build_artists(
         artist.albums.dedup();
     }
     artists.sort_by(|a, b| cmp_text(a.1, b.1));
-    artists.into_iter().map(|(artist, _)| artist).collect()
+    let by_name = artists
+        .iter()
+        .enumerate()
+        .map(|(position, (_, norm))| (norm.to_string(), position as u32))
+        .collect();
+    let artists = artists.into_iter().map(|(artist, _)| artist).collect();
+    (artists, by_name)
 }
 
 #[cfg(test)]
@@ -1046,6 +1074,56 @@ mod tests {
             .collect();
         titles.sort();
         titles
+    }
+
+    /// An artist is found by any spelling its songs are grouped under: another case,
+    /// another Unicode form of the same name, the album artist a song is filed under.
+    #[test]
+    fn an_artist_is_found_by_any_spelling_of_the_name() {
+        let mut filed_under = track(9, "Duet", "Crush, 아이유", "Duets");
+        filed_under.album_artist = "아이유".into();
+        let mut tracks = sample()
+            .tracks
+            .iter()
+            .map(|t| (**t).clone())
+            .collect::<Vec<_>>();
+        tracks.push(filed_under);
+        tracks.push(track(10, "No Name", "", "Loose"));
+        let snapshot = LibrarySnapshot::from_tracks(tracks);
+        let found = |name: &str| {
+            snapshot
+                .artist_named(name)
+                .map(|a| (a.name.as_str(), a.track_count))
+        };
+        // Composed and decomposed are one artist (four songs), under one spelling.
+        let (shown, count) = found("아이유").expect("known");
+        assert_eq!(count, 4);
+        assert_eq!(
+            found("\u{110B}\u{1161}\u{110B}\u{1175}\u{110B}\u{1172}"),
+            Some((shown, 4))
+        );
+        assert_eq!(found("the beatles"), Some(("The Beatles", 2)));
+        assert_eq!(found("THE BEATLES"), Some(("The Beatles", 2)));
+        assert_eq!(found("crush"), Some(("Crush", 1)));
+        // Every artist of the view is found under the name it is shown by.
+        for (position, artist) in snapshot.artists().iter().enumerate() {
+            let found = snapshot.artist_named(&artist.name).expect("found");
+            assert!(
+                std::ptr::eq(found, &snapshot.artists()[position]),
+                "{}",
+                artist.name
+            );
+        }
+        // Songs without an artist are one "artist" too, with the empty name.
+        assert_eq!(found(""), Some(("", 1)));
+        // Not an artist anything is grouped under: a part of a name, a song's own
+        // artist where it is filed under another.
+        assert_eq!(found("Beatles"), None);
+        assert_eq!(found("Crush, 아이유"), None);
+        assert_eq!(
+            LibrarySnapshot::from_tracks(Vec::new()).artist_named(""),
+            None
+        );
     }
 
     #[test]

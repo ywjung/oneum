@@ -298,19 +298,23 @@ fn build_rows(
                 idx: i as u32,
             })
             .collect(),
+        // (Found as the artist view groups its artists: the name may be any spelling
+        // of the artist's, as a song, an album or a pin has it.)
         Nav::Artist(name) => snap
-            .artists()
-            .iter()
-            .find(|a| &a.name == name)
+            .artist_named(name)
             .map(|artist| {
                 artist
                     .albums
                     .iter()
-                    .filter_map(|&a| {
-                        snap.albums().get(a as usize).map(|album| Row {
-                            key: album.key,
-                            idx: a,
-                        })
+                    .filter_map(|&a| snap.albums().get(a as usize).map(|album| (a, album)))
+                    // What is typed narrows the albums as it does in the list of all
+                    // albums: to those with a song it finds.
+                    .filter(|(_, album)| {
+                        q.is_empty() || album.tracks.iter().any(|&t| snap.matches(t, &q))
+                    })
+                    .map(|(a, album)| Row {
+                        key: album.key,
+                        idx: a,
                     })
                     .collect()
             })
@@ -844,16 +848,17 @@ impl OneumApp {
             Nav::Album(key) => self.album_detail(ui, &nav, *key, actions),
             Nav::Artists => self.artist_list(ui, &nav, actions),
             Nav::Artist(name) => {
-                let summary = self
-                    .snapshot
-                    .artists()
-                    .iter()
-                    .find(|a| &a.name == name)
-                    .map(|a| self.lang.artist_summary(a.albums.len(), a.track_count));
+                // The artist the name is a spelling of, under the spelling the
+                // library shows it by (the page's albums are found the same way).
+                let snapshot = self.snapshot.clone();
+                let artist = snapshot.artist_named(name);
+                let summary =
+                    artist.map(|a| self.lang.artist_summary(a.albums.len(), a.track_count));
+                let name = artist.map_or(name.as_str(), |a| a.name.as_str());
                 let title = if name.is_empty() {
                     self.s().unknown_artist
                 } else {
-                    name.as_str()
+                    name
                 };
                 self.view_title(ui, title, summary.as_deref());
                 self.album_grid(ui, &nav, actions);
@@ -1646,14 +1651,8 @@ impl OneumApp {
             &clicked_track.album_artist
         };
         let artist = snap
-            .artists()
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(grouped_under))
-            .or_else(|| {
-                snap.artists()
-                    .iter()
-                    .find(|a| a.name.eq_ignore_ascii_case(&clicked_track.artist))
-            })
+            .artist_named(grouped_under)
+            .or_else(|| snap.artist_named(&clicked_track.artist))
             .map(|a| a.name.clone());
         if ui
             .add_enabled(artist.is_some(), egui::Button::new(s.go_to_artist))
@@ -1929,12 +1928,17 @@ impl OneumApp {
                 } else {
                     album.artist.as_str()
                 };
-                // "Various Artists" and the like have no artist page to go to.
-                let has_page = snap.artists().iter().any(|a| a.name == album.artist);
-                if !has_page {
-                    ui.label(RichText::new(artist).size(15.0));
-                } else if ui.link(RichText::new(artist).size(15.0)).clicked() {
-                    actions.push(Action::Go(Nav::Artist(album.artist.clone())));
+                // "Various Artists" and the like have no artist page to go to. (The
+                // page is the artist's the album's name for it is a spelling of.)
+                match snap.artist_named(&album.artist) {
+                    None => {
+                        ui.label(RichText::new(artist).size(15.0));
+                    }
+                    Some(page) => {
+                        if ui.link(RichText::new(artist).size(15.0)).clicked() {
+                            actions.push(Action::Go(Nav::Artist(page.name.clone())));
+                        }
+                    }
                 }
                 let mut meta = Vec::new();
                 if let Some(year) = album.year {
@@ -2310,6 +2314,95 @@ mod tests {
 
     const DAY: i64 = 86_400;
     const NOW: i64 = 2_000_000_000;
+
+    /// The titles of the albums an artist's page shows for `query`, of a library
+    /// holding `tracks` (`build_rows` asks the library itself for playlists and plays
+    /// only: one with nothing in it will do).
+    fn albums_on_the_page_of(artist: &str, query: &str, tracks: Vec<Track>) -> Vec<String> {
+        use crate::library::{Library, LibraryPaths, LibrarySnapshot};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (library, _) = Library::open(LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .expect("a library");
+        let snap = LibrarySnapshot::from_tracks(tracks);
+        let rows = super::build_rows(
+            &snap,
+            &library,
+            &crate::ui::Nav::Artist(artist.into()),
+            query,
+            None,
+            Rediscover::Added,
+            super::Lists {
+                smart: &[],
+                genre_list: &[],
+            },
+        );
+        library.shutdown();
+        rows.iter()
+            .map(|row| {
+                let album = &snap.albums()[row.idx as usize];
+                assert_eq!(row.key, album.key);
+                album.title.clone()
+            })
+            .collect()
+    }
+
+    /// Three songs of one artist spelled two ways, on two albums, and one of another.
+    fn two_spellings() -> Vec<Track> {
+        [
+            (1, "Palette", "IU", "Palette"),
+            (2, "Dlwlrma", "IU", "Palette"),
+            (3, "Coin", "iu", "LILAC"),
+            (4, "Come Together", "The Beatles", "Abbey Road"),
+        ]
+        .into_iter()
+        .map(|(id, title, artist, album)| Track {
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            album_key: album.len() as u64,
+            path: format!("/music/{album}/{id:03}.flac").into(),
+            ..test_track(id)
+        })
+        .collect()
+    }
+
+    /// The artist view shows one artist for "IU" and "iu". Whichever of the two
+    /// spellings a song, an album or the statistics hand on, the page it leads to is
+    /// that artist's, with all the albums.
+    #[test]
+    fn an_artists_page_is_found_by_any_spelling_of_the_name() {
+        for spelling in ["IU", "iu", "Iu"] {
+            let mut albums = albums_on_the_page_of(spelling, "", two_spellings());
+            albums.sort();
+            assert_eq!(albums, ["LILAC", "Palette"], "{spelling:?}");
+        }
+        assert_eq!(
+            albums_on_the_page_of("the beatles", "", two_spellings()),
+            ["Abbey Road"]
+        );
+        // A name the library does not have leads nowhere.
+        assert!(albums_on_the_page_of("IU 2", "", two_spellings()).is_empty());
+    }
+
+    /// What is typed into the search field of an artist's page narrows the albums to
+    /// those with a song it finds, as it does in the list of all albums.
+    #[test]
+    fn a_search_on_an_artists_page_narrows_its_albums() {
+        assert_eq!(
+            albums_on_the_page_of("iu", "coin", two_spellings()),
+            ["LILAC"]
+        );
+        assert_eq!(
+            albums_on_the_page_of("iu", "dlwl", two_spellings()),
+            ["Palette"]
+        );
+        assert!(albums_on_the_page_of("iu", "zzzz", two_spellings()).is_empty());
+        // Only this artist's albums, whatever else the search would find.
+        assert!(albums_on_the_page_of("iu", "abbey", two_spellings()).is_empty());
+    }
 
     fn library() -> Vec<Arc<Track>> {
         // (id, added days ago, plays, last played days ago)

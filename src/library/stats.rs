@@ -110,7 +110,8 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
     let mut songs: HashMap<TrackId, usize> = HashMap::new();
     let mut artists: HashMap<String, usize> = HashMap::new();
     // An artist is counted as the artist view groups it (by its normalised name:
-    // "IU" and "iu", a name in two Unicode forms); the first spelling met names it.
+    // "IU" and "iu", a name in two Unicode forms) and named as that view names it:
+    // the name is what leads to the artist's page.
     let mut artist_names: HashMap<String, String> = HashMap::new();
     let mut albums: HashMap<u64, usize> = HashMap::new();
     let mut genres: HashMap<String, usize> = HashMap::new();
@@ -130,9 +131,11 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
         };
         let key = super::search::normalize(artist);
         if !key.is_empty() {
-            artist_names
-                .entry(key.clone())
-                .or_insert_with(|| artist.clone());
+            artist_names.entry(key.clone()).or_insert_with(|| {
+                snapshot
+                    .artist_named(artist)
+                    .map_or_else(|| artist.clone(), |known| known.name.clone())
+            });
             *artists.entry(key).or_default() += 1;
         }
         // The album as the library shows it (tracks tagged inconsistently are merged
@@ -140,12 +143,19 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
         *albums
             .entry(snapshot.shown_album_key(track.album_key))
             .or_default() += 1;
+        // (A song that names a genre twice is one play of it, as it is one song of
+        // it in the genre view.)
+        let mut counted: Vec<String> = Vec::new();
         for genre in genre_names_in(&track.genre) {
             let key = genre.to_lowercase();
+            if counted.contains(&key) {
+                continue;
+            }
             genre_names
                 .entry(key.clone())
                 .or_insert_with(|| genre.to_string());
-            *genres.entry(key).or_default() += 1;
+            *genres.entry(key.clone()).or_default() += 1;
+            counted.push(key);
         }
     }
     stats.songs = songs.len();
@@ -309,6 +319,47 @@ mod tests {
         assert_eq!(stats.top_artists.len(), 2, "{:?}", stats.top_artists);
         assert!(stats.top_artists.iter().all(|(_, n)| *n == 2));
         assert_eq!(snap.artists().len(), 2, "as the artist view shows them");
+    }
+
+    /// The statistics call an artist what the artist view calls it, whichever
+    /// spelling the songs that were played have: the name leads to that artist's page.
+    #[test]
+    fn an_artist_is_named_as_the_library_names_it() {
+        let mut tracks = Vec::new();
+        for (id, artist, album) in [(1, "IU", "Palette"), (2, "iu", "LILAC"), (3, "Iu", "Zzz")] {
+            let mut t = test_track(id);
+            t.artist = artist.into();
+            t.album = album.into();
+            t.album_key = id as u64;
+            tracks.push(t);
+        }
+        let snap = LibrarySnapshot::from_tracks(tracks);
+        let [artist] = snap.artists() else {
+            panic!("one artist: {:?}", snap.artists());
+        };
+        // Whatever was played first, and whatever was played most.
+        for plays in [
+            [(1, 0, None), (2, 1, None), (3, 2, None)],
+            [(3, 0, None), (3, 1, None), (1, 2, None)],
+            [(2, 0, None), (3, 1, None), (2, 2, None)],
+        ] {
+            let stats = listening(&snap, &plays);
+            assert_eq!(stats.top_artists, [(artist.name.clone(), 3)]);
+        }
+    }
+
+    /// A song whose tag names one genre twice ("Pop; pop") is one play of that genre
+    /// when it is played, as it is one song of it in the genre view.
+    #[test]
+    fn a_genre_a_song_names_twice_counts_once() {
+        let mut track = test_track(1);
+        track.genre = "Pop; pop / POP; Rock".into();
+        let snap = LibrarySnapshot::from_tracks(vec![track]);
+        let stats = listening(&snap, &[(1, 0, None), (1, 1, None)]);
+        assert_eq!(
+            stats.top_genres,
+            [("Pop".to_string(), 2), ("Rock".to_string(), 2)]
+        );
     }
 
     #[test]
