@@ -2887,13 +2887,16 @@ fn relink_moved(
     let paths: HashMap<TrackId, &Path> = gone.iter().map(|t| (t.id, t.path.as_path())).collect();
     // Tracks from elsewhere in the library are only taken if their file is really gone
     // (the "unavailable" flag may be stale); this scan's own were checked already.
+    // Nor is anything handed to a file that is gone itself by now (it is "found"
+    // or "there" only as far as the library knows: a file the walk met on a drive
+    // that went a moment later, with the one that is missing).
     // Then not where the file that is there holds other audio (asked only of the
     // pairs that are left, as it may read the file).
     let sounds = SoundCheck::new(inner, cancel);
     let pairs: Vec<(TrackId, TrackId)> = match_relinks_unless(&gone, &found, |keep, there| {
         let really_gone = confirmed.contains(&keep.id)
             || paths.get(&keep.id).is_some_and(|path| file_is_gone(path));
-        !really_gone || sounds.differ(keep, there)
+        !really_gone || file_is_gone(&there.path) || sounds.differ(keep, there)
     });
     // What found no file among the new ones is looked for among the older ones (as
     // carefully: one file that is plainly the same, or none).
@@ -2905,8 +2908,9 @@ fn relink_moved(
         .collect();
     // (There the file that is there keeps its row, which may be the song that is
     // playing, and takes over what was done with the one that went.)
-    let absorbed =
-        match_relinks_unless(&unpaired, &older, |gone, there| sounds.differ(gone, there));
+    let absorbed = match_relinks_unless(&unpaired, &older, |gone, there| {
+        file_is_gone(&there.path) || sounds.differ(gone, there)
+    });
     let mut moved: Vec<(TrackId, TrackId)> = Vec::new();
     for chunk in pairs.chunks(SMALL_CHUNK) {
         let mut db = lock(&inner.db);
@@ -3498,7 +3502,10 @@ fn hand_loose_to_copies(
     };
     let mut handed = HashSet::new();
     let sounds = SoundCheck::new(inner, cancel);
-    let pairs = match_relinks_unless(&leaving, &staying, |left, there| sounds.differ(left, there));
+    // (Not to a copy that is gone itself, whatever the library still says of it.)
+    let pairs = match_relinks_unless(&leaving, &staying, |left, there| {
+        file_is_gone(&there.path) || sounds.differ(left, there)
+    });
     sounds.keep_made(&[]);
     for (left, keep) in pairs {
         if cancel.load(Ordering::Relaxed) {
@@ -4155,27 +4162,34 @@ mod tests {
     }
     /// A library over a music folder with the given files, scanned, and what a scan
     /// of the whole folder knows of it when it begins.
-    fn scanned_folder(
-        names: &[&str],
-    ) -> (
+    fn scanned_folder(names: &[&str]) -> ScannedFolder {
+        scanned_folder_of(names, false)
+    }
+
+    type ScannedFolder = (
         tempfile::TempDir,
         Arc<crate::library::Library>,
         i64,
         PathBuf,
         HashMap<PathBuf, Known>,
-    ) {
+    );
+
+    /// [`scanned_folder`], with files that are copies of one another (`alike`) or
+    /// each of another size (files alike in everything are taken for copies of one
+    /// another, which is not what most of these tests are about).
+    fn scanned_folder_of(names: &[&str], alike: bool) -> ScannedFolder {
         use crate::library::{Library, LibraryPaths};
         let dir = tempfile::tempdir().unwrap();
         let music = dir.path().join("music");
         fs::create_dir_all(&music).unwrap();
-        // (Each of another size: files alike in everything are taken for copies of
-        // one another, which is not what these tests are about.)
         for (nth, name) in names.iter().enumerate() {
             let path = music.join(name);
             crate::library::tests::write_wav(&path);
-            let mut bytes = fs::read(&path).unwrap();
-            bytes.resize(bytes.len() + 16 * nth, 0);
-            fs::write(&path, bytes).unwrap();
+            if !alike {
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.resize(bytes.len() + 16 * nth, 0);
+                fs::write(&path, bytes).unwrap();
+            }
         }
         let (library, _) = Library::open(LibraryPaths {
             data_dir: dir.path().join("data"),
@@ -4255,6 +4269,56 @@ mod tests {
             "the folder is in doubt"
         );
         assert_eq!(root.last_scan_at, recorded, "and the scan is not recorded");
+    }
+
+    /// Nor does a song that the walk had not come to go into a copy of it that the
+    /// walk did meet, when that copy's file is gone as well by the time the scan
+    /// concludes (both lay on the drive that went): a file that is not there takes
+    /// nothing over. Whether the copy came into the library a moment ago or long ago.
+    /// (The song was handed to its copy, and its own row left the library.)
+    #[test]
+    fn a_copy_that_is_gone_as_well_takes_nothing_over() {
+        for long_known in [false, true] {
+            let (_dir, library, root_id, music, known) =
+                scanned_folder_of(&["a.wav", "b.wav"], true);
+            let inner = &library.inner;
+            if long_known {
+                lock(&inner.recently_added).clear();
+            }
+            let newest = known.values().map(|k| k.id).max().unwrap();
+            let (a, b) = (music.join("a.wav"), music.join("b.wav"));
+            let walk = WalkResult {
+                encountered: HashSet::from([a.clone()]),
+                finished: true,
+                ..WalkResult::default()
+            };
+            fs::remove_file(&a).unwrap();
+            fs::remove_file(&b).unwrap();
+            let cancel = AtomicBool::new(false);
+            finish_scan(
+                inner,
+                root_id,
+                &music,
+                true,
+                &known,
+                &walk,
+                &[],
+                newest,
+                true,
+                unix_now(),
+                &cancel,
+            );
+            let state = lock(&inner.state);
+            for path in [&a, &b] {
+                let id = known[path].id;
+                let track = state.tracks.get(&id).map(|entry| &entry.track);
+                assert_eq!(
+                    track.map(|t| &t.path),
+                    Some(path),
+                    "each song is in the library as it was (long known: {long_known})"
+                );
+            }
+        }
     }
 
     /// The same for what else a walk goes by: a file whose song the listener removed
