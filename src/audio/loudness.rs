@@ -10,7 +10,7 @@
 //! as in the feed, so a mono file counts as the same signal on both speakers.
 use super::PlaybackError;
 use super::decoder::TrackDecoder;
-use super::dsp::to_stereo_laid_out;
+use super::dsp::{settled, to_stereo_laid_out};
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,8 +70,10 @@ impl Biquad {
     #[inline]
     fn run(&self, state: &mut [f64; 2], x: f64) -> f64 {
         let y = self.b[0] * x + state[0];
-        state[0] = self.b[1] * x - self.a[0] * y + state[1];
-        state[1] = self.b[2] * x - self.a[1] * y;
+        // (What has died away in a silence is nothing, and must not be left to
+        // become the smallest numbers there are: see `settled`.)
+        state[0] = settled(self.b[1] * x - self.a[0] * y + state[1]);
+        state[1] = settled(self.b[2] * x - self.a[1] * y);
         y
     }
 }
@@ -278,6 +280,31 @@ mod tests {
         assert_eq!(highpass.b, [1.0, -2.0, 1.0]);
         for (got, want) in highpass.a.iter().zip(expected_a) {
             assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+        }
+    }
+
+    /// After music, digital silence does not take the weighting filters down to the
+    /// smallest numbers there are (which many CPUs compute a hundred times slower,
+    /// for as long as the silence lasts: a track with a long pause in it, the
+    /// silence before a hidden track). What is left in them is nothing or an
+    /// ordinary number: the high-pass, whose memory dies away slowly, goes on
+    /// turning over around the 1e-30 it is cut off at, 600 dB below the music.
+    #[test]
+    fn silence_does_not_take_the_weighting_filters_to_the_smallest_numbers() {
+        for rate in [44_100, 48_000, 192_000] {
+            let mut meter = Meter::new(rate);
+            meter.push(&sine(rate, 0.5, -20.0));
+            // (Ten seconds, in pieces as a decoder hands them over.)
+            for _ in 0..(10 * rate as usize).div_ceil(4_096) {
+                meter.push(&[0.0f32; 2 * 4_096]);
+            }
+            for value in meter.state.iter().flatten().flatten() {
+                assert!(*value == 0.0 || value.is_normal(), "{rate} Hz: {value:e}");
+            }
+            // And the silence is measured as silence: hundreds of decibels below
+            // the quietest that counts.
+            let last = meter.finish().blocks.pop().expect("measured");
+            assert!(last < 1e-40, "{rate} Hz: {last:e}");
         }
     }
 
