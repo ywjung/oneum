@@ -531,6 +531,23 @@ pub fn list_output_devices() -> Vec<OutputDeviceInfo> {
         .collect()
 }
 
+/// What the device with this id is called, if it is connected.
+pub fn device_name_of(id: &str) -> Option<String> {
+    let host = cpal::default_host();
+    let named = |device: cpal::Device| {
+        device
+            .id()
+            .is_ok_and(|d| d.to_string() == id)
+            .then(|| device_name(&device))
+    };
+    host.output_devices()
+        .ok()?
+        .find_map(named)
+        // (The system's default output, where it is not one of those listed: see
+        // `device_present`.)
+        .or_else(|| host.default_output_device().and_then(named))
+}
+
 /// Whether the system moves the sound between outputs by itself and ends a stream
 /// when it does. Android does: a stream is on "the output", wherever the system sends
 /// that at the moment, and is disconnected at every change of the route (headphones

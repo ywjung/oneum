@@ -254,6 +254,9 @@ pub struct Startup {
     /// The room correction was switched on, and what was kept of it could not be
     /// read: it is off now, and the listener is to be told.
     pub room_lost: bool,
+    /// The response of the room correction, where a set of sound settings has it
+    /// switched on: read once, and the same one wherever it is applied.
+    pub room: Option<Arc<crate::audio::room::Impulse>>,
     pub open_report: OpenReport,
     pub lang: Lang,
     pub system_prefers_korean: bool,
@@ -436,17 +439,17 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     }
     let mut settings: Settings =
         crate::storage::settings::load_json::<Settings>(&paths.settings_file()).sanitized();
-    // The room correction, where it is switched on. One whose file cannot be read
-    // (gone, damaged) is not applied, and must not be shown as if it were.
+    // The room correction, where it is switched on (for any output device: see
+    // `Settings::sounds`). One whose file cannot be read (gone, damaged) is not
+    // applied, and must not be shown as if it were.
     let room = settings
-        .room
-        .as_ref()
-        .filter(|room| room.enabled)
-        .map(|_| crate::audio::room::Impulse::open(&paths.room_file()).map(Arc::new));
+        .any_sound_with_room()
+        .then(|| crate::audio::room::Impulse::open(&paths.room_file()).map(Arc::new));
     let room_lost = matches!(room, Some(None));
     if room_lost {
         tracing::warn!("the room correction that was kept cannot be read: switched off");
         settings.room = None;
+        settings.keep_sound();
     }
     let room = room.flatten();
     // A verification run keeps the passwords of network folders in memory: nothing
@@ -525,7 +528,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
             .min(crate::app::settings::MAX_CROSSFADE_SECS),
         speed_percent: settings.speed_percent,
         correction: settings.active_correction().cloned(),
-        room,
+        room: room.clone().filter(|_| settings.sound().room),
         spatial: settings.spatial,
         radio: settings.radio,
         shuffle_by_album: settings.shuffle_by_album,
@@ -533,6 +536,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         resume_long_tracks: settings.resume_long_tracks,
         device_pref: settings.output_device.clone(),
         output: settings.output,
+        sounds: Some(Arc::new(settings.sounds(room.as_ref()))),
         ..PlayerConfig::default()
     };
     let (player, player_thread) = playback::player::spawn(host, config);
@@ -617,6 +621,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         core,
         settings,
         room_lost,
+        room,
         open_report,
         lang,
         system_prefers_korean,

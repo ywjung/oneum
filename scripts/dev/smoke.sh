@@ -344,7 +344,9 @@ echo "== settings"
 # Tab and control centres for the 620-point settings window in a 1180x760 window (Korean).
 # On the Playback tab only the memory playback switch is flipped: the other output
 # options reconfigure the real output device. It and volume leveling are below the fold.
-ui 'click 1081 20' 'wait 600' 'dump se1.json' 'click 510 176' 'wait 500' 'scroll 590 400 -330' 'wait 500' 'click 846 315' 'wait 400' 'dump se2a.json' \
+# (434 points down: the device card with its two rows and the explanations under it lie
+# above. A row more there is 55 points, a line of explanation 13.)
+ui 'click 1081 20' 'wait 600' 'dump se1.json' 'click 510 176' 'wait 500' 'scroll 590 400 -434' 'wait 500' 'click 846 315' 'wait 400' 'dump se2a.json' \
    'click 846 315' 'wait 400' 'dump se2b.json' 'click 758 510' 'wait 500' 'dump se2.json' \
    'click 703 510' 'wait 400' 'click 332 176' 'wait 500' 'click 845 448' 'wait 500' 'dump se3.json' 'click 845 448' 'wait 400' \
    'click 590 176' 'wait 400' 'dump se4.json' 'key Escape' 'wait 400' 'dump se5.json' \
@@ -419,6 +421,49 @@ check sh5.json 'd["eq"]["preset"] == "rock" and d["eq"]["active"] and d["eq"]["p
 check sh6.json 'not d["eq"]["active"] and d["eq"]["preset"] == "rock"' "the switch turns it off and keeps the values"
 check sh7.json 'd["eq"]["preset"] == "flat" and not d["eq"]["active"]' "Reset returns every band to 0 dB"
 check sh8.json 'not d["eq_open"] and d["nav"] == "Songs"' "Escape closes the equalizer"
+
+echo "== sound settings of an output device's own"
+# Settings ▸ Playback: the switch in the second row of the device card gives the device
+# the sound goes to sound settings of its own (a copy of those in force); what is set
+# from then on is that device's alone, and switched off, the device plays with the
+# shared settings again. A song plays meanwhile: the output line tells whose settings
+# they are once a device has its own. (The tab is where the steps before left it:
+# scrolled back to its top first.)
+ui 'dump ds.json'
+ds_was=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$PROFILE/ds.json")
+[ "$ds_was" = Playing ] || ui 'key Space' 'wait 900'
+ui 'dump ds0.json' \
+   'click 1081 20' 'wait 600' 'click 510 176' 'wait 500' 'scroll 590 400 4000' 'wait 500' 'click 846 336' 'wait 600' 'dump ds1.json' \
+   'menu crossfeed Medium' 'wait 500' 'dump ds2.json' 'click 846 336' 'wait 700' 'dump ds3.json' \
+   'key Escape' 'wait 400' 'dump ds4.json'
+check ds0.json 'd["state"] == "Playing" and not d["device_sound"]["own"] and d["device_sound"]["shown"] is None and d["device_sound"]["device"]' "no device has sound settings of its own, and nothing is said of it"
+check ds1.json 'd["device_sound"]["own"] and d["device_sound"]["with_own"] == [d["device_sound"]["device"]] and d["crossfeed"] == "Off"' "Playback tab: the switch gives the output device sound settings of its own, a copy of those in force"
+check ds1.json 'd["state"] != "Playing" or "전용 설정" in (d["device_sound"]["output"] or "")' "…the output line says that they are its own"
+check ds2.json 'd["crossfeed"] == "Medium" and d["device_sound"]["own"]' "…what is set now is set for this device"
+check ds3.json 'not d["device_sound"]["own"] and d["device_sound"]["with_own"] == [] and d["crossfeed"] == "Off"' "…switched off, the device plays with the shared settings again"
+check ds4.json 'not d["settings_open"] and d["device_sound"]["shown"] is None' "…and nothing is left of it"
+# With a second output device (ONEUM_SMOKE_OUTPUT: a part of its name; nothing is heard,
+# the volume is 0): the settings stay with their device when the sound moves.
+if [ -n "${ONEUM_SMOKE_OUTPUT:-}" ]; then
+  ui 'menu device_sound own' 'wait 300' 'menu crossfeed Medium' 'wait 500' 'dump dv1.json' \
+     "menu output_device $ONEUM_SMOKE_OUTPUT" 'wait 3000' 'dump dv2.json' \
+     'menu crossfeed Light' 'wait 500' 'menu output_device default' 'wait 3000' 'dump dv3.json' \
+     "menu output_device $ONEUM_SMOKE_OUTPUT" 'wait 3000' 'dump dv4.json' \
+     'menu output_device default' 'wait 3000' 'menu device_sound shared' 'wait 700' 'dump dv5.json' \
+     'menu crossfeed Off' 'wait 500' 'dump dv6.json'
+  check dv1.json 'd["device_sound"]["own"] and d["crossfeed"] == "Medium"' "a device with its own settings…"
+  check2 dv1.json dv2.json 'b["device_sound"]["device"] != a["device_sound"]["device"] and b["device_sound"]["device"] == b["device_sound"]["player_device"] and not b["device_sound"]["own"] and b["crossfeed"] == "Off" and b["state"] == "Playing"' "…another output device plays with the shared settings, the song goes on"
+  check dv2.json '"공통 설정" in (d["device_sound"]["output"] or "")' "…the output line says that they are the shared ones"
+  check2 dv1.json dv3.json 'b["device_sound"]["device"] == a["device_sound"]["device"] and b["device_sound"]["own"] and b["crossfeed"] == "Medium"' "…back on the first device, its own settings are in force again"
+  check dv4.json 'd["crossfeed"] == "Light" and not d["device_sound"]["own"]' "…and what was set through the other device stayed with the shared settings"
+  check dv5.json 'not d["device_sound"]["own"] and d["device_sound"]["with_own"] == [] and d["crossfeed"] == "Light"' "…given up, the first device has the shared settings too"
+  check dv6.json 'd["crossfeed"] == "Off" and d["state"] == "Playing"' "(the crossfeed off again)"
+else
+  echo "  skip  the move between two output devices (ONEUM_SMOKE_OUTPUT names no second device)"
+fi
+[ "$ds_was" = Playing ] || ui 'key Space' 'wait 500'
+ui 'dump ds5.json'
+check ds5.json "d[\"state\"] == \"$ds_was\"" "(playing or paused as before)"
 
 echo "== list columns, a search kept as a smart playlist"
 # The column menu opens on a right-click on a column title; it stays open until Escape.

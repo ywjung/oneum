@@ -1687,6 +1687,13 @@ impl OneumApp {
 
     /// What is happening to the track that is playing: where it comes from, where it
     /// goes and what the app does to it in between. `None` while nothing is playing.
+    /// Whether the sound settings in force are the own ones of the device that
+    /// plays (`Some(true)`) or the shared ones. `None` while no device has its own:
+    /// then there is nothing to tell apart, and nothing is said.
+    pub(super) fn sound_settings_shown(&self) -> Option<bool> {
+        (!self.settings.device_sounds.is_empty()).then(|| self.device_has_own_sound())
+    }
+
     pub(super) fn signal_path(&self) -> Option<SignalPath> {
         let s = self.s();
         let current = self.player.current?;
@@ -1708,6 +1715,14 @@ impl OneumApp {
         }
         if status.is_some_and(|o| o.exclusive) {
             format = format!("{format} · {}", s.info_exclusive);
+        }
+        // Whose sound settings these are, once any device has its own.
+        if let Some(own) = self.sound_settings_shown() {
+            let word = match own {
+                true => s.info_sound_own,
+                false => s.info_sound_shared,
+            };
+            format = format!("{format} · {word}");
         }
         // Everything the app does to the samples on their way out.
         let equalizer = self.player.eq.is_active().then(|| {

@@ -423,6 +423,21 @@ impl OneumApp {
                             .font(theme::semibold(16.0))
                             .color(ui.visuals().strong_text_color()),
                     );
+                    // Whose equalizer this is, where it is one device's own (see
+                    // `app::settings::SoundSettings`).
+                    if let Some(device) = self
+                        .sound_device
+                        .as_ref()
+                        .filter(|_| self.device_has_own_sound())
+                    {
+                        let name: String = device.name.chars().take(28).collect();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("{} · {name}", s.eq_for_device))
+                                .small()
+                                .color(theme::dim(ui)),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(12.0);
                         if widgets::icon_button(ui, Icon::Close, s.close, 26.0, false).clicked() {

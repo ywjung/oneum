@@ -9,9 +9,9 @@ use super::output::{self, DeviceHold, OutputError, OutputSettings, OutputSignals
 use super::peq::{PeqProfile, PeqShared};
 use super::render::{RenderLink, RenderShared, Renderer, refill_frames, render_pair};
 use crate::model::TrackId;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Audio that must be buffered before a new feed is handed to the callback.
@@ -212,6 +212,9 @@ pub struct Engine {
     /// runs at (as an iPhone's): the highest rate it does run at, and the rates it
     /// has been asked for, in order.
     offline_asked: Option<(u32, Vec<u32>)>,
+    /// Offline engines only: the device the sound is said to go to (`(id, name)`),
+    /// which a test may change while the engine runs (see [`Engine::sound_device`]).
+    offline_device: Option<Arc<Mutex<(String, String)>>>,
     /// The stream would not start (see `wake_stream`), and whether it had run before.
     /// Answered in the next poll.
     start_failed: Option<bool>,
@@ -281,6 +284,7 @@ impl Engine {
             offline_rates: Vec::new(),
             offline_routed: None,
             offline_asked: None,
+            offline_device: None,
             start_failed: None,
             reroutes: RerouteRow::default(),
         }
@@ -451,6 +455,46 @@ impl Engine {
 
     pub fn device_pref(&self) -> Option<&str> {
         self.device_pref.as_deref()
+    }
+
+    /// The device the sound goes to, `(id, name)`: the one the stream is open on, or
+    /// else the one a stream would be opened on now (the chosen device, connected or
+    /// not, or the system's default). What is heard through it is set for it (see
+    /// `playback::sound`). `known`: a device the caller has the name of already, by
+    /// its id; while the answer is that device, nobody is asked for its name again.
+    /// `None`: there is no output device at all.
+    pub fn sound_device(&self, known: Option<(&str, &str)>) -> Option<(String, String)> {
+        let id = match &self.sink {
+            Sink::Device(stream) => {
+                return Some((stream.device_id.clone(), stream.device_name.clone()));
+            }
+            Sink::Offline(_) => {
+                let device = self.offline_device.as_ref()?;
+                return Some(match device.lock() {
+                    Ok(device) => device.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                });
+            }
+            Sink::Closed => self.target_device_id()?,
+        };
+        // (A device whose name is not known yet is asked for it again: it may have
+        // been connected since.)
+        if let Some((known_id, name)) = known
+            && known_id == id
+            && !name.is_empty()
+        {
+            return Some((id, name.to_string()));
+        }
+        // (A chosen device that is not connected has no name to be asked for: it is
+        // known by its id until it is seen.)
+        let name = output::device_name_of(&id).unwrap_or_default();
+        Some((id, name))
+    }
+
+    /// Offline engines only: pretends the sound goes to the device `device` holds
+    /// (`(id, name)`), now and whenever it is changed.
+    pub fn set_offline_device(&mut self, device: Arc<Mutex<(String, String)>>) {
+        self.offline_device = Some(device);
     }
 
     /// Changes the preferred device. Takes effect at the next [`Engine::open_output`].

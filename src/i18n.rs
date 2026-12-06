@@ -437,6 +437,16 @@ strings! {
     info_source: "소스", "Source";
     info_output: "출력", "Output";
     info_exclusive: "독점", "exclusive";
+    info_sound_own: "전용 설정", "own settings";
+    info_sound_shared: "공통 설정", "shared settings";
+    device_sound_own: "이 장치만의 소리 설정", "Own Sound Settings for This Device";
+    device_sound_none: "출력 장치가 없습니다.", "There is no output device.";
+    device_sound_others: "전용 설정이 있는 다른 장치", "Other Devices with Their Own Settings";
+    device_sound_forget: "지우기", "Remove";
+    device_sound_unnamed: "이름을 모르는 장치", "A device without a name";
+    device_sound_hint: "장치마다 따로 둘 수 있는 것: 이퀄라이저, 헤드폰(크로스피드 · 가상 스피커), 헤드폰 보정, 룸 보정의 켬 · 끔, 출력 품질(메모리 재생은 모든 장치에 같습니다). 전용 설정을 켜면 지금 설정을 그대로 받아 시작하고, 끄면 그 장치는 다시 공통 설정으로 재생합니다. 전용 설정이 없는 장치와 처음 보는 장치는 공통 설정을 씁니다.",
+        "What a device can have of its own: the equalizer, headphones (crossfeed, virtual speakers), headphone correction, room correction on or off, and output quality (memory playback is the same for all devices). Own settings start as a copy of the settings in force; switched off, the device plays with the shared settings again. Devices without their own, and devices never seen before, use the shared settings.";
+    eq_for_device: "이 장치 전용", "This device's own";
     info_processing: "처리", "Processing";
     info_proc_none: "없음", "None";
     info_proc_resample: "리샘플링", "Resampling";
@@ -1657,6 +1667,36 @@ impl Lang {
         match self {
             Lang::Ko => format!("지금: {device}{rate}"),
             Lang::En => format!("Now: {device}{rate}"),
+        }
+    }
+
+    /// Under the switch that gives the device the sound goes to settings of its own.
+    pub fn device_sound_desc(self, device: &str, own: bool) -> String {
+        match (self, own) {
+            (Lang::Ko, true) => {
+                format!("{device}: 소리 설정을 바꾸면 이 장치의 것만 바뀝니다.")
+            }
+            (Lang::Ko, false) => {
+                format!("{device}: 모든 장치가 함께 쓰는 설정으로 재생합니다.")
+            }
+            (Lang::En, true) => {
+                format!("{device}: sound settings you change are changed for this device alone.")
+            }
+            (Lang::En, false) => {
+                format!("{device}: plays with the settings all devices share.")
+            }
+        }
+    }
+
+    /// No more devices can have sound settings of their own.
+    pub fn device_sound_full(self, most: usize) -> String {
+        match self {
+            Lang::Ko => format!(
+                "전용 설정은 장치 {most}개까지 둘 수 있습니다. 쓰지 않는 장치의 것을 지워 주세요."
+            ),
+            Lang::En => format!(
+                "Up to {most} devices can have settings of their own. Remove those of a device you no longer use."
+            ),
         }
     }
 

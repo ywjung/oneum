@@ -5,6 +5,7 @@
 //! publishes a [`PlayerSnapshot`] for readers. Nothing here touches the UI or the database
 //! directly; the outside world is reached through [`PlayerHost`].
 use super::queue::{ItemId, Previous, Queue, QueueItem, QueueState, RepeatMode};
+use super::sound::{Sound, SoundDevice, Sounds};
 use crate::audio::decoder::SourceInfo;
 use crate::audio::dsp::replaygain_factor;
 use crate::audio::{
@@ -23,6 +24,9 @@ use std::time::{Duration, Instant};
 
 const TICK_ACTIVE: Duration = Duration::from_millis(20);
 const TICK_IDLE: Duration = Duration::from_millis(200);
+/// How often it is asked where the sound goes while nothing tells (see
+/// `Player::follow_sound_device`).
+const SOUND_DEVICE_EVERY: Duration = Duration::from_secs(1);
 const POSITION_PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
 const SESSION_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// The sleep timer turns the volume down over its last seconds instead of cutting off.
@@ -227,6 +231,12 @@ pub enum Command {
     SetOutputDevice(Option<String>),
     /// Rate matching, exclusive access, memory playback.
     SetOutput(OutputSettings),
+    /// The sound settings of all devices (see `playback::sound`): those of the device
+    /// the sound goes to are applied now if they are not, and those of another are
+    /// applied before a stream is opened on it. (A setting changed by one of the
+    /// commands above is one of the device the sound goes to: of its own where it
+    /// has them, else of the shared ones.)
+    SetSounds(Arc<Sounds>),
     /// After a lost device: open the preferred (or default) device again and continue.
     RetryOutput,
     SystemWillSleep,
@@ -331,6 +341,9 @@ pub struct PlayerSnapshot {
     pub notice_seq: u64,
     /// Name of the device the stream is open on.
     pub output_device: Option<String>,
+    /// The device the sound goes to, or would go to if something played: the one the
+    /// sound settings in force are for.
+    pub sound_device: Option<SoundDevice>,
     pub device_lost: bool,
     pub replaygain: ReplayGainSettings,
     pub device_pref: Option<String>,
@@ -393,6 +406,7 @@ impl PlayerSnapshot {
             notice: None,
             notice_seq: 0,
             output_device: None,
+            sound_device: None,
             device_lost: false,
             replaygain: rg,
             device_pref: None,
@@ -456,6 +470,8 @@ pub struct PlayerConfig {
     pub resume_long_tracks: bool,
     pub device_pref: Option<String>,
     pub output: OutputSettings,
+    /// The sound settings of all devices. `None`: all devices share those above.
+    pub sounds: Option<Arc<Sounds>>,
     /// Playback that is wanted but produces no audio for this long is treated as a
     /// failure (a read stuck on a dead drive, a device that stopped asking for audio).
     pub stall_timeout: Duration,
@@ -488,6 +504,7 @@ impl Default for PlayerConfig {
             resume_long_tracks: false,
             device_pref: None,
             output: OutputSettings::default(),
+            sounds: None,
             stall_timeout: Duration::from_secs(15),
             reroute_settle: Duration::from_secs(1),
         }
@@ -813,6 +830,14 @@ struct Player<H: PlayerHost> {
     room: Option<(String, f32)>,
     /// Files are played through virtual speakers.
     spatial: bool,
+    /// The sound settings of all devices, and those that are applied (see
+    /// `follow_sound_device`).
+    sounds: Sounds,
+    sound_now: Sound,
+    /// The device the sound settings that are applied are for.
+    sound_device: Option<SoundDevice>,
+    /// When it was last asked where the sound goes.
+    sound_device_asked: Option<Instant>,
     radio: bool,
     /// Start long tracks where they were left off (see `start_fresh`).
     resume_long_tracks: bool,
@@ -906,6 +931,18 @@ impl<H: PlayerHost> Player<H> {
         };
         let queue_arc = Arc::new(queue.items().to_vec());
         let copied_queue_revision = queue.revision();
+        let sound_now = Sound {
+            eq: config.eq.sanitized(),
+            correction: config.correction.clone().map(PeqProfile::sanitized),
+            crossfeed: config.crossfeed,
+            spatial: config.spatial,
+            output: config.output,
+            room: config.room.clone(),
+        };
+        let sounds = match &config.sounds {
+            Some(sounds) => Sounds::clone(sounds),
+            None => Sounds::shared_by_all(sound_now.clone()),
+        };
         Self {
             host,
             engine,
@@ -931,6 +968,10 @@ impl<H: PlayerHost> Player<H> {
                 .map(|p| p.name.clone()),
             room: config.room.as_deref().map(room_in_words),
             spatial: config.spatial,
+            sounds,
+            sound_now,
+            sound_device: None,
+            sound_device_asked: None,
             radio: config.radio,
             resume_long_tracks: config.resume_long_tracks,
             stop_after: None,
@@ -1006,6 +1047,12 @@ impl<H: PlayerHost> Player<H> {
             }
             self.follow_section();
             self.follow_sleep_timer();
+            if self
+                .sound_device_asked
+                .is_none_or(|at| at.elapsed() >= SOUND_DEVICE_EVERY)
+            {
+                self.follow_sound_device(true);
+            }
             self.play_on_after_reroute();
             self.watch_for_stall();
             self.release_paused_feed();
@@ -1344,6 +1391,124 @@ impl<H: PlayerHost> Player<H> {
         self.engine.stop_feeds();
     }
 
+    /// The settings that are applied are those of the device the sound goes to: kept
+    /// as that device's own where it has its own, else as the shared ones. (After a
+    /// command that changed one of them.)
+    fn keep_sound_now(&mut self) {
+        let device = self.sound_device.as_ref().map(|d| d.id.as_str());
+        let own = device.and_then(|id| self.sounds.own.iter_mut().find(|(own, _)| own == id));
+        match own {
+            Some((_, sound)) => *sound = self.sound_now.clone(),
+            None => self.sounds.shared = self.sound_now.clone(),
+        }
+    }
+
+    /// Looks where the sound goes (or would go, if something played) and applies the
+    /// sound settings of that device when it is another one than before: its own
+    /// where it has them, else the shared ones. Called before a stream is opened, so
+    /// that nothing is heard through a device with another's settings, and now and
+    /// then while nothing plays, so that the settings shown are those of the device
+    /// that would play.
+    ///
+    /// `restart`: what plays is started over where the new settings ask for it (as
+    /// when they are changed by hand). Not where the caller starts it anyway.
+    fn follow_sound_device(&mut self, restart: bool) {
+        self.sound_device_asked = Some(Instant::now());
+        // A phone sends its sound where the system says: there is no device to
+        // tell from another, and all of them have the shared settings.
+        if crate::platform::PHONE {
+            return;
+        }
+        let known = self
+            .sound_device
+            .as_ref()
+            .map(|d| (d.id.as_str(), d.name.as_str()));
+        let Some((id, name)) = self.engine.sound_device(known) else {
+            return;
+        };
+        let moved = self.sound_device.as_ref().is_none_or(|d| d.id != id);
+        if !moved && self.sound_device.as_ref().is_some_and(|d| d.name == name) {
+            return;
+        }
+        self.sound_device = Some(SoundDevice { id, name });
+        self.dirty = true;
+        if moved {
+            let device = self.sound_device.as_ref().map(|d| d.id.as_str());
+            let sound = self.sounds.of(device).clone();
+            self.apply_sound(sound, restart);
+        }
+    }
+
+    /// Applies `sound` where it differs from what is applied. With `restart`, what
+    /// plays goes on from where it is under the new settings, as after the commands
+    /// that set them one by one: a new feed for virtual speakers, a room correction
+    /// or another filter, the output opened anew where the device is to be used
+    /// another way.
+    fn apply_sound(&mut self, sound: Sound, restart: bool) {
+        let sound = Sound {
+            eq: sound.eq.sanitized(),
+            correction: sound.correction.map(PeqProfile::sanitized),
+            ..sound
+        };
+        if sound == self.sound_now {
+            return;
+        }
+        let position = self.position_ms();
+        let before = std::mem::replace(&mut self.sound_now, sound.clone());
+        self.dirty = true;
+        if before.eq != sound.eq {
+            self.eq = sound.eq;
+            self.engine.set_eq(self.eq);
+        }
+        if before.crossfeed != sound.crossfeed {
+            self.crossfeed = sound.crossfeed;
+            self.engine.set_crossfeed(sound.crossfeed);
+        }
+        if before.correction != sound.correction {
+            self.correction = sound
+                .correction
+                .as_ref()
+                .filter(|p| !p.is_flat())
+                .map(|p| p.name.clone());
+            self.engine.set_correction(sound.correction.clone());
+        }
+        // What a feed is made with: one that plays is made anew.
+        let mut refeed = false;
+        if before.spatial != sound.spatial {
+            self.spatial = sound.spatial;
+            self.engine.set_spatial(sound.spatial);
+            refeed = true;
+        }
+        if !super::sound::same_room(before.room.as_ref(), sound.room.as_ref()) {
+            self.room = sound.room.as_deref().map(room_in_words);
+            self.engine.set_room(sound.room.clone());
+            refeed = true;
+        }
+        let mut reopen = false;
+        if before.output != sound.output {
+            self.engine.set_output_settings(sound.output);
+            reopen = before.output.of_the_device() != sound.output.of_the_device();
+            refeed |= before.output.of_the_stream() != sound.output.of_the_stream();
+        }
+        if !restart {
+            // (The caller is about to open the output and to start a feed. A stream
+            // that is still open was opened for the other settings.)
+            if reopen && self.engine.is_output_open() {
+                self.engine.close_output();
+            }
+        } else if reopen {
+            let playing_from = self.chain.is_some().then_some(position);
+            self.chain = None;
+            self.engine.close_output();
+            if let Some(position) = playing_from {
+                self.start_current(position, true);
+            }
+        } else if refeed && self.chain.is_some() {
+            self.start_current(position, true);
+        }
+        self.review_processed();
+    }
+
     fn become_idle(&mut self) {
         self.drop_chain();
         self.want_playing = false;
@@ -1450,6 +1615,9 @@ impl<H: PlayerHost> Player<H> {
         start_ms: u64,
         is_seek: bool,
     ) -> Result<(), StartError> {
+        // The settings of the device the sound is about to go to, before a stream is
+        // opened on it: nothing is heard through one device with another's.
+        self.follow_sound_device(false);
         let request = self.request_for(item).map_err(StartError::Track)?;
         let source_rate = self.rate_hint(item.track);
         self.engine
@@ -1780,6 +1948,8 @@ impl<H: PlayerHost> Player<H> {
             Command::SetCrossfeed(setting) => {
                 self.crossfeed = setting;
                 self.engine.set_crossfeed(setting);
+                self.sound_now.crossfeed = setting;
+                self.keep_sound_now();
                 self.review_processed();
             }
             Command::SetCrossfade(secs) => {
@@ -1812,6 +1982,8 @@ impl<H: PlayerHost> Player<H> {
             Command::SetRoom(impulse) => {
                 let position = self.position_ms();
                 self.room = impulse.as_deref().map(room_in_words);
+                self.sound_now.room = impulse.clone();
+                self.keep_sound_now();
                 self.engine.set_room(impulse);
                 self.dirty = true;
                 if self.chain.is_some() {
@@ -1823,6 +1995,8 @@ impl<H: PlayerHost> Player<H> {
                 if self.spatial != on {
                     let position = self.position_ms();
                     self.spatial = on;
+                    self.sound_now.spatial = on;
+                    self.keep_sound_now();
                     self.engine.set_spatial(on);
                     self.dirty = true;
                     if self.chain.is_some() {
@@ -1837,6 +2011,8 @@ impl<H: PlayerHost> Player<H> {
                     .as_ref()
                     .filter(|p| !p.is_flat())
                     .map(|p| p.name.clone());
+                self.sound_now.correction = profile.clone();
+                self.keep_sound_now();
                 self.engine.set_correction(profile);
                 self.review_processed();
             }
@@ -1862,6 +2038,8 @@ impl<H: PlayerHost> Player<H> {
             Command::SetEq(settings) => {
                 self.eq = settings.sanitized();
                 self.engine.set_eq(self.eq);
+                self.sound_now.eq = self.eq;
+                self.keep_sound_now();
                 self.review_processed();
             }
             Command::SetOutputDevice(pref) => {
@@ -1870,6 +2048,9 @@ impl<H: PlayerHost> Player<H> {
                 self.chain = None;
                 self.engine.close_output();
                 self.device_lost = false;
+                // (Where nothing is started below, the loop looks at once where
+                // the sound would go now.)
+                self.sound_device_asked = None;
                 // (A queue that has ended stays ended: the next "play" begins it again.)
                 if self.holds_a_song() {
                     self.start_current(position, true);
@@ -1878,6 +2059,14 @@ impl<H: PlayerHost> Player<H> {
             Command::SetOutput(settings) => {
                 let before = self.engine.output_settings();
                 self.engine.set_output_settings(settings);
+                self.sound_now.output = settings;
+                self.keep_sound_now();
+                // (Memory playback is about files, not about a device: it is the
+                // same in every device's settings.)
+                self.sounds.shared.output.memory_playback = settings.memory_playback;
+                for (_, own) in &mut self.sounds.own {
+                    own.output.memory_playback = settings.memory_playback;
+                }
                 self.dirty = true;
                 // Memory playback applies from the next feed on its own. How the device
                 // is used changes now: reopen the output and continue where we were.
@@ -1897,6 +2086,12 @@ impl<H: PlayerHost> Player<H> {
                     let position = self.position_ms();
                     self.start_current(position, true);
                 }
+            }
+            Command::SetSounds(sounds) => {
+                self.sounds = Sounds::clone(&sounds);
+                let device = self.sound_device.as_ref().map(|d| d.id.as_str());
+                let sound = self.sounds.of(device).clone();
+                self.apply_sound(sound, true);
             }
             Command::RetryOutput => {
                 self.device_lost = false;
@@ -2656,6 +2851,7 @@ impl<H: PlayerHost> Player<H> {
                 .engine
                 .output_device()
                 .map(|(_, name)| name.to_string()),
+            sound_device: self.sound_device.clone(),
             device_lost: self.device_lost,
             replaygain: self.replaygain,
             device_pref: self.engine.device_pref().map(str::to_string),

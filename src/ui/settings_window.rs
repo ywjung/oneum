@@ -99,6 +99,15 @@ fn shortcut_table(ui: &mut egui::Ui, groups: &[(&str, &[(&str, &str)])]) {
     }
 }
 
+/// What a device is called where it is shown: its name, or a word for one that has
+/// none (a chosen device that was never seen connected).
+fn device_label(s: &'static crate::i18n::Strings, name: &str) -> String {
+    match name.trim() {
+        "" => s.device_sound_unnamed.to_string(),
+        name => name.to_string(),
+    }
+}
+
 impl OneumApp {
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
@@ -733,6 +742,42 @@ impl OneumApp {
                         }
                     });
             });
+            // The device the sound goes to (or would go to) can have sound settings
+            // of its own (see `app::settings::SoundSettings`).
+            widgets::row_divider(ui);
+            let device = self.sound_device.clone();
+            let mut own = self.device_has_own_sound();
+            let was_own = own;
+            let about = match &device {
+                Some(device) => {
+                    // (A chosen device that is not connected has no name to be
+                    // asked for: the one it was last seen under, if it was.)
+                    let kept = self
+                        .settings
+                        .device_sounds
+                        .iter()
+                        .find(|kept| kept.id == device.id)
+                        .map_or("", |kept| kept.name.as_str());
+                    let name = match device.name.trim() {
+                        "" => kept,
+                        name => name,
+                    };
+                    self.lang.device_sound_desc(&device_label(s, name), own)
+                }
+                None => s.device_sound_none.to_string(),
+            };
+            widgets::setting_row(
+                ui,
+                s.device_sound_own,
+                Some(&about),
+                device.is_some(),
+                |ui| {
+                    widgets::toggle(ui, &mut own, s.device_sound_own);
+                },
+            );
+            if own != was_own {
+                self.set_device_own_sound(own);
+            }
         });
         if self.settings.output_device != before {
             player.send(Command::SetOutputDevice(
@@ -740,6 +785,40 @@ impl OneumApp {
             ));
         }
         widgets::section_note(ui, s.output_hint);
+        // The other devices that have their own: each can give them up from here
+        // (a device that is no longer used would keep them for ever otherwise).
+        let now = self.sound_device.as_ref().map(|device| device.id.clone());
+        let others: Vec<(String, String)> = self
+            .settings
+            .device_sounds
+            .iter()
+            .filter(|device| Some(&device.id) != now.as_ref())
+            .map(|device| (device.id.clone(), device_label(s, &device.name)))
+            .collect();
+        if !others.is_empty() {
+            ui.add_space(14.0);
+            widgets::section_title(ui, s.device_sound_others);
+            let mut forget = None;
+            widgets::card(ui, |ui| {
+                for (index, (id, name)) in others.iter().enumerate() {
+                    if index > 0 {
+                        widgets::row_divider(ui);
+                    }
+                    let connected = self.devices.iter().any(|device| &device.id == id);
+                    let state = (!connected).then_some(s.output_missing);
+                    widgets::setting_row(ui, name, state, true, |ui| {
+                        let button = ui.button(s.device_sound_forget).on_hover_text(name);
+                        if button.clicked() {
+                            forget = Some(id.clone());
+                        }
+                    });
+                }
+            });
+            if let Some(id) = forget {
+                self.forget_device_sound(&id);
+            }
+        }
+        widgets::section_note(ui, s.device_sound_hint);
     }
 
     pub(super) fn settings_playback(&mut self, ui: &mut egui::Ui) {

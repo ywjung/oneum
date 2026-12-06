@@ -46,7 +46,9 @@ use crate::platform::MenuAction;
 use crate::platform::menu::AppMenu;
 use crate::platform::responder::{self, EditAction};
 use crate::platform::{HandedOut, PickKind, PickRequest, app_hooks, files, finder, window};
-use crate::playback::{Command, Notice, PlayState, PlayerSnapshot, RepeatMode};
+use crate::playback::{
+    Command, Notice, PlayState, PlayerSnapshot, RepeatMode, SoundDevice, Sounds,
+};
 use art::ArtCache;
 use dialogs::Dialog;
 use eframe::egui;
@@ -745,6 +747,14 @@ pub struct OneumApp {
     guide_jump: Option<usize>,
     devices: Vec<OutputDeviceInfo>,
     devices_checked: Option<Instant>,
+    /// The device the sound settings in force are for: the one the player said the
+    /// sound goes to when it was last looked (see `follow_sound_device`).
+    sound_device: Option<SoundDevice>,
+    /// The sound settings of all devices as the player was last given them.
+    sent_sounds: Sounds,
+    /// The response of the room correction, read from its file: the same one
+    /// wherever it is applied (see `playback::sound::same_room`).
+    room_response: Option<Arc<crate::audio::room::Impulse>>,
 
     menu: Option<AppMenu>,
     /// What a menu command does, shared by the system menu and the menu bar in the window.
@@ -797,6 +807,7 @@ impl OneumApp {
             core,
             settings,
             room_lost,
+            room,
             open_report,
             lang,
             system_prefers_korean,
@@ -865,6 +876,7 @@ impl OneumApp {
             lyrics_service,
         ));
         lyrics_source.set_allowed(settings.online_lyrics);
+        let sent_sounds = settings.sounds(room.as_ref());
         let mut this = Self {
             perf: Perf::default(),
             art: ArtCache::new(core.library.clone(), ctx.clone()),
@@ -950,6 +962,9 @@ impl OneumApp {
             settings_tab: settings_window::Tab::General,
             devices: Vec::new(),
             devices_checked: None,
+            sound_device: None,
+            sent_sounds,
+            room_response: room,
             menu: None,
             menu_dispatch: None,
             genre_list: Vec::new(),
@@ -1197,6 +1212,8 @@ impl OneumApp {
         }
         let (previous, previous_index) = (self.player.current, self.player.queue_index);
         self.player = self.core.player.snapshot();
+        self.follow_sound_device();
+        self.send_sounds();
         if self.player.current.map(|c| c.item_id) != previous.map(|c| c.item_id) {
             self.queue_scroll_to_current = true;
             // What showed the song that played moves on to the one that plays now:
@@ -2219,9 +2236,96 @@ impl OneumApp {
             name: impulse.name.clone(),
             enabled: true,
         });
-        self.core
-            .player
-            .send(Command::SetRoom(Some(Arc::new(impulse))));
+        // (A new response is new to every device's settings: switched on for the
+        // device the sound goes to, and for no other until it is switched on there.)
+        for device in &mut self.settings.device_sounds {
+            device.sound.room = false;
+        }
+        if let Some(shared) = self.settings.shared_sound.as_mut() {
+            shared.room = false;
+        }
+        let impulse = Arc::new(impulse);
+        self.room_response = Some(impulse.clone());
+        self.core.player.send(Command::SetRoom(Some(impulse)));
+    }
+
+    /// The response of the room correction: read from its file the first time it is
+    /// asked for. `None`, and the room correction taken off the settings with a
+    /// word to the listener, when what was kept is gone or is no longer what was
+    /// written.
+    fn room_response(&mut self) -> Option<Arc<crate::audio::room::Impulse>> {
+        if self.room_response.is_none() {
+            self.room_response =
+                crate::audio::room::Impulse::open(&self.core.paths.room_file()).map(Arc::new);
+        }
+        if self.room_response.is_none() && self.settings.room.take().is_some() {
+            self.settings.keep_sound();
+            self.warn_toast(self.s().room_lost);
+        }
+        self.room_response.clone()
+    }
+
+    /// The sound settings in force are those of the device the sound goes to (see
+    /// `app::settings::SoundSettings`): when the player says it goes to another one,
+    /// that device's are put in force here as the player has put them in force
+    /// there. A phone has no device to tell from another.
+    fn follow_sound_device(&mut self) {
+        if crate::platform::PHONE || self.player.sound_device == self.sound_device {
+            return;
+        }
+        let Some(device) = self.player.sound_device.clone() else {
+            return;
+        };
+        self.settings.follow_device(&device.id, &device.name);
+        self.sound_device = Some(device);
+    }
+
+    /// Gives the player the sound settings of all devices when they are not what it
+    /// was last given: it applies those of a device before it plays through it.
+    fn send_sounds(&mut self) {
+        if self.room_response.is_none() && self.settings.any_sound_with_room() {
+            self.room_response();
+        }
+        let sounds = self.settings.sounds(self.room_response.as_ref());
+        if sounds != self.sent_sounds {
+            self.sent_sounds = sounds.clone();
+            self.core.player.send(Command::SetSounds(Arc::new(sounds)));
+        }
+    }
+
+    /// Whether the device the sound goes to has sound settings of its own.
+    pub(super) fn device_has_own_sound(&self) -> bool {
+        self.sound_device
+            .as_ref()
+            .is_some_and(|device| self.settings.has_own_sound(&device.id))
+    }
+
+    /// Gives the device the sound goes to sound settings of its own (a copy of those
+    /// in force), or takes them away again: then it plays with the shared ones.
+    pub(super) fn set_device_own_sound(&mut self, own: bool) {
+        let Some(device) = self.sound_device.clone() else {
+            return;
+        };
+        match own {
+            true => {
+                if !self.settings.give_own_sound(&device.id, &device.name) {
+                    let text = self
+                        .lang
+                        .device_sound_full(app::settings::MAX_DEVICE_SOUNDS);
+                    self.warn_toast(&text);
+                }
+            }
+            false => {
+                self.settings.drop_own_sound(&device.id);
+            }
+        }
+        self.send_sounds();
+    }
+
+    /// Takes the sound settings of a device away that the sound does not go to now.
+    pub(super) fn forget_device_sound(&mut self, device: &str) {
+        self.settings.drop_own_sound(device);
+        self.send_sounds();
     }
 
     /// Switches the room correction that was imported on or off.
@@ -2230,17 +2334,13 @@ impl OneumApp {
             return;
         };
         room.enabled = on;
-        let impulse = on
-            .then(|| crate::audio::room::Impulse::open(&self.core.paths.room_file()))
-            .flatten();
+        let impulse = on.then(|| self.room_response()).flatten();
         if on && impulse.is_none() {
-            // What was kept is gone or is no longer what was written: nothing to apply.
-            self.settings.room = None;
-            return self.warn_toast(self.s().room_lost);
+            // What was kept is gone or is no longer what was written: nothing to
+            // apply (and the listener was told).
+            return;
         }
-        self.core
-            .player
-            .send(Command::SetRoom(impulse.map(Arc::new)));
+        self.core.player.send(Command::SetRoom(impulse));
     }
 
     /// Virtual speakers for headphones on or off.
@@ -2255,6 +2355,9 @@ impl OneumApp {
     pub(super) fn remove_room(&mut self) {
         if self.settings.room.take().is_some() {
             let _ = std::fs::remove_file(self.core.paths.room_file());
+            self.room_response = None;
+            // (No device's settings have a room correction that is not there.)
+            self.settings.keep_sound();
             self.core.player.send(Command::SetRoom(None));
         }
     }
@@ -3541,6 +3644,30 @@ impl OneumApp {
                         }
                         continue;
                     }
+                    // The sound settings of the device the sound goes to, as the
+                    // switch under the device does it: its own (`device_sound own`)
+                    // or the shared ones (`device_sound shared`); and those of
+                    // another device taken away, by a part of its name
+                    // (`device_sound forget <text>`).
+                    if let Some(what) = id.strip_prefix("device_sound ") {
+                        match what {
+                            "own" => self.set_device_own_sound(true),
+                            "shared" => self.set_device_own_sound(false),
+                            other => {
+                                let device = other.strip_prefix("forget ").and_then(|name| {
+                                    self.settings
+                                        .device_sounds
+                                        .iter()
+                                        .find(|device| device.name.contains(name))
+                                        .map(|device| device.id.clone())
+                                });
+                                if let Some(device) = device {
+                                    self.forget_device_sound(&device);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // Room correction, as its card does it: a file imported, the
                     // switch flipped, the filter taken away.
                     if let Some(path) = id.strip_prefix("room_import ") {
@@ -3879,6 +4006,20 @@ impl OneumApp {
             "window_size": ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width(), r.height()]),
         });
         // (Added here: the list above is as long as the macro takes.)
+        // The device the sound goes to, whether the settings in force are its own,
+        // which devices have their own, and which outputs are connected.
+        state["device_sound"] = serde_json::json!({
+            "device": self.sound_device.as_ref().map(|device| device.name.clone()),
+            "player_device": p.sound_device.as_ref().map(|device| device.name.clone()),
+            "own": self.device_has_own_sound(),
+            "with_own": self.settings.device_sounds.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
+            "shown": self.sound_settings_shown(),
+            "output": self.signal_path().map(|path| format!("{} · {}", path.device, path.format)),
+            "outputs": crate::audio::output::list_output_devices()
+                .into_iter()
+                .map(|device| device.name)
+                .collect::<Vec<_>>(),
+        });
         // Where the keyboard is (a test walks to a button with Tab and presses it).
         state["focus_rect"] = ctx
             .memory(|m| m.focused())

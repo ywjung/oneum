@@ -5,12 +5,14 @@ mod net_support;
 use oneum::audio::decoder::TrackDecoder;
 use oneum::audio::output::{OutputError, OutputSignals};
 use oneum::audio::render::{RenderShared, Renderer};
-use oneum::audio::{Engine, OutputSettings, PlaybackErrorKind, ReplayGainSettings};
+use oneum::audio::{
+    Crossfeed, Engine, EqSettings, OutputSettings, PlaybackErrorKind, ReplayGainSettings,
+};
 use oneum::model::{ReplayGainTags, TrackId};
 use oneum::playback::player::{self, MAX_CONSECUTIVE_FAILURES};
 use oneum::playback::{
     Command, Notice, PlayState, PlayableTrack, PlayerConfig, PlayerHandle, PlayerHost,
-    PlayerSnapshot, QueueItem, QueueState, RepeatMode, Session,
+    PlayerSnapshot, QueueItem, QueueState, RepeatMode, Session, Sound, Sounds,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -3444,4 +3446,215 @@ fn a_change_of_speed_leaves_the_song_where_it_is() {
         "{frames} frames for two seconds of songs, most of them at half speed"
     );
     assert_eq!(rig.host.plays(), vec![A, B]);
+}
+
+/// Where the pretend sound goes: `(id, name)` of a device, which a test changes while
+/// the player runs.
+type PretendDevice = Arc<Mutex<(String, String)>>;
+
+fn pretend_device(id: &str, name: &str) -> PretendDevice {
+    Arc::new(Mutex::new((id.to_string(), name.to_string())))
+}
+
+/// A rig whose sound goes to `device`, with `sounds` as the settings of all devices
+/// (the player starts with the shared ones applied, as the app does when those were
+/// in force when it was last closed).
+fn device_rig(host: TestHost, device: &PretendDevice, sounds: Sounds) -> Rig {
+    let config = PlayerConfig {
+        default_volume: 1.0,
+        eq: sounds.shared.eq,
+        crossfeed: sounds.shared.crossfeed,
+        spatial: sounds.shared.spatial,
+        output: sounds.shared.output,
+        sounds: Some(Arc::new(sounds)),
+        ..Default::default()
+    };
+    let device = device.clone();
+    Rig::start_from(host, config, move |engine| {
+        engine.set_offline_device(device);
+    })
+}
+
+/// The settings of a DAC that has its own: an equalizer, virtual speakers, the
+/// device taken for the app alone at the song's rate.
+fn dac_sound() -> Sound {
+    Sound {
+        eq: EqSettings {
+            enabled: true,
+            preamp_db: -6.0,
+            ..EqSettings::default()
+        },
+        spatial: true,
+        output: OutputSettings {
+            match_sample_rate: true,
+            exclusive: true,
+            ..OutputSettings::default()
+        },
+        ..Sound::default()
+    }
+}
+
+fn shared_and_dac() -> Sounds {
+    Sounds {
+        shared: Sound {
+            crossfeed: Crossfeed::Light,
+            ..Sound::default()
+        },
+        own: vec![("dac".to_string(), dac_sound())],
+    }
+}
+
+fn sound_goes_to(snap: &PlayerSnapshot, id: &str) -> bool {
+    snap.sound_device.as_ref().is_some_and(|d| d.id == id)
+}
+
+/// A device that has sound settings of its own plays with them, every other device
+/// with the shared ones; and what plays goes on where it was when the sound moves.
+#[test]
+fn a_device_plays_with_its_own_sound_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let device = pretend_device("speakers", "Speakers");
+    let rig = device_rig(long_host(&dir), &device, shared_and_dac());
+    rig.pace_ms.store(12, Ordering::Relaxed);
+    rig.send(play(&[LONG], 0));
+    let snap = rig.wait("playing through the speakers", |s| {
+        s.state == PlayState::Playing && s.position_ms >= 600 && sound_goes_to(s, "speakers")
+    });
+    assert_eq!(snap.crossfeed, Crossfeed::Light);
+    assert!(!snap.spatial && !snap.eq.enabled && !snap.output_settings.exclusive);
+    assert_eq!(
+        snap.sound_device.as_ref().map(|d| d.name.as_str()),
+        Some("Speakers")
+    );
+
+    // The sound moves to the DAC (the system's default changed: the stream is told).
+    let feeds = rig.feeds();
+    *device.lock().expect("lock") = ("dac".to_string(), "DAC".to_string());
+    rig.signals.signal_invalidated();
+    let snap = rig.wait("playing through the DAC", |s| {
+        sound_goes_to(s, "dac") && s.state == PlayState::Playing && rig.feeds() > feeds
+    });
+    assert!(snap.spatial && snap.eq.enabled && snap.eq.preamp_db == -6.0);
+    assert!(snap.output_settings.exclusive && snap.output_settings.match_sample_rate);
+    assert_eq!(
+        snap.crossfeed,
+        Crossfeed::Off,
+        "the DAC's own, not the shared"
+    );
+    assert!(
+        snap.position_now_ms() >= 300,
+        "continues, does not restart: {snap:?}"
+    );
+
+    // What is set while the sound goes to the DAC is the DAC's.
+    rig.send(Command::SetEq(EqSettings {
+        enabled: true,
+        preamp_db: -3.0,
+        ..EqSettings::default()
+    }));
+    rig.wait("the DAC's equalizer changed", |s| s.eq.preamp_db == -3.0);
+    *device.lock().expect("lock") = ("speakers".to_string(), "Speakers".to_string());
+    rig.signals.signal_invalidated();
+    let snap = rig.wait("back on the speakers", |s| {
+        sound_goes_to(s, "speakers") && s.state == PlayState::Playing
+    });
+    assert!(!snap.spatial && !snap.eq.enabled && !snap.output_settings.exclusive);
+    assert_eq!(snap.crossfeed, Crossfeed::Light);
+    // And what is set there is shared: a device never seen has it too.
+    rig.send(Command::SetCrossfeed(Crossfeed::Strong));
+    rig.wait("the shared crossfeed changed", |s| {
+        s.crossfeed == Crossfeed::Strong
+    });
+    *device.lock().expect("lock") = ("phones".to_string(), "Headphones".to_string());
+    rig.signals.signal_invalidated();
+    let snap = rig.wait("on headphones never seen", |s| sound_goes_to(s, "phones"));
+    assert_eq!(snap.crossfeed, Crossfeed::Strong);
+    assert!(!snap.spatial && !snap.eq.enabled);
+    *device.lock().expect("lock") = ("dac".to_string(), "DAC".to_string());
+    rig.signals.signal_invalidated();
+    let snap = rig.wait("on the DAC again", |s| sound_goes_to(s, "dac"));
+    assert_eq!(snap.eq.preamp_db, -3.0, "as it was left there");
+    assert!(snap.spatial && snap.output_settings.exclusive);
+    assert_eq!(snap.crossfeed, Crossfeed::Off);
+}
+
+/// While nothing plays, the settings in force are those of the device that would
+/// play: the settings window shows and changes the right ones.
+#[test]
+fn the_sound_settings_follow_the_device_while_nothing_plays() {
+    let device = pretend_device("speakers", "Speakers");
+    let rig = device_rig(TestHost::new(), &device, shared_and_dac());
+    let snap = rig.wait("the speakers are known", |s| sound_goes_to(s, "speakers"));
+    assert_eq!(snap.crossfeed, Crossfeed::Light);
+    assert!(!snap.spatial);
+    *device.lock().expect("lock") = ("dac".to_string(), "DAC".to_string());
+    let snap = rig.wait("the DAC is seen", |s| sound_goes_to(s, "dac"));
+    assert!(snap.spatial && snap.output_settings.exclusive && snap.eq.preamp_db == -6.0);
+    assert_eq!(snap.state, PlayState::Idle, "nothing was started for it");
+    // The device is called something else now: the name follows.
+    *device.lock().expect("lock") = ("dac".to_string(), "DAC (USB)".to_string());
+    rig.wait("the new name is seen", |s| {
+        s.sound_device
+            .as_ref()
+            .is_some_and(|d| d.name == "DAC (USB)")
+    });
+}
+
+/// New settings for the devices are applied at once where they are those of the
+/// device the sound goes to: a device that is given its own, changes them, gives
+/// them up.
+#[test]
+fn settings_given_to_the_device_that_plays_apply_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let device = pretend_device("dac", "DAC");
+    let shared = Sound {
+        crossfeed: Crossfeed::Light,
+        ..Sound::default()
+    };
+    let rig = device_rig(
+        long_host(&dir),
+        &device,
+        Sounds::shared_by_all(shared.clone()),
+    );
+    rig.pace_ms.store(12, Ordering::Relaxed);
+    rig.send(play(&[LONG], 0));
+    let snap = rig.wait("playing with the shared settings", |s| {
+        s.state == PlayState::Playing && s.position_ms >= 600 && sound_goes_to(s, "dac")
+    });
+    assert!(!snap.spatial && snap.crossfeed == Crossfeed::Light);
+
+    // Its own, the same as the shared ones: nothing is interrupted for it.
+    let feeds = rig.feeds();
+    rig.send(Command::SetSounds(Arc::new(Sounds {
+        shared: shared.clone(),
+        own: vec![("dac".to_string(), shared.clone())],
+    })));
+    rig.send(Command::SetCrossfeed(Crossfeed::Medium));
+    rig.wait("its own crossfeed", |s| s.crossfeed == Crossfeed::Medium);
+    assert_eq!(
+        rig.feeds(),
+        feeds,
+        "no new feed for settings that are the same"
+    );
+
+    // Its own with virtual speakers: fed anew from where it is.
+    rig.send(Command::SetSounds(Arc::new(shared_and_dac())));
+    let snap = rig.wait("the DAC's own applied", |s| {
+        s.spatial && s.output_settings.exclusive && s.state == PlayState::Playing
+    });
+    assert!(rig.feeds() > feeds);
+    assert!(
+        snap.position_now_ms() >= 300,
+        "continues, does not restart: {snap:?}"
+    );
+    // Given up: the shared ones again (as they are now, with what was changed in
+    // them meanwhile).
+    rig.send(Command::SetSounds(Arc::new(Sounds::shared_by_all(Sound {
+        crossfeed: Crossfeed::Strong,
+        ..Sound::default()
+    }))));
+    let snap = rig.wait("the shared settings again", |s| {
+        !s.spatial && s.crossfeed == Crossfeed::Strong && s.state == PlayState::Playing
+    });
+    assert!(!snap.output_settings.exclusive && !snap.eq.enabled);
 }

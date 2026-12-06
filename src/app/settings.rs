@@ -137,6 +137,52 @@ pub struct Settings {
     /// order they were pinned.
     #[serde(deserialize_with = "lenient_list")]
     pub pinned: Vec<Pin>,
+    /// The output devices that have sound settings of their own, in the order they
+    /// were given them (see [`SoundSettings`]). Every other device plays with the
+    /// shared ones.
+    #[serde(deserialize_with = "lenient_list")]
+    pub device_sounds: Vec<DeviceSound>,
+    /// The device whose own sound settings the fields above are at the moment (`eq`,
+    /// `correction`, `crossfeed`, `spatial`, `output`, the room's switch): those
+    /// fields are always the settings in force, which is what the rest of the app
+    /// reads and changes. `None`: they are the shared ones.
+    pub sound_of: Option<String>,
+    /// The shared sound settings, while the fields above are a device's own.
+    pub shared_sound: Option<SoundSettings>,
+}
+
+/// The sound settings that go with an output device: what is heard differently
+/// through these headphones than through those speakers. All devices share one set
+/// of them unless the listener gives a device its own.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundSettings {
+    pub eq: EqSettings,
+    /// Name of the headphone correction profile that is applied; `None`: none.
+    pub correction: Option<String>,
+    pub crossfeed: Crossfeed,
+    pub spatial: bool,
+    /// How the device is used. (Of [`OutputSettings`], all but memory playback,
+    /// which is about files and not about a device.)
+    pub match_sample_rate: bool,
+    pub exclusive: bool,
+    pub upsample: bool,
+    pub filter: crate::audio::upsample::Filter,
+    /// Whether the room correction is applied (where one was imported).
+    pub room: bool,
+}
+
+/// A device's own sound settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceSound {
+    /// The device, by the id the system gives it (the one `output_device` holds for
+    /// a device that was chosen).
+    pub id: String,
+    /// What it was called when it was last seen (shown while it is not connected).
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub sound: SoundSettings,
 }
 
 /// Something kept at the top of the sidebar.
@@ -166,6 +212,11 @@ pub const MAX_EQ_PRESETS: usize = 40;
 pub const MAX_EQ_PRESET_NAME_CHARS: usize = 32;
 /// How many correction profiles are kept.
 pub const MAX_CORRECTIONS: usize = 30;
+/// How many devices can have sound settings of their own.
+pub const MAX_DEVICE_SOUNDS: usize = 32;
+/// How long a device's id and its name may be, as they are kept.
+const MAX_DEVICE_ID_CHARS: usize = 512;
+const MAX_DEVICE_NAME_CHARS: usize = 120;
 /// How many smart playlists are kept, and how long their names and searches may be.
 pub const MAX_SMART_PLAYLISTS: usize = 100;
 /// The most media servers kept.
@@ -460,7 +511,272 @@ impl Settings {
             self.replaygain.preamp_db = 0.0;
         }
         self.replaygain.preamp_db = self.replaygain.preamp_db.clamp(-12.0, 12.0);
+        // The devices' own sound settings: each device once, each set in shape. A
+        // profile's name that no profile has selects nothing, as above.
+        let known = |name: &String| {
+            profile_names.contains(name)
+                || crate::audio::peq::builtin_profiles()
+                    .iter()
+                    .any(|p| &p.name == name)
+        };
+        let in_shape = |mut sound: SoundSettings| {
+            sound.eq = sound.eq.sanitized();
+            sound.correction = sound.correction.filter(known);
+            sound
+        };
+        let mut devices = std::collections::HashSet::new();
+        self.device_sounds = std::mem::take(&mut self.device_sounds)
+            .into_iter()
+            .filter(|device| {
+                !device.id.is_empty()
+                    && device.id.chars().count() <= MAX_DEVICE_ID_CHARS
+                    && !device.id.chars().any(char::is_control)
+                    && devices.insert(device.id.clone())
+            })
+            .take(MAX_DEVICE_SOUNDS)
+            .map(|device| DeviceSound {
+                name: tidy_text(&device.name, MAX_DEVICE_NAME_CHARS),
+                sound: in_shape(device.sound),
+                id: device.id,
+            })
+            .collect();
+        // The fields of the settings are a device's own only where that device is
+        // one of the list and the shared ones were kept beside them. Anything else
+        // (a file edited by hand, a list cut short) leaves them the shared ones.
+        let own = self
+            .sound_of
+            .as_ref()
+            .is_some_and(|id| devices.contains(id))
+            && self.shared_sound.is_some();
+        match own {
+            true => self.shared_sound = self.shared_sound.take().map(in_shape),
+            false => {
+                self.sound_of = None;
+                self.shared_sound = None;
+            }
+        }
+        self.keep_sound();
         self
+    }
+}
+
+/// The sound settings of output devices (see [`SoundSettings`]): the fields of the
+/// settings are those in force, and these take them to and from where they are kept.
+impl Settings {
+    /// The sound settings in force.
+    pub fn sound(&self) -> SoundSettings {
+        SoundSettings {
+            eq: self.eq,
+            correction: self.correction.clone(),
+            crossfeed: self.crossfeed,
+            spatial: self.spatial,
+            match_sample_rate: self.output.match_sample_rate,
+            exclusive: self.output.exclusive,
+            upsample: self.output.upsample,
+            filter: self.output.filter,
+            room: self.room.as_ref().is_some_and(|room| room.enabled),
+        }
+    }
+
+    /// Puts `sound` in force.
+    fn set_sound(&mut self, sound: &SoundSettings) {
+        self.eq = sound.eq;
+        self.correction = sound.correction.clone();
+        self.crossfeed = sound.crossfeed;
+        self.spatial = sound.spatial;
+        self.output.match_sample_rate = sound.match_sample_rate;
+        self.output.exclusive = sound.exclusive;
+        self.output.upsample = sound.upsample;
+        self.output.filter = sound.filter;
+        if let Some(room) = self.room.as_mut() {
+            room.enabled = sound.room;
+        }
+    }
+
+    /// Writes the settings in force to where they are kept beside the fields: the
+    /// entry of the device they are the own settings of. (The shared ones are kept
+    /// nowhere else while they are in force.) Without a room correction no set of
+    /// settings has one switched on: one that is imported later is new to them all.
+    pub fn keep_sound(&mut self) {
+        let now = self.sound();
+        if let Some(id) = &self.sound_of
+            && let Some(device) = self.device_sounds.iter_mut().find(|d| &d.id == id)
+        {
+            device.sound = now;
+        }
+        if self.room.is_none() {
+            for device in &mut self.device_sounds {
+                device.sound.room = false;
+            }
+            if let Some(shared) = self.shared_sound.as_mut() {
+                shared.room = false;
+            }
+        }
+    }
+
+    /// The sound settings all devices share that have none of their own.
+    pub fn shared_sound(&self) -> SoundSettings {
+        match (&self.sound_of, &self.shared_sound) {
+            (Some(_), Some(shared)) => shared.clone(),
+            _ => self.sound(),
+        }
+    }
+
+    /// A device's own sound settings, if it has them.
+    pub fn own_sound(&self, device: &str) -> Option<SoundSettings> {
+        if self.sound_of.as_deref() == Some(device) {
+            return Some(self.sound());
+        }
+        self.device_sounds
+            .iter()
+            .find(|d| d.id == device)
+            .map(|d| d.sound.clone())
+    }
+
+    /// Whether a device has sound settings of its own.
+    pub fn has_own_sound(&self, device: &str) -> bool {
+        self.device_sounds.iter().any(|d| d.id == device)
+    }
+
+    /// The sound now goes to `device` (or would, when something is played): its
+    /// settings are put in force, its own where it has them and the shared ones
+    /// otherwise, after those that were in force are kept where they belong. Says
+    /// whether other settings are in force than before.
+    pub fn follow_device(&mut self, device: &str, name: &str) -> bool {
+        self.keep_sound();
+        let before = self.sound();
+        let name = tidy_text(name, MAX_DEVICE_NAME_CHARS);
+        let own = self
+            .device_sounds
+            .iter_mut()
+            .find(|d| d.id == device)
+            .map(|entry| {
+                // (A device is called what the system calls it now.)
+                if !name.is_empty() {
+                    entry.name = name;
+                }
+                entry.sound.clone()
+            });
+        match own {
+            Some(own) => {
+                if self.sound_of.as_deref() != Some(device) {
+                    if self.sound_of.is_none() {
+                        self.shared_sound = Some(before.clone());
+                    }
+                    self.sound_of = Some(device.to_string());
+                    self.set_sound(&own);
+                }
+            }
+            None => {
+                if self.sound_of.take().is_some()
+                    && let Some(shared) = self.shared_sound.take()
+                {
+                    self.set_sound(&shared);
+                }
+                self.shared_sound = None;
+            }
+        }
+        self.sound() != before
+    }
+
+    /// Gives the device the sound goes to settings of its own: a copy of those in
+    /// force, which stay in force and are from now on changed for this device alone.
+    /// `false` when it cannot have them: there are as many as are kept
+    /// ([`MAX_DEVICE_SOUNDS`]), or the device has no id to know it by.
+    pub fn give_own_sound(&mut self, device: &str, name: &str) -> bool {
+        // (The settings in force are this device's: whatever else they were is
+        // put away first.)
+        self.follow_device(device, name);
+        if self.has_own_sound(device) {
+            return true;
+        }
+        let nameable = !device.is_empty()
+            && device.chars().count() <= MAX_DEVICE_ID_CHARS
+            && !device.chars().any(char::is_control);
+        if !nameable || self.device_sounds.len() >= MAX_DEVICE_SOUNDS {
+            return false;
+        }
+        let now = self.sound();
+        self.device_sounds.push(DeviceSound {
+            id: device.to_string(),
+            name: tidy_text(name, MAX_DEVICE_NAME_CHARS),
+            sound: now.clone(),
+        });
+        self.shared_sound = Some(now);
+        self.sound_of = Some(device.to_string());
+        true
+    }
+
+    /// Takes a device's own sound settings away: it plays with the shared ones
+    /// again. Says whether other settings are in force than before (they are when
+    /// the device is the one the sound goes to and its settings were not the
+    /// shared ones).
+    pub fn drop_own_sound(&mut self, device: &str) -> bool {
+        self.keep_sound();
+        let before = self.sound();
+        self.device_sounds.retain(|d| d.id != device);
+        if self.sound_of.as_deref() == Some(device) {
+            self.sound_of = None;
+            if let Some(shared) = self.shared_sound.take() {
+                self.set_sound(&shared);
+            }
+        }
+        self.sound() != before
+    }
+
+    /// The sound settings of all devices as the player applies them: every profile
+    /// looked up by its name, and `room` (the response that was imported, read from
+    /// its file) for every set that has the room correction switched on.
+    pub fn sounds(
+        &self,
+        room: Option<&std::sync::Arc<crate::audio::room::Impulse>>,
+    ) -> crate::playback::Sounds {
+        let profile = |name: &String| {
+            self.corrections
+                .iter()
+                .chain(crate::audio::peq::builtin_profiles())
+                .find(|p| &p.name == name)
+                .cloned()
+        };
+        let resolved = |sound: &SoundSettings| crate::playback::Sound {
+            eq: sound.eq,
+            correction: sound.correction.as_ref().and_then(profile),
+            crossfeed: sound.crossfeed,
+            spatial: sound.spatial,
+            output: OutputSettings {
+                match_sample_rate: sound.match_sample_rate,
+                exclusive: sound.exclusive,
+                upsample: sound.upsample,
+                filter: sound.filter,
+                memory_playback: self.output.memory_playback,
+            },
+            room: room.filter(|_| sound.room && self.room.is_some()).cloned(),
+        };
+        let now = self.sound();
+        crate::playback::Sounds {
+            shared: resolved(&self.shared_sound()),
+            own: self
+                .device_sounds
+                .iter()
+                .map(|device| {
+                    let own = match self.sound_of.as_deref() == Some(device.id.as_str()) {
+                        true => &now,
+                        false => &device.sound,
+                    };
+                    (device.id.clone(), resolved(own))
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether any set of sound settings has the room correction switched on (the
+    /// response is then read from its file, to be at hand for the device that
+    /// wants it).
+    pub fn any_sound_with_room(&self) -> bool {
+        self.room.is_some()
+            && (self.sound().room
+                || self.shared_sound().room
+                || self.device_sounds.iter().any(|d| d.sound.room))
     }
 }
 
@@ -522,6 +838,9 @@ impl Default for Settings {
             volume_before_mute: None,
             show_remaining_time: false,
             pinned: Vec::new(),
+            device_sounds: Vec::new(),
+            sound_of: None,
+            shared_sound: None,
         }
     }
 }
@@ -529,6 +848,196 @@ impl Default for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings whose equalizer preamp is `preamp` dB: a set of sound settings that
+    /// can be told from another.
+    fn with_preamp(preamp: f32) -> Settings {
+        let mut settings = Settings::default();
+        settings.eq.enabled = true;
+        settings.eq.preamp_db = preamp;
+        settings
+    }
+
+    #[test]
+    fn a_device_keeps_sound_settings_of_its_own_once_it_is_given_them() {
+        let mut s = with_preamp(-1.0);
+        s.crossfeed = Crossfeed::Light;
+        // Nothing has its own: every device plays with what is set, as before.
+        assert!(!s.follow_device("speakers", "Speakers"));
+        assert!(!s.follow_device("dac", "DAC"));
+        assert!(s.device_sounds.is_empty() && s.sound_of.is_none() && s.shared_sound.is_none());
+
+        // The DAC is given its own: a copy of what is in force, nothing changes yet.
+        assert!(s.give_own_sound("dac", "DAC"));
+        assert_eq!((s.eq.preamp_db, s.crossfeed), (-1.0, Crossfeed::Light));
+        assert_eq!(s.sound_of.as_deref(), Some("dac"));
+        assert!(s.has_own_sound("dac") && !s.has_own_sound("speakers"));
+        // What is changed now is the DAC's alone.
+        s.eq.preamp_db = -6.0;
+        s.spatial = true;
+        s.output.exclusive = true;
+        s.output.memory_playback = true;
+        assert_eq!(s.shared_sound().eq.preamp_db, -1.0);
+        assert_eq!(s.own_sound("dac").expect("has its own").eq.preamp_db, -6.0);
+
+        // The sound goes to the speakers: the shared settings are in force again.
+        assert!(s.follow_device("speakers", "Speakers"));
+        assert_eq!((s.eq.preamp_db, s.spatial), (-1.0, false));
+        assert!(!s.output.exclusive);
+        assert!(
+            s.output.memory_playback,
+            "memory playback is about files, not about a device"
+        );
+        assert!(s.sound_of.is_none() && s.shared_sound.is_none());
+        // A change there is one of the shared settings: the DAC's stay as they were.
+        s.crossfeed = Crossfeed::Strong;
+        assert!(s.follow_device("dac", "DAC"));
+        assert_eq!((s.eq.preamp_db, s.spatial), (-6.0, true));
+        assert!(s.output.exclusive);
+        assert_eq!(
+            s.crossfeed,
+            Crossfeed::Light,
+            "as it was when the copy was made"
+        );
+        assert_eq!(s.shared_sound().crossfeed, Crossfeed::Strong);
+        // From one device with its own to another with its own.
+        assert!(s.give_own_sound("dac", "DAC"), "it has them already");
+        assert!(s.follow_device("speakers", "Speakers"));
+        assert!(s.give_own_sound("speakers", "Speakers"));
+        s.eq.preamp_db = 2.0;
+        assert!(s.follow_device("dac", "DAC"));
+        assert_eq!(s.eq.preamp_db, -6.0);
+        assert!(s.follow_device("speakers", "Speakers"));
+        assert_eq!(s.eq.preamp_db, 2.0);
+        assert_eq!(s.shared_sound().eq.preamp_db, -1.0);
+        // To the same device again: nothing changes.
+        assert!(!s.follow_device("speakers", "Speakers"));
+    }
+
+    #[test]
+    fn a_device_that_gives_up_its_own_settings_plays_with_the_shared_ones() {
+        let mut s = with_preamp(-1.0);
+        assert!(s.give_own_sound("dac", "DAC"));
+        s.eq.preamp_db = -6.0;
+        // Given up while the sound goes to it: the shared ones are in force.
+        assert!(s.drop_own_sound("dac"));
+        assert_eq!(s.eq.preamp_db, -1.0);
+        assert!(s.device_sounds.is_empty() && s.sound_of.is_none() && s.shared_sound.is_none());
+        // Given up while the sound goes elsewhere: nothing in force changes.
+        assert!(s.give_own_sound("dac", "DAC"));
+        s.eq.preamp_db = -6.0;
+        assert!(s.follow_device("speakers", "Speakers"));
+        assert!(!s.drop_own_sound("dac"));
+        assert_eq!(s.eq.preamp_db, -1.0);
+        assert!(
+            !s.follow_device("dac", "DAC"),
+            "it has no settings of its own any more"
+        );
+        // Own settings that are the shared ones: given up, nothing changes.
+        assert!(s.give_own_sound("dac", "DAC"));
+        assert!(!s.drop_own_sound("dac"));
+    }
+
+    #[test]
+    fn the_devices_own_settings_survive_the_file_and_a_damaged_file() {
+        let mut s = with_preamp(-1.0);
+        assert!(s.give_own_sound("dac", "DAC"));
+        s.eq.preamp_db = -6.0;
+        // (Written while the fields are the DAC's: its entry is brought up to them.)
+        s.keep_sound();
+        let text = serde_json::to_string(&s).expect("serializes");
+        let read: Settings = serde_json::from_str(&text).expect("parses");
+        let mut read = read.sanitized();
+        assert_eq!(read, s);
+        assert!(read.follow_device("speakers", "Speakers"));
+        assert_eq!(read.eq.preamp_db, -1.0);
+        assert!(read.follow_device("dac", "DAC"));
+        assert_eq!(read.eq.preamp_db, -6.0);
+
+        // A file of a version that knew no such settings: they are the shared ones.
+        let old: Settings = serde_json::from_str(r#"{"spatial":true}"#).expect("parses");
+        let old = old.sanitized();
+        assert!(old.device_sounds.is_empty() && old.sound_of.is_none());
+        assert!(old.shared_sound().spatial);
+
+        // A file edited by hand: a device twice, one without an id, values out of
+        // range, a profile nobody has, and fields said to be the own of a device
+        // that is not listed.
+        let wild: Settings = serde_json::from_str(
+            r#"{"sound_of":"gone","shared_sound":{"spatial":true},
+                "device_sounds":[
+                  {"id":"dac","name":"DAC\n one","sound":{"eq":{"enabled":true,"preamp_db":500},
+                                                    "correction":"no such profile"}},
+                  {"id":"dac","name":"again"},
+                  {"id":"","name":"nameless"},
+                  7,
+                  {"id":"speakers"}]}"#,
+        )
+        .expect("parses");
+        let wild = wild.sanitized();
+        let ids: Vec<&str> = wild.device_sounds.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["dac", "speakers"]);
+        assert_eq!(wild.device_sounds[0].name, "DAC one");
+        assert_eq!(wild.device_sounds[0].sound.eq.preamp_db, 12.0);
+        assert_eq!(wild.device_sounds[0].sound.correction, None);
+        assert!(wild.sound_of.is_none() && wild.shared_sound.is_none());
+        assert!(!wild.spatial, "the fields are the shared settings");
+
+        // No more devices than are kept.
+        let mut many = Settings::default();
+        for n in 0..MAX_DEVICE_SOUNDS {
+            assert!(many.give_own_sound(&format!("device {n}"), "Device"));
+        }
+        assert!(!many.give_own_sound("one too many", "Device"));
+        assert!(!many.has_own_sound("one too many"));
+        assert!(!many.give_own_sound("", "Nameless"));
+    }
+
+    #[test]
+    fn the_player_is_given_every_devices_settings_with_their_profiles() {
+        let builtin = crate::audio::peq::builtin_profiles()[0].clone();
+        let mut s = with_preamp(-1.0);
+        s.output.memory_playback = true;
+        assert!(s.give_own_sound("dac", "DAC"));
+        s.correction = Some(builtin.name.clone());
+        s.output.upsample = true;
+        // (Not yet written to the device's entry: what is in force is what counts.)
+        let sounds = s.sounds(None);
+        assert_eq!(sounds.shared.correction, None);
+        assert!(!sounds.shared.output.upsample && sounds.shared.output.memory_playback);
+        let dac = sounds.of(Some("dac"));
+        assert_eq!(dac.correction.as_ref(), Some(&builtin));
+        assert!(dac.output.upsample && dac.output.memory_playback);
+        assert_eq!(sounds.of(Some("speakers")), &sounds.shared);
+        // The same from the other side: the shared ones in force, the DAC's kept.
+        assert!(s.follow_device("speakers", "Speakers"));
+        assert_eq!(s.sounds(None), sounds);
+
+        // The room correction goes to the sets that have it switched on, and to
+        // none once it is removed.
+        let room = std::sync::Arc::new(
+            crate::audio::room::Impulse::from_frames("room", 48_000, &[1.0, 1.0])
+                .expect("a response"),
+        );
+        s.room = Some(RoomSetting {
+            name: "room".to_string(),
+            enabled: true,
+        });
+        assert!(s.any_sound_with_room());
+        let sounds = s.sounds(Some(&room));
+        assert!(sounds.shared.room.is_some() && sounds.of(Some("dac")).room.is_none());
+        assert!(s.follow_device("dac", "DAC"));
+        assert!(
+            !s.room.as_ref().expect("still imported").enabled,
+            "the DAC never had it switched on"
+        );
+        assert!(s.any_sound_with_room(), "the shared settings have");
+        s.room = None;
+        s.keep_sound();
+        assert!(!s.any_sound_with_room());
+        assert!(s.follow_device("speakers", "Speakers") || !s.shared_sound().room);
+        assert!(!s.shared_sound().room && s.sounds(Some(&room)).shared.room.is_none());
+    }
 
     #[test]
     fn unknown_and_missing_fields_fall_back_to_defaults() {
