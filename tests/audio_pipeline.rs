@@ -1279,6 +1279,89 @@ fn a_chained_ogg_file_is_played_through_every_one_of_its_streams() {
     assert!(decode_path(&mixed) == decode_path(&fixture("gap_a.ogg")));
 }
 
+/// The Matroska fixture as bytes: `tests/fixtures/clusters_48k.mka`, four seconds of
+/// a tone that slides upwards (the right channel is the left turned over), at 48 kHz,
+/// kept without loss (FLAC) in packets of 4,800 frames (so that every packet begins
+/// at a whole number of milliseconds, which is what this container writes times in),
+/// in four clusters of a second each, with an index that names every one of them.
+fn matroska_fixture() -> Vec<u8> {
+    std::fs::read(fixture("clusters_48k.mka")).expect("fixture")
+}
+
+/// A place anywhere in a Matroska file is found: what comes from it is what comes
+/// there when the file is played through, in every one of the file's clusters (the
+/// stretches its sound is kept in, each with an entry in the file's index), early
+/// and late in it and where one ends and the next begins. With the file in the
+/// fixtures, so that this is looked at wherever the tests run (the files of
+/// `a_place_in_any_cluster_of_a_matroska_file_is_found` are made by ffmpeg, which
+/// is not everywhere).
+#[test]
+fn a_place_anywhere_in_the_matroska_fixture_is_found() {
+    const RATE: usize = 48_000;
+    const TOTAL: usize = 4 * RATE;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let bytes = matroska_fixture();
+    let clusters = bytes
+        .windows(4)
+        .filter(|w| *w == [0x1F, 0x43, 0xB6, 0x75])
+        .count();
+    assert_eq!(clusters, 4);
+    let whole = decode_path(&fixture("clusters_48k.mka"));
+    assert_eq!(whole.len(), TOTAL * 2);
+    // (No stretch of it is like another: a place is told by what comes from it.)
+    assert!(whole[..RATE] != whole[RATE..2 * RATE]);
+    let info = TrackDecoder::open(&fixture("clusters_48k.mka"))
+        .expect("opens")
+        .info()
+        .clone();
+    assert_eq!(info.total_frames, Some(TOTAL as u64));
+    assert_eq!((info.sample_rate, info.channels), (RATE as u32, 2));
+
+    // A place in every quarter of a second, the first frames and the last ones, and
+    // around where a cluster ends.
+    let mut places: Vec<usize> = (0..16).map(|quarter| quarter * RATE / 4 + 1_234).collect();
+    places.extend([0, 1, 4_799, 4_800, TOTAL - 4_801, TOTAL - 4_800, TOTAL - 1]);
+    for cluster in 1..clusters {
+        let about = cluster * RATE;
+        places.extend([about - 9_600, about - 1, about, about + 1, about + 9_600]);
+    }
+    let files = [("the fixture", bytes.clone(), Some(TOTAL as u64))];
+    for (what, file, length) in files {
+        let path = dir.path().join("file.mka");
+        std::fs::write(&path, file).expect("written");
+        let info = TrackDecoder::open(&path).expect("opens").info().clone();
+        assert_eq!(info.total_frames, length, "{what}");
+        assert!(decode_path(&path) == whole, "{what}: played through");
+        for &frame in &places {
+            let rest = decode_from(&path, frame as u64).expect("seeks");
+            assert_eq!(
+                rest.len() / 2,
+                TOTAL - frame,
+                "{what}: frames from {frame} on"
+            );
+            assert!(rest == whole[frame * 2..], "{what}: from {frame}");
+        }
+        // Past the end: nothing.
+        for frame in [TOTAL, TOTAL + 5, TOTAL * 2] {
+            let rest = decode_from(&path, frame as u64);
+            assert_eq!(rest, Some(Vec::new()), "{what}");
+        }
+        // Through the feed: the position the player is told is where the sound is.
+        for start_ms in [900u64, 1_500, 2_050, 3_950] {
+            let played = play_file_at(&path, RATE as u32, start_ms);
+            assert!(played.failures().is_empty(), "{what} from {start_ms} ms");
+            assert_eq!(played.underruns, 0);
+            let start = start_ms as usize * RATE / 1_000;
+            assert_eq!(played.frames(), TOTAL - start, "{what} from {start_ms} ms");
+            let guard = FADE_GUARD * 2;
+            assert!(
+                played.pcm[guard..] == whole[start * 2..][guard..],
+                "{what} from {start_ms} ms"
+            );
+        }
+    }
+}
+
 #[test]
 fn replaygain_and_volume_scale_the_output() {
     let tags = ReplayGainTags {

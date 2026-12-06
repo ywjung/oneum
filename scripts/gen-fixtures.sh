@@ -45,6 +45,16 @@ $FF -f lavfi -i "sine=frequency=441:sample_rate=44100:duration=3" -af "volume=4"
 $FF -i tone_96k_24bit.flac -c:a wavpack tone_96k_24bit.wv
 $FF -i tone_mono.wav -c:a wavpack tone_mono.wv
 
+# Matroska: four seconds of a tone that slides upwards, so that no stretch of it is
+# like another (the right channel is the left turned over), kept as FLAC at 48 kHz in
+# packets of 4,800 frames: every packet begins at a whole number of milliseconds,
+# which is what Matroska writes times in, so a place in it is known to the frame. In
+# clusters of a second: four of them, each with an entry in the file's index. For
+# seeking, which this container's reader gets wrong past the first cluster.
+$FF -f lavfi -i "aevalsrc=0.4*sin(2*PI*(200+40*t)*t)|-0.4*sin(2*PI*(200+40*t)*t):s=48000:d=4" \
+  -c:a flac -sample_fmt s16 -frame_size 4800 -cluster_time_limit 1000 \
+  -fflags +bitexact -flags:a +bitexact clusters_48k.mka
+
 # Monkey's Audio: there is no encoder to make a file of music with here, so this one is
 # put together by hand, of frames the format marks as silent (which carry no coded
 # audio): three frames, 183,456 samples of silence in stereo at 44.1 kHz. It shows
