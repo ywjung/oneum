@@ -323,6 +323,51 @@ fn answers_that_keep_ending_early_are_an_error_not_the_end() {
     }
 }
 
+/// A chained Ogg file (one stream after the other in one file: a recording of an
+/// internet radio) on a server is gone to places in, in any of its streams, like the
+/// file on disk: taken into memory or read as it comes, from a server that gives
+/// parts of a file and from one that gives it only whole. Read as it comes from
+/// such a server, the file can only be read on in and never gone back in: the
+/// streams before the place are read through, without being decoded.
+#[test]
+fn a_place_in_a_later_stream_of_a_servers_chained_file_is_found() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("chained.ogg");
+    let streams =
+        ["gap_a.ogg", "gap_b.ogg"].map(|name| std::fs::read(fixture(name)).expect("fixture"));
+    let bytes = streams.concat();
+    std::fs::write(&path, &bytes).expect("written");
+    let local = |seek: Option<u64>| {
+        let mut decoder = TrackDecoder::open(&path).expect("the file opens");
+        if let Some(frame) = seek {
+            decoder.seek(frame).expect("seeks");
+        }
+        rest_of(decoder)
+    };
+    let whole = local(None);
+    let frames = whole.len() as u64 / 2;
+    let second = frames / 2;
+    let server = FakeServer::start(vec![Track::new("Radio", "audio/ogg", bytes).into()]);
+    let url = server.media_url(0);
+    for (in_memory, parts) in [(true, true), (false, true), (true, false), (false, false)] {
+        let how = format!("in memory: {in_memory}, parts: {parts}");
+        server.set_refuse_ranges(!parts);
+        assert!(from_server(&url, in_memory, None) == whole, "{how}");
+        for frame in [
+            20_000,
+            second - 1,
+            second,
+            second + 1,
+            second + 20_000,
+            frames - 100,
+            frames + 5,
+        ] {
+            let heard = from_server(&url, in_memory, Some(frame));
+            assert!(heard == local(Some(frame)), "{how}: from {frame}");
+        }
+    }
+}
+
 /// A server that answers a request for the file from byte `from` on with the part
 /// from there, as a server that gives parts does: `held` bytes of what is asked for
 /// from the start at once and the rest only when `open` is set, everything else at

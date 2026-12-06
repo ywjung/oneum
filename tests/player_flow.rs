@@ -1428,6 +1428,63 @@ fn losing_the_device_pauses_and_retry_continues_from_there() {
     assert!(back.position_ms >= lost.position_ms);
 }
 
+/// A chained Ogg file (a recording of an internet radio: one stream after the other
+/// in one file) is one song to the player: as long as all of its streams, whatever
+/// the library says of it, and begun anew at a place in any of them, which is how
+/// the player goes to a place, and how it goes on after a long pause, a change of
+/// the output or of a setting, a restored session.
+///
+/// (The song was said to be as long as its first stream: the place shown stopped
+/// there while the music went on, no place past it could be gone to, and a song
+/// begun anew past it ended at once.)
+#[test]
+fn a_chained_ogg_file_is_one_song_in_any_of_its_streams() {
+    const RADIO: TrackId = 70;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("radio.ogg");
+    let streams =
+        ["gap_a.ogg", "gap_b.ogg"].map(|name| std::fs::read(fixture(name)).expect("fixture"));
+    std::fs::write(&path, streams.concat()).expect("written");
+    // What the file gives from a place a little into its second stream on.
+    let mut decoder = TrackDecoder::open(&path).expect("opens");
+    let info = decoder.info().clone();
+    let total = info.total_frames.expect("a length");
+    let whole_ms = total * 1_000 / u64::from(info.sample_rate);
+    assert!(whole_ms > 2_000, "both streams: {whole_ms} ms");
+    const FROM_MS: u64 = 1_300;
+    let from = FROM_MS * u64::from(info.sample_rate) / 1_000;
+    decoder.seek(from).expect("seeks");
+    let (mut expected, mut block) = (Vec::new(), Vec::new());
+    while decoder.next(&mut block).expect("decodes") {
+        expected.extend_from_slice(&block);
+    }
+    assert_eq!(expected.len() as u64, (total - from) * 2);
+
+    // (The library has the length of one stream, which is what a reader of tags
+    // makes of such a file.)
+    let rig = Rig::start(TestHost::new().with_track(RADIO, path, 1_000));
+    // The "device" asks for nothing for now: the song stands where it is put.
+    rig.frozen.store(true, Ordering::Relaxed);
+    rig.send(play(&[RADIO], 0));
+    rig.wait("the length of the whole file", |s| {
+        s.current.is_some_and(|c| c.duration_ms == whole_ms)
+    });
+    rig.send(Command::SeekTo(FROM_MS));
+    rig.wait("at the place in the second stream", |s| {
+        s.position_ms == FROM_MS
+    });
+    rig.frozen.store(false, Ordering::Relaxed);
+    let ended = rig.wait("end", |s| s.state == PlayState::Ended);
+    assert_eq!(ended.notice, None);
+    // From the place to the end of the file, and nothing of the feed that was
+    // begun at the beginning.
+    assert_eq!(rig.feeds(), 1);
+    let heard = rig.last_feed_audio();
+    assert_eq!(heard.len(), expected.len());
+    let guard = FADE_GUARD * 2;
+    assert_eq!(max_abs_diff(&heard[guard..], &expected[guard..]), 0.0);
+}
+
 #[test]
 fn an_invalidated_stream_or_a_device_change_continues_at_the_same_position() {
     let dir = tempfile::tempdir().expect("tempdir");

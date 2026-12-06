@@ -17,13 +17,15 @@ fn fixture(name: &str) -> Vec<u8> {
 
 /// One file of every format that is played, damaged 150 different ways each: opened,
 /// decoded, sought in and measured. The good files hold 44,100 frames (the one at
-/// 96 kHz 96,000, the Monkey's Audio file 183,456).
+/// 96 kHz 96,000, the Monkey's Audio file 183,456, the Matroska file 192,000), and
+/// the two files of several streams one after the other, which are gone through
+/// from stream to stream to be measured and sought in, three times that.
 #[test]
 fn damaged_music_files_are_decoded_or_refused_and_give_numbers_only() {
     let dir = tempfile::tempdir().unwrap();
     let mut noise = Noise::new(7);
     let mut played = 0;
-    for name in [
+    let fixtures = [
         "gap_a.flac",
         "gap_a.mp3",
         "gap_a.aac.m4a",
@@ -36,8 +38,16 @@ fn damaged_music_files_are_decoded_or_refused_and_give_numbers_only() {
         "gap_a.wv",
         "tone_96k_24bit.wv",
         "silence.ape",
+        "clusters_48k.mka",
+    ];
+    let mut goods: Vec<(&str, Vec<u8>)> = fixtures.map(|name| (name, fixture(name))).into();
+    for (name, streams) in [
+        ("chained.ogg", ["gap_a.ogg", "gap_b.ogg", "gap_a.ogg"]),
+        ("chained.opus", ["gap_a.opus", "gap_b.opus", "gap_a.opus"]),
     ] {
-        let good = fixture(name);
+        goods.push((name, streams.map(fixture).concat()));
+    }
+    for (name, good) in goods {
         for round in 0..150 {
             let path = dir.path().join(format!("{round}-{name}"));
             std::fs::write(&path, noise.damaged(&good)).unwrap();
@@ -57,7 +67,7 @@ fn damaged_music_files_are_decoded_or_refused_and_give_numbers_only() {
             }
             // Playback seeks on a decoder that was just opened.
             if let Ok(mut decoder) = TrackDecoder::open(&path) {
-                let target = noise.next() % 100_000;
+                let target = noise.next() % 200_000;
                 if decoder.seek(target).is_ok() {
                     let mut out = Vec::new();
                     for _ in 0..8 {

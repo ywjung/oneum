@@ -855,26 +855,26 @@ fn the_furthest_places_there_are_lie_past_the_end_of_every_file() {
     }
 }
 
-/// The Ogg file `bytes` as it would be had its stream begun `by` frames later: that
-/// much added to the position every page of audio names, and the page's checksum
-/// made anew.
-fn ogg_begun_later(bytes: &[u8], by: u64) -> Vec<u8> {
-    // Ogg's checksum: a CRC-32 with the polynomial 0x04C11DB7, begun at zero, nothing
-    // reflected, over the page with the checksum's own four bytes at zero.
-    fn checksum(page: &[u8]) -> u32 {
-        let mut crc = 0u32;
-        for (i, byte) in page.iter().enumerate() {
-            let byte = if (22..26).contains(&i) { 0 } else { *byte };
-            crc ^= u32::from(byte) << 24;
-            for _ in 0..8 {
-                crc = match crc & 0x8000_0000 {
-                    0 => crc << 1,
-                    _ => (crc << 1) ^ 0x04C1_1DB7,
-                };
-            }
+/// Ogg's checksum of a page: a CRC-32 with the polynomial 0x04C11DB7, begun at zero,
+/// nothing reflected, over the page with the checksum's own four bytes at zero.
+fn ogg_checksum(page: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for (i, byte) in page.iter().enumerate() {
+        let byte = if (22..26).contains(&i) { 0 } else { *byte };
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = match crc & 0x8000_0000 {
+                0 => crc << 1,
+                _ => (crc << 1) ^ 0x04C1_1DB7,
+            };
         }
-        crc
     }
+    crc
+}
+
+/// The Ogg file `bytes` with every one of its pages changed by `change` (which is
+/// given the page, and whether it is the file's last) and its checksum made anew.
+fn ogg_rewritten(bytes: &[u8], mut change: impl FnMut(&mut [u8], bool)) -> Vec<u8> {
     let mut out = bytes.to_vec();
     let mut at = 0;
     while at + 27 <= out.len() {
@@ -887,22 +887,53 @@ fn ogg_begun_later(bytes: &[u8], by: u64) -> Vec<u8> {
         let end = at + 27 + segments + body;
         let stored: [u8; 4] = out[at + 22..at + 26].try_into().unwrap();
         assert_eq!(
-            checksum(&out[at..end]).to_le_bytes(),
+            ogg_checksum(&out[at..end]).to_le_bytes(),
             stored,
             "page at {at}"
         );
-        let position: [u8; 8] = out[at + 6..at + 14].try_into().unwrap();
+        let last = end == out.len();
+        change(&mut out[at..end], last);
+        let sum = ogg_checksum(&out[at..end]);
+        out[at + 22..at + 26].copy_from_slice(&sum.to_le_bytes());
+        at = end;
+    }
+    assert_eq!(at, out.len(), "the file ends with a page");
+    out
+}
+
+/// The Ogg file `bytes` as it would be had its stream begun `by` frames later: that
+/// much added to the position every page of audio names, and the page's checksum
+/// made anew.
+fn ogg_begun_later(bytes: &[u8], by: u64) -> Vec<u8> {
+    ogg_rewritten(bytes, |page, _| {
+        let position: [u8; 8] = page[6..14].try_into().unwrap();
         let position = u64::from_le_bytes(position);
         // (The pages of the headers name position zero; a page on which no packet
         // ends names none, which is written as all ones.)
         if position != 0 && position != u64::MAX {
-            out[at + 6..at + 14].copy_from_slice(&(position + by).to_le_bytes());
-            let sum = checksum(&out[at..end]);
-            out[at + 22..at + 26].copy_from_slice(&sum.to_le_bytes());
+            page[6..14].copy_from_slice(&(position + by).to_le_bytes());
         }
-        at = end;
-    }
-    out
+    })
+}
+
+/// The Ogg file `bytes` as a stream of the serial number `serial`: the streams of a
+/// chained file each have their own.
+fn ogg_with_serial(bytes: &[u8], serial: u32) -> Vec<u8> {
+    ogg_rewritten(bytes, |page, _| {
+        page[14..18].copy_from_slice(&serial.to_le_bytes());
+    })
+}
+
+/// The Ogg file `bytes` without the mark on its last page that says the stream ends
+/// there: what a recording is that was cut off (and the last stream of every
+/// recording of an internet radio). Nothing says how long such a stream is.
+fn ogg_cut_off(bytes: &[u8]) -> Vec<u8> {
+    ogg_rewritten(bytes, |page, last| {
+        if last {
+            assert_eq!(page[5] & 0x04, 0x04, "the last page is marked as such");
+            page[5] &= !0x04;
+        }
+    })
 }
 
 /// What a file gives from `frame` on, sought on a decoder that was just opened (as
@@ -1261,12 +1292,27 @@ fn a_chained_ogg_file_is_played_through_every_one_of_its_streams() {
         let alone = decode_from(&fixture(a), 22_050).expect("seeks");
         assert_eq!(from.len(), alone.len() + second.len() + first.len(), "{a}");
         assert!(from[..alone.len()] == alone && from[alone.len()..] == whole[first.len()..]);
+        // A place in the second stream: found as in the file that stream is, and the
+        // third follows. (The song ended there: the place lies past the end of the
+        // first stream, which was all a decoder that had just been opened knew.)
+        let channels = TrackDecoder::open(&chained).expect("opens").info().channels;
+        let (before, into) = ((first.len() / channels) as u64, 20_000);
+        let from = decode_from(&chained, before + into).expect("seeks");
+        let alone = decode_from(&fixture(b), into).expect("seeks");
+        assert_eq!(from.len(), alone.len() + first.len(), "{a}: in the second");
+        assert!(from[..alone.len()] == alone && from[alone.len()..] == first);
         // Through the feed: every frame, in one piece.
         let info = TrackDecoder::open(&chained).expect("opens").info().clone();
         let played = play_file(&chained, info.sample_rate);
         assert!(played.failures().is_empty(), "{a}");
         assert_eq!(played.underruns, 0, "{a}");
         assert_eq!(played.frames() * info.channels, whole.len(), "{a}");
+        // And from a second and a half in, which is in the second stream: as the
+        // player goes on after a pause, a change of the output, a restored session.
+        let played = play_file_at(&chained, info.sample_rate, 1_500);
+        assert!(played.failures().is_empty(), "{a}");
+        let start = 1_500 * info.sample_rate as usize / 1_000;
+        assert_eq!(played.frames(), whole.len() / 2 - start, "{a} from 1.5 s");
         // And a stream that began later than at zero is one like any other.
         let late = dir.path().join(format!("chained_late_{a}"));
         let later = ogg_begun_later(&read(b), 96_000);
@@ -1279,6 +1325,234 @@ fn a_chained_ogg_file_is_played_through_every_one_of_its_streams() {
     assert!(decode_path(&mixed) == decode_path(&fixture("gap_a.ogg")));
 }
 
+/// What a chained Ogg file made of the files `links` (each a stream of the chain,
+/// written to `dir` as a file of its own too) must give: all of it, its length in
+/// frames, and what comes from the frame `frame` on. That is the stream the frame
+/// lies in from there, as the file that stream is gives it alone, and the streams
+/// after it whole.
+struct Chain {
+    path: PathBuf,
+    alone: Vec<PathBuf>,
+    /// The frames of each stream, decoded alone.
+    lengths: Vec<u64>,
+    channels: usize,
+    rate: u32,
+}
+
+impl Chain {
+    fn write(dir: &std::path::Path, name: &str, links: &[Vec<u8>]) -> Chain {
+        let path = dir.join(format!("{name}.ogg"));
+        std::fs::write(&path, links.concat()).expect("written");
+        let alone: Vec<PathBuf> = (0..links.len())
+            .map(|k| dir.join(format!("{name}_stream_{k}.ogg")))
+            .collect();
+        for (file, link) in alone.iter().zip(links) {
+            std::fs::write(file, link).expect("written");
+        }
+        let info = TrackDecoder::open(&alone[0]).expect("opens").info().clone();
+        let lengths = alone
+            .iter()
+            .map(|file| (decode_path(file).len() / info.channels) as u64)
+            .collect();
+        Chain {
+            path,
+            alone,
+            lengths,
+            channels: info.channels,
+            rate: info.sample_rate,
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.lengths.iter().sum()
+    }
+
+    /// Where stream `k` begins in the chain, in frames.
+    fn begins(&self, k: usize) -> u64 {
+        self.lengths[..k].iter().sum()
+    }
+
+    fn from(&self, frame: u64) -> Vec<f32> {
+        let mut expected = Vec::new();
+        let mut begins = 0;
+        for (file, length) in self.alone.iter().zip(&self.lengths) {
+            if frame >= begins + length {
+                // (All of this stream lies before the place.)
+            } else if frame > begins {
+                expected.extend(decode_from(file, frame - begins).expect("seeks"));
+            } else {
+                expected.extend(decode_path(file));
+            }
+            begins += length;
+        }
+        expected
+    }
+
+    /// Places in every stream: its first frames, its middle, its last frames; and
+    /// the end of the file and places past it.
+    fn places(&self) -> Vec<u64> {
+        let mut places = Vec::new();
+        for (k, length) in self.lengths.iter().enumerate() {
+            let begins = self.begins(k);
+            let within = [0, 1, 700, length / 2, length - 3_000, length - 1];
+            places.extend(within.map(|into| begins + into));
+        }
+        places.extend([self.total(), self.total() + 1, self.total() + 50_000]);
+        places
+    }
+
+    /// The chain is its streams one after the other, as long as all of them, and
+    /// every place in it is found: by a decoder that was just opened, and through
+    /// the feed (from `starts_ms`).
+    fn check(&self, what: &str, starts_ms: &[u64]) {
+        let whole = decode_path(&self.path);
+        assert!(whole == self.from(0), "{what}: played through");
+        let info = TrackDecoder::open(&self.path)
+            .expect("opens")
+            .info()
+            .clone();
+        assert_eq!(info.total_frames, Some(self.total()), "{what}: its length");
+        for frame in self.places() {
+            let rest = decode_from(&self.path, frame).expect("seeks");
+            let expected = self.from(frame);
+            assert_eq!(
+                rest.len() / self.channels,
+                expected.len() / self.channels,
+                "{what}: frames from {frame} on"
+            );
+            assert!(rest == expected, "{what}: from {frame}");
+        }
+        // Read from memory (memory playback) it is the same file.
+        let in_memory = || {
+            let file = oneum::audio::source::FileInMemory::start(&self.path)
+                .expect("opens")
+                .expect("fits in memory");
+            TrackDecoder::open_in_memory(file).expect("opens")
+        };
+        assert_eq!(
+            in_memory().info().total_frames,
+            Some(self.total()),
+            "{what}"
+        );
+        let last = self.begins(self.lengths.len() - 1) + 1_234;
+        let mut decoder = in_memory();
+        decoder.seek(last).expect("seeks");
+        let (mut rest, mut block) = (Vec::new(), Vec::new());
+        while decoder.next(&mut block).expect("decodes") {
+            rest.extend_from_slice(&block);
+        }
+        assert!(rest == self.from(last), "{what}: from memory, from {last}");
+        for &start_ms in starts_ms {
+            let played = play_file_at(&self.path, self.rate, start_ms);
+            assert!(played.failures().is_empty(), "{what} from {start_ms} ms");
+            assert_eq!(played.underruns, 0, "{what} from {start_ms} ms");
+            let start = start_ms * u64::from(self.rate) / 1_000;
+            let expected = self.from(start);
+            assert_eq!(
+                played.frames() as u64,
+                self.total() - start,
+                "{what} from {start_ms} ms"
+            );
+            let guard = FADE_GUARD * 2;
+            assert!(
+                played.pcm[guard..] == expected[guard..],
+                "{what} from {start_ms} ms"
+            );
+        }
+    }
+}
+
+/// A chained Ogg file is one song: as long as all of its streams together, and a
+/// place in any of them is found, by a decoder that has just been opened (which is
+/// how the player goes to a place: it begins the song anew there after a seek, a
+/// long pause, a change of the output, another speed, a restored session). What
+/// comes from a place is what comes there when the file is played through.
+///
+/// (A decoder that was just opened knew the first stream alone: its length was said
+/// to be the file's, and a place past it ended the song.)
+#[test]
+fn a_place_in_any_stream_of_a_chained_ogg_file_is_found() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let read = |name: &str| std::fs::read(fixture(name)).expect("fixture");
+    for (a, b) in [("gap_a.ogg", "gap_b.ogg"), ("gap_a.opus", "gap_b.opus")] {
+        // Three streams, each with a serial number of its own, as a recording has
+        // them; the third begins later than at zero (it goes on counting from where
+        // the radio was).
+        let third = ogg_begun_later(&ogg_with_serial(&read(a), 0x0A0B_0C0D), 96_000 + 5);
+        let chain = Chain::write(
+            dir.path(),
+            &format!("three_{a}"),
+            &[read(a), read(b), third],
+        );
+        assert_eq!(chain.lengths.len(), 3);
+        chain.check(a, &[0, 400, 1_500, 2_600]);
+        // The same sound is told of it as of its first stream (see `sound_print`).
+        assert_eq!(
+            oneum::audio::decoder::sound_print(&chain.path),
+            oneum::audio::decoder::sound_print(&fixture(a)),
+        );
+    }
+}
+
+/// The last stream of a recording that was cut off has no last page, and nothing
+/// says how long it is; a stream in the middle of a file may lack it as well (a
+/// radio that began anew without ending what it sent). Such a file is measured and
+/// gone to places in all the same: a stream that does not say where it ends is read
+/// through to find out, without being decoded.
+#[test]
+fn streams_that_do_not_say_where_they_end_are_passed_over_all_the_same() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let read = |name: &str| std::fs::read(fixture(name)).expect("fixture");
+    for (a, b) in [("gap_a.ogg", "gap_b.ogg"), ("gap_a.opus", "gap_b.opus")] {
+        let (first, second) = (read(a), read(b));
+        let third = ogg_with_serial(&read(a), 0x0A0B_0C0D);
+        // The last stream cut off: what a recording of a radio is.
+        let links = [first.clone(), second.clone(), ogg_cut_off(&third)];
+        Chain::write(dir.path(), &format!("cut_{a}"), &links).check(a, &[1_500, 2_600]);
+        // The first without its last page, and one after it.
+        let links = [ogg_cut_off(&first), second.clone()];
+        Chain::write(dir.path(), &format!("first_{a}"), &links).check(a, &[1_500]);
+        // None of them says where it ends.
+        let links = [
+            ogg_cut_off(&first),
+            ogg_cut_off(&second),
+            ogg_cut_off(&third),
+        ];
+        Chain::write(dir.path(), &format!("none_{a}"), &links).check(a, &[2_600]);
+    }
+}
+
+/// A recording of some hours is some dozens of streams and megabytes: every one of
+/// them is counted and found, also where the file is too large for its reader to
+/// look through it page by page (it then looks for places by halving).
+#[test]
+fn a_chained_ogg_file_of_many_streams_is_measured_and_gone_to_places_in() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let read = |name: &str| std::fs::read(fixture(name)).expect("fixture");
+    for (a, b) in [("gap_a.ogg", "gap_b.ogg"), ("gap_a.opus", "gap_b.opus")] {
+        let links: Vec<Vec<u8>> = (0..48u32)
+            .map(|k| ogg_with_serial(&read(if k % 2 == 0 { a } else { b }), 0x5000 + k))
+            .collect();
+        let chain = Chain::write(dir.path(), &format!("many_{a}"), &links);
+        assert!(std::fs::metadata(&chain.path).expect("written").len() > 300_000);
+        let info = TrackDecoder::open(&chain.path)
+            .expect("opens")
+            .info()
+            .clone();
+        assert_eq!(info.total_frames, Some(chain.total()), "{a}");
+        assert!(decode_path(&chain.path) == chain.from(0), "{a}");
+        for k in [0, 1, 2, 23, 46, 47] {
+            for into in [0, 1, 10_000, chain.lengths[k] - 1] {
+                let frame = chain.begins(k) + into;
+                let rest = decode_from(&chain.path, frame).expect("seeks");
+                assert!(rest == chain.from(frame), "{a}: stream {k}, frame {into}");
+            }
+        }
+        let past = chain.total() + 7;
+        assert_eq!(decode_from(&chain.path, past), Some(Vec::new()), "{a}");
+    }
+}
+
 /// The Matroska fixture as bytes: `tests/fixtures/clusters_48k.mka`, four seconds of
 /// a tone that slides upwards (the right channel is the left turned over), at 48 kHz,
 /// kept without loss (FLAC) in packets of 4,800 frames (so that every packet begins
@@ -1288,13 +1562,48 @@ fn matroska_fixture() -> Vec<u8> {
     std::fs::read(fixture("clusters_48k.mka")).expect("fixture")
 }
 
+/// `bytes` with the element named `id` made into one that says nothing (a "Void" of
+/// the same length): a Matroska file without that element. For elements whose
+/// length is written in one byte. (The element is where its name stands last in the
+/// file for the index, which is at the end and is named in the table of contents at
+/// the beginning as well; where it stands first for the others, which are in the
+/// file's head.)
+fn matroska_without(bytes: &[u8], id: &[u8]) -> Vec<u8> {
+    let mut places = bytes.windows(id.len());
+    let at = if id == MATROSKA_INDEX {
+        places.rposition(|window| window == id)
+    } else {
+        places.position(|window| window == id)
+    }
+    .expect("the element");
+    let mut out = bytes.to_vec();
+    let length = usize::from(out[at + id.len()] & 0x7F);
+    assert_eq!(out[at + id.len()] & 0x80, 0x80, "a length of one byte");
+    let whole = id.len() + 1 + length;
+    assert!((2..=0x80).contains(&whole));
+    // The name of a Void, the length of what is left as one byte, and zeros.
+    out[at] = 0xEC;
+    out[at + 1] = 0x80 | (whole - 2) as u8;
+    out[at + 2..at + whole].fill(0);
+    out
+}
+
+const MATROSKA_INDEX: [u8; 4] = [0x1C, 0x53, 0xBB, 0x6B];
+const MATROSKA_LENGTH: [u8; 2] = [0x44, 0x89];
+const MATROSKA_PACKET_LENGTH: [u8; 3] = [0x23, 0xE3, 0x83];
+
 /// A place anywhere in a Matroska file is found: what comes from it is what comes
 /// there when the file is played through, in every one of the file's clusters (the
 /// stretches its sound is kept in, each with an entry in the file's index), early
 /// and late in it and where one ends and the next begins. With the file in the
-/// fixtures, so that this is looked at wherever the tests run (the files of
-/// `a_place_in_any_cluster_of_a_matroska_file_is_found` are made by ffmpeg, which
-/// is not everywhere).
+/// fixtures, so that this is looked at wherever the tests run.
+///
+/// The same in files that lack what the reader would go by: one without a length
+/// (the reader stops late in it all the same, and is asked for earlier places all
+/// the same), one without an index, and one without an index whose packets do not
+/// say how long they are (the reader finds a place in it by reading on and stops
+/// one packet after the time it is asked for, which is still before the place:
+/// it is left there, and not asked for anything it cannot do).
 #[test]
 fn a_place_anywhere_in_the_matroska_fixture_is_found() {
     const RATE: usize = 48_000;
@@ -1325,7 +1634,25 @@ fn a_place_anywhere_in_the_matroska_fixture_is_found() {
         let about = cluster * RATE;
         places.extend([about - 9_600, about - 1, about, about + 1, about + 9_600]);
     }
-    let files = [("the fixture", bytes.clone(), Some(TOTAL as u64))];
+    let without_index = matroska_without(&bytes, &MATROSKA_INDEX);
+    let files = [
+        ("the fixture", bytes.clone(), Some(TOTAL as u64)),
+        (
+            "without a length",
+            matroska_without(&bytes, &MATROSKA_LENGTH),
+            None,
+        ),
+        (
+            "without an index",
+            without_index.clone(),
+            Some(TOTAL as u64),
+        ),
+        (
+            "without an index or lengths of packets",
+            matroska_without(&without_index, &MATROSKA_PACKET_LENGTH),
+            Some(TOTAL as u64),
+        ),
+    ];
     for (what, file, length) in files {
         let path = dir.path().join("file.mka");
         std::fs::write(&path, file).expect("written");
@@ -3129,6 +3456,33 @@ fn audio_followed_by_gigabytes_of_zeros_ends_where_the_audio_does() {
     );
     let (_, _, reference) = decode_all("gap_a.mp3");
     assert_eq!(all, reference);
+}
+
+/// An Ogg file with something behind its last page that is no page (a tag a program
+/// hung on it, the zeros of a copy that went wrong): a place at the end of the stream
+/// or past it is looked for there, since another stream may follow (a chained
+/// file), and none is found. The file is as long as its stream, and ends there.
+#[test]
+fn what_follows_the_last_page_of_an_ogg_file_is_not_taken_for_another_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["gap_a.ogg", "gap_a.opus"] {
+        let (_, channels, reference) = decode_all(name);
+        let frames = (reference.len() / channels) as u64;
+        let good = std::fs::read(fixture(name)).unwrap();
+        let tag = [b"TAG".to_vec(), vec![b' '; 125]].concat();
+        for (what, behind) in [("zeros", vec![0u8; 4096]), ("a tag", tag)] {
+            let path = dir.path().join(format!("behind_{name}"));
+            std::fs::write(&path, [good.clone(), behind].concat()).unwrap();
+            let info = TrackDecoder::open(&path).expect("opens").info().clone();
+            assert_eq!(info.total_frames, Some(frames), "{name}, {what}");
+            assert!(decode_path(&path) == reference, "{name}, {what}");
+            for frame in [frames - 1_000, frames, frames + 1, frames + 100_000] {
+                let rest = decode_from(&path, frame).expect("seeks");
+                let left = frames.saturating_sub(frame) as usize * channels;
+                assert_eq!(rest.len(), left, "{name}, {what}: from {frame}");
+            }
+        }
+    }
 }
 
 /// A CD image and its CUE sheet, written into `dir`: 44.1 kHz stereo 16-bit, five
