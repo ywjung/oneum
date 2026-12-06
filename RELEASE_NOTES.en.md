@@ -4,10 +4,38 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
+| [0.4.0](#040--2026-12-06) | 2026-12-06 | Not in any store yet (this cell is rewritten once it is built and submitted). |
 | [0.3.1](#031--2026-12-02) | 2026-12-02 | Android: out on Google Play's internal test, the closed test was sent for review (2026-12-02). iPhone and Mac: submitted to App Review (2026-12-03, build 298, released when approved; for the Mac in place of the waiting 0.3.0). Mac and Windows: the builds to download are made, not published. |
 | [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: out on the App Store (2026-12-03). Android: out on Google Play's internal and closed tests. Mac: submitted to review for the Mac App Store (2026-12-02, in place of the waiting 0.2.0), replaced by 0.3.1 the next day; the dmg to download is built only. Windows: built only. Not on the GitHub release yet. |
 | [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: submitted to the Mac App Store, and replaced by 0.3.0 before a result came (never in the store). Android: closed test on Google Play, and the APK of the GitHub release. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
+
+## 0.4.0 — 2026-12-06
+
+Two new features, and the fixes that came out of three reviews after 0.3.1 (one review that was handed in, and two readings of the whole program).
+
+### New
+- **Sound settings per output device** (Mac and Windows). With **Own Sound Settings for This Device** switched on (under Output in Settings → Playback), that device (a DAC, headphones, speakers) keeps its own equalizer, headphone correction, crossfeed, virtual speakers, room correction on or off, and output quality (match the song's sample rate, exclusive access, upsampling and its filter). When the device changes, its settings are in place before any sound goes out through it, and a song that was playing goes on where it was. Devices without settings of their own, and devices never seen before, play with the shared settings as before. What you are listening with is shown in the Signal Path of Song Info and in the meter deck's Output line as `own settings` or `shared settings`.
+- **Song Info follows the music.** While the song that plays is the selected one, Song Info, the lyrics and the selection move on to the next song when it comes. Another song, or several, that you selected stay as they are.
+
+### Fixed
+- **Songs of a music folder that was away for a while (an unplugged drive) could leave the library**, and songs not yet walked could be removed when the drive went during a scan.
+- **Another song of the same size, length and tags took over the stars and plays of a song that went.** Not where the sound is another. A song whose tags were changed as it was moved keeps its record, also one that was only played.
+- **Importing library data gave a record to another song with a similar name.**
+- **Phones: after a visit to another app, the first touch on the screen made the volume jump to it** (where the system took a touch that held the volume slider). The seek bar and a row being dragged in the queue did the same.
+- **Android: plugging in earphones or connecting Bluetooth alone said "the output device was disconnected: paused"**; Back passed over the window on top and closed the page behind it; the notification's buttons did nothing after a long pause.
+- **Commands of the Song menu and Song Info could act on the song next to the selected one** (right after a scan); Space and Return ran again and again while a key was held; another window opened over a question.
+- **Covers**: with thousands of albums scrolled fast, the covers of the rows in view came last; covers that are not square were squeezed; photographed covers with an orientation lay on their side.
+- **Playback**: Ogg files whose time does not start at 0, where a seek lands in Matroska and WebM, some AAC files that lost their end, the ends of two songs out of order in a crossfade, a song that stopped after its first moment and was not skipped.
+- **Lyrics** with time stamps like `[00:15:80]`, the repair of old Korean encodings turning Western titles into Korean, the empty page of an artist opened under another spelling.
+- **Network folders (NAS)**: the wrong account where folders with other accounts lie inside each other; items listed twice or left out in a media server's folder.
+- **Windows**: two OnEums started when several files were opened at once; songs in the recycle bin came into the library when a whole drive is the music folder; exporting a playlist whose name has characters a file cannot have.
+- **iPhone**: a file of a linked folder opened from another app was copied and became a second song; after the app was installed again the widget showed the song of the installation before.
+
+### Good to know
+- Sound settings per device were checked with tests (pretend devices) and between two output devices of this Mac. Not with a real USB DAC, headphones or on Windows, and nothing was listened to. They are not on iPhone or Android.
+- Some of the fixes were never run on a real iPhone, a real Android phone or on Windows ("확인하지 못한 것" in [CHANGELOG.md](CHANGELOG.md)).
+- The details are under 0.4.0 in [CHANGELOG.md](CHANGELOG.md) (in Korean).
 
 ## 0.3.1 — 2026-12-02
 

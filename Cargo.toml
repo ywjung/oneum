@@ -1,6 +1,6 @@
 [package]
 name = "oneum"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.95"
 description = "OnEum — a local music player for macOS, Windows, iPhone and Android"

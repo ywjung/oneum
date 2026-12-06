@@ -185,6 +185,40 @@ It is not a streaming service. You need music files of your own.
 • Open-source software (0BSD)
 ```
 
+## 업데이트 0.4.0의 "이 버전의 새로운 기능" (초안: 아직 넣지 않음)
+
+0.3.1 (빌드 298) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.4.0; 출력 장치마다 다른 소리 설정은 Mac · Windows의 기능이라 여기에 없습니다). 아직 App Store Connect에 넣지 않았습니다. Mac은 첫 버전이라 이 칸이 없습니다. 0.3.1과 0.3.0 때 넣은 글은 아래에 있습니다.
+
+<!-- field ko.whatsnew chars=4000 -->
+```text
+새 기능 하나와, 프로그램 전체를 다시 검토해 나온 고침입니다.
+• 곡 정보가 재생을 따라갑니다: 재생 중인 곡의 곡 정보를 띄워 두면, 다음 곡으로 넘어갈 때 새 곡의 것으로 바뀝니다
+• 다른 앱에 다녀온 뒤 화면을 처음 누르면 볼륨이 그 자리로 튀던 것(볼륨 슬라이더를 잡은 채 시스템이 터치를 가져간 경우)
+• 연결한 폴더가 잠깐 닿지 않는 동안 그 폴더의 곡이 보관함에서 빠질 수 있던 것
+• 크기, 길이, 태그만 같은 다른 곡이 떠난 곡의 별점과 재생 기록을 이어받던 것
+• 연결한 폴더의 파일을 다른 앱에서 OnEum으로 열면 사본이 생겨 곡이 둘이 되던 것
+• 앱을 다시 설치했을 때 위젯이 전 설치의 곡을 보이던 것
+• 표지: 정사각형이 아닌 표지가 눌려 보이던 것, 사진으로 찍은 표지가 누워 보이던 것, 빠르게 넘길 때 보이는 줄의 표지가 늦게 나오던 것
+• 재생: 시간이 0에서 시작하지 않는 Ogg 파일, 끝이 잘리던 일부 AAC 파일, Matroska 파일의 탐색 위치, 첫 순간만 나오고 멈춘 곡을 건너뛰지 않던 것
+• 가사의 [00:15:80] 꼴 시간 표시가 잘못 읽히던 것
+• 네트워크 폴더: 계정이 다른 폴더가 겹칠 때 엉뚱한 계정을 쓰던 것
+```
+
+<!-- field en.whatsnew chars=4000 -->
+```text
+One new feature, and fixes from a review of the whole program.
+• Song Info follows the music: with the Song Info of the song that plays open, it changes to the next song when that one comes
+• After a visit to another app, the first touch on the screen made the volume jump to it (where the system took a touch that held the volume slider)
+• Songs of a linked folder could leave the library while the folder was out of reach for a while
+• Another song of the same size, length and tags took over the stars and plays of a song that went
+• A file of a linked folder opened in OnEum from another app was copied and became a second song
+• After the app was installed again, the widget showed the song of the installation before
+• Covers: covers that are not square were squeezed, photographed covers lay on their side, and the covers of the rows in view came late when scrolling fast
+• Playback: Ogg files whose time does not start at 0, some AAC files that lost their end, where a seek lands in Matroska files, a song that stopped after its first moment and was not skipped
+• Lyrics with time stamps like [00:15:80] were read wrong
+• Network folders: the wrong account where folders with other accounts lie inside each other
+```
+
 ## 업데이트 0.3.0의 "이 버전의 새로운 기능" (2026-12-02에 넣어 0.3.0 (277)과 함께 심사에 냄)
 
 App Store는 업데이트를 낼 때마다 이 칸을 요구합니다(첫 버전에는 없음). 아래는 0.2.0 (빌드 213) 뒤에 들어간 것 가운데 쓰는 사람에게 보이는 변경입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.3.0). **2026-12-02에 iPhone 버전 0.3.0의 한국어 · 영어(미국) 칸에 이 글 그대로 넣었습니다**(빌드 277, [APP_STORE.md](APP_STORE.md) 16절). Mac 버전에는 아직 넣지 않았습니다. 0.2.0 때 넣은 글은 이 파일의 2026-11-26 판(git 기록)에 있습니다.
