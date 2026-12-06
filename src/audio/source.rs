@@ -449,8 +449,9 @@ pub struct MemorySource {
     ahead_since: Option<std::time::Instant>,
     /// The loader did not come in that time. It is not quick, then: from here on this
     /// reader reads at its place itself wherever it has jumped ahead, without waiting
-    /// another moment each time. (A decoder that opens a file looks at its end, then
-    /// at its tables, then at them once more: three moments would be a second.)
+    /// another moment each time. (A reader that opens a file looks at its end for
+    /// tags, and then again for the tables that are kept there; one that goes
+    /// through a file of several streams looks at a place for each of them.)
     alone: bool,
 }
 
