@@ -99,6 +99,23 @@ fn write_long_wav(path: &Path, seconds: u32, title: &str) {
     file.flush().unwrap();
 }
 
+/// Moves a file or a folder, as a drive that goes takes them. On Windows a folder
+/// cannot be moved while a file in it is open, and the library reads files in the
+/// background after a scan (their sound prints): tried again for a while.
+fn move_to(from: &Path, to: &Path) {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && tries < 400 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => panic!("could not move {}: {error}", from.display()),
+        }
+    }
+}
+
 fn by_title(library: &Library, title: &str) -> Arc<Track> {
     let snapshot = library.snapshot();
     let found = snapshot
@@ -331,7 +348,7 @@ fn songs_of_a_drive_that_went_away_are_still_to_be_measured() {
     let (library, _) = env.open_scanned();
     // The folder with everything in it is gone, as a drive's folders are.
     let away = env.dir.path().join("away");
-    std::fs::rename(music.join("a"), &away).unwrap();
+    move_to(&music.join("a"), &away);
     measure(&library);
     let status = library.loudness_status();
     assert_eq!((status.total, status.done, status.failed), (3, 3, 2));
@@ -343,7 +360,7 @@ fn songs_of_a_drive_that_went_away_are_still_to_be_measured() {
     assert!(!by_title(&library, "Three").wants_measuring());
 
     // Back as it was (the same files, of the same dates).
-    std::fs::rename(&away, music.join("a")).unwrap();
+    move_to(&away, &music.join("a"));
     rescan(&library);
     for title in ["One", "Two"] {
         let track = by_title(&library, title);
@@ -376,7 +393,7 @@ fn a_file_that_came_back_is_measured_again() {
     let id = by_title(&library, "Two").id;
     library.set_favorite(&[id], true).unwrap();
     let away = env.dir.path().join("two.wav");
-    std::fs::rename(music.join("a/two.wav"), &away).unwrap();
+    move_to(&music.join("a/two.wav"), &away);
     measure(&library);
     assert_eq!(library.loudness_status().failed, 1);
     // Its folder is there and it is not: remembered, as before.
@@ -386,7 +403,7 @@ fn a_file_that_came_back_is_measured_again() {
     assert!(!two.available, "the library has seen that it is gone");
 
     // The same file again, of the same date and size.
-    std::fs::rename(&away, music.join("a/two.wav")).unwrap();
+    move_to(&away, &music.join("a/two.wav"));
     rescan(&library);
     let two = by_title(&library, "Two");
     assert!(two.available);
