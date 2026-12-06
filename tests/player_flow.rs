@@ -550,11 +550,16 @@ fn an_ended_queue_stays_ended_through_sleep_and_a_device_change() {
 /// its last song is where Play goes on from.
 #[test]
 fn after_the_end_play_goes_on_with_what_was_added() {
+    // (What is waited for after each Play is a song that is playing, and these
+    // songs are a second long: at the rig's usual pace that is over in a sixth of a
+    // second, which a machine as slow as the CI's can sleep through, and did. The
+    // rig is slowed to the clock's pace for them.)
     let rig = Rig::start(TestHost::new());
     rig.send(play(&[A, B], 1));
     rig.wait("end", |s| s.state == PlayState::Ended);
     rig.send(Command::PlayNext(vec![MONO]));
     rig.wait("added", |s| s.queue.len() == 3);
+    rig.pace_ms.store(12, Ordering::Relaxed);
     rig.send(Command::Play);
     let s = rig.wait("playing", |s| s.state == PlayState::Playing);
     assert_eq!(Rig::track(&s), Some(MONO), "the song chosen to come next");
@@ -569,6 +574,7 @@ fn after_the_end_play_goes_on_with_what_was_added() {
         PlayState::Ended,
         "stop leaves it ended"
     );
+    rig.pace_ms.store(12, Ordering::Relaxed);
     rig.send(Command::Play);
     rig.wait("from the start", |s| {
         Rig::track(s) == Some(A) && s.state == PlayState::Playing
@@ -581,6 +587,7 @@ fn after_the_end_play_goes_on_with_what_was_added() {
     rig.wait("at the place", |s| {
         s.state == PlayState::Paused && s.position_ms == 400
     });
+    rig.pace_ms.store(12, Ordering::Relaxed);
     rig.send(Command::Play);
     rig.wait("the last song from there", |s| {
         Rig::track(s) == Some(B) && s.state == PlayState::Playing && s.position_ms >= 400
