@@ -4223,9 +4223,15 @@ fn evicted_covers_are_regenerated_through_one_queue() {
     for id in &ids {
         fs::remove_file(library.art_path(id)).unwrap();
     }
-    for _ in 0..3 {
+    // (The first time a cover is asked for it is not there: nothing makes it again
+    // before it is asked for. Asked again, it may be there already where the one
+    // that makes them was quicker than this loop, as on the CI's Mac it once was.)
+    for id in &ids {
+        assert!(library.load_art_rgba(id, 64).is_none());
+    }
+    for _ in 0..2 {
         for id in &ids {
-            assert!(library.load_art_rgba(id, 64).is_none());
+            let _ = library.load_art_rgba(id, 64);
         }
     }
     // Each cover is regenerated exactly once and announced through the counter.
