@@ -2,7 +2,7 @@
 
 기본 배포 형태는 직접 내려받는 `.dmg`(안에 `OnEum.app`)입니다. Mac App Store에 내는 준비는 [MAC_APP_STORE.md](MAC_APP_STORE.md)에 있고, 자동 업데이트는 범위 밖입니다. iPhone 앱을 App Store에 내는 절차는 [APP_STORE.md](APP_STORE.md)에, Android 앱을 Google Play에 내는 절차는 [PLAY_STORE.md](PLAY_STORE.md)에 있습니다.
 
-## 현재 상태 (2026-12-03, 버전 0.3.1: App Store 심사(iPhone · Mac)와 Google Play 테스트 트랙에 냄. App Store에 나와 있는 것은 iPhone 0.3.0)
+## 현재 상태 (2026-12-06, 버전 0.4.0: App Store 심사(iPhone · Mac)에 냄, Google Play 두 테스트 트랙에 나감. App Store에 나와 있는 것은 iPhone 0.3.1)
 | 단계 | 상태 |
 |---|---|
 | 재현 가능한 빌드·번들·DMG | 완료 (`scripts/package.sh --dmg`) |
@@ -26,6 +26,7 @@
 | 0.2.0의 스토어 제출 | 2026-11-26 — iPhone 0.2.0 (213) 업데이트 제출, Mac은 0.1.0 (196)의 제출을 취소하고 0.2.0 (213)으로 다시 제출. 둘 다 심사 대기 중, 같은 날 자동 출시로 바꿈. **iPhone 0.2.0은 2026-11-27(한국 시간)에 App Store에 나옴. Mac은 2026-12-01에 확인했을 때 아직 Mac App Store에 없음**(docs/APP_STORE.md 15절, docs/MAC_APP_STORE.md 3절) |
 | 0.3.0의 스토어 제출 | 2026-12-02 — iPhone 0.3.0 (277) 업데이트 제출(자동 출시). Mac은 엿새째 심사 대기 중이던 0.2.0 (213)의 제출을 취소하고 0.3.0 (277)으로 다시 제출(자동 출시: Mac의 첫 출시가 0.3.0이 됨). Google Play는 0.3.0 (277)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. **iPhone 0.3.0은 2026-12-03(한국 시간 새벽)에 App Store에 나옴**, Play의 비공개 테스트도 승인됨. Mac 0.3.0은 다음 날 0.3.1로 바꿔 냄(docs/APP_STORE.md 16절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 15절) |
 | 0.3.1의 스토어 제출 | 2026-12-02 밤 — Google Play: 0.3.1 (296)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. 2026-12-03 아침 — 서명 빌드 0.3.1 (298, 코드는 296과 같음)로 iPhone 업데이트 제출, Mac은 심사 대기 중이던 0.3.0 (277)의 제출을 취소하고 0.3.1 (298)로 다시 제출. 둘 다 자동 출시, 결과는 아직 보지 못함(docs/APP_STORE.md 17절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 16절) |
+| 0.4.0의 스토어 제출 | 2026-12-06 오후 — `main` `aeaa602`(빌드 470)를 GitHub에 올리고 네 플랫폼의 빌드를 만든 뒤: Google Play 0.4.0 (470)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄(13분 뒤 나감). iPhone 업데이트 0.4.0 (470) 제출. Mac은 심사 대기 중이던 0.3.1 (298)의 제출을 취소하고 0.4.0 (470)으로 다시 제출(사용자의 선택). 둘 다 자동 출시, 결과는 아직 보지 못함(docs/APP_STORE.md 18절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 17절) |
 
 서명·공증되지 않은 빌드를 정식 배포물로 취급하지 마세요. 다른 Mac에서는 Gatekeeper가 실행을 막습니다.
 

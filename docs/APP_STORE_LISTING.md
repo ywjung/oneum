@@ -185,9 +185,9 @@ It is not a streaming service. You need music files of your own.
 • Open-source software (0BSD)
 ```
 
-## 업데이트 0.4.0의 "이 버전의 새로운 기능" (초안: 아직 넣지 않음)
+## 업데이트 0.4.0의 "이 버전의 새로운 기능" (2026-12-06에 넣어 0.4.0 (470)과 함께 심사에 냄)
 
-0.3.1 (빌드 298) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.4.0; 출력 장치마다 다른 소리 설정은 Mac · Windows의 기능이라 여기에 없습니다). 아직 App Store Connect에 넣지 않았습니다. Mac은 첫 버전이라 이 칸이 없습니다. 0.3.1과 0.3.0 때 넣은 글은 아래에 있습니다.
+0.3.1 (빌드 298) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.4.0; 출력 장치마다 다른 소리 설정은 Mac · Windows의 기능이라 여기에 없습니다). **2026-12-06에 iPhone 버전 0.4.0의 한국어(601자) · 영어(미국, 1,220자) 칸에 이 글 그대로 넣었습니다**(빌드 470, [APP_STORE.md](APP_STORE.md) 18절). Mac은 첫 버전이라 이 칸이 없습니다. 0.3.1과 0.3.0 때 넣은 글은 아래에 있습니다.
 
 <!-- field ko.whatsnew chars=4000 -->
 ```text

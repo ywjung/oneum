@@ -55,7 +55,7 @@ open dist/OnEum.app
 `scripts/package.sh --dmg` makes a disk image for installing (`dist/OnEum-<version>-arm64.dmg`).
 A build made this way is not signed with a Developer ID and not notarised, so Gatekeeper warns on other Macs (the disk image on the releases page is signed and notarised).
 Details: [docs/RELEASE.md](docs/RELEASE.md) (Korean).
-For the Mac App Store (the same program, run inside the App Sandbox), 0.3.1 was sent to review on 2026-12-03 (in place of 0.2.0 and 0.3.0, which were withdrawn before a result came); it is not in the store yet: [docs/MAC_APP_STORE.md](docs/MAC_APP_STORE.md) (Korean).
+For the Mac App Store (the same program, run inside the App Sandbox), 0.4.0 was sent to review on 2026-12-06 (in place of 0.2.0, 0.3.0 and 0.3.1, which were withdrawn before a result came); it is not in the store yet: [docs/MAC_APP_STORE.md](docs/MAC_APP_STORE.md) (Korean).
 
 ## Windows
 
