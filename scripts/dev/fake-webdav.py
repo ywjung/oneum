@@ -27,6 +27,20 @@ import time
 import urllib.parse
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+
+
+class Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer without its look-up of this computer's name: `server_bind`
+    asks the name service for it (`socket.getfqdn`), which can hang for minutes where
+    that service does not answer, and nothing here needs it."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
 from xml.sax.saxutils import escape
 
 REALM = "OnEum test share"
@@ -227,7 +241,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if bool(ARGS.user) != bool(ARGS.password):
         sys.exit("--user and --password go together")
-    server = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
+    server = Server((ARGS.host, ARGS.port), Handler)
     server.daemon_threads = True
     scheme = "http"
     if ARGS.tls:

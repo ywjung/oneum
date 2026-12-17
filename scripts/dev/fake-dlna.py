@@ -24,6 +24,20 @@ import struct
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+
+
+class Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer without its look-up of this computer's name: `server_bind`
+    asks the name service for it (`socket.getfqdn`), which can hang for minutes where
+    that service does not answer, and nothing here needs it."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
 from xml.sax.saxutils import escape, quoteattr
 
 KINDS = {
@@ -278,7 +292,7 @@ def main():
     if not os.path.isdir(options.folder):
         sys.exit(f"not a folder: {options.folder}")
     Handler.tree = Tree(os.path.abspath(options.folder))
-    server = ThreadingHTTPServer((options.host, options.port), Handler)
+    server = Server((options.host, options.port), Handler)
     server.daemon_threads = True
     port = server.server_address[1]
     if options.ssdp:
