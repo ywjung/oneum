@@ -441,6 +441,11 @@ impl OneumApp {
             self.phone_end_selection();
             return true;
         }
+        if Self::sheet_item(ui, Icon::Tag, s.menu_correct_album, false) {
+            actions.push(Action::CorrectAlbum(tracks));
+            self.phone_end_selection();
+            return true;
+        }
         match nav {
             Nav::Playlist(id) => {
                 if Self::sheet_item(ui, Icon::Trash, s.remove_from_playlist, true) {

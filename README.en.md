@@ -26,6 +26,8 @@ The name is the Korean word **온음** ("on-eum"): a whole, unaltered sound, and
 - Room correction (optional): an impulse response made by measuring the room is imported and applied by a convolution that adds no delay.
 - Upsampling (optional): the device runs at the highest whole multiple of the song's sample rate it offers, with a choice of filter (sharp, slow, minimum phase).
 - Lyrics from the internet (optional, off unless switched on): for songs whose file has no synced lyrics, looked up on LRCLIB by the song's title, artist, album and length, and nothing else.
+- Duplicates and other editions: copies of one file, the same recording in another format and other editions (live, remastered) side by side, to listen to and to take a copy out of the library (the song that stays takes over its record; it can be taken back).
+- Correcting the album, album artist and disc number of many songs at once: what changes is shown first, it can be taken back, and corrections are kept in the library only (files are left as they are).
 - Sound settings per output device (optional, macOS and Windows): a device that is given settings of its own keeps its equalizer, headphone correction, crossfeed, virtual speakers, room correction and output quality apart, and when the device changes its settings are in place before any sound goes out through it.
 - Optional output quality settings: set the device to the song's sample rate and play without resampling, exclusive output, memory playback. Dither is added only where an integer device needs it.
 - Where resampling is needed it is flat to 20 kHz (±0.001 dB; the measurements are in docs/ARCHITECTURE.md), and peaks above full scale are held down for that moment instead of being clipped (peak protection).

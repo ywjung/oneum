@@ -11,8 +11,10 @@ pub mod apple;
 mod art;
 pub mod backup;
 mod check;
+pub mod correct;
 pub mod cue;
 pub mod details;
+pub mod duplicates;
 #[cfg(test)]
 mod hostile;
 mod ident;
@@ -39,7 +41,7 @@ pub use loudness::LoudnessStatus;
 pub use search::{PreparedQuery, has_hangul, normalize, typed_keys};
 pub use snapshot::{Album, Artist, LibrarySnapshot, SortKey};
 
-use crate::model::{Track, TrackId};
+use crate::model::{Correction, Track, TrackId};
 use crate::storage::db::{DB_FILE_NAME, Db, DbError, StoredTrack};
 use crate::storage::settings::write_chosen;
 use art::ArtCache;
@@ -283,6 +285,47 @@ pub(crate) struct Entry {
     pub(crate) index: Arc<TrackIndex>,
     /// The track's artwork is an image file in its folder (not embedded in the file).
     pub(crate) folder_art: bool,
+    /// What the file says of what the listener corrected (see `model::Correction`),
+    /// while `track` holds a correction: `track` with these is the track as its file
+    /// has it.
+    pub(crate) file: Option<FileAlbum>,
+}
+
+/// A song's album details as its file has them, where the library holds others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileAlbum {
+    pub album: String,
+    pub album_artist: String,
+    pub album_key: u64,
+    pub disc_no: Option<u32>,
+}
+
+impl FileAlbum {
+    fn of(track: &Track) -> Self {
+        Self {
+            album: track.album.clone(),
+            album_artist: track.album_artist.clone(),
+            album_key: track.album_key,
+            disc_no: track.disc_no,
+        }
+    }
+}
+
+impl Entry {
+    /// The track as its file has it: what the listener corrected left out.
+    pub(crate) fn as_file(&self) -> Arc<Track> {
+        match &self.file {
+            None => Arc::clone(&self.track),
+            Some(file) => {
+                let mut track = (*self.track).clone();
+                track.album = file.album.clone();
+                track.album_artist = file.album_artist.clone();
+                track.album_key = file.album_key;
+                track.disc_no = file.disc_no;
+                Arc::new(track)
+            }
+        }
+    }
 }
 
 pub(crate) struct RootState {
@@ -491,6 +534,10 @@ pub(crate) struct State {
     revision: u64,
     /// Bumped whenever tracks leave the library (see [`Library::removals`]).
     removals: u64,
+    /// What the listener corrected of songs (see `model::Correction`), with each
+    /// song's compilation flag (what the album a correction puts it on is told by):
+    /// laid over what the files say wherever a track comes in (`insert`).
+    corrections: HashMap<TrackId, (Correction, bool)>,
 }
 
 impl State {
@@ -538,8 +585,61 @@ impl State {
         (canonical.to_path_buf(), None)
     }
 
-    /// Adds a track or replaces the one with the same id.
+    /// Adds a track as a row of the database has it: what the listener corrected of
+    /// it is as the row says (where the row was read from the database: see
+    /// `StoredTrack::correction`), and laid over what its file says.
+    pub(crate) fn insert_stored(&mut self, row: StoredTrack) -> Arc<Track> {
+        let id = row.track.id;
+        match row.correction {
+            Some(correction) if !correction.is_empty() => {
+                self.corrections.insert(id, (correction, row.compilation));
+            }
+            Some(_) => {
+                self.corrections.remove(&id);
+            }
+            None => {
+                if let Some((_, compilation)) = self.corrections.get_mut(&id) {
+                    *compilation = row.compilation;
+                }
+            }
+        }
+        self.insert(row.track, row.art_from_folder)
+    }
+
+    /// What the listener corrected of a song, if anything.
+    pub(crate) fn correction(&self, id: TrackId) -> Option<&Correction> {
+        self.corrections.get(&id).map(|(correction, _)| correction)
+    }
+
+    /// Sets what the listener corrected of a song in the library (`None` or an empty
+    /// one: nothing), and lays it over what its file says. `compilation`: the
+    /// file's compilation flag, where the database tells it (else the one known
+    /// stays).
+    pub(crate) fn set_correction(
+        &mut self,
+        id: TrackId,
+        correction: Option<Correction>,
+        compilation: Option<bool>,
+    ) -> Option<Arc<Track>> {
+        let entry = self.tracks.get(&id)?;
+        let (file, folder_art) = ((*entry.as_file()).clone(), entry.folder_art);
+        let known = self.corrections.get(&id).map(|(_, flag)| *flag);
+        match correction.filter(|c| !c.is_empty()) {
+            Some(correction) => {
+                let flag = compilation.or(known).unwrap_or(false);
+                self.corrections.insert(id, (correction, flag));
+            }
+            None => {
+                self.corrections.remove(&id);
+            }
+        }
+        Some(self.insert(file, folder_art))
+    }
+
+    /// Adds a track or replaces the one with the same id. `track` is as its file has
+    /// it: what the listener corrected of it is laid over it here.
     pub(crate) fn insert(&mut self, track: Track, folder_art: bool) -> Arc<Track> {
+        let (track, file) = self.corrected(track);
         let reused_index = match self.tracks.get(&track.id) {
             Some(old) => {
                 if old.track.path != track.path {
@@ -566,14 +666,51 @@ impl State {
                 track: Arc::clone(&track),
                 index,
                 folder_art,
+                file,
             },
         );
         self.revision += 1;
         track
     }
 
+    /// `track` (as its file has it) with what the listener corrected of it, and what
+    /// the file says of that. What the file says already is no correction any more:
+    /// it is let go (and the database lets it go when the file is scanned, see
+    /// `Db::upsert_tracks`).
+    fn corrected(&mut self, mut track: Track) -> (Track, Option<FileAlbum>) {
+        let Some((correction, compilation)) = self.corrections.get(&track.id) else {
+            return (track, None);
+        };
+        let left = correction.beyond(&track.album, &track.album_artist, track.disc_no);
+        let compilation = *compilation;
+        if left.is_empty() {
+            self.corrections.remove(&track.id);
+            return (track, None);
+        }
+        if left != *correction {
+            self.corrections
+                .insert(track.id, (left.clone(), compilation));
+        }
+        let file = FileAlbum::of(&track);
+        if let Some(album) = &left.album {
+            track.album = album.clone();
+        }
+        if let Some(album_artist) = &left.album_artist {
+            track.album_artist = album_artist.clone();
+        }
+        if let Some(disc) = left.disc {
+            track.disc_no = disc;
+        }
+        if left.album.is_some() || left.album_artist.is_some() {
+            track.album_key =
+                ident::album_key(&track.album, &track.album_artist, compilation, &track.path);
+        }
+        (track, Some(file))
+    }
+
     pub(crate) fn remove(&mut self, id: TrackId) -> Option<Arc<Track>> {
         let entry = self.tracks.remove(&id)?;
+        self.corrections.remove(&id);
         if self.by_path.get(&entry.track.path) == Some(&id) {
             self.by_path.remove(&entry.track.path);
         }
@@ -1042,6 +1179,7 @@ fn to_stored(file: ScannedFile, now: i64) -> StoredTrack {
         },
         compilation: tags.compilation,
         art_from_folder: file.art_from_folder,
+        correction: None,
     }
 }
 
@@ -2021,7 +2159,12 @@ impl Library {
                 track.available = false;
                 stale_offline.insert(root_id);
             }
-            state.insert(track, stored.art_from_folder);
+            state.insert_stored(StoredTrack {
+                track,
+                compilation: stored.compilation,
+                art_from_folder: stored.art_from_folder,
+                correction: stored.correction,
+            });
         }
         if made_plain > 0 {
             tracing::info!(
@@ -2319,14 +2462,13 @@ impl Library {
             let state = lock(&self.inner.state);
             let leaving: Vec<Arc<Track>> = marked
                 .iter()
-                .filter_map(|id| state.tracks.get(id).map(|entry| Arc::clone(&entry.track)))
+                .filter_map(|id| state.tracks.get(id).map(Entry::as_file))
                 .collect();
             let staying: Vec<Arc<Track>> = state
                 .tracks
                 .values()
-                .map(|entry| &entry.track)
+                .map(Entry::as_file)
                 .filter(|track| track.available && track.root_id != Some(root_id))
-                .cloned()
                 .collect();
             (leaving, staying)
         };
@@ -2348,7 +2490,7 @@ impl Library {
                     note_merged(&self.inner, gone, keep);
                     let mut state = lock(&self.inner.state);
                     state.remove(gone);
-                    state.insert(row.track, row.art_from_folder);
+                    state.insert_stored(row);
                     handed += 1;
                 }
                 Ok(None) => {}

@@ -11,6 +11,8 @@ pub enum MenuAction {
     NewSmartPlaylist,
     /// Open the window in which missing songs are linked to files.
     RelinkMissing,
+    /// Open the window of the songs that are in the library more than once.
+    Duplicates,
     ImportPlaylist,
     Find,
     PlayPause,
@@ -49,4 +51,6 @@ pub enum MenuAction {
     SongToggleFavorite,
     SongShowInFinder,
     SongInfo,
+    /// Open the window that corrects the album details of the songs the menu acts on.
+    SongCorrectAlbum,
 }

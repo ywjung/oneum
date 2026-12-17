@@ -791,6 +791,41 @@ strings! {
     relink_undone: "연결을 되돌렸습니다.", "The link was taken back.";
     relink_undo_failed: "되돌릴 수 없습니다.", "It cannot be taken back.";
     relink_undo_again: "되돌리지 못했습니다. 연결은 그대로이니 다시 시도할 수 있습니다.", "It could not be taken back. The link is as it was, so you can try again.";
+    menu_duplicates: "중복 · 다른 판 보기…", "Duplicates and Other Editions…";
+    dup_title: "중복 · 다른 판", "Duplicates and Other Editions";
+    dup_open: "열기", "Open";
+    dup_section: "중복 · 다른 판", "Duplicates and Other Editions";
+    dup_compare: "나란히 비교…", "Compare Side by Side…";
+    dup_looking: "찾는 중…", "Looking…";
+    dup_none: "보관함에 두 번 이상 든 곡이 없습니다.", "No song is in the library more than once.";
+    dup_hint: "아티스트와 제목이 같은 곡들입니다(라이브 · 리마스터 같은 판의 표시는 빼고 봅니다). 고르면 나란히 보여 줍니다.", "Songs with the same artist and title (marks of an edition such as live or remastered are left out). Choose one to see them side by side.";
+    dup_back: "목록", "List";
+    dup_first: "음질이 가장 높은 것", "Best sounding";
+    dup_copy: "같은 파일의 사본", "A copy of the same file";
+    dup_other_format: "같은 녹음, 다른 형식", "The same recording in another format";
+    dup_other_edition: "다른 판 (라이브 · 리마스터 등)", "Another edition (live, remastered…)";
+    dup_remove: "보관함에서 빼기", "Remove from Library";
+    dup_remove_confirm: "빼기", "Remove";
+    dup_note: "보관함에서 빼도 파일은 그대로입니다. 뺀 곡의 별점 · 즐겨찾기 · 재생 기록 · 플레이리스트 자리는 남는 곡이 이어받고, 알림의 [실행 취소]로 되돌릴 수 있습니다. 뺀 파일은 다음 스캔에서 다시 들어오지 않습니다.", "Removing a song from the library leaves its file as it is. Its stars, heart, plays and places in playlists go to the song that stays, and Undo in the notice puts it back. The file is not taken in again by the next scan.";
+    dup_fold_failed: "빼지 못했습니다. 그 곡의 상태가 바뀌었습니다.", "It could not be removed: the song is not as it was.";
+    dup_back_in: "보관함에 다시 넣었습니다.", "It is back in the library.";
+    dup_undo_failed: "되돌릴 수 없습니다.", "It cannot be taken back.";
+    menu_correct_album: "앨범 정보 고치기…", "Correct Album Details…";
+    correct_title: "앨범 정보 고치기", "Correct Album Details";
+    correct_album: "앨범", "Album";
+    correct_album_artist: "앨범 아티스트", "Album Artist";
+    correct_disc: "디스크 번호", "Disc Number";
+    correct_disc_hint: "비우면 디스크 번호 없음", "Empty for no disc number";
+    correct_disc_wrong: "디스크 번호는 1부터 999까지의 숫자이거나 비어 있어야 합니다.", "A disc number is a number from 1 to 999, or empty.";
+    correct_keep: "그대로", "Keep";
+    correct_set: "바꾸기", "Change";
+    correct_from_file: "파일의 값", "From the File";
+    correct_note: "고친 값은 OnEum의 보관함에만 저장되고 음악 파일은 바뀌지 않습니다. 나중에 파일의 태그가 바뀌어도 고친 값을 쓰고, 파일의 태그가 고친 값과 같아지면 고친 값을 지웁니다.", "Corrections are kept in OnEum's library only; music files are not changed. If a file's tag changes later the correction is still used, and once the tag says the same as the correction, the correction is let go.";
+    correct_nothing: "바뀐 곡이 없습니다.", "No song was changed.";
+    correct_failed: "고치지 못했습니다. 보관함에 쓸 수 없었습니다.", "It could not be corrected: the library could not be written.";
+    correct_undone: "고친 것을 되돌렸습니다.", "The correction was taken back.";
+    correct_undo_failed: "되돌리지 못했습니다. 다시 시도할 수 있습니다.", "It could not be taken back. You can try again.";
+    info_corrected: "보관함에서 고침", "Corrected in the library";
     menu_close_window: "윈도우 닫기", "Close Window";
     menu_undo: "실행 취소", "Undo";
     menu_redo: "실행 복귀", "Redo";
@@ -1531,6 +1566,151 @@ impl Lang {
         match self {
             Lang::Ko => format!("“{title}”의 기록을 고른 파일에 연결했습니다."),
             Lang::En => format!("Linked the record of “{title}” to the file."),
+        }
+    }
+
+    /// What a song's file says of what was corrected of it in the library (Song Info).
+    pub fn file_album_lines(
+        self,
+        file: &crate::library::FileAlbum,
+        track: &crate::model::Track,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let shown = |text: &str| match text {
+            "" => "—".to_string(),
+            text => text.to_string(),
+        };
+        let disc = |disc: Option<u32>| disc.map_or_else(|| "—".to_string(), |d| d.to_string());
+        if file.album != track.album {
+            lines.push(match self {
+                Lang::Ko => format!("앨범 — 파일: {}", shown(&file.album)),
+                Lang::En => format!("Album — the file says: {}", shown(&file.album)),
+            });
+        }
+        if file.album_artist != track.album_artist {
+            lines.push(match self {
+                Lang::Ko => format!("앨범 아티스트 — 파일: {}", shown(&file.album_artist)),
+                Lang::En => format!(
+                    "Album artist — the file says: {}",
+                    shown(&file.album_artist)
+                ),
+            });
+        }
+        if file.disc_no != track.disc_no {
+            lines.push(match self {
+                Lang::Ko => format!("디스크 번호 — 파일: {}", disc(file.disc_no)),
+                Lang::En => format!("Disc number — the file says: {}", disc(file.disc_no)),
+            });
+        }
+        lines
+    }
+
+    /// A copy was taken out of the library.
+    pub fn copy_folded(self, title: &str) -> String {
+        match self {
+            Lang::Ko => {
+                format!("“{title}”을(를) 보관함에서 뺐습니다. 기록은 남는 곡이 이어받았습니다.")
+            }
+            Lang::En => {
+                format!("Removed “{title}” from the library. The song that stays has its record.")
+            }
+        }
+    }
+
+    /// The question before a copy is taken out: which song takes over its record.
+    pub fn fold_question(self, title: &str, album: &str) -> String {
+        match self {
+            Lang::Ko => format!(
+                "이 곡을 보관함에서 뺄까요? 기록은 “{title}” ({album})이(가) 이어받습니다. 파일은 그대로입니다."
+            ),
+            Lang::En => format!(
+                "Remove this song from the library? “{title}” ({album}) takes over its record. The file stays as it is."
+            ),
+        }
+    }
+
+    /// A group of the duplicates window, as its list tells it.
+    pub fn duplicate_summary(
+        self,
+        songs: usize,
+        copies: usize,
+        formats: usize,
+        editions: usize,
+    ) -> String {
+        let mut parts = vec![match self {
+            Lang::Ko => format!("{songs}곡"),
+            Lang::En => format!("{songs} songs"),
+        }];
+        let kinds = [
+            (copies, "사본", "copies", "copy"),
+            (formats, "다른 형식", "other formats", "other format"),
+            (editions, "다른 판", "other editions", "other edition"),
+        ];
+        for (count, ko, en, en_one) in kinds {
+            if count > 0 {
+                parts.push(match self {
+                    Lang::Ko => format!("{ko} {count}"),
+                    Lang::En if count == 1 => format!("1 {en_one}"),
+                    Lang::En => format!("{count} {en}"),
+                });
+            }
+        }
+        parts.join(" · ")
+    }
+
+    /// The songs the correction window was opened for.
+    pub fn correct_songs(self, count: usize) -> String {
+        match self {
+            Lang::Ko => format!("고른 곡: {count}곡"),
+            Lang::En if count == 1 => "1 song".to_string(),
+            Lang::En => format!("{count} songs"),
+        }
+    }
+
+    /// The songs have this many values of a field now.
+    pub fn correct_values(self, count: usize) -> String {
+        match self {
+            Lang::Ko => format!("지금 {count}가지 값"),
+            Lang::En => format!("{count} different values now"),
+        }
+    }
+
+    /// The heading of the list of what changes.
+    pub fn correct_preview(self, count: usize) -> String {
+        match self {
+            Lang::Ko => format!("바뀌는 곡: {count}곡"),
+            Lang::En if count == 1 => "1 song changes".to_string(),
+            Lang::En => format!("{count} songs change"),
+        }
+    }
+
+    /// More songs change than are listed.
+    pub fn correct_more(self, count: usize) -> String {
+        match self {
+            Lang::Ko => format!("…그 밖에 {count}곡"),
+            Lang::En => format!("…and {count} more"),
+        }
+    }
+
+    /// The button that applies a correction.
+    pub fn correct_apply(self, count: usize) -> String {
+        match self {
+            Lang::Ko => format!("{count}곡 고치기"),
+            Lang::En if count == 1 => "Correct 1 Song".to_string(),
+            Lang::En => format!("Correct {count} Songs"),
+        }
+    }
+
+    /// Songs were corrected.
+    pub fn corrected(self, count: usize) -> String {
+        match self {
+            Lang::Ko => format!("{count}곡의 앨범 정보를 고쳤습니다(파일은 그대로)."),
+            Lang::En if count == 1 => {
+                "Corrected the album details of 1 song (the file is unchanged).".to_string()
+            }
+            Lang::En => {
+                format!("Corrected the album details of {count} songs (the files are unchanged).")
+            }
         }
     }
 

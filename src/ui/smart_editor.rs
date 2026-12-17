@@ -275,7 +275,11 @@ impl OneumApp {
     /// A form is open over the window (a smart playlist's conditions, a network
     /// folder): it takes the keys and the gestures, as a dialog does.
     pub(super) fn form_open(&self) -> bool {
-        self.smart_editor.is_some() || self.folder_form.is_some() || self.relink_open()
+        self.smart_editor.is_some()
+            || self.folder_form.is_some()
+            || self.relink_open()
+            || self.duplicates_open()
+            || self.correct_open()
     }
 
     /// What a dump of the app's state tells of the editor (`null`: not open).

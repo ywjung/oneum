@@ -241,6 +241,22 @@ impl OneumApp {
                     self.phone.sheet = Some(Sheet::Info(other.id));
                 }
             }
+            if info_line(ui, ("compare", track.id), "", self.s().dup_compare, true) {
+                self.open_duplicates(Some(track.id));
+            }
+        }
+        // What the listener corrected of the album details in the library, and what
+        // the file says.
+        if let Some(file) = self.core.library.file_album(track.id) {
+            info_heading(ui, self.s().info_corrected);
+            for (index, line) in self
+                .lang
+                .file_album_lines(&file, track)
+                .into_iter()
+                .enumerate()
+            {
+                info_line(ui, ("corrected", index as i64), "", &line, false);
+            }
         }
         // What the engine does with the song while it is the one playing.
         if let Some(path) = self.signal_path().filter(|path| path.track_id == track.id) {

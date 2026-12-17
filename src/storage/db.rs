@@ -3,7 +3,7 @@
 //! The database is the source of truth; `crate::library` keeps an in-memory copy of the
 //! track table and talks to this type through a mutex. All user-provided values are bound
 //! as parameters. SQL text is only ever assembled from the constant column lists below.
-use crate::model::{CheckVerdict, FileCheck, Play, ReplayGainTags, Track, TrackId};
+use crate::model::{CheckVerdict, Correction, FileCheck, Play, ReplayGainTags, Track, TrackId};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 use std::fmt;
 use std::fs;
@@ -28,8 +28,21 @@ pub const MAX_LISTENED_MS: u64 = 7 * 24 * 3_600_000;
 /// the current version is stored in `PRAGMA user_version`.
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
-    SCHEMA_V9,
+    SCHEMA_V9, SCHEMA_V10,
 ];
+
+/// What the listener corrected of a song's album details in the library (see
+/// `model::Correction`): the album, the album artist and the disc number, each NULL
+/// where the file's tag stands. `fix_disc_set` says whether the disc number is
+/// corrected (`fix_disc` NULL then means "no disc number"). The columns that the
+/// scan writes keep what the file says; these are laid over them where the songs
+/// are read into memory.
+const SCHEMA_V10: &str = "
+ALTER TABLE tracks ADD COLUMN fix_album TEXT;
+ALTER TABLE tracks ADD COLUMN fix_album_artist TEXT;
+ALTER TABLE tracks ADD COLUMN fix_disc INTEGER;
+ALTER TABLE tracks ADD COLUMN fix_disc_set INTEGER NOT NULL DEFAULT 0;
+";
 
 const SCHEMA_V1: &str = "
 CREATE TABLE roots (
@@ -264,6 +277,8 @@ struct KeptState {
     last_played_at: Option<i64>,
     rating: u8,
     added_at: i64,
+    /// What the listener corrected of its album details (see `model::Correction`).
+    correction: Correction,
 }
 
 /// What [`Db::absorb_track_undoable`] changed (see [`Db::undo_absorb`]).
@@ -350,7 +365,8 @@ const USER_COLS: [&str; 4] = ["favorite", "play_count", "last_played_at", "added
 static SELECT_TRACKS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, path, {}, {}, m_track_gain, m_track_peak, m_album_gain, m_album_peak, \
-         c_verdict, c_dr, c_true_peak, rating \
+         c_verdict, c_dr, c_true_peak, rating, \
+         fix_album, fix_album_artist, fix_disc, fix_disc_set \
          FROM tracks \
          LEFT JOIN loudness ON loudness.track_id = tracks.id \
          AND loudness.of_mtime_ns = tracks.mtime_ns AND loudness.of_file_size = tracks.file_size \
@@ -482,6 +498,11 @@ pub struct StoredTrack {
     /// `track.art_id` refers to an image file in the track's folder, not to a picture
     /// embedded in the audio file.
     pub art_from_folder: bool,
+    /// What the listener corrected of the song in the library, as the database has
+    /// it (`Some`, maybe empty); `None` for a row that was not read from the
+    /// database (made of a scanned file), which says nothing of it. `track` holds
+    /// what the file says either way.
+    pub correction: Option<Correction>,
 }
 
 /// Result of [`Db::open`].
@@ -501,6 +522,9 @@ pub struct Db {
     /// are for that build, and not used here: compared with a print made here they
     /// would tell the same file for another.
     prints_foreign: bool,
+    /// The database keeps what the listener corrected of songs (`SCHEMA_V10`): only
+    /// not one that tests open at an older version.
+    corrections_kept: bool,
 }
 
 type SqlResult<T> = rusqlite::Result<T>;
@@ -618,6 +642,7 @@ impl Db {
             db: Db {
                 conn,
                 prints_foreign: false,
+                corrections_kept: migrations.len() >= 10,
             },
             recovered_corrupt_db,
             migrated_from,
@@ -751,9 +776,44 @@ impl Db {
                 )?;
                 ids.push(id);
             }
+            // What the listener corrected and the file now says itself is no
+            // correction any more.
+            if self.corrections_kept {
+                let mut settled = tx.prepare_cached(SETTLE_CORRECTIONS_SQL)?;
+                for id in &ids {
+                    settled.execute(params![id])?;
+                }
+            }
         }
         tx.commit()?;
         Ok(ids)
+    }
+
+    /// Sets what the listener corrected of songs in the library (see
+    /// `model::Correction`; an empty one takes the correction away), all or none.
+    /// Returns each song's compilation flag, `None` for a song that is not there.
+    pub fn set_corrections(
+        &mut self,
+        corrections: &[(TrackId, Correction)],
+    ) -> SqlResult<Vec<Option<bool>>> {
+        let tx = self.conn.transaction()?;
+        let mut flags = Vec::with_capacity(corrections.len());
+        for (id, correction) in corrections {
+            let flag: Option<bool> = tx
+                .query_row(
+                    "SELECT compilation FROM tracks WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if flag.is_some() {
+                write_correction(&tx, *id, correction)?;
+                tx.execute(SETTLE_CORRECTIONS_SQL, params![id])?;
+            }
+            flags.push(flag);
+        }
+        tx.commit()?;
+        Ok(flags)
     }
 
     /// Deletes track rows; playlist items, history and queue rows follow by cascade.
@@ -792,6 +852,16 @@ impl Db {
     }
 
     /// The files whose songs were removed from the library by the user.
+    /// Notes a file as removed from the library (see [`Db::delete_tracks_remembering`])
+    /// whose row is gone already.
+    pub fn remember_removed_file(&self, path: &Path) -> SqlResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO removed_files (path) VALUES (?1)",
+            params![path_to_blob(path).as_ref()],
+        )?;
+        Ok(())
+    }
+
     pub fn removed_files(&self) -> SqlResult<Vec<PathBuf>> {
         let mut stmt = self.conn.prepare("SELECT path FROM removed_files")?;
         let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
@@ -1018,6 +1088,16 @@ impl Db {
             )?;
         }
         hand_resume_point(&tx, keep, gone)?;
+        // What the listener corrected of the song that goes goes with it, where the
+        // row that stays has nothing corrected of its own.
+        tx.execute(
+            "UPDATE tracks SET (fix_album, fix_album_artist, fix_disc, fix_disc_set) = \
+               (SELECT fix_album, fix_album_artist, fix_disc, fix_disc_set \
+                FROM tracks WHERE id = ?2) \
+             WHERE id = ?1 AND fix_album IS NULL AND fix_album_artist IS NULL \
+               AND fix_disc_set = 0",
+            params![keep, gone],
+        )?;
         tx.execute("DELETE FROM tracks WHERE id = ?1", params![gone])?;
         let s = &source.track;
         let last_played = match (target.track.last_played_at, s.last_played_at) {
@@ -1078,6 +1158,7 @@ impl Db {
             last_played_at: row.track.last_played_at,
             rating: row.track.rating,
             added_at: row.track.added_at,
+            correction: row.correction.clone().unwrap_or_default(),
         };
         let before = state_of(&target);
         let Some(kept) = self.absorb_track(keep, gone)? else {
@@ -1241,6 +1322,11 @@ impl Db {
                 },
             ],
         )?;
+        // (Likewise what was corrected of it: what the song brought goes back with
+        // it, unless it was corrected again since.)
+        if now.correction.clone().unwrap_or_default() == merged.correction {
+            write_correction(&tx, keep, &was.correction)?;
+        }
         // The place left off in the song is the song's again (a row that came with a
         // place of its own keeps that one); the row that stays has the one it had,
         // unless the listener left off in it anew since.
@@ -2643,6 +2729,36 @@ fn clamp_u8(value: i64) -> u8 {
     u8::try_from(value.max(0)).unwrap_or(u8::MAX)
 }
 
+/// Lets go of what the listener corrected of a song (`?1`) where its file says the
+/// same now (see `model::Correction`). (Each value is of the row as it was.)
+const SETTLE_CORRECTIONS_SQL: &str = "UPDATE tracks SET \
+     fix_album = CASE WHEN fix_album = album THEN NULL ELSE fix_album END, \
+     fix_album_artist = CASE WHEN fix_album_artist = album_artist THEN NULL \
+       ELSE fix_album_artist END, \
+     fix_disc = CASE WHEN fix_disc_set = 1 AND fix_disc IS disc_no THEN NULL ELSE fix_disc END, \
+     fix_disc_set = CASE WHEN fix_disc_set = 1 AND fix_disc IS disc_no THEN 0 \
+       ELSE fix_disc_set END \
+   WHERE id = ?1 AND (fix_album IS NOT NULL OR fix_album_artist IS NOT NULL \
+     OR fix_disc_set = 1)";
+
+/// Writes what the listener corrected of the song `id` (all of it: an empty
+/// correction clears it).
+fn write_correction(conn: &Connection, id: TrackId, correction: &Correction) -> SqlResult<()> {
+    let disc = correction.disc.flatten().map(i64::from);
+    conn.execute(
+        "UPDATE tracks SET fix_album = ?2, fix_album_artist = ?3, fix_disc = ?4, \
+           fix_disc_set = ?5 WHERE id = ?1",
+        params![
+            id,
+            correction.album,
+            correction.album_artist,
+            disc,
+            correction.disc.is_some(),
+        ],
+    )?;
+    Ok(())
+}
+
 /// Where the way the prints were made is kept (see [`Db::keep_prints_of`]).
 const PRINT_VERSION_KEY: &str = "print_version";
 
@@ -2735,6 +2851,16 @@ fn row_to_track(row: &Row<'_>) -> SqlResult<StoredTrack> {
         },
         compilation: row.get(9)?,
         art_from_folder: row.get(28)?,
+        correction: Some(Correction {
+            album: row.get(41)?,
+            album_artist: row.get(42)?,
+            disc: row
+                .get::<_, bool>(44)?
+                .then(|| -> SqlResult<Option<u32>> {
+                    Ok(row.get::<_, Option<i64>>(43)?.map(clamp_u32))
+                })
+                .transpose()?,
+        }),
     })
 }
 
@@ -2785,6 +2911,7 @@ mod tests {
             },
             compilation: true,
             art_from_folder: false,
+            correction: None,
         }
     }
 
@@ -2846,6 +2973,49 @@ mod tests {
 
     /// A song that is removed is written down as removed in the same step, and the
     /// list survives the database being opened again.
+    /// What was corrected of a song goes with it to the row that takes it over, where
+    /// that row has nothing corrected of its own, and back when that is undone; a
+    /// correction the file's tag catches up with is let go when the file is scanned.
+    #[test]
+    fn corrections_go_with_an_absorbed_song_and_settle_on_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let ids = db
+            .upsert_tracks(&[
+                sample_track("/m/a.flac", None),
+                sample_track("/m/b.flac", None),
+            ])
+            .unwrap();
+        let (gone, keep) = (ids[0], ids[1]);
+        let fix = Correction {
+            album: Some("Right".into()),
+            album_artist: None,
+            disc: Some(None),
+        };
+        assert_eq!(
+            db.set_corrections(&[(gone, fix.clone()), (999, fix.clone())])
+                .unwrap(),
+            [Some(true), None]
+        );
+        let (kept, undo) = db.absorb_track_undoable(keep, gone).unwrap().unwrap();
+        assert_eq!(kept.correction.as_ref(), Some(&fix));
+        db.undo_absorb(&undo).unwrap().expect("undone");
+        assert_eq!(
+            db.get_track(keep).unwrap().unwrap().correction,
+            Some(Correction::default())
+        );
+        assert_eq!(db.get_track(gone).unwrap().unwrap().correction, Some(fix));
+        // The file says "Right" now, and has no disc number: nothing is left.
+        let mut retagged = sample_track("/m/a.flac", None);
+        retagged.track.album = "Right".into();
+        retagged.track.disc_no = None;
+        db.upsert_tracks(&[retagged]).unwrap();
+        assert_eq!(
+            db.get_track(gone).unwrap().unwrap().correction,
+            Some(Correction::default())
+        );
+    }
+
     #[test]
     fn removed_files_are_remembered_with_the_removal() {
         let dir = tempfile::tempdir().unwrap();
@@ -3027,6 +3197,8 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         let mut expected = sample_track("/Music/a.flac", Some(1));
         expected.track.id = tracks[0].track.id;
+        // (Read from the database: nothing corrected of it.)
+        expected.correction = Some(Correction::default());
         assert_eq!(tracks[0], expected);
         assert_eq!(db.kv_get("volume").unwrap().as_deref(), Some("0.8"));
         assert_eq!(db.roots().unwrap()[0].path, PathBuf::from("/Music"));

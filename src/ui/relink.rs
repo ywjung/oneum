@@ -189,13 +189,21 @@ impl OneumApp {
                 if last {
                     self.last_relink = None;
                 }
-                self.info_toast(self.s().relink_undone);
+                self.info_toast(if linked.is_copy() {
+                    self.s().dup_back_in
+                } else {
+                    self.s().relink_undone
+                });
             }
             Err(crate::library::LibraryError::NotFound) => {
                 if last {
                     self.last_relink = None;
                 }
-                self.warn_toast(self.s().relink_undo_failed);
+                self.warn_toast(if linked.is_copy() {
+                    self.s().dup_undo_failed
+                } else {
+                    self.s().relink_undo_failed
+                });
             }
             Err(error) => {
                 tracing::warn!("a link could not be taken back: {error}");

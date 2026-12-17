@@ -197,8 +197,10 @@ if not ok:
     print("      ", first[:3], by_title[:3], turned[:3], back[:3])
 sys.exit(0 if ok else 1)
 PY
+# (The sheet's fifth line from its end: Add to Queue, above Add to Playlist, the heart,
+# Correct Album Details and Remove.)
 ui "tap $SELECT_X $TOOLS" 'wait 500' "tap 200 $SONG0" "tap 200 $SONG2" 'wait 400' 'dump o5.json' \
-   "tap 110 $PILLS" 'wait 600' 'dump o6.json' "tap 200 $SHEET_UP3" 'wait 800' 'dump o7.json'
+   "tap 110 $PILLS" 'wait 600' 'dump o6.json' "tap 200 $SHEET_UP4" 'wait 800' 'dump o7.json'
 check o5.json 'p["selecting"] == "Songs" and d["selected"] == 2' "two songs are chosen with a tap each"
 check o6.json 'p["sheet"] == "Selection(Songs)"' "what can be done with them comes up"
 check o7.json 'p["selecting"] is None and p["sheet"] is None and d["queue_len"] == 2' "they are added to the queue together, and choosing ends"
@@ -538,6 +540,29 @@ ui 'volume 0' 'wait 3000' 'dump x2.json'
 check x2.json "d['library_tracks'] == $SONGS - 1 and not d['scan_running'] and d['removed_songs'] == 1" "after a restart and its scan the song is still out"
 ui 'restore removed' 'wait 3000' 'dump x3.json'
 check x3.json "d['library_tracks'] == $SONGS and d['removed_songs'] == 0" "\"Bring Back Removed Songs\" takes it in again"
+
+echo "== duplicates and album details corrected in the library"
+# The two windows are the desktop's (src/ui/duplicates.rs, src/ui/correct.rs) and lie
+# over the phone's screens: the window of the songs that are in the library more than
+# once opens and closes; the songs of an album get another album name, the notice's
+# Undo gives them back theirs. (The desktop's smoke test goes through both in full.)
+tap_shown() { # tap_shown <dump> <window> <name>: the command that taps a button it drew
+  python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))[sys.argv[2]]["shown"][sys.argv[3]]
+print(f"tap {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/$1" "$2" "$3"
+}
+ui 'menu show_duplicates' 'wait 1500' 'dump du1.json'
+check du1.json "d['duplicates'] is not None and isinstance(d['duplicates']['groups'], list)" "the window of duplicates and other editions opens"
+ui "$(tap_shown du1.json duplicates close)" 'wait 600' 'dump du2.json'
+check du2.json "d['duplicates'] is None" "…and its Close closes it"
+ui 'menu correct first_album' 'wait 600' 'menu correct set album Phone Hits' 'wait 600' 'dump co1.json'
+check co1.json "d['correct'] is not None and d['correct']['changed'] == len(d['correct']['songs']) > 0" "the songs of an album, each with what will change"
+ui "$(tap_shown co1.json correct apply)" 'wait 1500' 'dump co2.json'
+check co2.json "d['correct'] is None and d['toast'] and d['toast_button'] is not None" "…corrected in the library, and the notice can take it back"
+ui "$(python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))["toast_button"]
+print(f"tap {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/co2.json")" 'wait 1500' 'dump co3.json'
+check co3.json "any(w in (d['toast'] or '') for w in ('되돌렸', 'taken back'))" "…which it does"
 
 echo "== the App Store's files and the sample music"
 # What the store asks of the bundle: a privacy manifest and the permission's text in

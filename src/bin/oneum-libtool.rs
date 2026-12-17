@@ -1394,6 +1394,7 @@ fn gen_db(n: usize, data_dir: &Path) -> Result<(), String> {
                 track,
                 compilation,
                 art_from_folder: false,
+                correction: None,
             }
         })
         .collect();

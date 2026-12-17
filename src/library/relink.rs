@@ -54,6 +54,34 @@ pub struct Relinked {
     /// The missing song's title, for what is said of the link.
     pub title: String,
     undo: AbsorbUndo,
+    /// The file of the song that went, where it is still there and is passed by
+    /// from now on (a copy taken out of the library: see `Library::fold_copy`).
+    removed: Option<std::path::PathBuf>,
+}
+
+impl Relinked {
+    /// A copy that was taken out of the library (see `Library::fold_copy`).
+    pub(super) fn of_copy(
+        gone: TrackId,
+        kept: TrackId,
+        title: String,
+        file: std::path::PathBuf,
+        undo: AbsorbUndo,
+    ) -> Self {
+        Self {
+            gone,
+            kept,
+            title,
+            undo,
+            removed: Some(file),
+        }
+    }
+
+    /// Whether it was a copy taken out of the library rather than a missing song
+    /// linked to a file.
+    pub fn is_copy(&self) -> bool {
+        self.removed.is_some()
+    }
 }
 
 fn folded(text: &str) -> String {
@@ -245,7 +273,7 @@ impl Library {
             note_merged(&self.inner, gone, to);
             let mut state = lock(&self.inner.state);
             state.remove(gone);
-            state.insert(row.track, row.art_from_folder);
+            state.insert_stored(row);
             undo
         };
         self.inner.reload_playlists();
@@ -256,6 +284,7 @@ impl Library {
             kept: to,
             title: missing.title.clone(),
             undo,
+            removed: None,
         })
     }
 
@@ -269,6 +298,11 @@ impl Library {
     /// database turned it down in a way that would come again. Another error (the
     /// database was busy, say) leaves the link as it was, to be taken back again.
     pub fn unlink(&self, relinked: &Relinked) -> Result<(), LibraryError> {
+        // (A copy that was taken out of the library: its file is not passed by any
+        // more, so that the song stays when its folder is scanned.)
+        if let Some(file) = &relinked.removed {
+            self.inner.forget_removed(|path| path == file);
+        }
         {
             let mut db = lock(&self.inner.db);
             let undone = match db.undo_absorb(&relinked.undo) {
@@ -289,8 +323,8 @@ impl Library {
                 note_merged(&self.inner, relinked.gone, back.track.id);
             }
             let mut state = lock(&self.inner.state);
-            state.insert(back.track, back.art_from_folder);
-            state.insert(kept.track, kept.art_from_folder);
+            state.insert_stored(back);
+            state.insert_stored(kept);
         }
         self.inner.reload_playlists();
         self.inner.publish();

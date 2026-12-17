@@ -108,6 +108,8 @@ const ACTIONS: &[(&str, MenuAction)] = &[
     ("song_toggle_favorite", MenuAction::SongToggleFavorite),
     ("song_show_in_finder", MenuAction::SongShowInFinder),
     ("song_info", MenuAction::SongInfo),
+    ("show_duplicates", MenuAction::Duplicates),
+    ("song_correct_album", MenuAction::SongCorrectAlbum),
 ];
 
 fn id_of(action: MenuAction) -> &'static str {
@@ -202,6 +204,7 @@ impl AppMenu {
                 &sep(),
                 &item(MenuAction::Rescan, s.menu_rescan, cmd(Code::KeyR)),
                 &item(MenuAction::RelinkMissing, s.menu_relink_missing, None),
+                &item(MenuAction::Duplicates, s.menu_duplicates, None),
                 &sep(),
                 &PredefinedMenuItem::close_window(Some(s.menu_close_window)),
             ])?;
@@ -239,6 +242,7 @@ impl AppMenu {
                     cmd_shift(Code::KeyF),
                 ),
                 &item(MenuAction::SongInfo, s.song_info, cmd_alt(Code::KeyI)),
+                &item(MenuAction::SongCorrectAlbum, s.menu_correct_album, None),
             ])?;
             // Space is deliberately not a menu shortcut: it must stay typeable in text fields.
             controls.append_items(&[

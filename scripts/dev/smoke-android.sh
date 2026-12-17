@@ -429,6 +429,29 @@ check x2.json "d['library_tracks'] == $SONGS - 1 and not d['scan_running'] and d
 ui 'restore removed' 'wait 3000' 'dump x3.json'
 check x3.json "d['library_tracks'] == $SONGS and d['removed_songs'] == 0" "\"Bring Back Removed Songs\" takes it in again"
 
+echo "== duplicates and album details corrected in the library"
+# The two windows are the desktop's (src/ui/duplicates.rs, src/ui/correct.rs) and lie
+# over the phone's screens: the window of the songs that are in the library more than
+# once opens and closes; the songs of an album get another album name, the notice's
+# Undo gives them back theirs. (The desktop's smoke test goes through both in full.)
+tap_shown() { # tap_shown <dump> <window> <name>: the command that taps a button it drew
+  python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))[sys.argv[2]]["shown"][sys.argv[3]]
+print(f"tap {x + w / 2:.0f} {y + h / 2:.0f}")' "$OUT/$1" "$2" "$3"
+}
+ui 'menu show_duplicates' 'wait 1500' 'dump du1.json'
+check du1.json "d['duplicates'] is not None and isinstance(d['duplicates']['groups'], list)" "the window of duplicates and other editions opens"
+ui "$(tap_shown du1.json duplicates close)" 'wait 600' 'dump du2.json'
+check du2.json "d['duplicates'] is None" "…and its Close closes it"
+ui 'menu correct first_album' 'wait 600' 'menu correct set album Phone Hits' 'wait 600' 'dump co1.json'
+check co1.json "d['correct'] is not None and d['correct']['changed'] == len(d['correct']['songs']) > 0" "the songs of an album, each with what will change"
+ui "$(tap_shown co1.json correct apply)" 'wait 1500' 'dump co2.json'
+check co2.json "d['correct'] is None and d['toast'] and d['toast_button'] is not None" "…corrected in the library, and the notice can take it back"
+ui "$(python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))["toast_button"]
+print(f"tap {x + w / 2:.0f} {y + h / 2:.0f}")' "$OUT/co2.json")" 'wait 1500' 'dump co3.json'
+check co3.json "any(w in (d['toast'] or '') for w in ('되돌렸', 'taken back'))" "…which it does"
+
 # (Helpers of the sections that follow.)
 pid() { $ADB shell pidof $PKG 2>/dev/null | tr -d '\r'; }
 log_has() { $ADB shell "run-as $PKG grep -q '$1' files/logs/oneum.log" </dev/null; }

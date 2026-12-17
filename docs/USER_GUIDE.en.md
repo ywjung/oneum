@@ -322,6 +322,22 @@ To listen with other sound settings through speakers than through headphones or 
 - Where you type text, as in the search field, Space, the arrows and Return are used for typing.
 - The same list is in Settings → Shortcuts.
 
+## Duplicates and Other Editions
+When a song is in the library more than once (copies of one file, the same recording in another format, another edition such as live or remastered), **File → Duplicates and Other Editions…** shows them together. **Compare Side by Side…** under "Other versions" in Song Info opens that song's group directly.
+
+- **What is grouped**: songs by the same artist whose titles are the same once the edition marks at their end (`(Live)`, `[2011 Remaster]`, `- Remastered` and the like) are left out. Another work, such as a remix, stays apart.
+- **Side by side**: choose a group to see the best sounding song at the top and the others with how they relate to it (**A copy of the same file**, **The same recording in another format**, **Another edition**), each with its path, album, length and quality. **Listen** plays that song at once (the queue becomes that song).
+- **Remove from Library**: asked once more in the window, then done. The song that stays (the top one, or the next one when the top one is removed) takes over the removed song's stars, heart, plays and places in playlists; the file stays as it is and is not taken in again by the next scan. **Undo** in the notice takes it back (until the app is quit).
+
+## Correct Album Details
+Corrects the **Album**, **Album Artist** and **Disc Number** of many songs at once. Choose songs in a song list and right-click → **Correct Album Details…** (or **Song → Correct Album Details…**), or use **Correct Album Details…** on an album's page.
+
+- **Three ways for each field**: **Keep** (left alone), **Change** (one value for all the chosen songs; an empty disc number means "no disc number"), **From the File** (an earlier correction is let go and the file's tag is used). When the songs all have the same value it is filled in; when they differ, the window says how many values they have.
+- **Preview**: before anything is applied, every song that changes is listed with what changes (`Album: Greatest Hitz → Greatest Hits`). **Correct n Songs** applies it, and **Undo** in the notice takes it back.
+- **Files are not changed**: corrections are kept in OnEum's library only. Search, albums and Song Info use the corrected values, and Song Info shows "Corrected in the library" with what the file says. If a file's tag changes to something else later, the correction is still used; once the file's tag says the same as the correction, the correction is let go. When a moved file is linked to its song, the correction goes with it.
+- **To bring songs together on one album**: songs without an album artist are told apart by their folder. To make songs from several folders one album, set the album artist to one value as well as the album.
+- Corrections are not part of the export described in "Taking Your History to Another Device".
+
 ## File Check
 In Settings → Library, **Check** under **File Check** reads every music file to its end. Files are only read; the results stay in the app's database, and a file that changes is checked again on its own.
 - **Integrity**: whether the file decodes to its end; for FLAC, whether the audio matches the MD5 the file carries (a checksum of the original audio); for formats that state their length exactly (FLAC, ALAC, WAV, AIFF, DSD), whether the end is missing. An MP3's stated length cannot be trusted, so an MP3 cut short is not told apart.

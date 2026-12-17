@@ -28,6 +28,39 @@ pub fn http_address(path: &std::path::Path) -> Option<&str> {
         .then_some(text)
 }
 
+/// What the listener corrected of a song's album details in the library (see
+/// `library::correct`): kept in the app's database and laid over what the file's tags
+/// say, never written to the file. `None` in a field: that field is as the file has
+/// it. A correction outlives a new tag in the file; it is let go once the file's tag
+/// says what it says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Correction {
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    /// The disc number; `Some(None)`: no disc number, whatever the file says.
+    pub disc: Option<Option<u32>>,
+}
+
+impl Correction {
+    /// Whether it corrects nothing.
+    pub fn is_empty(&self) -> bool {
+        self.album.is_none() && self.album_artist.is_none() && self.disc.is_none()
+    }
+
+    /// The correction without what the file's tags say already (`album`,
+    /// `album_artist`, `disc_no` as the file has them): those fields are let go.
+    pub fn beyond(&self, album: &str, album_artist: &str, disc_no: Option<u32>) -> Correction {
+        Correction {
+            album: self.album.clone().filter(|value| value != album),
+            album_artist: self
+                .album_artist
+                .clone()
+                .filter(|value| value != album_artist),
+            disc: self.disc.filter(|value| *value != disc_no),
+        }
+    }
+}
+
 /// ReplayGain values read from existing tags. Gains are in dB, peaks are linear (1.0 = full scale).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReplayGainTags {

@@ -829,7 +829,7 @@ ui 'wait 900'
 press_relink link-0
 ui 'wait 1200' 'dump rl6.json'
 press_relink undo
-ui 'wait 1500' 'dump rl7.json' 'key Escape' 'wait 300' 'quit'
+ui 'wait 1500' 'dump rl7.json' 'key Escape' 'wait 300'
 check rl0.json 'd["library_tracks"] == 21 and d["rows"] == 1' "a new song is in the library, and has a heart"
 check rl1.json 'd["library_tracks"] == 22 and len(d["relink"]["missing"]) == 1 and d["relink"]["chosen"] is None' "its file gone, File → Relink Missing Songs lists it"
 check rl2.json 'd["relink"]["chosen"] == d["relink"]["missing"][0] and [c[1] for c in d["relink"]["candidates"]] == ["SameTitle"]' "…and offers the file with its title by its artist"
@@ -837,4 +837,67 @@ check rl3.json 'd["library_tracks"] == 21 and d["relink"]["missing"] == [] and "
 check rl5.json 'd["library_tracks"] == 22 and len(d["relink"]["missing"]) == 1' "…which takes the link back: the song is missing again"
 check rl6.json 'd["relink"]["missing"] == [] and d["relink"]["last"] is not None and "undo" in d["relink"]["shown"]' "linked once more, the window names the link and has a button to take it back"
 check rl7.json 'd["library_tracks"] == 22 and len(d["relink"]["missing"]) == 1 and d["relink"]["last"] is None' "…and that button takes it back as well"
+
+echo "== songs in the library more than once"
+# A copy of a song in another folder: File ▸ Duplicates and Other Editions lists the
+# two side by side; the copy taken out (asked first, in the window) hands its heart to
+# the one that stays and is passed by at the next scan; the notice's Undo puts it back.
+# No music file is touched.
+DUP="$MUSIC/dup"
+mkdir -p "$DUP"
+cp "$MUSIC/아이유/꽃갈피/02 꽃.flac" "$DUP/02 꽃.flac"
+files_sum() { find "$MUSIC" -type f -exec md5 -q {} + | sort | md5 -q; }
+files_before=$(files_sum)
+press_in() { # press_in <window> <name, or the start of one>
+  ui 'dump pw.json'
+  ui "$(python3 -c 'import json, sys
+shown = json.load(open(sys.argv[1]))[sys.argv[2]]["shown"]
+x, y, w, h = next(at for name, at in sorted(shown.items()) if name.startswith(sys.argv[3]))
+print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/pw.json" "$1" "$2")" 'wait 300'
+}
+ui 'menu rescan' 'wait 3000' 'menu show_duplicates' 'wait 1500' 'dump du1.json'
+press_in duplicates group-0
+ui 'wait 300' 'dump du2.json'
+copy_index=$(python3 -c 'import json, sys
+songs = json.load(open(sys.argv[1]))["duplicates"]["groups"][0]
+print([kin for _, kin in songs].index("Copy"))' "$PROFILE/du2.json")
+press_in duplicates "remove-$copy_index"
+ui 'wait 300' 'dump du3.json'
+press_in duplicates "confirm-$copy_index"
+ui 'wait 1500' 'dump du4.json' 'key Escape' 'wait 400' 'dump du5.json'
+ui 'menu rescan' 'wait 2500' 'dump du6.json'
+ui "$(python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))["toast_button"]
+print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/du5.json")" 'wait 1500' 'dump du7.json'
+check du1.json 'd["library_tracks"] == 23 and len(d["duplicates"]["groups"]) == 1 and [k for _, k in d["duplicates"]["groups"][0]] == ["First", "Copy"]' "File ▸ Duplicates and Other Editions lists the song and its copy"
+check du2.json 'd["duplicates"]["chosen"] is not None and "preview-0" in d["duplicates"]["shown"] and "remove-1" in d["duplicates"]["shown"]' "…side by side, each to be listened to and taken out"
+check du3.json 'd["duplicates"]["asking"] is not None and d["library_tracks"] == 23' "…taking one out is asked first"
+check du4.json 'd["library_tracks"] == 22 and "꽃" in (d["toast"] or "") and d["duplicates"]["groups"] == []' "…and done: the copy is out, the notice says so"
+check du6.json 'd["library_tracks"] == 22' "…and a scan passes its file by"
+check du7.json 'd["library_tracks"] == 23 and d["toast"]' "the notice's Undo puts it back"
+[ "$(files_sum)" = "$files_before" ] && echo "  ok   no music file was touched" || { echo "  FAIL a music file changed"; exit 1; }
+
+echo "== album details corrected in the library"
+# Four songs chosen in the song list; Song ▸ Correct Album Details: the album and the
+# disc number set for all of them, every song shown with what changes before anything
+# is; applied, the songs are found under the new album; the files are as they were;
+# the notice's Undo gives the songs what they had.
+# (All Songs by the script's command: a pinned album lies where its row was.)
+ui 'menu go_songs' 'wait 300' 'click 200 20' 'wait 200' 'text album:"greatest hits"' 'wait 500' \
+   'click 400 93' 'wait 200' 'key a cmd' 'wait 300' 'menu song_correct_album' 'wait 600' 'dump co1.json' \
+   'menu correct set album Smoke Hits' 'menu correct set disc 2' 'wait 600' 'dump co2.json'
+press_in correct apply
+ui 'wait 1500' 'dump co3.json' 'click 200 20' 'wait 200' 'key a cmd' 'text album:"smoke hits"' 'wait 500' 'dump co4.json'
+ui "$(python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))["toast_button"]
+print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/co4.json")" 'wait 1500' 'click 200 20' 'wait 200' 'key a cmd' 'text album:"smoke hits"' 'wait 500' 'dump co5.json' \
+   'click 200 20' 'wait 100' 'key Escape' 'wait 300'
+check co1.json 'len(d["correct"]["songs"]) == 4 and d["correct"]["album"]["text"] == "Greatest Hits" and d["correct"]["changed"] == 0' "Song ▸ Correct Album Details opens for the four chosen songs, nothing changed yet"
+check co2.json 'd["correct"]["changed"] == 4 and d["correct"]["lines"][0]["changes"] == [["Greatest Hits", "Smoke Hits"], ["—", "2"]]' "…every song is shown with what will change"
+check co3.json 'd["correct"] is None and "4" in (d["toast"] or "")' "…applied, and the notice says how many"
+check co4.json 'd["rows"] == 4' "…the songs are found under the corrected album"
+check co5.json 'd["rows"] == 0' "the notice's Undo gives them what they had"
+[ "$(files_sum)" = "$files_before" ] && echo "  ok   the files are as they were" || { echo "  FAIL a music file changed"; exit 1; }
+rm -rf "$DUP"
+ui 'quit'
 echo "SMOKE TEST PASSED"

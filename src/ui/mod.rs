@@ -9,7 +9,9 @@ pub(crate) mod accessible;
 mod art;
 mod automation;
 mod background;
+mod correct;
 mod dialogs;
+mod duplicates;
 mod equalizer;
 mod guide;
 #[cfg(any(target_os = "android", test))]
@@ -346,6 +348,11 @@ enum Action {
     NewSmart,
     /// Open the window in which a missing song is linked to a file, on this song.
     RelinkMissing(TrackId),
+    /// Open the window of the songs that are in the library more than once (on the
+    /// group of this song, if it is in one).
+    ShowDuplicates(Option<TrackId>),
+    /// Open the window that corrects the album details of these songs.
+    CorrectAlbum(Vec<TrackId>),
     /// Put a smart playlist's search into the search field of the song list.
     EditSmart(String),
     /// Pin to the sidebar, or unpin if pinned.
@@ -396,6 +403,8 @@ enum ToastAction {
     },
     /// Takes back a link the listener made between a missing song and a file.
     UndoRelink(std::sync::Arc<crate::library::relink::Relinked>),
+    /// Takes back what was corrected of songs' album details.
+    UndoCorrection(std::sync::Arc<crate::library::correct::Corrected>),
 }
 
 /// Results of background work started by the UI.
@@ -406,6 +415,17 @@ enum AppEvent {
     RelinkCandidates(TrackId, Vec<crate::library::relink::Candidate>),
     /// A missing song was linked to a file (or could not be).
     Relinked(Result<Box<crate::library::relink::Relinked>, LibraryError>),
+    /// The songs that are in the library more than once were found.
+    DuplicatesFound(Vec<crate::library::duplicates::Group>),
+    /// Songs' album details were corrected (or could not be).
+    Corrected(Result<Box<crate::library::correct::Corrected>, LibraryError>),
+    /// A correction was taken back (or could not be).
+    CorrectionUndone(
+        Arc<crate::library::correct::Corrected>,
+        Result<(), LibraryError>,
+    ),
+    /// A copy was taken out of the library (or could not be).
+    Folded(Result<Box<crate::library::relink::Relinked>, LibraryError>),
     /// A link was taken back (or could not be).
     RelinkUndone(
         Arc<crate::library::relink::Relinked>,
@@ -491,6 +511,7 @@ enum UiRequest {
     NewPlaylist,
     NewSmartPlaylist,
     RelinkMissing,
+    Duplicates,
     ImportPlaylist,
     Find,
     GoToCurrent,
@@ -510,6 +531,7 @@ enum UiRequest {
     SongToggleFavorite,
     SongShowInFinder,
     SongInfo,
+    SongCorrectAlbum,
 }
 
 impl UiRequest {
@@ -524,6 +546,7 @@ impl UiRequest {
             | Self::NewPlaylist
             | Self::NewSmartPlaylist
             | Self::RelinkMissing
+            | Self::Duplicates
             | Self::ImportPlaylist
             | Self::Find
             | Self::GoToCurrent
@@ -536,7 +559,8 @@ impl UiRequest {
             | Self::PlaylistRename
             | Self::PlaylistExport
             | Self::PlaylistDelete
-            | Self::SongInfo => true,
+            | Self::SongInfo
+            | Self::SongCorrectAlbum => true,
             Self::ToggleMute
             | Self::SongPlay
             | Self::SongPlayNext
@@ -730,6 +754,10 @@ pub struct OneumApp {
     toast_button_at: Option<egui::Rect>,
     /// The window in which a missing song is linked to a file, while it is open.
     relink: Option<relink::RelinkWindow>,
+    /// The window of the songs that are in the library more than once.
+    duplicates: Option<duplicates::DuplicatesWindow>,
+    /// The window that corrects songs' album details.
+    correct: Option<correct::CorrectWindow>,
     /// The songs whose file is gone, and the library generation they are of.
     missing: (Option<u64>, Vec<Arc<Track>>),
     /// How many songs are missing, as of a library generation (see `missing_count`).
@@ -951,6 +979,8 @@ impl OneumApp {
             smart_editor: None,
             toast_button_at: None,
             relink: None,
+            duplicates: None,
+            correct: None,
             missing: (None, Vec::new()),
             missing_count: (None, 0),
             last_relink: None,
@@ -1134,6 +1164,8 @@ impl OneumApp {
                 MenuAction::NewPlaylist => UiRequest::NewPlaylist,
                 MenuAction::NewSmartPlaylist => UiRequest::NewSmartPlaylist,
                 MenuAction::RelinkMissing => UiRequest::RelinkMissing,
+                MenuAction::Duplicates => UiRequest::Duplicates,
+                MenuAction::SongCorrectAlbum => UiRequest::SongCorrectAlbum,
                 MenuAction::ImportPlaylist => UiRequest::ImportPlaylist,
                 MenuAction::Find => UiRequest::Find,
                 MenuAction::GoToCurrent => UiRequest::GoToCurrent,
@@ -1382,6 +1414,12 @@ impl OneumApp {
                 AppEvent::Relinked(Ok(linked)) => self.relinked(*linked),
                 AppEvent::Relinked(Err(error)) => self.relink_failed(&error),
                 AppEvent::RelinkUndone(linked, done) => self.relink_undone(linked, done),
+                AppEvent::DuplicatesFound(groups) => self.duplicates_found(groups),
+                AppEvent::Folded(Ok(folded)) => self.copy_folded(*folded),
+                AppEvent::Folded(Err(error)) => self.fold_failed(&error),
+                AppEvent::Corrected(Ok(done)) => self.corrected(*done),
+                AppEvent::Corrected(Err(error)) => self.correct_failed(&error),
+                AppEvent::CorrectionUndone(done, result) => self.correction_undone(done, result),
                 AppEvent::PlaylistImported(Err(error)) => {
                     tracing::warn!("playlist import failed: {error}");
                     self.warn_toast(self.s().notice_import_failed);
@@ -1566,6 +1604,7 @@ impl OneumApp {
             }
             UiRequest::SongShowInFinder => Action::Reveal(focus),
             UiRequest::SongInfo => Action::ShowInfo(focus),
+            UiRequest::SongCorrectAlbum => Action::CorrectAlbum(tracks),
             _ => return,
         };
         self.apply(action);
@@ -1659,6 +1698,7 @@ impl OneumApp {
             }
             UiRequest::NewSmartPlaylist => self.open_smart_editor(None),
             UiRequest::RelinkMissing => self.open_relink(None),
+            UiRequest::Duplicates => self.open_duplicates(None),
             UiRequest::ImportPlaylist => self.pick_playlist_to_import(),
             // (Not behind a sheet that is open over the window, as not behind a question
             // or a form: the keyboard would go to the search field under it, and what
@@ -1717,7 +1757,8 @@ impl OneumApp {
             | UiRequest::SongAddToQueue
             | UiRequest::SongToggleFavorite
             | UiRequest::SongShowInFinder
-            | UiRequest::SongInfo => self.song_command(request),
+            | UiRequest::SongInfo
+            | UiRequest::SongCorrectAlbum => self.song_command(request),
         }
     }
 
@@ -3177,6 +3218,8 @@ impl OneumApp {
             Action::EditSmart(name) => self.open_smart_editor(Some(&name)),
             Action::NewSmart => self.open_smart_editor(None),
             Action::RelinkMissing(song) => self.open_relink(Some(song)),
+            Action::ShowDuplicates(song) => self.open_duplicates(song),
+            Action::CorrectAlbum(songs) => self.open_correct(songs),
             Action::Sort(key) => {
                 let state = self.views.entry(self.nav.clone()).or_default();
                 state.sort = match state.sort {
@@ -3857,6 +3900,10 @@ impl OneumApp {
                             self.go(Nav::Stats);
                             continue;
                         }
+                        "go_songs" => {
+                            self.go(Nav::Songs);
+                            continue;
+                        }
                         // The periods of the statistics page that are years of the
                         // calendar, and the one it opens with.
                         "stats_this_year" => {
@@ -3880,6 +3927,16 @@ impl OneumApp {
                         }
                         _ => {}
                     }
+                    // The windows of duplicates and of corrections, as their
+                    // controls do it (see `duplicates_script`, `correct_script`).
+                    if let Some(command) = id.strip_prefix("dup ") {
+                        self.duplicates_script(command);
+                        continue;
+                    }
+                    if let Some(command) = id.strip_prefix("correct ") {
+                        self.correct_script(command);
+                        continue;
+                    }
                     let request = match id.as_str() {
                         "song_play" => Some(UiRequest::SongPlay),
                         "song_play_next" => Some(UiRequest::SongPlayNext),
@@ -3889,6 +3946,8 @@ impl OneumApp {
                         "toggle_mute" => Some(UiRequest::ToggleMute),
                         "new_smart_playlist" => Some(UiRequest::NewSmartPlaylist),
                         "relink_missing" => Some(UiRequest::RelinkMissing),
+                        "show_duplicates" => Some(UiRequest::Duplicates),
+                        "song_correct_album" => Some(UiRequest::SongCorrectAlbum),
                         "playlist_rename" => Some(UiRequest::PlaylistRename),
                         "playlist_delete" => Some(UiRequest::PlaylistDelete),
                         "toggle_queue" => Some(UiRequest::ToggleQueue),
@@ -4126,6 +4185,8 @@ impl OneumApp {
         });
         state["smart_editor"] = self.smart_editor_state();
         state["relink"] = self.relink_state();
+        state["duplicates"] = self.duplicates_state();
+        state["correct"] = self.correct_state();
         // (Of the notice that shows now, if it has a button.)
         let has_button = self
             .toast
@@ -4961,6 +5022,8 @@ impl eframe::App for OneumApp {
             self.folder_form_window(&ctx);
             self.smart_editor_window(&ctx);
             self.relink_window(&ctx);
+            self.duplicates_window(&ctx);
+            self.correct_window(&ctx);
             for action in actions {
                 self.apply(action);
             }
@@ -5234,6 +5297,7 @@ t8  INFO memory: mappings=3100 this run\n";
             R::NewPlaylist,
             R::NewSmartPlaylist,
             R::RelinkMissing,
+            R::Duplicates,
             R::ImportPlaylist,
             R::Find,
             R::GoToCurrent,
@@ -5247,6 +5311,7 @@ t8  INFO memory: mappings=3100 this run\n";
             R::PlaylistExport,
             R::PlaylistDelete,
             R::SongInfo,
+            R::SongCorrectAlbum,
         ];
         let for_songs = [
             R::ToggleMute,

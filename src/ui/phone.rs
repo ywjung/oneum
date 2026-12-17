@@ -476,6 +476,10 @@ enum Window {
     SmartEditor,
     /// Where a missing song is linked to a file.
     Relink,
+    /// The songs that are in the library more than once.
+    Duplicates,
+    /// Where songs' album details are corrected.
+    Correct,
 }
 
 /// Those windows, in the order they are drawn in: a later one lies over an earlier one,
@@ -483,11 +487,13 @@ enum Window {
 /// [`OneumApp::phone_frame`] draws them from this list and the system's Back goes
 /// through it from its end, so that the two cannot come apart: a window that is added
 /// here is drawn, and is what Back closes before anything behind it.
-const WINDOWS: [Window; 4] = [
+const WINDOWS: [Window; 6] = [
     Window::Dialog,
     Window::FolderForm,
     Window::SmartEditor,
     Window::Relink,
+    Window::Duplicates,
+    Window::Correct,
 ];
 
 /// What is open on these screens, as far as the system's Back and the keys that act
@@ -1543,6 +1549,17 @@ impl OneumApp {
                 self.phone.player_open = false;
                 self.open_relink(None);
             }
+            UiRequest::Duplicates => {
+                self.phone.player_open = false;
+                self.open_duplicates(None);
+            }
+            // (No key chooses songs in a list here: the song that plays.)
+            UiRequest::SongCorrectAlbum => {
+                if let Some(track) = current {
+                    self.phone.player_open = false;
+                    self.open_correct(vec![track]);
+                }
+            }
             UiRequest::NewSmartPlaylist => {
                 self.phone.player_open = false;
                 if self.phone.tab != Tab::Playlists {
@@ -1705,6 +1722,8 @@ impl OneumApp {
             Window::FolderForm => self.folder_form_window(ctx),
             Window::SmartEditor => self.smart_editor_window(ctx),
             Window::Relink => self.relink_window(ctx),
+            Window::Duplicates => self.duplicates_window(ctx),
+            Window::Correct => self.correct_window(ctx),
         }
     }
 
@@ -1714,6 +1733,8 @@ impl OneumApp {
             Window::FolderForm => self.folder_form.is_some(),
             Window::SmartEditor => self.smart_editor_open(),
             Window::Relink => self.relink_open(),
+            Window::Duplicates => self.duplicates_open(),
+            Window::Correct => self.correct_open(),
         }
     }
 
@@ -1724,6 +1745,8 @@ impl OneumApp {
             Window::FolderForm => self.folder_form = None,
             Window::SmartEditor => self.smart_editor = None,
             Window::Relink => self.relink = None,
+            Window::Duplicates => self.duplicates = None,
+            Window::Correct => self.correct = None,
         }
     }
 
@@ -2798,6 +2821,7 @@ impl OneumApp {
         };
         let title = lists::album_title(&album, &self.snapshot, s.unknown_album).to_string();
         let side = (ui.available_width() * 0.56).clamp(140.0, 280.0);
+        let mut correct = None;
         ui.add_space(8.0);
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
@@ -2830,7 +2854,19 @@ impl OneumApp {
                         .halign(Align::Center),
                 );
             });
+            ui.add_space(4.0);
+            if ui.button(s.menu_correct_album).clicked() {
+                let tracks: Vec<TrackId> = album
+                    .tracks
+                    .iter()
+                    .filter_map(|&i| self.snapshot.tracks.get(i as usize).map(|t| t.id))
+                    .collect();
+                correct = Some(tracks);
+            }
         });
+        if let Some(tracks) = correct {
+            self.open_correct(tracks);
+        }
     }
 
     /// The song rows of a list.
@@ -3590,6 +3626,7 @@ impl OneumApp {
         let mut import_apple = false;
         let (mut export_data, mut import_data) = (false, false);
         let mut open_relink = false;
+        let mut open_duplicates = false;
         let missing = self.missing_count();
         let missing_text = self.lang.missing_songs(missing);
         let mut link_folder = false;
@@ -3893,12 +3930,24 @@ impl OneumApp {
                                 );
                             });
                         }
+                        // Songs that are in the library more than once (after
+                        // the rest: nothing above it moves).
+                        ui.add_space(14.0);
+                        widgets::section_title(ui, s.dup_section);
+                        widgets::card(ui, |ui| {
+                            widgets::setting_row(ui, s.dup_title, Some(s.dup_hint), true, |ui| {
+                                open_duplicates = ui.button(s.dup_open).clicked();
+                            });
+                        });
                     });
                 });
                 ui.add_space(16.0);
             });
         if open_relink {
             self.open_relink(None);
+        }
+        if open_duplicates {
+            self.open_duplicates(None);
         }
         if show_damaged {
             self.phone_show_search("check:damaged");
@@ -5208,6 +5257,12 @@ impl OneumApp {
                     self.undo_relink(linked);
                     run_left_a_toast = true;
                 }
+                ToastAction::UndoCorrection(done) => {
+                    // (What comes of it takes the strip's place.)
+                    self.toast = None;
+                    self.undo_correction(done);
+                    run_left_a_toast = true;
+                }
                 ToastAction::ImportAgain { folder } => {
                     let kind = if folder {
                         crate::platform::PickKind::Folder
@@ -6007,6 +6062,8 @@ mod tests {
             steps,
             [
                 Back::Popup,
+                Back::Window(Window::Correct),
+                Back::Window(Window::Duplicates),
                 Back::Window(Window::Relink),
                 Back::Window(Window::SmartEditor),
                 Back::Window(Window::FolderForm),

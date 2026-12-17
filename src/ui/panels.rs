@@ -1357,6 +1357,12 @@ impl OneumApp {
                     self.undo_relink(linked);
                     run_left_a_toast = true;
                 }
+                ToastAction::UndoCorrection(done) => {
+                    // (What comes of it takes the strip's place.)
+                    self.toast = None;
+                    self.undo_correction(done);
+                    run_left_a_toast = true;
+                }
                 ToastAction::ImportAgain { folder } => {
                     let kind = if folder {
                         crate::platform::PickKind::Folder
@@ -2753,6 +2759,20 @@ impl OneumApp {
                             }
                             ui.label(RichText::new(what).small().color(dim));
                         });
+                    }
+                    ui.add_space(4.0);
+                    if ui.button(s.dup_compare).clicked() {
+                        actions.push(Action::ShowDuplicates(Some(track.id)));
+                    }
+                }
+                // What the listener corrected of the album details in the library,
+                // and what the file says.
+                if let Some(file) = self.core.library.file_album(track.id) {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(s.info_corrected).small().color(dim));
+                    ui.add_space(2.0);
+                    for line in self.lang.file_album_lines(&file, &track) {
+                        ui.add(egui::Label::new(RichText::new(line).small().color(dim)).wrap());
                     }
                 }
                 // What the engine is doing with the track that is playing right now.

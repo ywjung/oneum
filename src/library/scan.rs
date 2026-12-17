@@ -2837,15 +2837,14 @@ fn relink_moved(
     let (gone, found, older) = {
         let state = lock(&inner.state);
         let listed: HashSet<TrackId> = missing.iter().chain(new_ids).copied().collect();
-        let track = |id: &TrackId| state.tracks.get(id).map(|entry| Arc::clone(&entry.track));
+        let track = |id: &TrackId| state.tracks.get(id).map(super::Entry::as_file);
         let mut gone: Vec<Arc<Track>> = missing.iter().filter_map(track).collect();
         gone.extend(
             state
                 .tracks
                 .values()
-                .map(|entry| &entry.track)
-                .filter(|t| !t.available && !listed.contains(&t.id))
-                .cloned(),
+                .map(super::Entry::as_file)
+                .filter(|t| !t.available && !listed.contains(&t.id)),
         );
         let now = Instant::now();
         let mut found_ids: Vec<TrackId> = new_ids.to_vec();
@@ -2872,9 +2871,8 @@ fn relink_moved(
             state
                 .tracks
                 .values()
-                .map(|entry| &entry.track)
+                .map(super::Entry::as_file)
                 .filter(|t| t.available && !recent.contains(&t.id) && !listed.contains(&t.id))
-                .cloned()
                 .collect()
         };
         (gone, found, older)
@@ -2923,7 +2921,7 @@ fn relink_moved(
                     super::note_merged(inner, take, keep);
                     let mut state = lock(&inner.state);
                     state.remove(take);
-                    state.insert(row.track, row.art_from_folder);
+                    state.insert_stored(row);
                     relinked.done.insert(keep);
                     if confirmed.contains(&keep) && came.contains(&take) {
                         relinked.found_here.push(keep);
@@ -2946,7 +2944,7 @@ fn relink_moved(
                     super::note_merged(inner, gone, keep);
                     let mut state = lock(&inner.state);
                     state.remove(gone);
-                    state.insert(row.track, row.art_from_folder);
+                    state.insert_stored(row);
                     relinked.done.insert(gone);
                 }
                 Ok(None) => {}
@@ -3489,14 +3487,13 @@ fn hand_loose_to_copies(
         let state = lock(&inner.state);
         let leaving: Vec<Arc<Track>> = deleted
             .iter()
-            .filter_map(|id| state.tracks.get(id).map(|entry| Arc::clone(&entry.track)))
+            .filter_map(|id| state.tracks.get(id).map(super::Entry::as_file))
             .collect();
         let staying: Vec<Arc<Track>> = state
             .tracks
             .values()
-            .map(|entry| &entry.track)
+            .map(super::Entry::as_file)
             .filter(|track| track.available && !deleted.contains(&track.id))
-            .cloned()
             .collect();
         (leaving, staying)
     };
@@ -3517,7 +3514,7 @@ fn hand_loose_to_copies(
                 super::note_merged(inner, left, keep);
                 let mut state = lock(&inner.state);
                 state.remove(left);
-                state.insert(row.track, row.art_from_folder);
+                state.insert_stored(row);
                 handed.insert(left);
             }
             Ok(None) => {}
