@@ -155,8 +155,8 @@ pub fn ask_all_files_access() {}
 
 /// Tries again to reach linked folders that could not be reached: nothing to do on a
 /// desk.
-pub fn reach_linked_folders() -> bool {
-    false
+pub fn reach_linked_folders() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+    Vec::new()
 }
 
 /// Forgets the right to read a linked folder (see [`restore_linked_folders`]).

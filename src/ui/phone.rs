@@ -4134,9 +4134,7 @@ impl OneumApp {
             self.dialog = Some(super::dialogs::Dialog::RemoveFolder(id, path));
         }
         if rescan {
-            // A drive that was plugged in since the app started: its linked folders
-            // can be read again from here on.
-            crate::platform::files::reach_linked_folders();
+            super::reach_linked_folders(&self.events_tx);
             self.announce_scan = true;
             self.core.library.rescan();
         }

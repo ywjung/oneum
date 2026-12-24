@@ -7,6 +7,7 @@
 //! there brings it back on later runs. The bookmarks are kept in the app's data folder.
 //!
 //! Outside the sandbox none of this is done: nothing is kept, nothing has to be reached.
+use crate::platform::apple::links::still_to_reach;
 use crate::platform::{PickKind, PickRequest};
 use objc2::rc::Retained;
 use objc2_foundation::{
@@ -444,7 +445,10 @@ fn reach(link: &Link) -> Option<(PathBuf, Option<String>)> {
     }
     // A bookmark that has aged is made anew while the place can be reached.
     let fresh = stale.as_bool().then(|| bookmark_of(&now)).flatten();
-    lock(&REACHED).push((link.path.clone(), given.then_some(url)));
+    let mut reached = lock(&REACHED);
+    // (What stood for this link without the right, from a try before this one, goes.)
+    reached.retain(|(path, url)| url.is_some() || *path != link.path);
+    reached.push((link.path.clone(), given.then_some(url)));
     Some((now, fresh))
 }
 
@@ -458,36 +462,48 @@ pub fn restore_linked_folders(data_dir: &Path) -> Vec<(PathBuf, Option<PathBuf>)
     if !in_sandbox() {
         return Vec::new();
     }
+    let links = load_links();
+    tracing::info!(links = links.len(), "running in the App Sandbox");
+    reach_and_keep(links)
+}
+
+/// Reaches `links` (each is one of the list) and keeps in the list what the system
+/// said of them: a fresh bookmark for one that has aged, the new place of what was
+/// moved. Says for each folder where it was and where it is now, as
+/// [`restore_linked_folders`] does.
+fn reach_and_keep(links: Vec<Link>) -> Vec<(PathBuf, Option<PathBuf>)> {
+    // (Asked of the system before the list is held: see `CHANGING`.)
+    let answers: Vec<_> = links
+        .into_iter()
+        .map(|link| {
+            let answer = reach(&link);
+            (link, answer)
+        })
+        .collect();
     let _one = lock(&CHANGING);
     let mut links = load_links();
-    tracing::info!(links = links.len(), "running in the App Sandbox");
     let mut changed = false;
     let mut found = Vec::new();
-    for link in &mut links {
+    for (link, answer) in answers {
         let was = PathBuf::from(&link.path);
-        let Some((now, fresh)) = reach(link) else {
-            if !link.file {
-                found.push((was, None));
-            }
-            continue;
-        };
-        if let Some(fresh) = fresh {
-            link.bookmark = fresh;
-            changed = true;
-        }
-        // What was moved is kept under its new place (the library follows a folder).
-        if now != was {
-            let spelled = now.to_string_lossy().into_owned();
+        let now = answer.map(|(now, fresh)| {
+            // What was moved is kept under its new place (the library follows a
+            // folder).
+            let spelled = if now == was {
+                link.path.clone()
+            } else {
+                now.to_string_lossy().into_owned()
+            };
+            changed |= note_place(&mut links, &link, &spelled, fresh);
             for reached in lock(&REACHED).iter_mut() {
                 if reached.0 == link.path {
                     reached.0.clone_from(&spelled);
                 }
             }
-            link.path = spelled;
-            changed = true;
-        }
+            now
+        });
         if !link.file {
-            found.push((was, Some(now)));
+            found.push((was, now));
         }
     }
     if changed {
@@ -496,20 +512,49 @@ pub fn restore_linked_folders(data_dir: &Path) -> Vec<(PathBuf, Option<PathBuf>)
     found
 }
 
-/// Tries again to reach what could not be reached so far in this run (a drive that was
-/// plugged in after the app started). Says whether something was reached.
-pub fn reach_linked_folders() -> bool {
-    if !in_sandbox() {
+/// Writes into the list that what `link` leads to is at `now`, and its `fresh`
+/// bookmark where the one it had has aged. Says whether the list changed: not where
+/// the link has gone from it meanwhile, or was made anew.
+fn note_place(links: &mut [Link], link: &Link, now: &str, fresh: Option<String>) -> bool {
+    let kept = links
+        .iter_mut()
+        .find(|kept| kept.path == link.path && kept.bookmark == link.bookmark);
+    let Some(kept) = kept else {
         return false;
+    };
+    let changed = kept.path != now || fresh.is_some();
+    kept.path = now.to_string();
+    if let Some(fresh) = fresh {
+        kept.bookmark = fresh;
     }
-    let mut any = false;
-    for link in load_links() {
-        if lock(&REACHED).iter().any(|(path, _)| *path == link.path) {
-            continue;
-        }
-        any |= reach(&link).is_some();
+    changed
+}
+
+/// Tries again to reach what could not be reached so far in this run (a drive that was
+/// plugged in after the app started). Says which folders are at another place than
+/// the one they were kept under, and where: the library is to follow them
+/// (`Library::follow_folder`), as it does at the start of the app.
+pub fn reach_linked_folders() -> Vec<(PathBuf, PathBuf)> {
+    if !in_sandbox() {
+        return Vec::new();
     }
-    any
+    let mut links = load_links();
+    {
+        let reached = lock(&REACHED);
+        links.retain(|link| {
+            still_to_reach(
+                &link.path,
+                reached
+                    .iter()
+                    .map(|(path, url)| (path.as_str(), url.is_some())),
+            )
+        });
+    }
+    reach_and_keep(links)
+        .into_iter()
+        .filter_map(|(was, now)| Some((was, now?)))
+        .filter(|(was, now)| was != now)
+        .collect()
 }
 
 /// `folder` was taken into the library: from here on its link stands for what lies in
@@ -852,6 +897,37 @@ mod tests {
         assert!(!drop_links_at(&mut links, outer, outer));
     }
 
+    /// What the system says of a link that is reached is kept, also when it is reached
+    /// after the app has started (a drive that is plugged in then): where a folder
+    /// that was renamed is now, and the bookmark that takes the place of an aged one.
+    #[test]
+    fn the_new_place_of_a_link_is_written_into_the_list() {
+        let mut links = vec![
+            link_to("/Volumes/x/music", false),
+            link_to("/Volumes/y", false),
+        ];
+        let link = link_to("/Volumes/x/music", false);
+        // Where it was, by the bookmark it has: nothing to write.
+        assert!(!note_place(&mut links, &link, "/Volumes/x/music", None));
+        // Renamed.
+        assert!(note_place(&mut links, &link, "/Volumes/x/songs", None));
+        assert_eq!(places(&links), ["/Volumes/x/songs", "/Volumes/y"]);
+        assert_eq!(links[0].bookmark, "00");
+        // Its bookmark has aged.
+        let link = link_to("/Volumes/x/songs", false);
+        let fresh = Some("11".to_string());
+        assert!(note_place(&mut links, &link, "/Volumes/x/songs", fresh));
+        assert_eq!(links[0].bookmark, "11");
+        // Made anew while the system was asked (the folder was chosen again): what
+        // was said of the link before is not this one's.
+        assert!(!note_place(&mut links, &link, "/Volumes/z", None));
+        assert_eq!(places(&links), ["/Volumes/x/songs", "/Volumes/y"]);
+        // Forgotten meanwhile: it does not come back.
+        links.remove(0);
+        assert!(!note_place(&mut links, &link, "/Volumes/z", None));
+        assert_eq!(places(&links), ["/Volumes/y"]);
+    }
+
     /// A link is looked for again without the system mounting a volume or showing a
     /// window of its own for it (neither can be seen from here: only that it is asked
     /// so), and a folder of this Mac is still found that way.
@@ -895,7 +971,7 @@ mod tests {
         keep_access(&[dir.path().to_path_buf()]);
         assert_eq!(links_not_kept(), 0);
         assert!(restore_linked_folders(dir.path()).is_empty());
-        assert!(!reach_linked_folders());
+        assert!(reach_linked_folders().is_empty());
         folder_added(dir.path());
         forget_linked_folder(dir.path());
         assert!(!dir.path().join("linked-folders.json").exists());

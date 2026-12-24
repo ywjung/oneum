@@ -545,12 +545,25 @@ enum AppEvent {
     Reveal(PathBuf),
     /// A music folder was added.
     FolderAdded(PathBuf),
+    /// Linked music folders were found at another place: where each was, and is.
+    FoldersMoved(Vec<(PathBuf, PathBuf)>),
     /// A playlist was written to a file: how many entries, or that it could not be.
     PlaylistExported(Option<usize>),
     /// The log could not be written to the file the user is to keep.
     LogNotSaved,
     /// The user chose these in a file dialog that was shown for this.
     Picked(PickFor, Vec<PathBuf>),
+}
+
+/// Called before the music folders are read again at the listener's word: what was
+/// linked on a drive that was plugged in since the app started can be read from here
+/// on. A folder that is found at another place than it had is told as
+/// [`AppEvent::FoldersMoved`].
+fn reach_linked_folders(events: &Sender<AppEvent>) {
+    let moved = files::reach_linked_folders();
+    if !moved.is_empty() {
+        let _ = events.send(AppEvent::FoldersMoved(moved));
+    }
 }
 
 /// What a file dialog was shown for.
@@ -1212,6 +1225,7 @@ impl OneumApp {
         self.menu = None; // remove the old menu first (language change)
         let player = self.core.player.clone();
         let library = self.core.library.clone();
+        let events = self.events_tx.clone();
         let requests = self.ui_requests.clone();
         let ctx = ctx.clone();
         let dispatch: Arc<dyn Fn(MenuAction) + Send + Sync> = Arc::new(move |action| {
@@ -1247,9 +1261,7 @@ impl OneumApp {
                     return player.send(Command::SetRepeat(next_repeat(player.snapshot().repeat)));
                 }
                 MenuAction::Rescan => {
-                    // A drive that was plugged in since the app started: what was
-                    // linked on it can be read again from here on.
-                    files::reach_linked_folders();
+                    reach_linked_folders(&events);
                     return library.rescan();
                 }
                 MenuAction::ShowMainWindow => return window::show_main_window(),
@@ -1478,6 +1490,7 @@ impl OneumApp {
                     );
                     self.info_toast(self.lang.folder_added(&name));
                 }
+                AppEvent::FoldersMoved(moved) => self.follow_folders(&moved),
                 AppEvent::PlaylistExported(Some(count)) => {
                     self.info_toast(self.lang.playlist_exported(count));
                 }
@@ -2295,6 +2308,26 @@ impl OneumApp {
                 }
             })
         });
+    }
+
+    /// The library follows linked folders that were found at another place, as it does
+    /// when the app starts (see `app::run`): one that cannot be followed is at least
+    /// read at its new place.
+    fn follow_folders(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let library = self.core.library.clone();
+        for (was, now) in moved {
+            match library.follow_folder(was, now) {
+                Ok(keys) => {
+                    self.settings.follow_album_keys(&keys);
+                }
+                Err(error) => {
+                    tracing::warn!("a music folder that was moved cannot be followed: {error}");
+                    if let Err(error) = library.add_folder(now) {
+                        tracing::warn!("cannot add a linked folder at its new place: {error}");
+                    }
+                }
+            }
+        }
     }
 
     /// Shows a file dialog. What the user chooses arrives as [`AppEvent::Picked`] (at

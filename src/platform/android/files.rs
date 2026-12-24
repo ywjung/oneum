@@ -174,8 +174,8 @@ pub fn restore_linked_folders(_data_dir: &Path) -> Vec<(PathBuf, Option<PathBuf>
     Vec::new()
 }
 
-pub fn reach_linked_folders() -> bool {
-    false
+pub fn reach_linked_folders() -> Vec<(PathBuf, PathBuf)> {
+    Vec::new()
 }
 
 pub fn forget_linked_folder(_folder: &Path) {}

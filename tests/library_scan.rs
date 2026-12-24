@@ -6644,6 +6644,60 @@ fn a_library_follows_a_music_folder_that_was_moved() {
     assert_eq!(titles(&library), ["One", "Three", "Two"]);
     library.shutdown();
 
+    // While the library is open (its drive was away when the app started, and it had
+    // been renamed there): the same, and what was removed from it stays removed.
+    let (library, _) = Library::open_following(paths(), &home, &[]).unwrap();
+    rescan(&library);
+    let three = by_title(&library, "Three").id;
+    library.remove_tracks(&[three]);
+    assert_eq!(titles(&library), ["One", "Two"]);
+    let again = dir.path().join("Drive/Sounds");
+    fs::rename(&renamed, &again).unwrap();
+    rescan(&library);
+    assert!(!library.snapshot().get(ids[1]).unwrap().available);
+    // Not a folder of the library, nothing there, or another folder's place.
+    for (was, now) in [
+        (&linked, &again),
+        (&renamed, &dir.path().join("Drive/Nowhere")),
+        (&renamed, &own),
+        (&renamed, &own.join("Album")),
+        (&renamed, &home),
+    ] {
+        assert!(library.follow_folder(was, now).is_err(), "{was:?} {now:?}");
+    }
+    // (An album without an album artist is told by its folder: its key is another one
+    // now, and what is pinned by it has to be told.)
+    let before = library.snapshot().get(ids[1]).unwrap().album_key;
+    let changed = library.follow_folder(&renamed, &again).unwrap();
+    let now = library.snapshot().get(ids[1]).unwrap().album_key;
+    assert_ne!(before, now);
+    assert_eq!(changed, [(before, now)]);
+    wait_scan(&library);
+    let two = library
+        .snapshot()
+        .get(ids[1])
+        .cloned()
+        .expect("Two is gone");
+    assert!(two.available && two.favorite, "{two:?}");
+    assert!(two.path.starts_with(&again), "{}", two.path.display());
+    assert_eq!(titles(&library), ["One", "Two"], "a removed song came back");
+    let mut roots: Vec<_> = library.roots().into_iter().map(|root| root.path).collect();
+    roots.sort();
+    let mut expected = vec![own.clone(), again.clone()];
+    expected.sort();
+    assert_eq!(roots, expected);
+    assert!(library.roots().iter().all(|root| root.online));
+    assert_eq!(library.debug_tag_reads(), 0, "nothing is read again");
+    library.shutdown();
+    // The next run finds it there.
+    let (library, _) = Library::open_following(paths(), &home, &[]).unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["One", "Two"]);
+    assert!(library.snapshot().get(ids[1]).unwrap().available);
+    assert_eq!(library.debug_tag_reads(), 0, "nothing is read again");
+    library.shutdown();
+    let renamed = again;
+
     // Its new place is a music folder already: it cannot be followed there, and the
     // library opens as it was.
     let (library, _) =
@@ -6651,5 +6705,5 @@ fn a_library_follows_a_music_folder_that_was_moved() {
     let mut roots: Vec<_> = library.roots().into_iter().map(|root| root.path).collect();
     roots.sort();
     assert_eq!(roots, expected);
-    assert_eq!(library.snapshot().len(), 3);
+    assert_eq!(library.snapshot().len(), 2);
 }

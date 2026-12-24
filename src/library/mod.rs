@@ -16,6 +16,7 @@ pub mod correct;
 pub mod cue;
 pub mod details;
 pub mod duplicates;
+mod follow;
 #[cfg(test)]
 mod hostile;
 mod ident;

@@ -10,6 +10,7 @@
 //! for as long as the app runs; a bookmark made then brings that right back on later
 //! runs. The bookmarks are kept in the app's data folder.
 use super::{run_on_main, scene};
+use crate::platform::apple::links::still_to_reach;
 use crate::platform::{HandedOut, PickKind, PickRequest};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -667,7 +668,10 @@ fn reach(link: &LinkedFolder) -> Option<(PathBuf, Option<String>)> {
     };
     // A bookmark that has aged is made anew while the folder can be reached.
     let fresh = stale.as_bool().then(|| bookmark_of(&url)).flatten();
-    lock(&REACHED).push(Reached {
+    let mut reached = lock(&REACHED);
+    // (What stood for this folder without the right, from a try before this one, goes.)
+    reached.retain(|earlier| earlier.url.is_some() || earlier.path != link.path);
+    reached.push(Reached {
         path: link.path.clone(),
         url: scoped.then_some(url),
     });
@@ -713,20 +717,25 @@ pub fn restore_linked_folders(data_dir: &Path) -> Vec<(PathBuf, Option<PathBuf>)
 }
 
 /// Tries again to reach the linked folders that could not be reached so far in this
-/// run (a drive that was plugged in after the app started). Says whether one was
-/// reached. One that was moved meanwhile is followed the next time the app starts.
-pub fn reach_linked_folders() -> bool {
-    let mut any = false;
+/// run (a drive that was plugged in after the app started), or whose right the system
+/// did not give. One that was moved meanwhile is followed the next time the app
+/// starts: none is named here for the library to follow (as a Mac does).
+pub fn reach_linked_folders() -> Vec<(PathBuf, PathBuf)> {
     for link in load_links() {
-        if lock(&REACHED)
-            .iter()
-            .any(|reached| reached.path == link.path)
-        {
-            continue;
+        let still = {
+            let reached = lock(&REACHED);
+            still_to_reach(
+                &link.path,
+                reached
+                    .iter()
+                    .map(|reached| (reached.path.as_str(), reached.url.is_some())),
+            )
+        };
+        if still {
+            reach(&link);
         }
-        any |= reach(&link).is_some();
     }
-    any
+    Vec::new()
 }
 
 /// The folder of the app's bundle that holds its sample music (`assets/samples`):

@@ -1,5 +1,6 @@
 //! What macOS and iOS have in common: Foundation, CoreFoundation and the MediaPlayer
 //! framework. The modules of the two systems export these under their own names.
+pub mod links;
 pub mod locale;
 pub mod nowplaying;
 pub mod system;
