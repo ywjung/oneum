@@ -97,6 +97,7 @@ scripts/package-windows.sh
 `OnEum.exe`에는 아이콘(16~256px 아홉 가지)과 버전 정보가 들어갑니다. `build.rs`가 `assets/windows/oneum.rc`를 mingw-w64의 `windres`로 컴파일해 링크합니다.
 아이콘 파일은 `python3 scripts/gen-windows-icon.py`로 `assets/icon-1024.png`에서 만듭니다(Pillow 필요, 결과는 저장소에 들어 있음).
 패키징 스크립트는 실행 파일에 아이콘이 들어 있는지 검사하고, 없으면 실패합니다.
+링커가 붙이는 기호 이름에는 빌드한 컴퓨터의 홈 폴더가 `_Users_<이름>_…`의 모양으로 들어갑니다. 스크립트가 그 이름만 지우고(`strip --strip-symbol`), 폴더 이름이 어떤 모양으로든 남아 있으면 실패합니다(2026-12-25).
 (mac에서 `makensis`는 로케일이 설정되지 않은 셸에서 메모리 오류로 끝나므로 스크립트가 UTF-8 로케일로 실행합니다.)
 - 서명에 쓸 것을 주지 않으면 실행 파일도 설치 프로그램도 서명하지 않으므로 Windows SmartScreen 경고가 나옵니다(아래 "Windows 코드 서명").
 - 스크립트는 실행 파일이 컴파일러 런타임 DLL을 필요로 하지 않는지와 범용 C 런타임(UCRT)을 쓰는지만 검사합니다. **Windows에서 실행해 보는 단계는 없습니다** — 배포 전에 실제 Windows에서

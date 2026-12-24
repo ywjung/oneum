@@ -53,6 +53,16 @@ DONE=""
 trap 'rm -rf "$STAGE"; [ -z "$SIGN" ] || [ -n "$DONE" ] || rm -f "$ZIP" "$SETUP" dist/SHA256SUMS-windows.txt' EXIT
 mkdir -p "$STAGE/$NAME"
 cp "$EXE" "$STAGE/$NAME/OnEum.exe"
+# The names the linker gives the import libraries hold the folder they were made in, with
+# "_" for every other sign (_head__Users_<name>_...): release-paths.sh does not reach them.
+# Only those names go; the others stay for a report of a crash.
+HOME_NAME=$(printf '%s' "$HOME" | tr -c 'A-Za-z0-9' '_')
+x86_64-w64-mingw32-strip --wildcard --strip-symbol="*${HOME_NAME}_*" "$STAGE/$NAME/OnEum.exe"
+for name in "$HOME" "${HOME_NAME}_"; do
+  if grep -a -q -F -e "$name" "$STAGE/$NAME/OnEum.exe"; then
+    echo "the program names a folder of this computer" >&2; exit 1
+  fi
+done
 cp LICENSE "$STAGE/$NAME/LICENSE.txt"
 python3 scripts/gen-notices.py --windows "$STAGE/$NAME/THIRD_PARTY_NOTICES.md" >/dev/null
 python3 scripts/gen-licenses.py --windows "$STAGE/$NAME/THIRD_PARTY_LICENSES.txt" >/dev/null
