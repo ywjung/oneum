@@ -72,6 +72,19 @@ impl Correction {
         }
     }
 
+    /// Whether two files say the same of everything that is corrected here: what is
+    /// corrected of the one is then as wrong in the other.
+    pub(crate) fn corrects_alike(&self, one: &FileText, other: &FileText) -> bool {
+        (self.title.is_none() || one.title == other.title)
+            && (self.artist.is_none() || one.artist == other.artist)
+            && (self.album.is_none() || one.album == other.album)
+            && (self.album_artist.is_none() || one.album_artist == other.album_artist)
+            && (self.genre.is_none() || one.genre == other.genre)
+            && (self.year.is_none() || one.year == other.year)
+            && (self.disc.is_none() || one.disc_no == other.disc_no)
+            && (self.track.is_none() || one.track_no == other.track_no)
+    }
+
     /// Lays the correction over `track` (as its file has it). `compilation`: the
     /// file's compilation flag, which the album the song is put on is told by.
     pub(crate) fn lay_over(&self, track: &mut Track, compilation: bool) {

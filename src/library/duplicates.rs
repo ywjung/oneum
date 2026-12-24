@@ -4,7 +4,7 @@
 //! take a copy out of the library. Taking one out hands what was done with it to the
 //! one that stays, and can be taken back; no music file is touched.
 use super::relink::Relinked;
-use super::{Library, LibraryError, lock, note_merged};
+use super::{Library, LibraryError, cue, lock, note_merged, scan};
 use crate::model::{Track, TrackId};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +20,8 @@ const SAME_LENGTH_MS: u64 = 1_500;
 pub enum Kinship {
     /// The group's first song: the best sounding one.
     First,
-    /// A copy of the same file (the same sound, or the same size, length and format).
+    /// A copy of the same file (the same sound, or where that is not known of both the
+    /// same size, length and format).
     Copy,
     /// The same recording in another format (another codec, rate or bit depth, or
     /// another encoding of it).
@@ -125,17 +126,28 @@ fn sound_rank(track: &Track) -> impl Ord + use<> {
 fn kinship(first: &Track, song: &Track, print: impl Fn(TrackId) -> Option<[u8; 16]>) -> Kinship {
     let close = first.duration_ms.abs_diff(song.duration_ms) <= SAME_LENGTH_MS;
     let same_title = folded(&first.title) == folded(&song.title);
-    let prints = (print(first.id), print(song.id));
-    let same_sound = matches!(prints, (Some(a), Some(b)) if a == b);
-    let same_format = first.codec == song.codec
-        && first.sample_rate == song.sample_rate
-        && first.bit_depth == song.bit_depth;
-    // (A print is of the start of the sound: the lengths are to agree as well.)
-    if (same_sound && close)
-        || (same_format
+    let same_file = || {
+        // (Every track of a CUE sheet has the size of the file they all lie in: two of
+        // them are one stretch of it only where they have one number.)
+        let numbers = (
+            cue::track_number(&first.path),
+            cue::track_number(&song.path),
+        );
+        let same_stretch = !matches!(numbers, (Some(a), Some(b)) if a != b);
+        same_stretch
+            && first.codec == song.codec
+            && first.sample_rate == song.sample_rate
+            && first.bit_depth == song.bit_depth
             && first.file_size == song.file_size
-            && first.duration_ms.abs_diff(song.duration_ms) <= 500)
-    {
+            && first.duration_ms.abs_diff(song.duration_ms) <= 500
+    };
+    let copy = match (print(first.id), print(song.id)) {
+        // Where the sound of both is known, that is what tells, whatever else agrees.
+        // (A print is of the start of the sound: the lengths are to agree as well.)
+        (Some(a), Some(b)) => a == b && close,
+        _ => same_file(),
+    };
+    if copy {
         Kinship::Copy
     } else if close && same_title {
         Kinship::OtherFormat
@@ -232,17 +244,27 @@ impl Library {
     /// its plays, its places in playlists), as when a missing song is linked to a
     /// file (see [`Library::link_missing`]); and its file is passed by from now on
     /// (see [`Library::remove_tracks`]). The file is not touched. What is returned
-    /// takes it back ([`Library::unlink`]). Blocking.
+    /// takes it back ([`Library::unlink`]). `NotFound` where the file of `keep` is not
+    /// there: the copy may be the only one that can still be played. Blocking.
     pub fn fold_copy(&self, gone: TrackId, keep: TrackId) -> Result<Relinked, LibraryError> {
         if gone == keep || Library::is_remote(gone) || Library::is_remote(keep) {
             return Err(LibraryError::NotFound);
         }
-        let (Some(song), Some(_)) = (self.track(gone), self.track(keep)) else {
+        let (Some(song), Some(stays)) = (self.track(gone), self.track(keep)) else {
             return Err(LibraryError::NotFound);
         };
+        if !stays.available {
+            return Err(LibraryError::NotFound);
+        }
+        // (What the library says of a file is as of its last scan, as in
+        // `Library::link_missing`: the scan that is asked for here finds it gone.)
+        if !scan::file_is_there(&stays.path) {
+            self.rescan();
+            return Err(LibraryError::NotFound);
+        }
         let undo = {
             let mut db = lock(&self.inner.db);
-            let Some((row, undo)) = db.absorb_track_undoable(keep, gone)? else {
+            let Some((row, undo)) = db.fold_track_undoable(keep, gone)? else {
                 return Err(LibraryError::NotFound);
             };
             if let Err(err) = db.remember_removed_file(&song.path) {
@@ -339,6 +361,33 @@ mod tests {
         };
         assert_eq!(kin(1), Kinship::Copy);
         assert_eq!(kin(4), Kinship::OtherEdition);
+        // Two sounds that are known to differ are no copies, whatever else agrees.
+        let print = |id: TrackId| Some([id as u8; 16]);
+        let found = groups(&tracks, print);
+        let kin: Vec<Kinship> = found[0].songs.iter().map(|(_, kin)| *kin).collect();
+        assert!(!kin.contains(&Kinship::Copy), "{kin:?}");
+        // Nor are two tracks of one CUE sheet of one length: both have the size of the
+        // file they lie in. The same track of a copy of the sheet is one.
+        let track_of = |id: TrackId, path: &str, title: &str| {
+            let mut track = (*song(id, title, "FLAC", 200_000, 300_000_000)).clone();
+            track.path = path.into();
+            Arc::new(track)
+        };
+        let sheet = [
+            track_of(1, "/m/album.cue/01", "Song"),
+            track_of(2, "/m/album.cue/02", "Song (Live)"),
+            track_of(3, "/copy/album.cue/01", "Song"),
+        ];
+        let found = groups(&sheet, |_| None);
+        let kin: Vec<(TrackId, Kinship)> = found[0].songs.iter().map(|(t, k)| (t.id, *k)).collect();
+        assert_eq!(
+            kin,
+            [
+                (1, Kinship::First),
+                (3, Kinship::Copy),
+                (2, Kinship::OtherEdition),
+            ]
+        );
         // Songs that cannot be played, of a server, or of another artist are not in it.
         let mut gone = (*tracks[2]).clone();
         gone.available = false;

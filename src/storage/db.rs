@@ -4,7 +4,7 @@
 //! track table and talks to this type through a mutex. All user-provided values are bound
 //! as parameters. SQL text is only ever assembled from the constant column lists below.
 use crate::model::{
-    CheckVerdict, Correction, Credits, FileCheck, Play, ReplayGainTags, Track, TrackId,
+    CheckVerdict, Correction, Credits, FileCheck, FileText, Play, ReplayGainTags, Track, TrackId,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 use std::fmt;
@@ -277,6 +277,31 @@ fn hand_resume_point(conn: &Connection, to: TrackId, from: TrackId) -> SqlResult
     )?;
     Ok(())
 }
+
+/// What the listener corrected of the row `from` of `table` (`tracks`, or the rows that
+/// were kept aside, see [`KEPT_ASIDE`]) becomes that of track `to`, where nothing of
+/// that one is corrected itself.
+fn hand_correction(conn: &Connection, to: TrackId, table: &str, from: TrackId) -> SqlResult<()> {
+    conn.execute(
+        &format!(
+            "UPDATE tracks SET ({cols}) = (SELECT {cols} FROM {table} WHERE id = ?2) \
+             WHERE id = ?1 AND {nothing}",
+            cols = *FIX_COLS,
+            nothing = *NOTHING_FIXED
+        ),
+        params![to, from],
+    )?;
+    Ok(())
+}
+
+/// The tables in which [`Db::absorb_track_undoable`] keeps the row that goes and what
+/// was found out about its file: the name there, the table it is a copy of, and the
+/// column that names the track.
+const KEPT_ASIDE: [(&str, &str, &str); 3] = [
+    ("gone_tracks", "tracks", "id"),
+    ("gone_loudness", "loudness", "track_id"),
+    ("gone_checks", "checks", "track_id"),
+];
 
 /// The place left off in a track as it is stored: the position and when it was saved.
 fn resume_row(conn: &Connection, track: TrackId) -> SqlResult<Option<(i64, i64)>> {
@@ -1031,12 +1056,17 @@ impl Db {
 
     /// The tracks of a music folder that hold something of the listener's: a
     /// favourite, a rating, plays, a place in a playlist or in the queue, the place
-    /// left off in a long track.
+    /// left off in a long track, a detail that was corrected.
     pub fn marked_tracks_of_root(&self, root_id: i64) -> SqlResult<Vec<TrackId>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM tracks WHERE root_id = ?1 AND (favorite != 0 OR rating != 0                  OR play_count > 0                  OR EXISTS (SELECT 1 FROM playlist_items WHERE track_id = tracks.id)                  OR EXISTS (SELECT 1 FROM queue WHERE track_id = tracks.id) \
-                 OR EXISTS (SELECT 1 FROM resume_points WHERE track_id = tracks.id))",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id FROM tracks WHERE root_id = ?1 AND (favorite != 0 OR rating != 0 \
+                 OR play_count > 0 \
+                 OR EXISTS (SELECT 1 FROM playlist_items WHERE track_id = tracks.id) \
+                 OR EXISTS (SELECT 1 FROM queue WHERE track_id = tracks.id) \
+                 OR EXISTS (SELECT 1 FROM resume_points WHERE track_id = tracks.id) \
+                 OR NOT ({}))",
+            *NOTHING_FIXED
+        ))?;
         let ids = stmt.query_map(params![root_id], |row| row.get(0))?;
         ids.collect()
     }
@@ -1061,6 +1091,7 @@ impl Db {
             )?;
         }
         hand_resume_point(&tx, keep, take)?;
+        hand_correction(&tx, keep, "tracks", take)?;
         tx.execute("DELETE FROM tracks WHERE id = ?1", params![take])?;
         let s = &source.track;
         tx.execute(
@@ -1098,6 +1129,8 @@ impl Db {
                 credits_to_text(s),
             ],
         )?;
+        // (What was corrected and the file says itself now is no correction any more.)
+        tx.execute(&SETTLE_CORRECTIONS_SQL, params![keep])?;
         // Whatever the user did with the short-lived row carries over.
         let last_played = match (target.track.last_played_at, s.last_played_at) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -1126,6 +1159,17 @@ impl Db {
     /// the library as another track, which may be the one that is playing. Returns
     /// the row that is kept.
     pub fn absorb_track(&mut self, keep: TrackId, gone: TrackId) -> SqlResult<Option<StoredTrack>> {
+        self.absorb(keep, gone, true)
+    }
+
+    /// [`Db::absorb_track`]; `corrections`: whether what was corrected of row `gone` goes
+    /// over with the rest.
+    fn absorb(
+        &mut self,
+        keep: TrackId,
+        gone: TrackId,
+        corrections: bool,
+    ) -> SqlResult<Option<StoredTrack>> {
         let Some(source) = self.get_track(gone)? else {
             return Ok(None);
         };
@@ -1141,16 +1185,13 @@ impl Db {
         }
         hand_resume_point(&tx, keep, gone)?;
         // What the listener corrected of the song that goes goes with it, where the
-        // row that stays has nothing corrected of its own.
-        tx.execute(
-            &format!(
-                "UPDATE tracks SET ({cols}) = (SELECT {cols} FROM tracks WHERE id = ?2) \
-                 WHERE id = ?1 AND {nothing}",
-                cols = *FIX_COLS,
-                nothing = *NOTHING_FIXED
-            ),
-            params![keep, gone],
-        )?;
+        // row that stays has nothing corrected of its own; but not what the file of
+        // that row says itself: kept, it would be laid over the tag that file is given
+        // next, which nobody corrected.
+        if corrections {
+            hand_correction(&tx, keep, "tracks", gone)?;
+            tx.execute(&SETTLE_CORRECTIONS_SQL, params![keep])?;
+        }
         tx.execute("DELETE FROM tracks WHERE id = ?1", params![gone])?;
         let s = &source.track;
         let last_played = match (target.track.last_played_at, s.last_played_at) {
@@ -1177,24 +1218,56 @@ impl Db {
     /// [`Db::absorb_track`], remembering what it changes so that it can be changed
     /// back ([`Db::undo_absorb`]) for as long as this connection is open: for a link
     /// the listener made by hand, who may have chosen the wrong file. The row that
-    /// goes is kept aside whole (in a table of this connection only).
+    /// goes is kept aside whole, with what was measured and checked of its file (in
+    /// tables of this connection only).
     pub fn absorb_track_undoable(
         &mut self,
         keep: TrackId,
         gone: TrackId,
     ) -> SqlResult<Option<(StoredTrack, AbsorbUndo)>> {
+        self.absorb_undoable(keep, gone, false)
+    }
+
+    /// [`Db::absorb_track_undoable`] for a copy that is taken out of the library while
+    /// its file is there. Unlike a file that was moved, row `keep` is another file with
+    /// tags of its own: what was corrected of the copy goes over only where both files
+    /// say the same of all that was corrected (corrected to another album, the copy
+    /// would otherwise take a song along that is on its album rightly).
+    pub fn fold_track_undoable(
+        &mut self,
+        keep: TrackId,
+        gone: TrackId,
+    ) -> SqlResult<Option<(StoredTrack, AbsorbUndo)>> {
+        self.absorb_undoable(keep, gone, true)
+    }
+
+    fn absorb_undoable(
+        &mut self,
+        keep: TrackId,
+        gone: TrackId,
+        copy: bool,
+    ) -> SqlResult<Option<(StoredTrack, AbsorbUndo)>> {
         let (Some(source), Some(target)) = (self.get_track(gone)?, self.get_track(keep)?) else {
             return Ok(None);
         };
-        self.conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS gone_tracks AS SELECT * FROM tracks WHERE 0",
-        )?;
-        self.conn
-            .execute("DELETE FROM temp.gone_tracks WHERE id = ?1", params![gone])?;
-        self.conn.execute(
-            "INSERT INTO temp.gone_tracks SELECT * FROM tracks WHERE id = ?1",
-            params![gone],
-        )?;
+        let corrections = !copy
+            || source.correction.as_ref().is_none_or(|correction| {
+                let (one, other) = (FileText::of(&source.track), FileText::of(&target.track));
+                correction.corrects_alike(&one, &other)
+            });
+        for (aside, table, track) in KEPT_ASIDE {
+            self.conn.execute_batch(&format!(
+                "CREATE TEMP TABLE IF NOT EXISTS {aside} AS SELECT * FROM {table} WHERE 0"
+            ))?;
+            self.conn.execute(
+                &format!("DELETE FROM temp.{aside} WHERE {track} = ?1"),
+                params![gone],
+            )?;
+            self.conn.execute(
+                &format!("INSERT INTO temp.{aside} SELECT * FROM {table} WHERE {track} = ?1"),
+                params![gone],
+            )?;
+        }
         let ids = |conn: &Connection, table: &str| -> SqlResult<Vec<i64>> {
             let mut stmt = conn.prepare(&format!("SELECT id FROM {table} WHERE track_id = ?1"))?;
             let rows = stmt.query_map(params![gone], |row| row.get(0))?;
@@ -1214,7 +1287,7 @@ impl Db {
             correction: row.correction.clone().unwrap_or_default(),
         };
         let before = state_of(&target);
-        let Some(kept) = self.absorb_track(keep, gone)? else {
+        let Some(kept) = self.absorb(keep, gone, corrections)? else {
             return Ok(None);
         };
         let undo = AbsorbUndo {
@@ -1320,6 +1393,8 @@ impl Db {
                      WHERE id = ?1",
                     params![returned, favorite, plays, last_played_at, rating, added_at],
                 )?;
+                hand_correction(&tx, returned, "temp.gone_tracks", gone)?;
+                tx.execute(&SETTLE_CORRECTIONS_SQL, params![returned])?;
                 returned
             }
             None => {
@@ -1407,15 +1482,31 @@ impl Db {
                 )?,
             };
         }
-        // (The row that came has a print of its own file, made when it is due.)
-        if let (Some((mtime_ns, file_size, print)), None) = (&undo.print, returned) {
+        // (A row that came is of its own file: a print of it is made when it is due, and
+        // it is measured and checked when that is asked for.)
+        if returned.is_none() {
+            if let Some((mtime_ns, file_size, print)) = &undo.print {
+                tx.execute(
+                    "INSERT OR REPLACE INTO prints (track_id, of_mtime_ns, of_file_size, print) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![gone, mtime_ns, file_size.cast_signed(), print.as_slice()],
+                )?;
+            }
+            for table in ["loudness", "checks"] {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {table} SELECT * FROM temp.gone_{table} WHERE track_id = ?1"
+                    ),
+                    params![gone],
+                )?;
+            }
+        }
+        for (aside, _, track) in KEPT_ASIDE {
             tx.execute(
-                "INSERT OR REPLACE INTO prints (track_id, of_mtime_ns, of_file_size, print) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![gone, mtime_ns, file_size.cast_signed(), print.as_slice()],
+                &format!("DELETE FROM temp.{aside} WHERE {track} = ?1"),
+                params![gone],
             )?;
         }
-        tx.execute("DELETE FROM temp.gone_tracks WHERE id = ?1", params![gone])?;
         // (Read before the commit: once it is made, an error must not say that
         // nothing was changed.)
         let rows = track_on(&tx, back)?.zip(track_on(&tx, keep)?);
@@ -3117,6 +3208,150 @@ mod tests {
             db.get_track(gone).unwrap().unwrap().correction,
             Some(Correction::default())
         );
+    }
+
+    /// A correction that comes to a row whose file says so itself is none: kept, it
+    /// would be laid over the tag the file is given next, which nobody corrected.
+    #[test]
+    fn a_correction_that_the_file_it_comes_to_agrees_with_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let right = |path: &str| {
+            let mut row = sample_track(path, None);
+            (row.track.album, row.track.genre) = ("Right".into(), "Ballad".into());
+            row
+        };
+        let ids = db
+            .upsert_tracks(&[
+                sample_track("/m/a.flac", None),
+                right("/m/b.flac"),
+                sample_track("/m/c.flac", None),
+                right("/m/d.flac"),
+            ])
+            .unwrap();
+        let fix = Correction {
+            album: Some("Right".into()),
+            genre: Some("Ballad".into()),
+            year: Some(None),
+            ..Correction::default()
+        };
+        db.set_corrections(&[(ids[0], fix.clone()), (ids[2], fix.clone())])
+            .unwrap();
+        let left = Correction {
+            year: Some(None),
+            ..Correction::default()
+        };
+        // (Both ways of putting two rows together: the new row stays, or the old one.)
+        let kept = db.absorb_track(ids[1], ids[0]).unwrap().unwrap();
+        assert_eq!(kept.correction.as_ref(), Some(&left));
+        let kept = db.relink_track(ids[2], ids[3]).unwrap().unwrap();
+        assert_eq!(kept.correction.as_ref(), Some(&left));
+        // What was corrected of the row that came goes to the one that stays, too.
+        let more = db
+            .upsert_tracks(&[
+                sample_track("/m/e.flac", None),
+                sample_track("/m/f.flac", None),
+            ])
+            .unwrap();
+        db.set_corrections(&[(more[1], fix.clone())]).unwrap();
+        let kept = db.relink_track(more[0], more[1]).unwrap().unwrap();
+        assert_eq!(kept.correction, Some(fix));
+    }
+
+    /// A missing song that was linked to another file has its own file back, as a row a
+    /// scan made: the link taken back, what was corrected of the song is on that row,
+    /// unless that one was corrected itself since.
+    #[test]
+    fn a_correction_goes_to_the_row_of_the_file_that_came_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let fix = |album: &str| Correction {
+            album: Some(album.into()),
+            genre: Some("Ballad".into()),
+            ..Correction::default()
+        };
+        for (at, corrected_since) in [("one", false), ("two", true)] {
+            let (gone_path, keep_path) = (format!("/m/{at}.flac"), format!("/m/{at}-b.flac"));
+            let ids = db
+                .upsert_tracks(&[
+                    sample_track(&gone_path, None),
+                    sample_track(&keep_path, None),
+                ])
+                .unwrap();
+            let (gone, keep) = (ids[0], ids[1]);
+            db.set_corrections(&[(gone, fix("Right"))]).unwrap();
+            let (_, undo) = db.absorb_track_undoable(keep, gone).unwrap().unwrap();
+            // The file is back, and says "Ballad" itself by now.
+            let mut returned = sample_track(&gone_path, None);
+            returned.track.genre = "Ballad".into();
+            let came = db.upsert_tracks(&[returned]).unwrap()[0];
+            assert_ne!(came, gone);
+            if corrected_since {
+                db.set_corrections(&[(came, fix("Mine"))]).unwrap();
+            }
+            let (back, kept) = db.undo_absorb(&undo).unwrap().expect("undone");
+            assert_eq!(back.track.id, came);
+            let expected = Correction {
+                album: Some(if corrected_since { "Mine" } else { "Right" }.into()),
+                ..Correction::default()
+            };
+            assert_eq!(back.correction, Some(expected));
+            assert_eq!(kept.correction, Some(Correction::default()));
+        }
+    }
+
+    /// A song of which any one detail was corrected holds something of the listener's.
+    #[test]
+    fn a_corrected_song_is_one_of_the_marked_ones_of_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        let root = db.insert_root(Path::new("/m")).unwrap();
+        let text = || Some("Other".to_string());
+        let none = Correction::default;
+        let corrections = [
+            none(),
+            Correction {
+                title: text(),
+                ..none()
+            },
+            Correction {
+                artist: text(),
+                ..none()
+            },
+            Correction {
+                album: text(),
+                ..none()
+            },
+            Correction {
+                album_artist: text(),
+                ..none()
+            },
+            Correction {
+                genre: text(),
+                ..none()
+            },
+            Correction {
+                year: Some(None),
+                ..none()
+            },
+            Correction {
+                disc: Some(None),
+                ..none()
+            },
+            Correction {
+                track: Some(None),
+                ..none()
+            },
+        ];
+        let rows: Vec<StoredTrack> = (0..corrections.len())
+            .map(|n| sample_track(&format!("/m/{n}.flac"), Some(root)))
+            .collect();
+        let ids = db.upsert_tracks(&rows).unwrap();
+        let fixes: Vec<(TrackId, Correction)> = ids.iter().copied().zip(corrections).collect();
+        db.set_corrections(&fixes).unwrap();
+        let mut marked = db.marked_tracks_of_root(root).unwrap();
+        marked.sort_unstable();
+        assert_eq!(marked, ids[1..], "all but the first");
     }
 
     #[test]

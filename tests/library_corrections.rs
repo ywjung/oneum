@@ -5,9 +5,9 @@
 #[path = "library_support.rs"]
 mod support;
 
-use oneum::library::Library;
 use oneum::library::correct::{Change, FieldChange};
 use oneum::library::duplicates::Kinship;
+use oneum::library::{Library, LibraryError};
 use oneum::model::{Correction, Track};
 use std::fs;
 use std::sync::Arc;
@@ -25,6 +25,18 @@ fn by_title(library: &Library, title: &str) -> Arc<Track> {
 
 fn album_named(library: &Library, title: &str) -> String {
     by_title(library, title).album.clone()
+}
+
+fn set_album(album: &str) -> Change {
+    Change {
+        album: FieldChange::Set(album.into()),
+        ..Change::default()
+    }
+}
+
+fn measure(library: &Library) {
+    assert!(library.measure_loudness(), "a run starts");
+    assert!(library.wait_for_loudness(TIMEOUT), "the run ends in time");
 }
 
 /// What the files hold, byte for byte: nothing of the library's corrections may
@@ -300,4 +312,161 @@ fn a_moved_song_keeps_what_was_corrected_of_it() {
     let moved = by_title(&library, "One");
     assert_eq!(moved.album, "Right");
     assert_eq!(library.snapshot().tracks.len(), 1);
+}
+
+/// A copy is taken out only for a song that can be played: where the file of the one
+/// that is to stay went since the window listed it, or the library knows that it is
+/// gone, the copy stays in the library with all that was done with it.
+#[test]
+fn a_copy_is_not_taken_out_for_a_song_whose_file_is_gone() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a/song.wav"), 12_000, "Song", "Band", "Album");
+    write_wav_of(
+        &music.join("b/live.wav"),
+        20_000,
+        30,
+        &[("INAM", "Song (Live)"), ("IART", "Band"), ("IPRD", "Live")],
+    );
+    let (library, _) = env.open_scanned();
+    let (song, live) = (
+        by_title(&library, "Song"),
+        by_title(&library, "Song (Live)"),
+    );
+    library.set_favorite(&[live.id], true).unwrap();
+    library.record_play(song.id);
+
+    fs::remove_file(&live.path).unwrap();
+    let refused = library.fold_copy(song.id, live.id);
+    assert!(
+        matches!(refused, Err(LibraryError::NotFound)),
+        "{refused:?}"
+    );
+    let kept = library.track(song.id).expect("still in the library");
+    assert_eq!(kept.play_count, 1);
+    assert_eq!(library.removed_count(), 0, "its file is not passed by");
+
+    // The library looked again and knows it for a missing song now (kept for its
+    // heart): that takes no song over either.
+    wait_until("the song is known to be missing", TIMEOUT, || {
+        library.track(live.id).is_some_and(|track| !track.available)
+    });
+    let refused = library.fold_copy(song.id, live.id);
+    assert!(
+        matches!(refused, Err(LibraryError::NotFound)),
+        "{refused:?}"
+    );
+    assert!(library.track(song.id).is_some());
+    assert_eq!(library.removed_count(), 0);
+}
+
+/// A collection is copied to a new place, the new folder added and the old one taken
+/// away: what was corrected of a song goes to its copy, also where nothing else was
+/// done with the song.
+#[test]
+fn corrections_go_to_the_copy_when_a_folder_is_removed() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let drive = env.dir.path().join("drive");
+    write_tagged_wav(&music.join("a/1.wav"), 12_000, "One", "Band", "Wrong");
+    write_tagged_wav(&music.join("a/2.wav"), 13_000, "Twoo", "Band", "Wrong");
+    let (library, root) = env.open_scanned();
+    let (one, two) = (by_title(&library, "One"), by_title(&library, "Twoo"));
+    library
+        .correct(&[one.id], &set_album("Right"))
+        .expect("corrected");
+    let retitled = Change {
+        title: FieldChange::Set("Two".into()),
+        year: FieldChange::Set(Some(1999)),
+        ..Change::default()
+    };
+    library.correct(&[two.id], &retitled).expect("corrected");
+
+    fs::create_dir_all(drive.join("a")).unwrap();
+    for name in ["a/1.wav", "a/2.wav"] {
+        fs::copy(music.join(name), drive.join(name)).unwrap();
+    }
+    library.add_folder(&drive).expect("added");
+    wait_scan(&library);
+    library.remove_folder(root).expect("removed");
+    assert_eq!(library.snapshot().tracks.len(), 2, "the copies are left");
+    assert_eq!(album_named(&library, "One"), "Right");
+    assert_eq!(by_title(&library, "Two").year, Some(1999));
+}
+
+/// What was corrected of a copy that is taken out goes to the song that stays only
+/// where the two files say the same of what was corrected: a file that names another
+/// album stays on that one.
+#[test]
+fn a_copy_hands_its_corrections_over_only_where_the_files_agree() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a/mp3.wav"), 12_000, "Song", "Band", "Ablum");
+    write_tagged_wav(
+        &music.join("b/flac.wav"),
+        12_100,
+        "Song",
+        "Band",
+        "Album (Deluxe)",
+    );
+    write_tagged_wav(&music.join("c/aac.wav"), 12_200, "Song", "Band", "Ablum");
+    let (library, _) = env.open_scanned();
+    let at = |name: &str| {
+        library
+            .snapshot()
+            .tracks
+            .iter()
+            .find(|track| track.path.ends_with(name))
+            .cloned()
+            .expect("there")
+    };
+    let (copy, other, same) = (at("a/mp3.wav"), at("b/flac.wav"), at("c/aac.wav"));
+    library
+        .correct(&[copy.id], &set_album("Best Of"))
+        .expect("corrected");
+
+    // Of another album by its own file: it stays there.
+    let folded = library.fold_copy(copy.id, other.id).expect("taken out");
+    let kept = library.track(other.id).expect("stays");
+    assert_eq!(kept.album, "Album (Deluxe)");
+    assert_eq!(library.correction(other.id), None);
+    // Taken back, the copy has its correction again.
+    library.unlink(&folded).expect("taken back");
+    assert_eq!(library.track(copy.id).expect("back").album, "Best Of");
+    assert_eq!(library.correction(other.id), None);
+
+    // Of the same album by its own file, wrong in the same way: corrected with it.
+    let folded = library.fold_copy(copy.id, same.id).expect("taken out");
+    assert_eq!(library.track(same.id).expect("stays").album, "Best Of");
+    library.unlink(&folded).expect("taken back");
+    assert_eq!(library.track(copy.id).expect("back").album, "Best Of");
+    assert_eq!(library.track(same.id).expect("stays").album, "Ablum");
+}
+
+/// A copy that is taken out and put back has what was measured and checked of it.
+#[test]
+fn what_was_measured_of_a_copy_comes_back_with_it() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a/song.wav"), 3_000, "Song", "Band", "Album");
+    write_tagged_wav(&music.join("b/song.wav"), 3_100, "Song", "Band", "Other");
+    let (library, _) = env.open_scanned();
+    measure(&library);
+    assert!(library.check_files() && library.wait_for_checks(TIMEOUT));
+    let snapshot = library.snapshot();
+    let on = |album: &str| {
+        let found = snapshot.tracks.iter().find(|track| track.album == album);
+        Arc::clone(found.expect("there"))
+    };
+    let (copy, first) = (on("Album"), on("Other"));
+    assert!(copy.measured.is_some() && copy.check.is_some());
+    let folded = library.fold_copy(copy.id, first.id).expect("taken out");
+    library.unlink(&folded).expect("taken back");
+    let back = library.track(copy.id).expect("back");
+    assert_eq!((back.measured, back.check), (copy.measured, copy.check));
+    library.shutdown();
+    drop(library);
+    let library = env.open();
+    let back = library.track(copy.id).expect("there");
+    assert_eq!((back.measured, back.check), (copy.measured, copy.check));
 }

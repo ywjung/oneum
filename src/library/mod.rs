@@ -2443,11 +2443,11 @@ impl Library {
     }
 
     /// Before a music folder goes: what the listener did with its songs (favourites,
-    /// ratings, plays, places in playlists and in the queue) is handed to the same
-    /// files in the other music folders, where a file there is plainly the same one
-    /// (as a moved file is told, see `scan::match_relinks`, and not where its sound
-    /// is known to be other, see `scan::SoundCheck`). A collection that was
-    /// copied to a new place, the new folder added and the old one taken away,
+    /// ratings, plays, places in playlists and in the queue, corrected details) is
+    /// handed to the same files in the other music folders, where a file there is
+    /// plainly the same one (as a moved file is told, see `scan::match_relinks`, and
+    /// not where its sound is known to be other, see `scan::SoundCheck`). A collection
+    /// that was copied to a new place, the new folder added and the old one taken away,
     /// would otherwise be the copies with nothing attached. The copy keeps its row
     /// (it may be the song that is playing) and takes the marks over; songs nothing
     /// was done with go with their folder.
