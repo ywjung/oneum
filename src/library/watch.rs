@@ -10,7 +10,8 @@
 //! Where file events cannot be had, folders are rescanned now and then instead: when
 //! the watcher itself could not be created (it is tried again), when the system refused
 //! to watch a folder, and for folders on network shares, where the system does not see
-//! changes made from other computers.
+//! changes made from other computers. On Windows every folder is, at a slow pace: there
+//! the watcher does not say when it lost something (see `LOSES_EVENTS_UNTOLD`).
 //!
 //! On a phone there are no file events worth having. The only kind there (kqueue) takes
 //! an open file for every file and folder it watches, and an app may hold only a few
@@ -45,6 +46,9 @@ struct Timing {
     /// from other computers are not reported. Rarely, since every scan walks the whole
     /// share and wakes the disks of the computer it is on.
     remote_rescan: Duration,
+    /// How often a watched folder on this computer is rescanned, where the watcher can
+    /// lose changes without a word; `None` where it says so.
+    local_rescan: Option<Duration>,
     /// How long after a folder began to be watched it is scanned once more: the
     /// system's event stream takes a moment to start, and what changed between the
     /// scan that came with the folder and that moment is reported by nobody.
@@ -56,6 +60,13 @@ struct Timing {
 /// True on a phone: folders are not watched but looked through again now and then.
 const POLLED_ONLY: bool = cfg!(any(target_os = "ios", target_os = "android"));
 
+/// True on Windows: file events can be lost there, and nobody is told. The system
+/// collects them in a buffer of a fixed size, and when thousands of files change at once
+/// (an archive unpacked, a whole collection retagged) it throws the whole collection away
+/// and hands over an empty one. The watcher takes that for "nothing happened"; and after
+/// an error it does not know it stops watching the folder, with a line in the log only.
+const LOSES_EVENTS_UNTOLD: bool = cfg!(windows);
+
 const TIMING: Timing = Timing {
     coalesce: Duration::from_secs(2),
     online_check: Duration::from_secs(5),
@@ -66,6 +77,14 @@ const TIMING: Timing = Timing {
         Duration::from_secs(5 * 60)
     },
     remote_rescan: Duration::from_secs(30 * 60),
+    // Twice an hour: a scan that finds nothing new still lists every folder of the
+    // collection, which is seconds of work for a hard disk with a large one. Rarely
+    // enough to be no load, and what was lost shows up by itself the same hour.
+    local_rescan: if LOSES_EVENTS_UNTOLD {
+        Some(Duration::from_secs(30 * 60))
+    } else {
+        None
+    },
     watch_settle: Duration::from_secs(3),
     file_events: !POLLED_ONLY,
 };
@@ -197,14 +216,14 @@ fn run(
 }
 
 /// How often a music folder is scanned again without file events telling of changes:
-/// `None` for a watched folder on this computer.
+/// `None` for a watched folder on this computer, where the watcher can be relied on.
 fn rescan_interval(remote: bool, watched: bool, timing: &Timing) -> Option<Duration> {
     if !watched {
         Some(timing.unwatched_rescan)
     } else if remote {
         Some(timing.remote_rescan)
     } else {
-        None
+        timing.local_rescan
     }
 }
 
@@ -220,9 +239,6 @@ struct Polled {
 }
 
 impl Polled {
-    /// Requests a rescan of every online folder without file events (not watched, or on
-    /// a network share) whose last one is `interval` ago. A folder that is watched again
-    /// gets one more, for what changed since its last.
     /// Notes that these folders have just begun to be watched.
     fn watch_began(&mut self, roots: &[i64]) {
         let now = Instant::now();
@@ -231,6 +247,9 @@ impl Polled {
         }
     }
 
+    /// Requests a rescan of every online folder that file events do not cover, or not
+    /// for certain (see [`rescan_interval`]), whose last one is `interval` ago. A folder
+    /// that is watched again gets one more, for what changed since its last.
     fn check(&mut self, inner: &Inner, watched: &HashMap<i64, Watched>, timing: &Timing) {
         let online: Vec<(i64, PathBuf)> = lock(&inner.state)
             .roots
@@ -573,7 +592,24 @@ mod tests {
 
     #[test]
     fn folders_without_reported_changes_are_rescanned_at_their_pace() {
-        assert_eq!(rescan_interval(false, true, &TIMING), None);
+        // Where the watcher says when it lost something, a watched folder on this
+        // computer needs no other look; where it does not (Windows), it gets one, and
+        // seldom: a disk is not kept busy for it.
+        let reliable = Timing {
+            local_rescan: None,
+            ..TIMING
+        };
+        assert_eq!(rescan_interval(false, true, &reliable), None);
+        let seldom = Duration::from_secs(30 * 60);
+        let losing = Timing {
+            local_rescan: Some(seldom),
+            ..TIMING
+        };
+        assert_eq!(rescan_interval(false, true, &losing), Some(seldom));
+        assert_eq!(
+            rescan_interval(false, true, &TIMING),
+            cfg!(windows).then_some(seldom)
+        );
         assert_eq!(
             rescan_interval(true, true, &TIMING),
             Some(Duration::from_secs(30 * 60)),
@@ -749,6 +785,7 @@ mod tests {
             watcher_retry: Duration::from_millis(300),
             unwatched_rescan: Duration::from_millis(200),
             remote_rescan: Duration::from_millis(200),
+            local_rescan: None,
             watch_settle: Duration::from_millis(200),
             file_events: true,
         };

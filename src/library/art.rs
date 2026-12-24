@@ -481,17 +481,23 @@ pub(crate) fn cover_priority(path: &Path) -> Option<usize> {
 
 /// Finds `cover|folder|front|album.(jpg|jpeg|png)` in `dir`, ignoring case.
 pub(crate) fn find_folder_image(dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<(usize, PathBuf)> = None;
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        let Some(priority) = cover_priority(&path) else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(p, _)| priority < *p) && path.is_file() {
-            best = Some((priority, path));
-        }
-    }
-    best.map(|(_, path)| path)
+    let files = fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path());
+    // (Only what has a cover's name is looked at: a folder can hold thousands of files,
+    // and be on a network share.)
+    preferred_cover(files.filter(|path| cover_priority(path).is_some() && path.is_file()))
+}
+
+/// The cover among the files of one folder. Of several of one rank (`cover.jpg` and
+/// `cover.png`) it is the first by name, as in the scan's walk, which goes through a
+/// folder by name and takes the first it meets: a disk lists its files in an order of
+/// its own, and two answers to the one question would change a folder's cover from scan
+/// to scan, and leave one that was cleaned from the cache without the picture it is
+/// made of.
+fn preferred_cover(files: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    files
+        .filter_map(|path| Some((cover_priority(&path)?, path)))
+        .min()
+        .map(|(_, path)| path)
 }
 
 /// How a picture is to be turned to stand upright: what a camera or a scanner wrote
@@ -979,6 +985,35 @@ mod tests {
         fs::write(album.join("cover.png"), png(20, 20)).unwrap();
         let found = find_folder_image(&album).unwrap();
         assert_eq!(found.file_name().unwrap(), "cover.png");
+    }
+
+    /// Of two pictures of one rank it is the same one whatever order the disk lists
+    /// them in: the one the scan's walk, which goes by the names, comes to first. (Two
+    /// answers made the cover change from scan to scan, and a cover file that had been
+    /// cleaned away could not be made again.)
+    #[test]
+    fn the_folder_image_does_not_depend_on_the_order_of_the_disk() {
+        let names = [
+            "folder.png",
+            "cover.png",
+            "back.jpg",
+            "cover.jpg",
+            "cover.jpeg",
+        ];
+        let files = || {
+            names
+                .iter()
+                .map(|name| Path::new("/music/album").join(name))
+        };
+        let picked = Some(PathBuf::from("/music/album/cover.jpeg"));
+        for first in 0..names.len() {
+            let turned = || files().cycle().skip(first).take(names.len());
+            assert_eq!(preferred_cover(turned()), picked, "from {first} on");
+            let back: Vec<PathBuf> = turned().collect();
+            assert_eq!(preferred_cover(back.into_iter().rev()), picked);
+        }
+        assert_eq!(preferred_cover(files().take(1)), files().next());
+        assert_eq!(preferred_cover(std::iter::empty()), None);
     }
 
     /// Covers made before pictures were turned upright are covers like the others to
