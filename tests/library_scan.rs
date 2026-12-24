@@ -6649,7 +6649,7 @@ fn a_library_follows_a_music_folder_that_was_moved() {
     let (library, _) = Library::open_following(paths(), &home, &[]).unwrap();
     rescan(&library);
     let three = by_title(&library, "Three").id;
-    library.remove_tracks(&[three]);
+    library.remove_tracks(&[three]).unwrap();
     assert_eq!(titles(&library), ["One", "Two"]);
     let again = dir.path().join("Drive/Sounds");
     fs::rename(&renamed, &again).unwrap();

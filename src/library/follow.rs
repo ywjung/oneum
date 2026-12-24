@@ -4,7 +4,10 @@
 //! has gone while the app did not run, the library follows as it is opened
 //! ([`Library::open_following`]). A folder on a drive that is plugged in later is
 //! reached only then, and is followed here.
-use super::{Library, LibraryError, SHEETS_READ_KEY, lock, m3u, rekey_albums, resolve_dir};
+use super::{
+    Library, LibraryError, SHEETS_READ_KEY, corrected_album_keys, lock, m3u, rekey_albums,
+    resolve_dir,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -66,8 +69,9 @@ impl Library {
             // the database is held (as when a folder is removed): its batches look at
             // that under the same lock, and none is written after this.
             inner.scan.cancel_root(root_id);
+            let corrected = corrected_album_keys(&db)?;
             let moved = db.follow_folder(before, &now, SHEETS_READ_KEY)?;
-            let keys = rekey_albums(&mut db)?;
+            let keys = rekey_albums(&mut db, &corrected)?;
             let rows = db.load_tracks()?;
             let mut state = lock(&inner.state);
             for row in rows {
