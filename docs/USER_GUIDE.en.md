@@ -17,13 +17,14 @@
 - You can open this guide again at any time from **Help → OnEum User Guide** in the menu bar. Click an entry on the left to go to that section; press Esc to close.
 
 ## The Window
-- **Left**: Songs · Albums · Artists · Genres · Favorites · Listen Again · Folders · Statistics, and below them your playlists (smart playlists first). Anything you pinned comes first, at the top.
+- **Left**: Songs · Albums · Artists · Genres · Composers · Favorites · Listen Again · Folders · Statistics, and below them your playlists (smart playlists first). Anything you pinned comes first, at the top.
 - **Middle**: the song list or the album covers. The number of songs and their total length are shown at the bottom.
 - **Top**: the search field on the left, and five buttons on the right — equalizer, VU meter, settings, Up Next and song info.
 - **Right**: the Up Next (queue) or Song Info panel (open and close them with the buttons at the top, or with ⌘U and ⌘I).
 - **Bottom**: the song now playing, shuffle · previous · play · next · repeat, the playback position and the volume. Click the cover to go to its album, or the title to find the song in the list (⌘L).
-- Click an album, artist or genre to see its songs, and the **Back** button to return. **Genres** gathers the genres in your tags, with the number of songs in each (a song with several genres is in each of them).
-- **Pin to Sidebar**: right-click an album, artist, genre or playlist → **Pin to Sidebar** to keep it under "Pinned" at the top on the left (up to 12). Right-click a pinned entry → **Unpin**.
+- Click an album, artist, genre or composer to see its songs, and the **Back** button to return. **Genres** and **Composers** gather the names in your tags, with the number of songs of each (a song with several names is in each of them).
+- **Songs of several artists**: when a tag names the artists as several values, or with `;` or ` / ` between them, the song is on the page of each. The page of an artist who appears on a song (`A feat. B`) shows, after the artist's own albums, the albums the artist appears on. A comma and `&` can be part of a name, so they do not separate names.
+- **Pin to Sidebar**: right-click an album, artist, genre, composer or playlist → **Pin to Sidebar** to keep it under "Pinned" at the top on the left (up to 12). Right-click a pinned entry → **Unpin**.
 - **Folders**: browse your music folders the way they are laid out on disk. Click a name in the path at the top to go to that folder, or a button below it to go into a folder inside. The list shows every song in the folder, in path order.
 - **Statistics**: from the play history kept on this computer, how often and how long you listened in the last 7 days or 30 days, in this year and the last (years of the calendar, named by their numbers: a year in review) or in all time, with your top artists, albums, songs and genres; and what your library is made of (formats, sample rates). Click a name to go there. The time is how long the plays that were counted were really listened to (not the lengths of the songs; a play counted before this was noted has no such time, and counts with its song's length).
 
@@ -65,7 +66,7 @@ Stop :: With nothing to follow, playback stops. The last song stays, and Play st
 ## Song Lists
 - Click a column title to sort by it. Click again to reverse, and once more for the original order (artist → album → track number).
 - Select several songs with ⌘-click or ⇧-click; ⌘A selects all. Move with ↑↓ and extend or shrink the selection with ⇧↑↓. Home/End and Page Up/Down work too.
-- Right-click a song for **Play**, **Play Next**, **Add to Queue**, **Add to Playlist**, **Add to Favorites**, **Go to Album**, **Go to Artist**, **Show in Finder** and **Song Info**. With several songs selected, playing, adding and favorites apply to all of them. **Remove from Library** takes songs out of the library and the playlists only; the files stay where they are. A scan of their folder (as at every start) does not bring them back; **Settings → Library → Bring Back Removed Songs** takes all of them in again (a file that is not cut into songs by a CUE sheet is also taken in again when you open it yourself or drop it on the window).
+- Right-click a song for **Play**, **Play Next**, **Add to Queue**, **Play Songs Like This**, **Add to Playlist**, **Add to Favorites**, **Go to Album**, **Go to Artist**, **Show in Finder** and **Song Info**. With several songs selected, playing, adding and favorites apply to all of them (**Play Songs Like This** is there when one song is selected). **Remove from Library** takes songs out of the library and the playlists only; the files stay where they are. A scan of their folder (as at every start) does not bring them back; **Settings → Library → Bring Back Removed Songs** takes all of them in again (a file that is not cut into songs by a CUE sheet is also taken in again when you open it yourself or drop it on the window).
 - The same commands are in the **Song** menu of the menu bar. They apply to the selected songs, or to the song playing when nothing is selected.
 - **Favorites**: click the heart in a song's row or press ⌘D. They gather under Favorites on the left.
 - Click the list once, then type: the list jumps to the first song beginning with what you typed.
@@ -75,14 +76,14 @@ Stop :: With nothing to follow, playback stops. The last song stays, and Play st
 - The play count goes up by one when half of the song (4 minutes for long songs) has actually been heard. Songs that were skipped are not counted.
 
 ## Search
-- Type in the search field at the top (⌘F) to find songs by title, artist and album as you type. Esc clears it. The search looks within the view that is open (Songs, an album, a playlist …).
+- Type in the search field at the top (⌘F) to find songs by title, artist, album and composer as you type. Esc clears it. The search looks within the view that is open (Songs, an album, a playlist …).
 - Part of a word is enough: `bea` finds The Beatles. Upper and lower case do not matter.
 - Typing only Korean initial consonants searches by initials: `ㅇㅇㅇ` finds 아이유.
 - With several words, only songs that contain all of them are shown. Put a phrase in double quotes to find it exactly: `"let it be"`.
-- You can say where to look: `artist:beatles`, `album:abbey`, `title:night`, `genre:jazz`, `format:flac`, and mix this with other words: `genre:rock year:1969 sun`.
+- You can say where to look: `artist:beatles`, `album:abbey`, `title:night`, `genre:jazz`, `format:flac`, `composer:bach`, `conductor:karajan`, `work:symphony`, and mix this with other words: `genre:rock year:1969 sun`.
 - Years can be ranges: `year:1994`, `year:1990-1999`, `year:>=2000`, `year:<1980`.
 - Length is searched in whole minutes (3:59 counts as 3): `length:>=10` (ten minutes or more), `length:3-5`, `length:<2`.
-- There are also `format:lossless` (FLAC, ALAC, WAV, AIFF), `format:lossy` and `format:hires` (hi-res: lossless files deeper than 16 bits or faster than 48 kHz, DSD included). Genres are only searched with `genre:`.
+- There are also `format:lossless` (FLAC, ALAC, WAV, AIFF), `format:lossy` and `format:hires` (hi-res: lossless files deeper than 16 bits or faster than 48 kHz, DSD included). Genres, conductors and works are only searched with `genre:`, `conductor:` and `work:`.
 - You can search by what you listened to: `plays:>=5` (play count, with ranges and comparisons as for years — songs never played are `plays:0`), `fav:yes` / `fav:no` (favorites), `added:30d` (added in the last 30 days) and `played:1y` (heard in the last year), `played:>6m` (played before, but not in the last six months — songs never played are not among them). `added:>1y` (added more than a year ago) works too. Write periods with `d` (days), `w` (weeks), `m` (months) or `y` (years).
 - A search can also say the order and the number of what it finds: `sort:plays` (most played first), `sort:added` (latest additions first), `sort:rating`, `sort:title` and so on (title, artist, album, year, length, plays, added, played, rating, format; a `-` in front turns the order round), and `limit:50` (the first 50 in that order). For example: `rating:>=4 sort:plays limit:25`. An order you chose by clicking a column title comes first.
 - You can also search by what the file check found: `check:damaged`, `check:ok`, `check:none` (not checked), `dr:<8` (dynamic range — ranges and comparisons work as for years).
@@ -116,6 +117,7 @@ Stop :: With nothing to follow, playback stops. The last song stays, and Play st
 - **Radio** ("Keep Playing When the Queue Ends" in Settings → Playback, off at first): when the last song in the queue starts, five songs from your library that go with it are added to the end of the queue, so the music does not stop.
   Songs close in genre, artist and year come first; songs heard in the last two hours, and more than two songs in a row by one artist, are avoided. Nothing goes online.
   It does nothing while Repeat is on. The songs it adds can be removed or moved in the queue like any others.
+- **Play Songs Like This** (right-click a song, or the **Song** menu): plays that song, then 24 songs chosen the way the radio chooses them. The queue there was is replaced.
 
 ## Media Servers on the Network
 Music on a media server of the same network (the DLNA/UPnP server of a NAS, say) can be looked through and played without connecting a shared folder.
@@ -329,10 +331,10 @@ When a song is in the library more than once (copies of one file, the same recor
 - **Side by side**: choose a group to see the best sounding song at the top and the others with how they relate to it (**A copy of the same file**, **The same recording in another format**, **Another edition**), each with its path, album, length and quality. **Listen** plays that song at once (the queue becomes that song).
 - **Remove from Library**: asked once more in the window, then done. The song that stays (the top one, or the next one when the top one is removed) takes over the removed song's stars, heart, plays and places in playlists; the file stays as it is and is not taken in again by the next scan. **Undo** in the notice takes it back (until the app is quit).
 
-## Correct Album Details
-Corrects the **Album**, **Album Artist** and **Disc Number** of many songs at once. Choose songs in a song list and right-click → **Correct Album Details…** (or **Song → Correct Album Details…**), or use **Correct Album Details…** on an album's page.
+## Correct Song Details
+Corrects the **Title**, **Artist**, **Album**, **Album Artist**, **Genre**, **Year**, **Disc Number** and **Track Number** of one song or of many. Choose songs in a song list and right-click → **Correct Song Details…** (or **Song → Correct Song Details…**), or use **Correct Song Details…** on an album's page.
 
-- **Three ways for each field**: **Keep** (left alone), **Change** (one value for all the chosen songs; an empty disc number means "no disc number"), **From the File** (an earlier correction is let go and the file's tag is used). When the songs all have the same value it is filled in; when they differ, the window says how many values they have.
+- **Three ways for each field**: **Keep** (left alone), **Change** (one value for all the chosen songs; an empty year, disc number or track number means "none"), **From the File** (an earlier correction is let go and the file's tag is used). When the songs all have the same value it is filled in; when they differ, the window says how many values they have.
 - **Preview**: before anything is applied, every song that changes is listed with what changes (`Album: Greatest Hitz → Greatest Hits`). **Correct n Songs** applies it, and **Undo** in the notice takes it back.
 - **Files are not changed**: corrections are kept in OnEum's library only. Search, albums and Song Info use the corrected values, and Song Info shows "Corrected in the library" with what the file says. If a file's tag changes to something else later, the correction is still used; once the file's tag says the same as the correction, the correction is let go. When a moved file is linked to its song, the correction goes with it.
 - **To bring songs together on one album**: songs without an album artist are told apart by their folder. To make songs from several folders one album, set the album artist to one value as well as the album.
