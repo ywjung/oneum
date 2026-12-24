@@ -185,6 +185,22 @@ pub struct DeviceSound {
     pub sound: SoundSettings,
 }
 
+/// A correction profile that is being made or changed on screen. What it holds is
+/// heard while it is edited ([`Settings::sounds`] puts it into the sound settings it
+/// is made for), and the settings themselves are left as they are until it is saved:
+/// given up, nothing has to be put back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorrectionEdit {
+    /// The name the profile is kept under, when one of the listener's own is being
+    /// changed: saving replaces that one, also under a new name.
+    pub original: Option<String>,
+    pub profile: PeqProfile,
+    /// The device whose sound it is made for (`None`: the shared settings): the one
+    /// the sound went to when the editing began. The sound may go to another one
+    /// before the profile is saved, and that one's settings are not what is edited.
+    pub device: Option<String>,
+}
+
 /// Something kept at the top of the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pin {
@@ -728,10 +744,13 @@ impl Settings {
 
     /// The sound settings of all devices as the player applies them: every profile
     /// looked up by its name, and `room` (the response that was imported, read from
-    /// its file) for every set that has the room correction switched on.
+    /// its file) for every set that has the room correction switched on. A correction
+    /// that is being made on screen (`edit`) stands in the set it is made for, in
+    /// place of the one that is selected there.
     pub fn sounds(
         &self,
         room: Option<&std::sync::Arc<crate::audio::room::Impulse>>,
+        edit: Option<&CorrectionEdit>,
     ) -> crate::playback::Sounds {
         let profile = |name: &String| {
             self.corrections
@@ -755,7 +774,7 @@ impl Settings {
             room: room.filter(|_| sound.room && self.room.is_some()).cloned(),
         };
         let now = self.sound();
-        crate::playback::Sounds {
+        let mut sounds = crate::playback::Sounds {
             shared: resolved(&self.shared_sound()),
             own: self
                 .device_sounds
@@ -768,7 +787,12 @@ impl Settings {
                     (device.id.clone(), resolved(own))
                 })
                 .collect(),
+        };
+        if let Some(edit) = edit {
+            sounds.of_mut(edit.device.as_deref()).correction =
+                Some(edit.profile.clone().sanitized());
         }
+        sounds
     }
 
     /// Whether any set of sound settings has the room correction switched on (the
@@ -795,6 +819,78 @@ impl Settings {
                     .iter()
                     .find(|p| &p.name == name)
             })
+    }
+
+    /// The set of sound settings `device` plays with, as [`Self::sound_of`] names it:
+    /// its own where it has them, else the shared ones (`None`).
+    fn set_of<'a>(&self, device: Option<&'a str>) -> Option<&'a str> {
+        device.filter(|id| self.has_own_sound(id))
+    }
+
+    /// Begins to edit `profile` for the settings in force, on the device the sound
+    /// goes to (`device`, where it is known).
+    pub fn begin_correction(
+        &self,
+        original: Option<String>,
+        profile: PeqProfile,
+        device: Option<&str>,
+    ) -> CorrectionEdit {
+        CorrectionEdit {
+            original,
+            profile,
+            device: self.sound_of.as_deref().or(device).map(str::to_string),
+        }
+    }
+
+    /// Whether the settings in force are those `edit` is made for: only then is what
+    /// is edited heard.
+    pub fn edits_what_is_heard(&self, edit: &CorrectionEdit) -> bool {
+        self.set_of(edit.device.as_deref()) == self.sound_of.as_deref()
+    }
+
+    /// The profile of `edit` was saved, under the name `name`: it is selected in the
+    /// settings it was made for, which need not be those in force any more. One that
+    /// had another name before stays selected wherever it was.
+    pub fn correction_was_saved(&mut self, edit: &CorrectionEdit, name: &str) {
+        if let Some(original) = edit.original.as_deref().filter(|old| *old != name) {
+            self.replace_correction(original, Some(name));
+        }
+        let name = Some(name.to_string());
+        if self.edits_what_is_heard(edit) {
+            self.correction = name;
+            return;
+        }
+        let device = edit.device.as_deref();
+        match self
+            .device_sounds
+            .iter_mut()
+            .find(|d| Some(d.id.as_str()) == device)
+        {
+            Some(own) => own.sound.correction = name,
+            // (The shared ones, which are put away while a device's own are in force.)
+            None => {
+                if let Some(shared) = self.shared_sound.as_mut() {
+                    shared.correction = name;
+                }
+            }
+        }
+    }
+
+    /// The profile `old` is kept under the name `new` from now on, or (`None`) not
+    /// kept any more: in every set of sound settings it is selected in, those of the
+    /// devices the sound does not go to as well.
+    pub fn replace_correction(&mut self, old: &str, new: Option<&str>) {
+        let elsewhere = self
+            .device_sounds
+            .iter_mut()
+            .map(|device| &mut device.sound)
+            .chain(self.shared_sound.as_mut())
+            .map(|sound| &mut sound.correction);
+        for selected in elsewhere.chain([&mut self.correction]) {
+            if selected.as_deref() == Some(old) {
+                *selected = new.map(str::to_string);
+            }
+        }
     }
 
     /// True if the selected profile is one the user imported (and can remove).
@@ -1004,7 +1100,7 @@ mod tests {
         s.correction = Some(builtin.name.clone());
         s.output.upsample = true;
         // (Not yet written to the device's entry: what is in force is what counts.)
-        let sounds = s.sounds(None);
+        let sounds = s.sounds(None, None);
         assert_eq!(sounds.shared.correction, None);
         assert!(!sounds.shared.output.upsample && sounds.shared.output.memory_playback);
         let dac = sounds.of(Some("dac"));
@@ -1013,7 +1109,7 @@ mod tests {
         assert_eq!(sounds.of(Some("speakers")), &sounds.shared);
         // The same from the other side: the shared ones in force, the DAC's kept.
         assert!(s.follow_device("speakers", "Speakers"));
-        assert_eq!(s.sounds(None), sounds);
+        assert_eq!(s.sounds(None, None), sounds);
 
         // The room correction goes to the sets that have it switched on, and to
         // none once it is removed.
@@ -1026,7 +1122,7 @@ mod tests {
             enabled: true,
         });
         assert!(s.any_sound_with_room());
-        let sounds = s.sounds(Some(&room));
+        let sounds = s.sounds(Some(&room), None);
         assert!(sounds.shared.room.is_some() && sounds.of(Some("dac")).room.is_none());
         assert!(s.follow_device("dac", "DAC"));
         assert!(
@@ -1038,7 +1134,154 @@ mod tests {
         s.keep_sound();
         assert!(!s.any_sound_with_room());
         assert!(s.follow_device("speakers", "Speakers") || !s.shared_sound().room);
-        assert!(!s.shared_sound().room && s.sounds(Some(&room)).shared.room.is_none());
+        assert!(!s.shared_sound().room && s.sounds(Some(&room), None).shared.room.is_none());
+    }
+
+    /// A profile of the listener's own.
+    fn own_profile(name: &str, preamp_db: f32) -> PeqProfile {
+        PeqProfile {
+            name: name.to_string(),
+            preamp_db,
+            filters: Vec::new(),
+        }
+    }
+
+    /// What the player is told to correct the sound of `device` with, while `edit` is
+    /// open: the preamp of the profile (which tells one state of a profile from
+    /// another of the same name).
+    fn heard(s: &Settings, edit: Option<&CorrectionEdit>, device: &str) -> Option<f32> {
+        let sounds = s.sounds(None, edit);
+        let profile = sounds.of(Some(device)).correction.as_ref()?;
+        Some(profile.preamp_db)
+    }
+
+    /// The names of the profiles that are selected: in the shared settings, and in the
+    /// DAC's own.
+    fn selected(s: &Settings) -> (Option<String>, Option<String>) {
+        let own = s.own_sound("dac").expect("has its own");
+        (s.shared_sound().correction, own.correction)
+    }
+
+    /// While a correction is edited it is heard on the devices whose settings it is
+    /// made for and on no other, whatever else of the sound settings is changed and
+    /// wherever the sound goes meanwhile; given up, no trace of it is left anywhere.
+    /// (It was once sent to the player beside the settings: another change of the
+    /// sound put the selected profile in its place, and when the sound had gone to
+    /// another device it stayed behind in the settings of the first.)
+    #[test]
+    fn a_correction_that_is_edited_is_heard_where_it_is_made_for_until_it_is_given_up() {
+        let mut s = Settings {
+            corrections: vec![own_profile("HD 600", -6.0)],
+            correction: Some("HD 600".to_string()),
+            ..Settings::default()
+        };
+        assert!(s.give_own_sound("dac", "DAC"));
+        let before = s.sounds(None, None);
+        let mut edit = s.begin_correction(
+            Some("HD 600".to_string()),
+            own_profile("HD 600", -9.0),
+            Some("dac"),
+        );
+        assert_eq!(heard(&s, Some(&edit), "dac"), Some(-9.0));
+        assert_eq!(heard(&s, Some(&edit), "speakers"), Some(-6.0));
+        assert!(s.edits_what_is_heard(&edit));
+        // Another sound setting is changed: what is edited is still what is heard.
+        s.crossfeed = Crossfeed::Medium;
+        assert_eq!(heard(&s, Some(&edit), "dac"), Some(-9.0));
+        s.crossfeed = Crossfeed::Off;
+        // The sound goes to the speakers, and the editing goes on.
+        s.follow_device("speakers", "Speakers");
+        assert!(!s.edits_what_is_heard(&edit));
+        edit.profile.preamp_db = -12.0;
+        assert_eq!(heard(&s, Some(&edit), "speakers"), Some(-6.0));
+        assert_eq!(heard(&s, Some(&edit), "dac"), Some(-12.0));
+        // Given up there: everything is as it was, on both.
+        assert_eq!(s.sounds(None, None), before);
+        assert_eq!(selected(&s).0.as_deref(), Some("HD 600"));
+        // Back on the DAC the bands that were set are heard again.
+        s.follow_device("dac", "DAC");
+        assert!(s.edits_what_is_heard(&edit));
+        assert_eq!(heard(&s, Some(&edit), "dac"), Some(-12.0));
+        // The DAC gives its own settings up: it plays with the shared ones, and what
+        // is edited on it is made for those.
+        s.drop_own_sound("dac");
+        assert!(s.edits_what_is_heard(&edit));
+        assert_eq!(heard(&s, Some(&edit), "dac"), Some(-12.0));
+        // And given some of its own again, it is edited for them alone.
+        assert!(s.give_own_sound("dac", "DAC"));
+        assert!(s.edits_what_is_heard(&edit));
+        assert_eq!(heard(&s, Some(&edit), "dac"), Some(-12.0));
+        assert_eq!(heard(&s, Some(&edit), "speakers"), Some(-6.0));
+    }
+
+    /// A profile that is saved is selected in the settings it was made for, also when
+    /// the sound goes to another device by then. (It was once selected in those in
+    /// force: the speakers were given the headphones' correction, for good.)
+    #[test]
+    fn a_saved_correction_is_selected_where_it_was_made_for() {
+        let mut s = Settings::default();
+        assert!(s.give_own_sound("dac", "DAC"));
+        // Made on the DAC, saved while the sound goes to the speakers.
+        let edit = s.begin_correction(None, own_profile("Mine", -3.0), Some("dac"));
+        s.follow_device("speakers", "Speakers");
+        s.corrections.push(edit.profile.clone());
+        s.correction_was_saved(&edit, "Mine");
+        assert_eq!(selected(&s), (None, Some("Mine".to_string())));
+        assert_eq!(heard(&s, None, "speakers"), None);
+        assert_eq!(heard(&s, None, "dac"), Some(-3.0));
+        // The other way round: made for the shared settings, saved on the DAC.
+        let edit = s.begin_correction(None, own_profile("Room", -4.0), Some("speakers"));
+        s.follow_device("dac", "DAC");
+        s.corrections.push(edit.profile.clone());
+        s.correction_was_saved(&edit, "Room");
+        assert_eq!(
+            selected(&s),
+            (Some("Room".to_string()), Some("Mine".to_string()))
+        );
+        // Where the sound went nowhere else, in the settings in force.
+        let edit = s.begin_correction(None, own_profile("New", -5.0), Some("dac"));
+        s.corrections.push(edit.profile.clone());
+        s.correction_was_saved(&edit, "New");
+        assert_eq!(s.correction.as_deref(), Some("New"));
+        assert_eq!(selected(&s).0.as_deref(), Some("Room"));
+    }
+
+    /// A profile that is renamed is still the one selected wherever it was, and one
+    /// that is deleted is selected nowhere. (Every device but the one the sound went
+    /// to once kept the old name: it played uncorrected without a word, and forgot
+    /// the correction at the next start.)
+    #[test]
+    fn a_renamed_correction_stays_selected_on_every_device() {
+        let mut s = Settings {
+            corrections: vec![own_profile("A", -6.0)],
+            correction: Some("A".to_string()),
+            ..Settings::default()
+        };
+        assert!(s.give_own_sound("dac", "DAC"));
+        assert!(s.give_own_sound("amp", "Amp"));
+        assert!(s.follow_device("dac", "DAC") || s.sound_of.as_deref() == Some("dac"));
+        let edit = s.begin_correction(Some("A".to_string()), own_profile("B", -7.0), Some("dac"));
+        s.corrections = vec![edit.profile.clone()];
+        s.correction_was_saved(&edit, "B");
+        for device in ["dac", "amp", "speakers"] {
+            assert_eq!(heard(&s, None, device), Some(-7.0), "{device}");
+        }
+        s.keep_sound();
+        let mut s = s.sanitized();
+        for device in ["speakers", "amp", "dac"] {
+            s.follow_device(device, "");
+            assert_eq!(s.correction.as_deref(), Some("B"), "{device}");
+        }
+        // Another profile than the one that is renamed is left alone.
+        s.corrections.push(own_profile("C", -1.0));
+        s.correction = Some("C".to_string());
+        s.replace_correction("B", Some("D"));
+        assert_eq!(selected(&s), (Some("D".to_string()), Some("C".to_string())));
+        // Deleted: selected nowhere.
+        s.replace_correction("D", None);
+        s.replace_correction("C", None);
+        assert_eq!(selected(&s), (None, None));
+        assert_eq!(s.own_sound("amp").expect("its own").correction, None);
     }
 
     #[test]

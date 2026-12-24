@@ -38,7 +38,7 @@ pub mod theme;
 mod touch;
 mod widgets;
 
-use crate::app::settings::{MAX_PINS, Pin, RightPanel, Settings};
+use crate::app::settings::{CorrectionEdit, MAX_PINS, Pin, RightPanel, Settings};
 use crate::app::{self, Core};
 use crate::audio::{OutputDeviceInfo, PlaybackErrorKind};
 use crate::i18n::{Lang, Strings};
@@ -550,20 +550,6 @@ enum AppEvent {
     Picked(PickFor, Vec<PathBuf>),
 }
 
-/// A correction profile (parametric equalizer) that is being made or changed on screen
-/// (see `settings_window::correction_editor`). What it holds is heard while it is
-/// edited; nothing is kept until it is saved.
-pub(super) struct PeqEdit {
-    /// The name the profile is kept under, when one of the user's own is being
-    /// changed: saving replaces that one, also under a new name.
-    pub(super) original: Option<String>,
-    pub(super) profile: crate::audio::PeqProfile,
-    /// What was selected when the editing began: cancelling goes back to it.
-    pub(super) selected_before: Option<String>,
-    /// What the player was last sent, so that it is sent again only when it changed.
-    pub(super) heard: Option<crate::audio::PeqProfile>,
-}
-
 /// What a file dialog was shown for.
 #[derive(Clone, Copy)]
 enum PickFor {
@@ -809,8 +795,9 @@ pub struct OneumApp {
     rediscover: lists::Rediscover,
     /// The equalizer sheet is open.
     eq_open: bool,
-    /// A correction profile that is being made or changed on screen.
-    peq_edit: Option<PeqEdit>,
+    /// The correction profile that is being made or changed on screen (see
+    /// `settings_window::correction_editor`).
+    peq_edit: Option<CorrectionEdit>,
     /// The values of the chosen correction profile are shown under the correction card
     /// of Settings (`settings_window::correction_values`).
     correction_values_open: bool,
@@ -988,7 +975,7 @@ impl OneumApp {
             lyrics_service,
         ));
         lyrics_source.set_allowed(settings.online_lyrics);
-        let sent_sounds = settings.sounds(room.as_ref());
+        let sent_sounds = settings.sounds(room.as_ref(), None);
         let mut this = Self {
             perf: Perf::default(),
             art: ArtCache::new(core.library.clone(), ctx.clone()),
@@ -2469,17 +2456,29 @@ impl OneumApp {
         let Some(device) = self.player.sound_device.clone() else {
             return;
         };
+        let edit = self.peq_edit.as_ref();
+        let heard = |now: &Settings| edit.is_none_or(|edit| now.edits_what_is_heard(edit));
+        let before = heard(&self.settings);
         self.settings.follow_device(&device.id, &device.name);
+        let after = heard(&self.settings);
         self.sound_device = Some(device);
+        // (The editor stays open with the bands that were set, and goes on being for
+        // the settings it was opened for.)
+        if before && !after {
+            self.info_toast(self.s().notice_correction_elsewhere);
+        }
     }
 
     /// Gives the player the sound settings of all devices when they are not what it
-    /// was last given: it applies those of a device before it plays through it.
+    /// was last given: it applies those of a device before it plays through it. A
+    /// correction that is being edited is among them (see `Settings::sounds`).
     fn send_sounds(&mut self) {
         if self.room_response.is_none() && self.settings.any_sound_with_room() {
             self.room_response();
         }
-        let sounds = self.settings.sounds(self.room_response.as_ref());
+        let sounds = self
+            .settings
+            .sounds(self.room_response.as_ref(), self.peq_edit.as_ref());
         if sounds != self.sent_sounds {
             self.sent_sounds = sounds.clone();
             self.core.player.send(Command::SetSounds(Arc::new(sounds)));
@@ -2604,7 +2603,7 @@ impl OneumApp {
         }
         self.settings.correction = Some(profile.name.clone());
         self.info_toast(self.lang.correction_imported(&profile.name));
-        self.core.player.send(Command::SetCorrection(Some(profile)));
+        self.send_sounds();
     }
 
     fn pick_playlist_to_import(&mut self) {
@@ -2714,28 +2713,18 @@ impl OneumApp {
         ) {
             return self.warn_toast(s.correction_full);
         }
-        self.peq_edit = Some(PeqEdit {
-            original,
-            profile,
-            selected_before: self.settings.correction.clone(),
-            heard: None,
-        });
+        let device = self.sound_device.as_ref().map(|device| device.id.as_str());
+        self.peq_edit = Some(self.settings.begin_correction(original, profile, device));
         self.peq_edit_listen();
     }
 
     /// What is being edited is what is heard: sent to the player when it changed.
     pub(super) fn peq_edit_listen(&mut self) {
-        let Some(edit) = self.peq_edit.as_mut() else {
-            return;
-        };
-        let now = edit.profile.clone().sanitized();
-        if edit.heard.as_ref() != Some(&now) {
-            edit.heard = Some(now.clone());
-            self.core.player.send(Command::SetCorrection(Some(now)));
-        }
+        self.send_sounds();
     }
 
-    /// Keeps the profile that was edited among the user's own, and selects it. One
+    /// Keeps the profile that was edited among the user's own, and selects it in the
+    /// settings it was made for (see [`Settings::correction_was_saved`]). One
     /// that was changed is replaced, and so is another of the name it is saved under
     /// (as a profile that is imported again replaces the one of its name). One more
     /// than are kept is not saved: the editor stays as it is, and the listener is told.
@@ -2759,23 +2748,18 @@ impl OneumApp {
             self.warn_toast(self.s().correction_full);
             return;
         }
-        self.settings.correction = Some(profile.name.clone());
+        self.settings.correction_was_saved(&edit, &profile.name);
         self.info_toast(self.lang.correction_saved(&profile.name));
-        self.core.player.send(Command::SetCorrection(Some(profile)));
+        self.send_sounds();
     }
 
-    /// Gives up what was edited: the profile that was selected before is heard again.
-    /// Deletes a correction profile of the listener's own. Was it the one applied,
-    /// nothing is applied afterwards (a built-in profile of the same name stays
-    /// available).
+    /// Deletes a correction profile of the listener's own. Was it the one applied (on
+    /// whichever device), nothing is applied there afterwards (a built-in profile of
+    /// the same name stays available).
     pub(super) fn delete_correction(&mut self, name: &str) {
         self.settings.corrections.retain(|p| p.name != name);
-        if self.settings.correction.as_deref() == Some(name) {
-            self.settings.correction = None;
-            if self.peq_edit.is_none() {
-                self.core.player.send(Command::SetCorrection(None));
-            }
-        }
+        self.settings.replace_correction(name, None);
+        self.send_sounds();
     }
 
     /// Closes Settings as Escape or a click beside the sheet do. Not while a
@@ -2801,14 +2785,10 @@ impl OneumApp {
         true
     }
 
+    /// Gives up what was edited: what is selected is heard again.
     pub(super) fn peq_edit_cancel(&mut self) {
-        let Some(edit) = self.peq_edit.take() else {
-            return;
-        };
-        self.settings.correction = edit.selected_before;
-        self.core.player.send(Command::SetCorrection(
-            self.settings.active_correction().cloned(),
-        ));
+        self.peq_edit = None;
+        self.send_sounds();
     }
 
     /// Switches between the full window and the mini player: the window made as small

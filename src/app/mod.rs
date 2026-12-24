@@ -556,7 +556,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         resume_long_tracks: settings.resume_long_tracks,
         device_pref: settings.output_device.clone(),
         output: settings.output,
-        sounds: Some(Arc::new(settings.sounds(room.as_ref()))),
+        sounds: Some(Arc::new(settings.sounds(room.as_ref(), None))),
         ..PlayerConfig::default()
     };
     let (player, player_thread) = playback::player::spawn(host, config);

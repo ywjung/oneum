@@ -66,6 +66,14 @@ impl Sounds {
             .map_or(&self.shared, |(_, sound)| sound)
     }
 
+    /// The same settings, to be changed.
+    pub fn of_mut(&mut self, device: Option<&str>) -> &mut Sound {
+        match device.and_then(|id| self.own.iter_mut().find(|(own, _)| own == id)) {
+            Some((_, sound)) => sound,
+            None => &mut self.shared,
+        }
+    }
+
     /// Whether a device has settings of its own.
     pub fn has_own(&self, device: &str) -> bool {
         self.own.iter().any(|(own, _)| own == device)
@@ -102,5 +110,9 @@ mod tests {
         assert_eq!(sounds.of(Some("speakers")), &shared);
         assert_eq!(sounds.of(None), &shared);
         assert!(sounds.has_own("dac") && !sounds.has_own("speakers"));
+        let mut changed = sounds.clone();
+        for device in [Some("dac"), Some("speakers"), None] {
+            assert_eq!(changed.of_mut(device), sounds.of(device));
+        }
     }
 }

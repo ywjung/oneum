@@ -1399,11 +1399,7 @@ impl<H: PlayerHost> Player<H> {
     /// command that changed one of them.)
     fn keep_sound_now(&mut self) {
         let device = self.sound_device.as_ref().map(|d| d.id.as_str());
-        let own = device.and_then(|id| self.sounds.own.iter_mut().find(|(own, _)| own == id));
-        match own {
-            Some((_, sound)) => *sound = self.sound_now.clone(),
-            None => self.sounds.shared = self.sound_now.clone(),
-        }
+        *self.sounds.of_mut(device) = self.sound_now.clone();
     }
 
     /// Looks where the sound goes (or would go, if something played) and applies the

@@ -739,6 +739,7 @@ strings! {
     unpin: "고정 해제", "Unpin";
     pinned: "고정", "Pinned";
     notice_correction_editing: "보정을 편집하는 중입니다. 편집기에서 저장하거나 취소한 뒤에 닫으세요.", "A correction is being edited. Save or cancel it in the editor before closing.";
+    notice_correction_elsewhere: "지금 출력 장치는 다른 소리 설정을 사용합니다. 편집 중인 보정은 이 장치에서 들리지 않습니다.", "This output device uses other sound settings. The correction you are editing is not heard on it.";
     notice_not_saved: "변경 내용을 저장하지 못했습니다. 디스크의 남은 공간을 확인하세요.", "The change could not be saved. Check that the disk has free space.";
     notice_export_failed: "플레이리스트를 내보내지 못했습니다. 저장 위치를 확인하세요.", "Could not export the playlist. Check the destination.";
     notice_import_failed: "플레이리스트 파일을 읽지 못했습니다.", "Could not read the playlist file.";
