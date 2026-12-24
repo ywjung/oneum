@@ -1280,6 +1280,9 @@ impl OneumApp {
         if generation != self.lib_generation {
             self.lib_generation = generation;
             self.snapshot = self.core.library.snapshot();
+            for gone in self.core.library.take_albums_gone() {
+                self.album_is_another(gone);
+            }
             // (The songs whose file is gone are listed when the window that links
             // them asks: see `missing_songs`.)
             self.art.library_changed();
@@ -2042,6 +2045,16 @@ impl OneumApp {
             self.history.clear();
         }
         self.nav = nav;
+    }
+
+    /// The album `before` is `now` (their keys): a pin of it follows, and so does its
+    /// page if that is open.
+    fn album_is_another(&mut self, (before, now): (u64, u64)) {
+        // (The changed settings are saved as any other change of them.)
+        self.settings.follow_album_keys(&[(before, now)]);
+        if self.nav == Nav::Album(before) {
+            self.go(Nav::Album(now));
+        }
     }
 
     fn go_back(&mut self) {

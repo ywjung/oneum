@@ -516,9 +516,29 @@ pub(crate) struct State {
     /// song's compilation flag (what the album a correction puts it on is told by):
     /// laid over what the files say wherever a track comes in (`insert`).
     corrections: HashMap<TrackId, (Correction, bool)>,
+    /// The songs that a scan found on another album than the one they were on (the
+    /// albums' keys, before and after), since the scan before (see `albums_gone`).
+    moved_albums: Vec<(u64, u64)>,
 }
 
 impl State {
+    /// A song that was on the album `before` is on the album `now` by what a scan found.
+    pub(crate) fn album_moved(&mut self, before: u64, now: u64) {
+        if before != now {
+            self.moved_albums.push((before, now));
+        }
+    }
+
+    /// The albums that no song is on any more because a scan found all of them on other
+    /// albums, each with the one it is now. (An album's songs are taken in over several
+    /// batches: it is told once the last one went.)
+    fn albums_gone(&mut self) -> Vec<(u64, u64)> {
+        let gone = correct::albums_followed(self, self.moved_albums.clone());
+        self.moved_albums
+            .retain(|(before, _)| !gone.iter().any(|(old, _)| old == before));
+        gone
+    }
+
     pub(crate) fn root(&self, id: i64) -> Option<&RootState> {
         self.roots.iter().find(|root| root.id == id)
     }
@@ -566,6 +586,9 @@ impl State {
     /// Adds a track as a row of the database has it: what the listener corrected of
     /// it is as the row says (where the row was read from the database: see
     /// `StoredTrack::correction`), and laid over what its file says.
+    ///
+    /// (A song that is on another album by it, its file's tags or folder being others
+    /// now, takes along what is kept elsewhere under the album's key: `albums_gone`.)
     pub(crate) fn insert_stored(&mut self, row: StoredTrack) -> Arc<Track> {
         let id = row.track.id;
         match row.correction {
@@ -581,7 +604,12 @@ impl State {
                 }
             }
         }
-        self.insert(row.track, row.art_from_folder)
+        let before = self.tracks.get(&id).map(|entry| entry.track.album_key);
+        let track = self.insert(row.track, row.art_from_folder);
+        if let Some(before) = before {
+            self.album_moved(before, track.album_key);
+        }
+        track
     }
 
     /// What the listener corrected of a song, if anything.
@@ -804,6 +832,9 @@ pub(crate) struct Inner {
     /// again (`commit_scanned`, `revive`), whoever wrote them. The scan thread takes
     /// the mark when it next has nothing else to do.
     prints_due: AtomicBool,
+    /// Albums that are others now, for the app to follow (see
+    /// `Library::take_albums_gone`).
+    albums_gone: Mutex<Vec<(u64, u64)>>,
     /// Makes the next folder scan panic (tests of the scan thread's containment).
     #[cfg(test)]
     panic_in_next_scan: AtomicBool,
@@ -1223,10 +1254,15 @@ impl Inner {
         {
             let mut published = lock(&self.publish_lock);
             let (revision, entries) = {
-                let state = lock(&self.state);
+                let mut state = lock(&self.state);
                 if *published == Some(state.revision) {
                     (state.revision, None)
                 } else {
+                    // (There before the songs that say so are published.)
+                    let gone = state.albums_gone();
+                    if !gone.is_empty() {
+                        lock(&self.albums_gone).extend(gone);
+                    }
                     let entries: Vec<_> = state
                         .tracks
                         .values()
@@ -1740,7 +1776,12 @@ impl Inner {
                     let mut track = row.track;
                     track.path = path;
                     track.album_key = key;
-                    lock(&self.state).insert(track, row.art_from_folder);
+                    let mut state = lock(&self.state);
+                    let before = state.tracks.get(&id).map(|entry| entry.track.album_key);
+                    let now = state.insert(track, row.art_from_folder).album_key;
+                    if let Some(before) = before {
+                        state.album_moved(before, now);
+                    }
                 }
                 Ok(false) => {}
                 Err(err) => tracing::warn!(%err, "could not adopt a track"),
@@ -2280,6 +2321,7 @@ impl Library {
             text_owed: Mutex::new(text_owed),
             text_owed_dirty: AtomicBool::new(false),
             prints_due: AtomicBool::new(true),
+            albums_gone: Mutex::new(Vec::new()),
             #[cfg(test)]
             panic_in_next_scan: AtomicBool::new(false),
             #[cfg(test)]
@@ -2334,6 +2376,15 @@ impl Library {
     /// or goes (which songs are missing then changes, though no track does).
     pub fn generation(&self) -> u64 {
         self.inner.generation.load(Ordering::Acquire)
+    }
+
+    /// The albums that are gone because a scan found their songs on others (new tags, a
+    /// folder with another name), each with the one most of its songs are on now (their
+    /// keys, old and new), in the order in which it was found; told once. As
+    /// `OpenReport::album_keys_changed` for what is kept elsewhere under an album's key
+    /// (a pin), but while the app runs.
+    pub fn take_albums_gone(&self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut lock(&self.inner.albums_gone))
     }
 
     /// Increases on any change to playlists or their items.
@@ -2529,8 +2580,11 @@ impl Library {
                 Ok(Some(row)) => {
                     note_merged(&self.inner, gone, keep);
                     let mut state = lock(&self.inner.state);
-                    state.remove(gone);
-                    loudness::insert_merged(&mut state, row, &mut albums);
+                    let left = state.remove(gone);
+                    let now = loudness::insert_merged(&mut state, row, &mut albums);
+                    if let Some(left) = left {
+                        state.album_moved(left.album_key, now);
+                    }
                     handed += 1;
                 }
                 Ok(None) => {}

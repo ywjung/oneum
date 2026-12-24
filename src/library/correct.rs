@@ -83,7 +83,7 @@ pub struct Corrected {
 
 /// Which albums are gone after songs went to others (`moved`: the album of each song
 /// before and after), each with the one that most of its songs went to.
-fn albums_followed(state: &State, mut moved: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+pub(super) fn albums_followed(state: &State, mut moved: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     if moved.is_empty() {
         return moved;
     }

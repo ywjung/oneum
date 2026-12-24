@@ -248,7 +248,7 @@ pub(super) fn forget_albums(db: &mut Db, state: &mut State, keys: &HashSet<u64>)
 /// back what it had before that. What was corrected of the other song may have come or
 /// gone with it, and put the song on another album: both albums are added to `albums`,
 /// for [`forget_albums`] once all such rows are in.
-pub(super) fn insert_merged(state: &mut State, row: StoredTrack, albums: &mut HashSet<u64>) {
+pub(super) fn insert_merged(state: &mut State, row: StoredTrack, albums: &mut HashSet<u64>) -> u64 {
     let id = row.track.id;
     let before = state.tracks.get(&id).map(|entry| entry.track.album_key);
     let now = state.insert_stored(row).album_key;
@@ -257,6 +257,7 @@ pub(super) fn insert_merged(state: &mut State, row: StoredTrack, albums: &mut Ha
     {
         albums.extend([before, now]);
     }
+    now
 }
 
 /// The values to store for a group from what was measured (`None` = could not be).

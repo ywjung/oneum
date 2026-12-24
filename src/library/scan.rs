@@ -1934,6 +1934,8 @@ fn scan_root(
     }
     inner.reload_playlists();
     inner.publish();
+    // (An album that some songs left and others are still on is none that went.)
+    lock(&inner.state).moved_albums.clear();
     inner.save_sheet_records();
     inner.save_text_owed();
 }
@@ -2959,8 +2961,11 @@ fn relink_moved(
                 Ok(Some(row)) => {
                     super::note_merged(inner, gone, keep);
                     let mut state = lock(&inner.state);
-                    state.remove(gone);
-                    super::loudness::insert_merged(&mut state, row, &mut albums);
+                    let left = state.remove(gone);
+                    let now = super::loudness::insert_merged(&mut state, row, &mut albums);
+                    if let Some(left) = left {
+                        state.album_moved(left.album_key, now);
+                    }
                     relinked.done.insert(gone);
                 }
                 Ok(None) => {}
@@ -3476,6 +3481,8 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
     inner.retire_missing(&gone, cancel);
     inner.reload_playlists();
     inner.publish();
+    // (An album that some songs left and others are still on is none that went.)
+    lock(&inner.state).moved_albums.clear();
     inner.save_sheet_records();
     inner.save_text_owed();
 }
@@ -3531,8 +3538,11 @@ fn hand_loose_to_copies(
             Ok(Some(row)) => {
                 super::note_merged(inner, left, keep);
                 let mut state = lock(&inner.state);
-                state.remove(left);
-                super::loudness::insert_merged(&mut state, row, &mut albums);
+                let gone = state.remove(left);
+                let now = super::loudness::insert_merged(&mut state, row, &mut albums);
+                if let Some(gone) = gone {
+                    state.album_moved(gone.album_key, now);
+                }
                 handed.insert(left);
             }
             Ok(None) => {}

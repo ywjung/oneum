@@ -2640,6 +2640,50 @@ fn songs_that_were_read_again_are_not_read_again_after_an_interrupted_scan() {
     assert_eq!(*least.lock().unwrap(), 0, "before the scan was over");
 }
 
+/// An album that is another one after a scan (its songs have new tags, or they name no
+/// album artist and their folder has another name) is told with the one it is now, so
+/// that what is kept under it, a pin, can follow. Once, and with all of its songs gone
+/// to others: an album that a song left is the one it was.
+#[test]
+fn an_album_that_a_scan_finds_to_be_another_is_told() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let write = |file: &str, millis: u32, title: &str, album: &str| {
+        write_tagged_wav(&music.join(file), millis, title, "Band", album);
+    };
+    write("one/a.wav", 300, "A", "First");
+    write("one/b.wav", 310, "B", "First");
+    write("one/c.wav", 320, "C", "First");
+    write("two/d.wav", 330, "D", "Second");
+    write("two/e.wav", 340, "E", "Second");
+    let (library, _) = env.open_scanned();
+    let key = |title: &str| by_title(&library, title).album_key;
+    let (first, second) = (key("A"), key("D"));
+    assert_eq!(library.take_albums_gone(), [], "albums that came are none");
+
+    // Two of the first album's songs go to another: it is still there with the third.
+    write("one/a.wav", 302, "A", "First (Remastered)");
+    write("one/b.wav", 312, "B", "First (Remastered)");
+    rescan(&library);
+    assert_ne!(key("A"), first);
+    assert_eq!(library.take_albums_gone(), []);
+
+    // The third goes elsewhere: the album is where it went, not where songs had gone
+    // some scans ago.
+    write("one/c.wav", 322, "C", "Leftovers");
+    // And the folder of the second is called something else.
+    fs::rename(music.join("two"), music.join("two (1999)")).unwrap();
+    rescan(&library);
+    assert_ne!(key("D"), second);
+    let mut told = library.take_albums_gone();
+    told.sort_unstable();
+    let mut expected = [(first, key("C")), (second, key("D"))];
+    expected.sort_unstable();
+    assert_eq!(told, expected);
+    rescan(&library);
+    assert_eq!(library.take_albums_gone(), [], "once");
+}
+
 /// Makes the library (closed) what the version before left: the title "CORAÇÃO" as
 /// that one read it, and no word of the rules the library's text was read by. Gives
 /// the number of such words that were there.
