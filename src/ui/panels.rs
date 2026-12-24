@@ -2765,13 +2765,13 @@ impl OneumApp {
                         actions.push(Action::ShowDuplicates(Some(track.id)));
                     }
                 }
-                // What the listener corrected of the album details in the library,
+                // What the listener corrected of the song in the library,
                 // and what the file says.
-                if let Some(file) = self.core.library.file_album(track.id) {
+                if let Some(file) = self.core.library.file_text(track.id) {
                     ui.add_space(12.0);
                     ui.label(RichText::new(s.info_corrected).small().color(dim));
                     ui.add_space(2.0);
-                    for line in self.lang.file_album_lines(&file, &track) {
+                    for line in self.lang.file_text_lines(&file, &track) {
                         ui.add(egui::Label::new(RichText::new(line).small().color(dim)).wrap());
                     }
                 }

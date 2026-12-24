@@ -352,7 +352,7 @@ enum Action {
     /// group of this song, if it is in one).
     ShowDuplicates(Option<TrackId>),
     /// Open the window that corrects the album details of these songs.
-    CorrectAlbum(Vec<TrackId>),
+    CorrectSongs(Vec<TrackId>),
     /// Put a smart playlist's search into the search field of the song list.
     EditSmart(String),
     /// Pin to the sidebar, or unpin if pinned.
@@ -531,7 +531,7 @@ enum UiRequest {
     SongToggleFavorite,
     SongShowInFinder,
     SongInfo,
-    SongCorrectAlbum,
+    SongCorrect,
 }
 
 impl UiRequest {
@@ -560,7 +560,7 @@ impl UiRequest {
             | Self::PlaylistExport
             | Self::PlaylistDelete
             | Self::SongInfo
-            | Self::SongCorrectAlbum => true,
+            | Self::SongCorrect => true,
             Self::ToggleMute
             | Self::SongPlay
             | Self::SongPlayNext
@@ -1165,7 +1165,7 @@ impl OneumApp {
                 MenuAction::NewSmartPlaylist => UiRequest::NewSmartPlaylist,
                 MenuAction::RelinkMissing => UiRequest::RelinkMissing,
                 MenuAction::Duplicates => UiRequest::Duplicates,
-                MenuAction::SongCorrectAlbum => UiRequest::SongCorrectAlbum,
+                MenuAction::SongCorrect => UiRequest::SongCorrect,
                 MenuAction::ImportPlaylist => UiRequest::ImportPlaylist,
                 MenuAction::Find => UiRequest::Find,
                 MenuAction::GoToCurrent => UiRequest::GoToCurrent,
@@ -1604,7 +1604,7 @@ impl OneumApp {
             }
             UiRequest::SongShowInFinder => Action::Reveal(focus),
             UiRequest::SongInfo => Action::ShowInfo(focus),
-            UiRequest::SongCorrectAlbum => Action::CorrectAlbum(tracks),
+            UiRequest::SongCorrect => Action::CorrectSongs(tracks),
             _ => return,
         };
         self.apply(action);
@@ -1758,7 +1758,7 @@ impl OneumApp {
             | UiRequest::SongToggleFavorite
             | UiRequest::SongShowInFinder
             | UiRequest::SongInfo
-            | UiRequest::SongCorrectAlbum => self.song_command(request),
+            | UiRequest::SongCorrect => self.song_command(request),
         }
     }
 
@@ -3219,7 +3219,7 @@ impl OneumApp {
             Action::NewSmart => self.open_smart_editor(None),
             Action::RelinkMissing(song) => self.open_relink(Some(song)),
             Action::ShowDuplicates(song) => self.open_duplicates(song),
-            Action::CorrectAlbum(songs) => self.open_correct(songs),
+            Action::CorrectSongs(songs) => self.open_correct(songs),
             Action::Sort(key) => {
                 let state = self.views.entry(self.nav.clone()).or_default();
                 state.sort = match state.sort {
@@ -3947,7 +3947,7 @@ impl OneumApp {
                         "new_smart_playlist" => Some(UiRequest::NewSmartPlaylist),
                         "relink_missing" => Some(UiRequest::RelinkMissing),
                         "show_duplicates" => Some(UiRequest::Duplicates),
-                        "song_correct_album" => Some(UiRequest::SongCorrectAlbum),
+                        "song_correct" => Some(UiRequest::SongCorrect),
                         "playlist_rename" => Some(UiRequest::PlaylistRename),
                         "playlist_delete" => Some(UiRequest::PlaylistDelete),
                         "toggle_queue" => Some(UiRequest::ToggleQueue),
@@ -5311,7 +5311,7 @@ t8  INFO memory: mappings=3100 this run\n";
             R::PlaylistExport,
             R::PlaylistDelete,
             R::SongInfo,
-            R::SongCorrectAlbum,
+            R::SongCorrect,
         ];
         let for_songs = [
             R::ToggleMute,

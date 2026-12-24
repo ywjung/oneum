@@ -884,7 +884,7 @@ echo "== album details corrected in the library"
 # the notice's Undo gives the songs what they had.
 # (All Songs by the script's command: a pinned album lies where its row was.)
 ui 'menu go_songs' 'wait 300' 'click 200 20' 'wait 200' 'text album:"greatest hits"' 'wait 500' \
-   'click 400 93' 'wait 200' 'key a cmd' 'wait 300' 'menu song_correct_album' 'wait 600' 'dump co1.json' \
+   'click 400 93' 'wait 200' 'key a cmd' 'wait 300' 'menu song_correct' 'wait 600' 'dump co1.json' \
    'menu correct set album Smoke Hits' 'menu correct set disc 2' 'wait 600' 'dump co2.json'
 press_in correct apply
 ui 'wait 1500' 'dump co3.json' 'click 200 20' 'wait 200' 'key a cmd' 'text album:"smoke hits"' 'wait 500' 'dump co4.json'

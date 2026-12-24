@@ -3,13 +3,15 @@
 //! The database is the source of truth; `crate::library` keeps an in-memory copy of the
 //! track table and talks to this type through a mutex. All user-provided values are bound
 //! as parameters. SQL text is only ever assembled from the constant column lists below.
-use crate::model::{CheckVerdict, Correction, FileCheck, Play, ReplayGainTags, Track, TrackId};
+use crate::model::{
+    CheckVerdict, Correction, Credits, FileCheck, Play, ReplayGainTags, Track, TrackId,
+};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// File name of the library database inside the data directory.
@@ -28,8 +30,25 @@ pub const MAX_LISTENED_MS: u64 = 7 * 24 * 3_600_000;
 /// the current version is stored in `PRAGMA user_version`.
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
-    SCHEMA_V9, SCHEMA_V10,
+    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11,
 ];
+
+/// v11:
+/// - `tracks.credits`: what the file's tags name beyond what every song has (see
+///   `model::Credits`), as JSON; NULL: nothing. Filled as the files are read again
+///   (`library::scan::TEXT_RULES`).
+/// - The other details of a song the listener can correct, kept as `SCHEMA_V10` keeps
+///   the first three: a `_set` column says that a number is corrected.
+const SCHEMA_V11: &str = "
+ALTER TABLE tracks ADD COLUMN credits TEXT;
+ALTER TABLE tracks ADD COLUMN fix_title TEXT;
+ALTER TABLE tracks ADD COLUMN fix_artist TEXT;
+ALTER TABLE tracks ADD COLUMN fix_genre TEXT;
+ALTER TABLE tracks ADD COLUMN fix_year INTEGER;
+ALTER TABLE tracks ADD COLUMN fix_year_set INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN fix_track INTEGER;
+ALTER TABLE tracks ADD COLUMN fix_track_set INTEGER NOT NULL DEFAULT 0;
+";
 
 /// What the listener corrected of a song's album details in the library (see
 /// `model::Correction`): the album, the album artist and the disc number, each NULL
@@ -329,7 +348,7 @@ pub struct RemoteRow {
 }
 
 /// Columns filled from the file on disk (re-written on every rescan of a changed file).
-const SCAN_COLS: [&str; 27] = [
+const SCAN_COLS: [&str; 28] = [
     "root_id",
     "available",
     "title",
@@ -357,23 +376,54 @@ const SCAN_COLS: [&str; 27] = [
     "rg_album_peak",
     "art_id",
     "art_from_folder",
+    "credits",
 ];
 
 /// Columns owned by the user's activity; only set when a row is first inserted.
 const USER_COLS: [&str; 4] = ["favorite", "play_count", "last_played_at", "added_at"];
 
+/// The columns a song's correction is kept in (see `model::Correction`): the texts,
+/// then the numbers, each with the column that says that it is corrected. In the
+/// order `row_to_track` and `write_correction` have them.
+const FIX_TEXTS: [(&str, &str); 5] = [
+    ("fix_title", "title"),
+    ("fix_artist", "artist"),
+    ("fix_album", "album"),
+    ("fix_album_artist", "album_artist"),
+    ("fix_genre", "genre"),
+];
+const FIX_NUMBERS: [(&str, &str, &str); 3] = [
+    ("fix_year", "fix_year_set", "year"),
+    ("fix_disc", "fix_disc_set", "disc_no"),
+    ("fix_track", "fix_track_set", "track_no"),
+];
+
+/// The names of those columns, one after the other.
+static FIX_COLS: LazyLock<String> = LazyLock::new(|| {
+    let texts = FIX_TEXTS.iter().map(|(fix, _)| *fix);
+    let numbers = FIX_NUMBERS.iter().flat_map(|(fix, set, _)| [*fix, *set]);
+    texts.chain(numbers).collect::<Vec<_>>().join(", ")
+});
+
+/// Whether nothing of a song is corrected.
+static NOTHING_FIXED: LazyLock<String> = LazyLock::new(|| {
+    let texts = FIX_TEXTS.iter().map(|(fix, _)| format!("{fix} IS NULL"));
+    let numbers = FIX_NUMBERS.iter().map(|(_, set, _)| format!("{set} = 0"));
+    texts.chain(numbers).collect::<Vec<_>>().join(" AND ")
+});
+
 static SELECT_TRACKS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, path, {}, {}, m_track_gain, m_track_peak, m_album_gain, m_album_peak, \
-         c_verdict, c_dr, c_true_peak, rating, \
-         fix_album, fix_album_artist, fix_disc, fix_disc_set \
+         c_verdict, c_dr, c_true_peak, rating, {} \
          FROM tracks \
          LEFT JOIN loudness ON loudness.track_id = tracks.id \
          AND loudness.of_mtime_ns = tracks.mtime_ns AND loudness.of_file_size = tracks.file_size \
          LEFT JOIN checks ON checks.track_id = tracks.id \
          AND checks.of_mtime_ns = tracks.mtime_ns AND checks.of_file_size = tracks.file_size",
         SCAN_COLS.join(", "),
-        USER_COLS.join(", ")
+        USER_COLS.join(", "),
+        *FIX_COLS
     )
 });
 
@@ -522,8 +572,8 @@ pub struct Db {
     /// are for that build, and not used here: compared with a print made here they
     /// would tell the same file for another.
     prints_foreign: bool,
-    /// The database keeps what the listener corrected of songs (`SCHEMA_V10`): only
-    /// not one that tests open at an older version.
+    /// The database keeps what the listener corrected of songs (`SCHEMA_V10`, `SCHEMA_V11`):
+    /// only not one that tests open at an older version.
     corrections_kept: bool,
 }
 
@@ -642,7 +692,7 @@ impl Db {
             db: Db {
                 conn,
                 prints_foreign: false,
-                corrections_kept: migrations.len() >= 10,
+                corrections_kept: migrations.len() >= 11,
             },
             recovered_corrupt_db,
             migrated_from,
@@ -767,6 +817,7 @@ impl Db {
                         t.replaygain.album_peak.map(f64::from),
                         t.art_id,
                         row.art_from_folder,
+                        credits_to_text(t),
                         t.favorite,
                         t.play_count,
                         t.last_played_at,
@@ -779,7 +830,7 @@ impl Db {
             // What the listener corrected and the file now says itself is no
             // correction any more.
             if self.corrections_kept {
-                let mut settled = tx.prepare_cached(SETTLE_CORRECTIONS_SQL)?;
+                let mut settled = tx.prepare_cached(&SETTLE_CORRECTIONS_SQL)?;
                 for id in &ids {
                     settled.execute(params![id])?;
                 }
@@ -808,7 +859,7 @@ impl Db {
                 .optional()?;
             if flag.is_some() {
                 write_correction(&tx, *id, correction)?;
-                tx.execute(SETTLE_CORRECTIONS_SQL, params![id])?;
+                tx.execute(&SETTLE_CORRECTIONS_SQL, params![id])?;
             }
             flags.push(flag);
         }
@@ -1044,6 +1095,7 @@ impl Db {
                 s.replaygain.album_peak.map(f64::from),
                 s.art_id,
                 source.art_from_folder,
+                credits_to_text(s),
             ],
         )?;
         // Whatever the user did with the short-lived row carries over.
@@ -1091,11 +1143,12 @@ impl Db {
         // What the listener corrected of the song that goes goes with it, where the
         // row that stays has nothing corrected of its own.
         tx.execute(
-            "UPDATE tracks SET (fix_album, fix_album_artist, fix_disc, fix_disc_set) = \
-               (SELECT fix_album, fix_album_artist, fix_disc, fix_disc_set \
-                FROM tracks WHERE id = ?2) \
-             WHERE id = ?1 AND fix_album IS NULL AND fix_album_artist IS NULL \
-               AND fix_disc_set = 0",
+            &format!(
+                "UPDATE tracks SET ({cols}) = (SELECT {cols} FROM tracks WHERE id = ?2) \
+                 WHERE id = ?1 AND {nothing}",
+                cols = *FIX_COLS,
+                nothing = *NOTHING_FIXED
+            ),
             params![keep, gone],
         )?;
         tx.execute("DELETE FROM tracks WHERE id = ?1", params![gone])?;
@@ -2725,38 +2778,97 @@ fn clamp_u32(value: i64) -> u32 {
     u32::try_from(value.max(0)).unwrap_or(u32::MAX)
 }
 
+fn clamp_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 fn clamp_u8(value: i64) -> u8 {
     u8::try_from(value.max(0)).unwrap_or(u8::MAX)
 }
 
 /// Lets go of what the listener corrected of a song (`?1`) where its file says the
 /// same now (see `model::Correction`). (Each value is of the row as it was.)
-const SETTLE_CORRECTIONS_SQL: &str = "UPDATE tracks SET \
-     fix_album = CASE WHEN fix_album = album THEN NULL ELSE fix_album END, \
-     fix_album_artist = CASE WHEN fix_album_artist = album_artist THEN NULL \
-       ELSE fix_album_artist END, \
-     fix_disc = CASE WHEN fix_disc_set = 1 AND fix_disc IS disc_no THEN NULL ELSE fix_disc END, \
-     fix_disc_set = CASE WHEN fix_disc_set = 1 AND fix_disc IS disc_no THEN 0 \
-       ELSE fix_disc_set END \
-   WHERE id = ?1 AND (fix_album IS NOT NULL OR fix_album_artist IS NOT NULL \
-     OR fix_disc_set = 1)";
+static SETTLE_CORRECTIONS_SQL: LazyLock<String> = LazyLock::new(|| {
+    let texts = FIX_TEXTS
+        .iter()
+        .map(|(fix, tag)| format!("{fix} = CASE WHEN {fix} = {tag} THEN NULL ELSE {fix} END"));
+    let numbers = FIX_NUMBERS.iter().map(|(fix, set, tag)| {
+        format!(
+            "{fix} = CASE WHEN {set} = 1 AND {fix} IS {tag} THEN NULL ELSE {fix} END, \
+             {set} = CASE WHEN {set} = 1 AND {fix} IS {tag} THEN 0 ELSE {set} END"
+        )
+    });
+    format!(
+        "UPDATE tracks SET {} WHERE id = ?1 AND NOT ({})",
+        texts.chain(numbers).collect::<Vec<_>>().join(", "),
+        *NOTHING_FIXED
+    )
+});
+
+static WRITE_CORRECTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    let count = FIX_TEXTS.len() + 2 * FIX_NUMBERS.len();
+    let values: Vec<String> = (2..2 + count).map(|i| format!("?{i}")).collect();
+    format!(
+        "UPDATE tracks SET ({}) = ({}) WHERE id = ?1",
+        *FIX_COLS,
+        values.join(", ")
+    )
+});
 
 /// Writes what the listener corrected of the song `id` (all of it: an empty
 /// correction clears it).
 fn write_correction(conn: &Connection, id: TrackId, correction: &Correction) -> SqlResult<()> {
-    let disc = correction.disc.flatten().map(i64::from);
     conn.execute(
-        "UPDATE tracks SET fix_album = ?2, fix_album_artist = ?3, fix_disc = ?4, \
-           fix_disc_set = ?5 WHERE id = ?1",
+        &WRITE_CORRECTION_SQL,
         params![
             id,
+            correction.title,
+            correction.artist,
             correction.album,
             correction.album_artist,
-            disc,
+            correction.genre,
+            correction.year.flatten(),
+            correction.year.is_some(),
+            correction.disc.flatten(),
             correction.disc.is_some(),
+            correction.track.flatten(),
+            correction.track.is_some(),
         ],
     )?;
     Ok(())
+}
+
+/// What is corrected of a song, from the columns [`FIX_COLS`] names, the first of them
+/// at `at`.
+fn correction_at(row: &Row<'_>, at: usize) -> SqlResult<Correction> {
+    // A number that is corrected: `Some(None)` where it is corrected to none.
+    let number = |at: usize| -> SqlResult<Option<Option<i64>>> {
+        let set: bool = row.get(at + 1)?;
+        set.then(|| row.get(at)).transpose()
+    };
+    let numbers = at + FIX_TEXTS.len();
+    Ok(Correction {
+        title: row.get(at)?,
+        artist: row.get(at + 1)?,
+        album: row.get(at + 2)?,
+        album_artist: row.get(at + 3)?,
+        genre: row.get(at + 4)?,
+        year: number(numbers)?.map(|year| year.map(clamp_i32)),
+        disc: number(numbers + 2)?.map(|disc| disc.map(clamp_u32)),
+        track: number(numbers + 4)?.map(|track| track.map(clamp_u32)),
+    })
+}
+
+/// `Track::credits` as they are kept: `NULL` for none.
+fn credits_to_text(track: &Track) -> Option<String> {
+    let credits = track.credits.as_deref()?;
+    serde_json::to_string(credits).ok()
+}
+
+/// The credits a row holds. A text that cannot be read is none: they come from the
+/// file, and are made again when it is read the next time.
+fn credits_of(text: Option<String>) -> Option<Arc<Credits>> {
+    serde_json::from_str::<Credits>(&text?).ok()?.kept()
 }
 
 /// Where the way the prints were made is kept (see [`Db::keep_prints_of`]).
@@ -2801,10 +2913,9 @@ fn row_to_track(row: &Row<'_>) -> SqlResult<StoredTrack> {
             album_key: row.get::<_, i64>(8)?.cast_unsigned(),
             disc_no: row.get::<_, Option<i64>>(10)?.map(clamp_u32),
             track_no: row.get::<_, Option<i64>>(11)?.map(clamp_u32),
-            year: row
-                .get::<_, Option<i64>>(12)?
-                .map(|y| y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32),
+            year: row.get::<_, Option<i64>>(12)?.map(clamp_i32),
             genre: row.get(13)?,
+            credits: credits_of(row.get(29)?),
             duration_ms: row.get::<_, i64>(14)?.max(0).cast_unsigned(),
             codec: row.get(15)?,
             container: row.get(16)?,
@@ -2820,47 +2931,38 @@ fn row_to_track(row: &Row<'_>) -> SqlResult<StoredTrack> {
                 album_gain_db: gain(25)?,
                 album_peak: gain(26)?,
             },
-            measured: gain(33)?
+            measured: gain(34)?
                 .map(|track_gain| -> SqlResult<ReplayGainTags> {
                     Ok(ReplayGainTags {
                         track_gain_db: Some(track_gain),
-                        track_peak: gain(34)?,
-                        album_gain_db: gain(35)?,
-                        album_peak: gain(36)?,
+                        track_peak: gain(35)?,
+                        album_gain_db: gain(36)?,
+                        album_peak: gain(37)?,
                     })
                 })
                 .transpose()?,
             unmeasurable: false,
             check: row
-                .get::<_, Option<i64>>(37)?
+                .get::<_, Option<i64>>(38)?
                 .and_then(CheckVerdict::from_code)
                 .map(|verdict| -> SqlResult<FileCheck> {
                     Ok(FileCheck {
                         verdict,
-                        dr: gain(38)?,
-                        true_peak: gain(39)?,
+                        dr: gain(39)?,
+                        true_peak: gain(40)?,
                     })
                 })
                 .transpose()?,
             art_id: row.get(27)?,
-            favorite: row.get(29)?,
-            rating: row.get::<_, i64>(40)?.clamp(0, 5) as u8,
-            play_count: clamp_u32(row.get(30)?),
-            last_played_at: row.get(31)?,
-            added_at: row.get(32)?,
+            favorite: row.get(30)?,
+            rating: row.get::<_, i64>(41)?.clamp(0, 5) as u8,
+            play_count: clamp_u32(row.get(31)?),
+            last_played_at: row.get(32)?,
+            added_at: row.get(33)?,
         },
         compilation: row.get(9)?,
         art_from_folder: row.get(28)?,
-        correction: Some(Correction {
-            album: row.get(41)?,
-            album_artist: row.get(42)?,
-            disc: row
-                .get::<_, bool>(44)?
-                .then(|| -> SqlResult<Option<u32>> {
-                    Ok(row.get::<_, Option<i64>>(43)?.map(clamp_u32))
-                })
-                .transpose()?,
-        }),
+        correction: Some(correction_at(row, 42)?),
     })
 }
 
@@ -2884,6 +2986,7 @@ mod tests {
                 track_no: Some(4),
                 year: Some(2017),
                 genre: "K-Pop".into(),
+                credits: None,
                 duration_ms: 253_000,
                 codec: "FLAC".into(),
                 container: "FLAC".into(),
@@ -2989,8 +3092,8 @@ mod tests {
         let (gone, keep) = (ids[0], ids[1]);
         let fix = Correction {
             album: Some("Right".into()),
-            album_artist: None,
             disc: Some(None),
+            ..Correction::default()
         };
         assert_eq!(
             db.set_corrections(&[(gone, fix.clone()), (999, fix.clone())])
@@ -4342,18 +4445,24 @@ mod tests {
         let path = db_path(&dir);
         let before = &MIGRATIONS[..7];
         let id = {
-            let mut old = Db::open_with_migrations(&path, before).unwrap().db;
+            let old = Db::open_with_migrations(&path, before).unwrap().db;
             assert_eq!(old.schema_version().unwrap(), 7);
-            let id = old
-                .upsert_tracks(&[sample_track("/m/a.flac", None)])
-                .unwrap()[0];
+            // (By its own columns: a row as it is written today has some that this
+            // version did not know.)
             old.conn
-                .execute(
-                    "INSERT INTO history (track_id, played_at) VALUES (?1, 100)",
-                    params![id],
+                .execute_batch(
+                    "INSERT INTO tracks (path, title, artist, album_artist, album, album_key,
+                         genre, duration_ms, codec, container, sample_rate, channels,
+                         file_size, mtime_ns, added_at)
+                     VALUES (x'2f6d2f612e666c6163', 'A', '', '', '', 1, '', 1000, 'FLAC',
+                         'FLAC', 44100, 2, 1, 1, 1);
+                     INSERT INTO history (track_id, played_at)
+                         SELECT id, 100 FROM tracks;",
                 )
                 .unwrap();
-            id
+            old.conn
+                .query_row("SELECT id FROM tracks", [], |row| row.get(0))
+                .unwrap()
         };
         let db = Db::open(&path).unwrap().db;
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as u32);

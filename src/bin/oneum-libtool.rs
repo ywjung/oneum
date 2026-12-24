@@ -1109,6 +1109,7 @@ fn synthetic_tracks(n: usize) -> Vec<Track> {
                 track_no: Some(track_no as u32),
                 year,
                 genre: genre.to_string(),
+                credits: None,
                 duration_ms,
                 codec: codec.to_string(),
                 container: container.to_string(),

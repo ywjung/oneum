@@ -1,10 +1,11 @@
-//! What the listener corrects of songs' album details in the library: the album, the
-//! album artist and the disc number of many songs at once, with what each song had
-//! before kept to take it back. The corrections are kept in the app's database and
-//! laid over what the files' tags say (`model::Correction`): no music file is ever
-//! written to.
-use super::{FileAlbum, Library, LibraryError, lock};
-use crate::model::{Correction, TrackId};
+//! What the listener corrects of songs' details in the library: the title and track
+//! number of a song, and the artist, album, album artist, genre, year and disc number
+//! of one song or of many at once, with what each song had before kept to take it back.
+//! The corrections are kept in the app's database and laid over what the files' tags
+//! say (`model::Correction`): no music file is ever written to.
+use super::{Library, LibraryError, lock};
+use crate::model::{Correction, FileText, TrackId};
+use std::sync::Arc;
 
 /// What becomes of one field of the songs that are corrected.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -26,35 +27,40 @@ impl<T: Clone> FieldChange<T> {
             FieldChange::FromFile => None,
         }
     }
-
-    /// Whether it changes anything.
-    pub fn changes(&self) -> bool {
-        !matches!(self, FieldChange::Keep)
-    }
 }
 
-/// A correction of many songs' album details at once.
+/// A correction of the details of songs, one or many at once.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct AlbumChange {
+pub struct Change {
+    pub title: FieldChange<String>,
+    pub artist: FieldChange<String>,
     pub album: FieldChange<String>,
     pub album_artist: FieldChange<String>,
-    /// `Set(None)`: no disc number.
+    pub genre: FieldChange<String>,
+    /// `Set(None)`: no year (so the two numbers below).
+    pub year: FieldChange<Option<i32>>,
     pub disc: FieldChange<Option<u32>>,
+    pub track: FieldChange<Option<u32>>,
 }
 
-impl AlbumChange {
+impl Change {
     /// Whether it changes anything.
     pub fn changes(&self) -> bool {
-        self.album.changes() || self.album_artist.changes() || self.disc.changes()
+        *self != Change::default()
     }
 
     /// The correction a song has after it, from the one it had (`before`). What
     /// the file says is left to the caller to let go (`Correction::beyond`).
     pub fn applied(&self, before: &Correction) -> Correction {
         Correction {
+            title: self.title.applied(before.title.clone()),
+            artist: self.artist.applied(before.artist.clone()),
             album: self.album.applied(before.album.clone()),
             album_artist: self.album_artist.applied(before.album_artist.clone()),
+            genre: self.genre.applied(before.genre.clone()),
+            year: self.year.applied(before.year),
             disc: self.disc.applied(before.disc),
+            track: self.track.applied(before.track),
         }
     }
 }
@@ -71,9 +77,9 @@ pub struct Corrected {
 }
 
 impl Library {
-    /// The album details of a song as its file has them, where the library holds
-    /// others (see `model::Correction`); `None` where nothing is corrected.
-    pub fn file_album(&self, id: TrackId) -> Option<FileAlbum> {
+    /// The details of a song as its file has them, where the library holds others
+    /// (see `model::Correction`); `None` where nothing is corrected.
+    pub fn file_text(&self, id: TrackId) -> Option<Arc<FileText>> {
         lock(&self.inner.state).tracks.get(&id)?.file.clone()
     }
 
@@ -82,16 +88,12 @@ impl Library {
         lock(&self.inner.state).correction(id).cloned()
     }
 
-    /// Corrects the album details of songs in the library (`ids`; songs of media
+    /// Corrects the details of songs in the library (`ids`; songs of media
     /// servers and songs that are not there are passed over) as `change` says.
     /// Nothing is written to their files. What is set to what a song's file says is
     /// no correction for that song. All of them or none: `Err` when the database
     /// would not take it. Blocking.
-    pub fn correct(
-        &self,
-        ids: &[TrackId],
-        change: &AlbumChange,
-    ) -> Result<Corrected, LibraryError> {
+    pub fn correct(&self, ids: &[TrackId], change: &Change) -> Result<Corrected, LibraryError> {
         let wanted: Vec<(TrackId, Correction, Correction)> = {
             let state = lock(&self.inner.state);
             ids.iter()
@@ -99,11 +101,7 @@ impl Library {
                 .filter_map(|&id| {
                     let file = state.tracks.get(&id)?.as_file();
                     let before = state.correction(id).cloned().unwrap_or_default();
-                    let after = change.applied(&before).beyond(
-                        &file.album,
-                        &file.album_artist,
-                        file.disc_no,
-                    );
+                    let after = change.applied(&before).beyond(&FileText::of(&file));
                     Some((id, before, after))
                 })
                 .filter(|(_, before, after)| before != after)
@@ -128,7 +126,7 @@ impl Library {
             .map(|(id, _, after)| (*id, after.clone()))
             .collect();
         self.write_corrections(&rows)?;
-        tracing::info!(songs = rows.len(), "album details corrected in the library");
+        tracing::info!(songs = rows.len(), "details corrected in the library");
         Ok(Corrected {
             before: wanted
                 .into_iter()
@@ -169,35 +167,47 @@ mod tests {
         let before = Correction {
             album: Some("Old".into()),
             album_artist: Some("Band".into()),
-            disc: None,
+            year: Some(Some(1999)),
+            ..Correction::default()
         };
-        let change = AlbumChange {
+        let change = Change {
+            title: FieldChange::Set("Right".into()),
             album: FieldChange::Set("New".into()),
             album_artist: FieldChange::FromFile,
             disc: FieldChange::Set(Some(2)),
+            ..Change::default()
         };
         assert_eq!(
             change.applied(&before),
             Correction {
+                title: Some("Right".into()),
                 album: Some("New".into()),
-                album_artist: None,
+                year: Some(Some(1999)),
                 disc: Some(Some(2)),
+                ..Correction::default()
             }
         );
-        assert_eq!(AlbumChange::default().applied(&before), before);
-        assert!(!AlbumChange::default().changes() && change.changes());
+        assert_eq!(Change::default().applied(&before), before);
+        assert!(!Change::default().changes() && change.changes());
         // What the file says already is no correction.
+        let mut file = crate::model::test_track(1);
+        file.album = "Same".into();
+        file.album_artist = "Band".into();
+        file.year = Some(2001);
         let set = Correction {
             album: Some("Same".into()),
             album_artist: Some("Other".into()),
+            year: Some(None),
             disc: Some(None),
+            track: Some(file.track_no),
+            ..Correction::default()
         };
         assert_eq!(
-            set.beyond("Same", "Band", None),
+            set.beyond(&FileText::of(&file)),
             Correction {
-                album: None,
                 album_artist: Some("Other".into()),
-                disc: None,
+                year: Some(None),
+                ..Correction::default()
             }
         );
     }

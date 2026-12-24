@@ -170,6 +170,10 @@ pub(crate) enum Field {
     /// The artist or the album artist.
     Artist,
     Album,
+    Composer,
+    Conductor,
+    /// The work a classical track is part of.
+    Work,
     Genre,
     /// Codec or container ("flac", "mp3"); "lossless" stands for the lossless codecs,
     /// "hires" for the lossless files finer than a CD.
@@ -254,7 +258,7 @@ fn check_wanted(value: &str) -> Option<CheckWanted> {
 }
 
 /// The names a field can be asked for by, in normalised form.
-pub(super) const FIELD_NAMES: [(&str, Subject); 42] = [
+pub(super) const FIELD_NAMES: [(&str, Subject); 50] = [
     ("title", Subject::Text(Field::Title)),
     ("제목", Subject::Text(Field::Title)),
     ("artist", Subject::Text(Field::Artist)),
@@ -262,6 +266,14 @@ pub(super) const FIELD_NAMES: [(&str, Subject); 42] = [
     ("가수", Subject::Text(Field::Artist)),
     ("album", Subject::Text(Field::Album)),
     ("앨범", Subject::Text(Field::Album)),
+    ("composer", Subject::Text(Field::Composer)),
+    ("작곡", Subject::Text(Field::Composer)),
+    ("작곡가", Subject::Text(Field::Composer)),
+    ("conductor", Subject::Text(Field::Conductor)),
+    ("지휘", Subject::Text(Field::Conductor)),
+    ("지휘자", Subject::Text(Field::Conductor)),
+    ("work", Subject::Text(Field::Work)),
+    ("작품", Subject::Text(Field::Work)),
     ("genre", Subject::Text(Field::Genre)),
     ("장르", Subject::Text(Field::Genre)),
     ("format", Subject::Text(Field::Format)),

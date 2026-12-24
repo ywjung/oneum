@@ -2,8 +2,8 @@
 //! and produced it, the work and movement it belongs to, its label and dates, and its
 //! lyrics. Read from the file when the info panel shows the song, never stored.
 use super::lyrics::{self, Lyrics};
-use lofty::file::{TaggedFile, TaggedFileExt};
-use lofty::tag::{ItemKey, Tag};
+use lofty::file::TaggedFile;
+use lofty::tag::ItemKey;
 use std::path::Path;
 
 /// A part somebody had in a recording.
@@ -50,7 +50,7 @@ pub struct Details {
 }
 
 /// No more names than this per role, and none longer: a tag is not a book.
-const MAX_NAMES: usize = 12;
+pub(super) const MAX_NAMES: usize = 12;
 const MAX_VALUE_CHARS: usize = 120;
 
 const ROLES: [(Role, ItemKey); 9] = [
@@ -107,20 +107,8 @@ pub(crate) fn names<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String
     found
 }
 
-/// The tags of a file, the primary one first.
-fn tags_of(file: &TaggedFile) -> Vec<&Tag> {
-    let mut tags: Vec<&Tag> = Vec::new();
-    tags.extend(file.primary_tag());
-    for tag in file.tags() {
-        if !tags.iter().any(|known| std::ptr::eq(*known, tag)) {
-            tags.push(tag);
-        }
-    }
-    tags
-}
-
 fn from_tagged(file: &TaggedFile) -> (Vec<Credit>, Vec<(Fact, String)>) {
-    let tags = tags_of(file);
+    let tags = super::tags::in_order(file);
     let credits = ROLES
         .iter()
         .filter_map(|(role, key)| {
@@ -228,7 +216,7 @@ mod tests {
     #[test]
     fn credits_and_facts_are_read_from_the_tags() {
         use lofty::config::WriteOptions;
-        use lofty::tag::{TagExt, TagType};
+        use lofty::tag::{Tag, TagExt, TagType};
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let dir = tempfile::tempdir().expect("temp dir");
         for (name, kind) in [

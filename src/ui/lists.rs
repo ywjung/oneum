@@ -1822,10 +1822,8 @@ impl OneumApp {
             ui.close();
         }
         // (Songs of the library: not of a media server.)
-        if tracks.iter().all(|id| snap.get(*id).is_some())
-            && ui.button(s.menu_correct_album).clicked()
-        {
-            actions.push(Action::CorrectAlbum(tracks.clone()));
+        if tracks.iter().all(|id| snap.get(*id).is_some()) && ui.button(s.menu_correct).clicked() {
+            actions.push(Action::CorrectSongs(tracks.clone()));
             ui.close();
         }
         if let Some(playlist) = options.playlist {
@@ -2121,8 +2119,8 @@ impl OneumApp {
                         fastrand::shuffle(&mut shuffled);
                         actions.push(Action::PlayTracks(shuffled, 0));
                     }
-                    if ui.button(s.menu_correct_album).clicked() {
-                        actions.push(Action::CorrectAlbum(tracks()));
+                    if ui.button(s.menu_correct).clicked() {
+                        actions.push(Action::CorrectSongs(tracks()));
                     }
                 });
             });

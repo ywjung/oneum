@@ -44,12 +44,15 @@ pub struct Album {
     pub duration_ms: u64,
 }
 
-/// Tracks grouped by album artist (falling back to the track artist).
+/// Tracks grouped by album artist (falling back to the track artist). A track whose tag
+/// names several artists is in the group of each (see `names::filed_under`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Artist {
     pub name: String,
     /// Indices into `LibrarySnapshot::albums()`.
     pub albums: Vec<u32>,
+    /// The albums of others that a song names this artist on (a guest, a compilation).
+    pub appears_on: Vec<u32>,
     pub track_count: usize,
 }
 
@@ -60,10 +63,20 @@ pub(crate) struct TrackIndex {
     artist: String,
     album: String,
     album_artist: String,
-    /// Not part of the plain search; `genre:` terms look here.
+    /// The composers, one after the other with [`FIELD_SEP`] between them. Part of the
+    /// plain search: a classical recording is looked for by them.
+    composers: String,
+    /// Not part of the plain search; `genre:`, `conductor:` and `work:` terms look here.
     genre: String,
-    /// Choseong form of the four fields joined by [`FIELD_SEP`]; empty without Hangul.
+    conductors: String,
+    work: String,
+    /// Choseong form of the five fields the plain search looks in (title, artist, album,
+    /// album artist, composers) joined by [`FIELD_SEP`]; empty without Hangul.
     cho: String,
+    /// The artists the track is filed under, where they are others than the one name
+    /// `sort_artist` gives (see `names::filed_under`): as they are written, and
+    /// normalised.
+    filed: Box<[(String, String)]>,
     /// The disc the track is of (`ident::disc_of`: its tag, or the number of a disc's
     /// folder it lies in), worked out once: the order by track number asks for it of
     /// every track, and a folder's name is not read fifty thousand times a sort.
@@ -71,17 +84,23 @@ pub(crate) struct TrackIndex {
 }
 
 impl TrackIndex {
-    /// (Made from the title, artist, album, album artist and genre, and from the disc
-    /// number and the path: `State::insert` keeps an index while those stay the same.)
+    /// (Made from the title, artist, album, album artist, genre and credits, and from the
+    /// disc number and the path: `State::insert` keeps an index while those stay the same.)
     pub(crate) fn new(track: &Track) -> Self {
         let title = normalize(&track.title);
         let artist = normalize(&track.artist);
         let album = normalize(&track.album);
         let album_artist = normalize(&track.album_artist);
-        let forms = [&title, &artist, &album, &album_artist].map(|s| choseong_form(s));
+        let credits = track.credits.as_deref();
+        let joined = |names: Option<&Vec<String>>| {
+            let names: Vec<String> = names.into_iter().flatten().map(|n| normalize(n)).collect();
+            names.join(FIELD_SEP.encode_utf8(&mut [0; 4]))
+        };
+        let composers = joined(credits.map(|c| &c.composers));
+        let fields = [&title, &artist, &album, &album_artist, &composers];
+        let forms = fields.map(|s| choseong_form(s));
         let mut cho = String::new();
         if forms.iter().any(Option::is_some) {
-            let fields = [&title, &artist, &album, &album_artist];
             for (i, (form, field)) in forms.iter().zip(fields).enumerate() {
                 if i > 0 {
                     cho.push(FIELD_SEP);
@@ -89,12 +108,33 @@ impl TrackIndex {
                 cho.push_str(form.as_deref().unwrap_or(field));
             }
         }
+        let filed = super::names::filed_under(track);
+        let whole = if track.album_artist.is_empty() {
+            &track.artist
+        } else {
+            &track.album_artist
+        };
+        let filed = if filed.len() == 1 && filed[0] == *whole {
+            Box::default()
+        } else {
+            filed
+                .into_iter()
+                .map(|name| {
+                    let norm = normalize(&name);
+                    (name, norm)
+                })
+                .collect()
+        };
         TrackIndex {
             title,
             artist,
             album,
             album_artist,
+            composers,
             genre: normalize(&track.genre),
+            conductors: joined(credits.map(|c| &c.conductors)),
+            work: normalize(credits.map_or("", |c| &c.work)),
+            filed,
             cho,
             disc: super::ident::disc_of(track),
         }
@@ -116,25 +156,34 @@ impl TrackIndex {
             };
         }
         if term.choseong {
-            if field == Field::Genre {
-                return choseong_form(&self.genre).is_some_and(|form| form.contains(text));
-            }
-            // `cho` holds title, artist, album, album artist, in that order.
-            let wanted: &[usize] = match field {
-                Field::Title => &[0],
-                Field::Artist => &[1, 3],
-                _ => &[2],
+            let alone = match field {
+                Field::Genre => Some(&self.genre),
+                Field::Conductor => Some(&self.conductors),
+                Field::Work => Some(&self.work),
+                _ => None,
             };
-            return self
-                .cho
-                .split(FIELD_SEP)
-                .enumerate()
-                .any(|(i, form)| wanted.contains(&i) && form.contains(text));
+            if let Some(field) = alone {
+                return choseong_form(field).is_some_and(|form| form.contains(text));
+            }
+            // `cho` holds title, artist, album, album artist and then the composers, in
+            // that order.
+            return self.cho.split(FIELD_SEP).enumerate().any(|(i, form)| {
+                let wanted = match field {
+                    Field::Title => i == 0,
+                    Field::Artist => i == 1 || i == 3,
+                    Field::Album => i == 2,
+                    _ => i >= 4,
+                };
+                wanted && form.contains(text)
+            });
         }
         match field {
             Field::Title => self.title.contains(text),
             Field::Artist => self.artist.contains(text) || self.album_artist.contains(text),
             Field::Album => self.album.contains(text),
+            Field::Composer => self.composers.contains(text),
+            Field::Conductor => self.conductors.contains(text),
+            Field::Work => self.work.contains(text),
             Field::Genre => self.genre.contains(text),
             Field::Format => false,
         }
@@ -149,6 +198,24 @@ impl TrackIndex {
         }
     }
 
+    /// The names the track is filed under in the artist view, each as it is written and
+    /// normalised (`track`: the one the index is of).
+    fn filed_under<'a>(&'a self, track: &'a Track) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let whole = self.filed.is_empty().then(|| {
+            let name = if track.album_artist.is_empty() {
+                &track.artist
+            } else {
+                &track.album_artist
+            };
+            (name.as_str(), self.sort_artist())
+        });
+        let several = self
+            .filed
+            .iter()
+            .map(|(name, norm)| (name.as_str(), norm.as_str()));
+        whole.into_iter().chain(several)
+    }
+
     /// Heap bytes held by the strings (for the memory estimate).
     pub(crate) fn heap_bytes(&self) -> usize {
         self.title.capacity()
@@ -157,6 +224,14 @@ impl TrackIndex {
             + self.album_artist.capacity()
             + self.genre.capacity()
             + self.cho.capacity()
+            + self.composers.capacity()
+            + self.conductors.capacity()
+            + self.work.capacity()
+            + self
+                .filed
+                .iter()
+                .map(|(name, norm)| name.capacity() + norm.capacity() + 2 * size_of::<String>())
+                .sum::<usize>()
     }
 }
 
@@ -299,7 +374,10 @@ impl LibrarySnapshot {
             indexes
                 .iter()
                 .map(|ix| {
-                    ix.title.len() + ix.artist.len() + ix.album.len() + ix.album_artist.len() + 4
+                    let fields = [&ix.title, &ix.artist, &ix.album, &ix.album_artist];
+                    fields.iter().map(|field| field.len() + 1).sum::<usize>()
+                        + ix.composers.len()
+                        + usize::from(!ix.composers.is_empty())
                 })
                 .sum(),
         );
@@ -312,6 +390,10 @@ impl LibrarySnapshot {
             }
             for field in [&ix.title, &ix.artist, &ix.album, &ix.album_artist] {
                 text.data.push_str(field);
+                text.data.push(FIELD_SEP);
+            }
+            if !ix.composers.is_empty() {
+                text.data.push_str(&ix.composers);
                 text.data.push(FIELD_SEP);
             }
             text.end_record();
@@ -583,9 +665,17 @@ impl LibrarySnapshot {
     /// Every way to an artist's page asks here: a name taken from a track, from an
     /// album or from the statistics need not be the spelling the artist is shown
     /// under, and compared letter by letter it would lead to an empty page.
+    ///
+    /// A text that names several artists ("A; B", "A feat. B") leads to the first of
+    /// them that has a page.
     pub fn artist_named(&self, name: &str) -> Option<&Artist> {
-        let position = *self.index.artist_by_name.get(normalize(name).as_str())?;
-        self.artists().get(position as usize)
+        let by_name = &self.index.artist_by_name;
+        let position = by_name.get(normalize(name).as_str()).or_else(|| {
+            super::names::named_in(name)
+                .iter()
+                .find_map(|name| by_name.get(normalize(name).as_str()))
+        })?;
+        self.artists().get(*position as usize)
     }
 
     /// Position of the album with the given key in [`LibrarySnapshot::albums`].
@@ -965,33 +1055,55 @@ fn build_artists(
     let mut slot_by_name: HashMap<&str, usize> = HashMap::new();
     let mut artists: Vec<(Artist, &str)> = Vec::new();
     for (i, track) in tracks.iter().enumerate() {
-        let norm = indexes[i].sort_artist();
-        let slot = *slot_by_name.entry(norm).or_insert_with(|| {
-            let name = if track.album_artist.is_empty() {
-                track.artist.clone()
-            } else {
-                track.album_artist.clone()
-            };
-            artists.push((
-                Artist {
-                    name,
-                    albums: Vec::new(),
-                    track_count: 0,
-                },
-                norm,
-            ));
-            artists.len() - 1
-        });
-        let artist = &mut artists[slot].0;
-        artist.track_count += 1;
         let album = album_of_track[i];
-        if artist.albums.last() != Some(&album) {
-            artist.albums.push(album);
+        for (name, norm) in indexes[i].filed_under(track) {
+            let slot = *slot_by_name.entry(norm).or_insert_with(|| {
+                artists.push((
+                    Artist {
+                        name: name.to_string(),
+                        albums: Vec::new(),
+                        appears_on: Vec::new(),
+                        track_count: 0,
+                    },
+                    norm,
+                ));
+                artists.len() - 1
+            });
+            let artist = &mut artists[slot].0;
+            artist.track_count += 1;
+            if artist.albums.last() != Some(&album) {
+                artist.albums.push(album);
+            }
         }
     }
     for (artist, _) in &mut artists {
         artist.albums.sort_unstable();
         artist.albums.dedup();
+    }
+    // Those a song names that it is not filed under: the guests, and the artists of the
+    // songs of a compilation. (Whoever is named nowhere else has no page of their own:
+    // a hundred compilations would fill the list with artists of one song.)
+    for (i, track) in tracks.iter().enumerate() {
+        if track.artist.is_empty() || (track.album_artist.is_empty() && indexes[i].filed.is_empty())
+        {
+            continue;
+        }
+        let album = album_of_track[i];
+        for name in super::names::performers(track) {
+            let Some(&slot) = slot_by_name.get(normalize(&name).as_str()) else {
+                continue;
+            };
+            let artist = &mut artists[slot].0;
+            if artist.appears_on.last() != Some(&album)
+                && artist.albums.binary_search(&album).is_err()
+            {
+                artist.appears_on.push(album);
+            }
+        }
+    }
+    for (artist, _) in &mut artists {
+        artist.appears_on.sort_unstable();
+        artist.appears_on.dedup();
     }
     artists.sort_by(|a, b| cmp_text(a.1, b.1));
     let by_name = artists
@@ -1007,7 +1119,7 @@ fn build_artists(
 mod tests {
     use super::*;
     use crate::library::ident::album_key;
-    use crate::model::ReplayGainTags;
+    use crate::model::{Credits, ReplayGainTags};
     use std::path::PathBuf;
 
     fn track(id: TrackId, title: &str, artist: &str, album: &str) -> Track {
@@ -1026,6 +1138,7 @@ mod tests {
             track_no: Some(id as u32),
             year: None,
             genre: String::new(),
+            credits: None,
             duration_ms: 180_000 + id as u64,
             codec: "FLAC".into(),
             container: "FLAC".into(),
@@ -1074,6 +1187,91 @@ mod tests {
             .collect();
         titles.sort();
         titles
+    }
+
+    /// A song whose tag names several artists is on the page of each; an artist whom a
+    /// song only names (a guest, a song of a compilation) finds that album on their page
+    /// if they have one, and no page is made for those who have none.
+    #[test]
+    fn several_artists_in_one_tag_each_have_the_song() {
+        let mut compiled = track(5, "Hit", "아이유 feat. Nobody Else", "Best Of 2020");
+        compiled.album_artist = "Various Artists".into();
+        let mut tagged = track(6, "Two", "A, B, C", "Together");
+        tagged.credits = Credits {
+            artists: vec!["A, B".into(), "C".into()],
+            ..Credits::default()
+        }
+        .kept();
+        let snap = LibrarySnapshot::from_tracks(vec![
+            track(1, "Alone", "아이유", "Palette"),
+            track(2, "Both", "아이유; SUGA", "Eight"),
+            track(3, "Guest", "SUGA feat. 아이유", "D-2"),
+            track(4, "Plain", "Earth, Wind & Fire", "I Am"),
+            compiled,
+            tagged,
+        ]);
+        let names: Vec<&str> = snap.artists().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "A, B",
+                "C",
+                "Earth, Wind & Fire",
+                "SUGA",
+                "Various Artists",
+                "아이유"
+            ]
+        );
+        let albums = |list: &[u32]| -> Vec<&str> {
+            let mut titles: Vec<&str> = list
+                .iter()
+                .map(|&i| snap.albums()[i as usize].title.as_str())
+                .collect();
+            titles.sort_unstable();
+            titles
+        };
+        let iu = snap.artist_named("아이유").expect("listed");
+        assert_eq!(albums(&iu.albums), ["Eight", "Palette"]);
+        assert_eq!(albums(&iu.appears_on), ["Best Of 2020", "D-2"]);
+        assert_eq!(iu.track_count, 2);
+        let suga = snap.artist_named("suga").expect("listed");
+        assert_eq!(albums(&suga.albums), ["D-2", "Eight"]);
+        assert!(suga.appears_on.is_empty());
+        // The text of a whole tag leads to its first artist (a pin of a version that
+        // filed the song under it, "Go to Artist").
+        assert_eq!(snap.artist_named("아이유; SUGA"), Some(iu));
+        assert_eq!(snap.artist_named("Nobody Else"), None);
+    }
+
+    /// Composers are found by the plain search and by their field; conductor and work
+    /// by their fields alone.
+    #[test]
+    fn composers_conductors_and_works_are_found() {
+        let mut fifth = track(1, "Allegro con brio", "Wiener Philharmoniker", "Kleiber");
+        fifth.credits = Credits {
+            composers: vec!["Ludwig van Beethoven".into(), "진은숙".into()],
+            conductors: vec!["Carlos Kleiber".into()],
+            work: "Symphony No. 5".into(),
+            ..Credits::default()
+        }
+        .kept();
+        let snap =
+            LibrarySnapshot::from_tracks(vec![fifth, track(2, "Other", "Beethoven Cover", "X")]);
+        for (query, found) in [
+            ("ludwig", 1),
+            ("beethoven", 2),
+            ("composer:beethoven", 1),
+            ("작곡:진은숙", 1),
+            ("composer:ㅈㅇㅅ", 1),
+            ("ㅈㅇㅅ", 1),
+            ("conductor:kleiber", 1),
+            ("지휘자:carlos", 1),
+            ("carlos", 0),
+            ("work:\"symphony no. 5\"", 1),
+            ("symphony", 0),
+        ] {
+            assert_eq!(snap.search(query).len(), found, "{query}");
+        }
     }
 
     /// An artist is found by any spelling its songs are grouped under: another case,

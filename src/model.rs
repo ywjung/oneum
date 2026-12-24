@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Stable identifier of a track (SQLite rowid). Never reused for a different file while
 /// the row exists; survives rescans and relinking of moved files.
@@ -28,35 +29,172 @@ pub fn http_address(path: &std::path::Path) -> Option<&str> {
         .then_some(text)
 }
 
-/// What the listener corrected of a song's album details in the library (see
+/// What the listener corrected of a song's details in the library (see
 /// `library::correct`): kept in the app's database and laid over what the file's tags
 /// say, never written to the file. `None` in a field: that field is as the file has
 /// it. A correction outlives a new tag in the file; it is let go once the file's tag
 /// says what it says.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Correction {
+    pub title: Option<String>,
+    pub artist: Option<String>,
     pub album: Option<String>,
     pub album_artist: Option<String>,
-    /// The disc number; `Some(None)`: no disc number, whatever the file says.
+    pub genre: Option<String>,
+    /// The year; `Some(None)`: no year, whatever the file says (so the two below).
+    pub year: Option<Option<i32>>,
+    /// The disc number.
     pub disc: Option<Option<u32>>,
+    /// The track number.
+    pub track: Option<Option<u32>>,
 }
 
 impl Correction {
     /// Whether it corrects nothing.
     pub fn is_empty(&self) -> bool {
-        self.album.is_none() && self.album_artist.is_none() && self.disc.is_none()
+        *self == Correction::default()
     }
 
-    /// The correction without what the file's tags say already (`album`,
-    /// `album_artist`, `disc_no` as the file has them): those fields are let go.
-    pub fn beyond(&self, album: &str, album_artist: &str, disc_no: Option<u32>) -> Correction {
+    /// The correction without what the file's tags say already (`file`): those fields
+    /// are let go.
+    pub fn beyond(&self, file: &FileText) -> Correction {
+        let text =
+            |corrected: &Option<String>, tag: &str| corrected.clone().filter(|value| value != tag);
         Correction {
-            album: self.album.clone().filter(|value| value != album),
-            album_artist: self
-                .album_artist
-                .clone()
-                .filter(|value| value != album_artist),
-            disc: self.disc.filter(|value| *value != disc_no),
+            title: text(&self.title, &file.title),
+            artist: text(&self.artist, &file.artist),
+            album: text(&self.album, &file.album),
+            album_artist: text(&self.album_artist, &file.album_artist),
+            genre: text(&self.genre, &file.genre),
+            year: self.year.filter(|value| *value != file.year),
+            disc: self.disc.filter(|value| *value != file.disc_no),
+            track: self.track.filter(|value| *value != file.track_no),
+        }
+    }
+
+    /// Lays the correction over `track` (as its file has it). `compilation`: the
+    /// file's compilation flag, which the album the song is put on is told by.
+    pub(crate) fn lay_over(&self, track: &mut Track, compilation: bool) {
+        for (corrected, field) in [
+            (&self.title, &mut track.title),
+            (&self.album, &mut track.album),
+            (&self.genre, &mut track.genre),
+        ] {
+            if let Some(value) = corrected {
+                field.clone_from(value);
+            }
+        }
+        // (The names the file's tag held as several values are not those of the
+        // corrected text.)
+        if let Some(artist) = &self.artist {
+            track.artist.clone_from(artist);
+            Credits::change(&mut track.credits, |credits| credits.artists.clear());
+        }
+        if let Some(album_artist) = &self.album_artist {
+            track.album_artist.clone_from(album_artist);
+            Credits::change(&mut track.credits, |credits| credits.album_artists.clear());
+        }
+        if let Some(year) = self.year {
+            track.year = year;
+        }
+        if let Some(disc) = self.disc {
+            track.disc_no = disc;
+        }
+        if let Some(number) = self.track {
+            track.track_no = number;
+        }
+        if self.album.is_some() || self.album_artist.is_some() {
+            track.album_key = crate::library::album_key(
+                &track.album,
+                &track.album_artist,
+                compilation,
+                &track.path,
+            );
+        }
+    }
+}
+
+/// The details of a song that can be corrected, as its file has them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileText {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub album_key: u64,
+    pub genre: String,
+    pub year: Option<i32>,
+    pub disc_no: Option<u32>,
+    pub track_no: Option<u32>,
+    pub credits: Option<Arc<Credits>>,
+}
+
+impl FileText {
+    /// Those of `track`, which is as its file has it.
+    pub(crate) fn of(track: &Track) -> Self {
+        Self {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            album_artist: track.album_artist.clone(),
+            album_key: track.album_key,
+            genre: track.genre.clone(),
+            year: track.year,
+            disc_no: track.disc_no,
+            track_no: track.track_no,
+            credits: track.credits.clone(),
+        }
+    }
+
+    /// Puts them back into `track`, which holds corrections.
+    pub(crate) fn put_back(&self, track: &mut Track) {
+        track.title.clone_from(&self.title);
+        track.artist.clone_from(&self.artist);
+        track.album.clone_from(&self.album);
+        track.album_artist.clone_from(&self.album_artist);
+        track.album_key = self.album_key;
+        track.genre.clone_from(&self.genre);
+        track.year = self.year;
+        track.disc_no = self.disc_no;
+        track.track_no = self.track_no;
+        track.credits.clone_from(&self.credits);
+    }
+}
+
+/// What a file's tags name beyond what every song has. Most songs have none of it:
+/// a track holds `None` then, and so does its row in the database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Credits {
+    /// The names in the artist tag, where it holds them as several values: the text
+    /// of the tag (`Track::artist`) has them joined with ", ", which is a part of
+    /// names too ("Earth, Wind & Fire"), so they cannot be told apart from it again.
+    /// Empty where the tag holds one value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<String>,
+    /// The same of the album artist tag.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub album_artists: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub composers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conductors: Vec<String>,
+    /// The work a classical track is part of ("Symphony No. 5").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub work: String,
+}
+
+impl Credits {
+    /// As a track holds them: `None` when there is nothing in them.
+    pub fn kept(self) -> Option<Arc<Credits>> {
+        (self != Credits::default()).then(|| Arc::new(self))
+    }
+
+    fn change(credits: &mut Option<Arc<Credits>>, change: impl FnOnce(&mut Credits)) {
+        if let Some(held) = credits {
+            let mut changed = (**held).clone();
+            change(&mut changed);
+            *credits = changed.kept();
         }
     }
 }
@@ -90,6 +228,8 @@ pub struct Track {
     pub track_no: Option<u32>,
     pub year: Option<i32>,
     pub genre: String,
+    /// What the tags name beyond this; `None`: nothing.
+    pub credits: Option<Arc<Credits>>,
     pub duration_ms: u64,
     /// Codec name for display and the support table: "MP3", "FLAC", "PCM", "AAC", "ALAC", "Vorbis".
     pub codec: String,
@@ -246,6 +386,7 @@ pub(crate) fn test_track(id: TrackId) -> Track {
         track_no: Some(id as u32),
         year: None,
         genre: String::new(),
+        credits: None,
         duration_ms: 180_000,
         codec: "FLAC".into(),
         container: "FLAC".into(),

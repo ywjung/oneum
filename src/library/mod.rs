@@ -22,6 +22,7 @@ mod legacy;
 mod loudness;
 pub mod lyrics;
 mod m3u;
+pub mod names;
 pub mod online_lyrics;
 pub mod radio;
 pub mod relink;
@@ -41,7 +42,7 @@ pub use loudness::LoudnessStatus;
 pub use search::{PreparedQuery, has_hangul, normalize, typed_keys};
 pub use snapshot::{Album, Artist, LibrarySnapshot, SortKey};
 
-use crate::model::{Correction, Track, TrackId};
+use crate::model::{Correction, FileText, Track, TrackId};
 use crate::storage::db::{DB_FILE_NAME, Db, DbError, StoredTrack};
 use crate::storage::settings::write_chosen;
 use art::ArtCache;
@@ -288,27 +289,7 @@ pub(crate) struct Entry {
     /// What the file says of what the listener corrected (see `model::Correction`),
     /// while `track` holds a correction: `track` with these is the track as its file
     /// has it.
-    pub(crate) file: Option<FileAlbum>,
-}
-
-/// A song's album details as its file has them, where the library holds others.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileAlbum {
-    pub album: String,
-    pub album_artist: String,
-    pub album_key: u64,
-    pub disc_no: Option<u32>,
-}
-
-impl FileAlbum {
-    fn of(track: &Track) -> Self {
-        Self {
-            album: track.album.clone(),
-            album_artist: track.album_artist.clone(),
-            album_key: track.album_key,
-            disc_no: track.disc_no,
-        }
-    }
+    pub(crate) file: Option<Arc<FileText>>,
 }
 
 impl Entry {
@@ -318,10 +299,7 @@ impl Entry {
             None => Arc::clone(&self.track),
             Some(file) => {
                 let mut track = (*self.track).clone();
-                track.album = file.album.clone();
-                track.album_artist = file.album_artist.clone();
-                track.album_key = file.album_key;
-                track.disc_no = file.disc_no;
+                file.put_back(&mut track);
                 Arc::new(track)
             }
         }
@@ -427,15 +405,15 @@ fn links_as_kept(links: &[FollowedLink]) -> Option<String> {
     serde_json::to_string(&records).ok()
 }
 
-/// The tracks whose text is still to be read again for the rules of old text (see
-/// `scan::TEXT_RULES`), as the library is opened: those an earlier run left on its
-/// list, and, when the library's text was last gone through by other rules than
-/// today's (or never), every track that the change may concern. Then the list is
-/// written, and after it the word that the library was gone through by these rules:
-/// a list that cannot be written is made again by the next run.
+/// The tracks whose files are still to be read again for the rules tags are read by
+/// (see `scan::TEXT_RULES`), as the library is opened: those an earlier run left on its
+/// list, and, when the library's files were last read by other rules than today's (or
+/// nothing says by which), every track. Then the list is written, and after it the word
+/// that the library is read by these rules: a list that cannot be written is made again
+/// by the next run.
 ///
 /// A list that cannot be read is no list: nothing tells which songs were still to be
-/// read, so all that the rules may concern are, once more.
+/// read, so all are, once more.
 fn text_owed_at_open(db: &Db, state: &State) -> HashSet<TrackId> {
     let listed: Option<Vec<TrackId>> = match db.kv_get(scan::TEXT_OWED_KEY) {
         Ok(Some(list)) => serde_json::from_str(&list).ok(),
@@ -458,10 +436,9 @@ fn text_owed_at_open(db: &Db, state: &State) -> HashSet<TrackId> {
     owed.extend(
         state
             .tracks
-            .values()
-            .map(|entry| &entry.track)
-            .filter(|track| scan::may_have_been_misread(track))
-            .map(|track| track.id),
+            .keys()
+            .copied()
+            .filter(|id| !Library::is_remote(*id)),
     );
     let mut list: Vec<TrackId> = owed.iter().copied().collect();
     list.sort_unstable();
@@ -478,10 +455,10 @@ fn text_owed_at_open(db: &Db, state: &State) -> HashSet<TrackId> {
     match written {
         Ok(()) if !owed.is_empty() => tracing::info!(
             tracks = owed.len(),
-            "the rules for old text have changed: these songs are read again"
+            "tags are read by new rules: these songs are read again"
         ),
         Ok(()) => {}
-        Err(err) => tracing::warn!(%err, "could not record which songs' text is to be read again"),
+        Err(err) => tracing::warn!(%err, "could not record which songs are to be read again"),
     }
     owed
 }
@@ -650,7 +627,8 @@ impl State {
                     && old.track.artist == track.artist
                     && old.track.album == track.album
                     && old.track.album_artist == track.album_artist
-                    && old.track.genre == track.genre;
+                    && old.track.genre == track.genre
+                    && old.track.credits == track.credits;
                 // (The disc: what the tag says, or the folder the file lies in.)
                 let same_disc = old.track.disc_no == track.disc_no && old.track.path == track.path;
                 (same_text && same_disc).then(|| Arc::clone(&old.index))
@@ -677,11 +655,12 @@ impl State {
     /// the file says of that. What the file says already is no correction any more:
     /// it is let go (and the database lets it go when the file is scanned, see
     /// `Db::upsert_tracks`).
-    fn corrected(&mut self, mut track: Track) -> (Track, Option<FileAlbum>) {
+    fn corrected(&mut self, mut track: Track) -> (Track, Option<Arc<FileText>>) {
         let Some((correction, compilation)) = self.corrections.get(&track.id) else {
             return (track, None);
         };
-        let left = correction.beyond(&track.album, &track.album_artist, track.disc_no);
+        let file = FileText::of(&track);
+        let left = correction.beyond(&file);
         let compilation = *compilation;
         if left.is_empty() {
             self.corrections.remove(&track.id);
@@ -691,21 +670,8 @@ impl State {
             self.corrections
                 .insert(track.id, (left.clone(), compilation));
         }
-        let file = FileAlbum::of(&track);
-        if let Some(album) = &left.album {
-            track.album = album.clone();
-        }
-        if let Some(album_artist) = &left.album_artist {
-            track.album_artist = album_artist.clone();
-        }
-        if let Some(disc) = left.disc {
-            track.disc_no = disc;
-        }
-        if left.album.is_some() || left.album_artist.is_some() {
-            track.album_key =
-                ident::album_key(&track.album, &track.album_artist, compilation, &track.path);
-        }
-        (track, Some(file))
+        left.lay_over(&mut track, compilation);
+        (track, Some(Arc::new(file)))
     }
 
     pub(crate) fn remove(&mut self, id: TrackId) -> Option<Arc<Track>> {
@@ -822,8 +788,7 @@ pub(crate) struct Inner {
     /// The followed links as they were last written to (or read from) the `kv`
     /// table: they are written again only when they have changed.
     links_saved: Mutex<Option<String>>,
-    /// Tracks whose text an earlier version may have got wrong, still to be read
-    /// again though their files have not changed (see `scan::TEXT_RULES`). A track
+    /// Tracks an earlier version read by other rules, still to be read again though their files have not changed (see `scan::TEXT_RULES`). A track
     /// leaves the list when a reading of its file is in the library. Kept in the `kv`
     /// table (see [`Inner::save_text_owed`]). Never held while another lock is asked
     /// for.
@@ -1157,6 +1122,7 @@ fn to_stored(file: ScannedFile, now: i64) -> StoredTrack {
             track_no: tags.track_no,
             year: tags.year,
             genre: tags.genre,
+            credits: tags.credits.kept(),
             duration_ms: tags.duration_ms,
             codec: tags.codec.to_string(),
             container: tags.container.to_string(),
@@ -4083,6 +4049,7 @@ mod tests {
                 track_no: None,
                 year: None,
                 genre: genre.into(),
+                credits: Default::default(),
                 duration_ms: track.duration_ms,
                 codec: "PCM",
                 container: "WAV",
@@ -4130,6 +4097,7 @@ mod tests {
                 track_no: None,
                 year: None,
                 genre: String::new(),
+                credits: Default::default(),
                 duration_ms: track.duration_ms,
                 codec: "PCM",
                 container: "WAV",

@@ -106,6 +106,7 @@ fn track_of(row: &RemoteRow) -> Track {
         track_no: row.track_no,
         year: None,
         genre: row.genre.clone(),
+        credits: None,
         duration_ms: row.duration_ms,
         codec: row.container.clone(),
         container: row.container.clone(),

@@ -1,13 +1,14 @@
-//! The window that corrects the album details of many songs at once
-//! (`library::correct`): the album, the album artist and the disc number, each left
-//! as it is, set to one value for all the songs, or given back to what each file
-//! says; and before anything is changed, every song with what it has now and what it
-//! will have. The corrections are kept in the library: no music file is written to.
+//! The window that corrects the details of songs, of one or of many at once
+//! (`library::correct`): the artist, album, album artist, genre, year and disc number,
+//! and of a single song its title and track number; each left as it is, set to one
+//! value for all the songs, or given back to what each file says; and before anything
+//! is changed, every song with what it has now and what it will have. The corrections are kept in the library: no music file is written to.
 //! What was changed can be taken back from the notice that says it. The same window
 //! on a desk and on a phone.
 use super::{AppEvent, Nav, OneumApp, Toast, ToastAction, theme};
-use crate::library::correct::{AlbumChange, Corrected, FieldChange};
-use crate::model::TrackId;
+use crate::i18n::Strings;
+use crate::library::correct::{Change, Corrected, FieldChange};
+use crate::model::{FileText, Track, TrackId};
 use eframe::egui::{self, RichText};
 use std::sync::Arc;
 
@@ -24,9 +25,97 @@ enum Mode {
     FromFile,
 }
 
+/// A detail of a song that the window corrects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Title,
+    Artist,
+    Album,
+    AlbumArtist,
+    Genre,
+    Year,
+    Disc,
+    Track,
+}
+
+impl Part {
+    /// All of them, in the order the window has them.
+    const ALL: [Part; 8] = [
+        Part::Title,
+        Part::Artist,
+        Part::Album,
+        Part::AlbumArtist,
+        Part::Genre,
+        Part::Year,
+        Part::Disc,
+        Part::Track,
+    ];
+
+    /// Its name in the script commands and in a dump of the state.
+    fn key(self) -> &'static str {
+        match self {
+            Part::Title => "title",
+            Part::Artist => "artist",
+            Part::Album => "album",
+            Part::AlbumArtist => "album_artist",
+            Part::Genre => "genre",
+            Part::Year => "year",
+            Part::Disc => "disc",
+            Part::Track => "track",
+        }
+    }
+
+    fn name(self, s: &Strings) -> &'static str {
+        match self {
+            Part::Title => s.correct_song_title,
+            Part::Artist => s.correct_artist,
+            Part::Album => s.correct_album,
+            Part::AlbumArtist => s.correct_album_artist,
+            Part::Genre => s.correct_genre,
+            Part::Year => s.correct_year,
+            Part::Disc => s.correct_disc,
+            Part::Track => s.correct_track,
+        }
+    }
+
+    /// Whether every song has its own: it is asked for one song only.
+    fn of_one_song(self) -> bool {
+        matches!(self, Part::Title | Part::Track)
+    }
+
+    fn is_number(self) -> bool {
+        matches!(self, Part::Year | Part::Disc | Part::Track)
+    }
+
+    /// What `track` has of it, as it is typed.
+    fn of(self, track: &Track) -> String {
+        let number = |number: Option<u32>| number.map(|n| n.to_string()).unwrap_or_default();
+        match self {
+            Part::Title => track.title.clone(),
+            Part::Artist => track.artist.clone(),
+            Part::Album => track.album.clone(),
+            Part::AlbumArtist => track.album_artist.clone(),
+            Part::Genre => track.genre.clone(),
+            Part::Year => track.year.map(|year| year.to_string()).unwrap_or_default(),
+            Part::Disc => number(track.disc_no),
+            Part::Track => number(track.track_no),
+        }
+    }
+}
+
+/// Why what is typed in the window cannot be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wrong {
+    /// A year or a number that is none.
+    Number,
+    /// A song without a title would be a line without a name in every list.
+    EmptyTitle,
+}
+
 /// One field of the window: what becomes of it, and the value typed for it.
 #[derive(Debug, Clone)]
 struct Field {
+    part: Part,
     mode: Mode,
     text: String,
     /// How many values the songs have of it now (1: all the same).
@@ -44,11 +133,10 @@ struct Line {
 /// The window while it is open.
 pub(super) struct CorrectWindow {
     songs: Vec<TrackId>,
-    album: Field,
-    album_artist: Field,
-    disc: Field,
+    /// The details that can be corrected of these songs.
+    fields: Vec<Field>,
     /// The change asked for, and the lines it makes (made again when it changes).
-    preview: Option<(AlbumChange, Vec<Line>, usize)>,
+    preview: Option<(Change, Vec<Line>, usize)>,
     /// The change was asked for and has not come back yet.
     applying: bool,
     /// The page the window was opened from was this album's, to follow the songs to
@@ -61,11 +149,12 @@ pub(super) struct CorrectWindow {
 impl Field {
     /// A field the songs have `values` of: what they all say is what is typed to
     /// begin with.
-    fn of(values: &[String]) -> Self {
+    fn of(part: Part, values: &[String]) -> Self {
         let mut distinct: Vec<&String> = values.iter().collect();
         distinct.sort();
         distinct.dedup();
         Self {
+            part,
             mode: Mode::Keep,
             text: match distinct.as_slice() {
                 [one] => (*one).clone(),
@@ -76,41 +165,60 @@ impl Field {
     }
 }
 
-/// A disc number as it is typed: empty for none, else a number from 1 to 999.
-/// `Err` for anything else.
-fn parse_disc(text: &str) -> Result<Option<u32>, ()> {
+/// A number as it is typed: empty for none, else one from 1 to `most`.
+fn parse_number(text: &str, most: u32) -> Result<Option<u32>, Wrong> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
     match text.parse::<u32>() {
-        Ok(disc) if (1..=999).contains(&disc) => Ok(Some(disc)),
-        _ => Err(()),
+        Ok(number) if (1..=most).contains(&number) => Ok(Some(number)),
+        _ => Err(Wrong::Number),
     }
 }
 
-fn disc_words(disc: Option<u32>) -> String {
-    disc.map_or_else(|| "—".to_string(), |disc| disc.to_string())
-}
-
 impl CorrectWindow {
-    /// The change the window asks for; `Err` when the disc number typed is none.
-    fn change(&self) -> Result<AlbumChange, ()> {
-        let text = |field: &Field| match field.mode {
-            Mode::Keep => FieldChange::Keep,
-            Mode::Set => FieldChange::Set(field.text.trim().to_string()),
-            Mode::FromFile => FieldChange::FromFile,
-        };
-        let disc = match self.disc.mode {
-            Mode::Keep => FieldChange::Keep,
-            Mode::Set => FieldChange::Set(parse_disc(&self.disc.text)?),
-            Mode::FromFile => FieldChange::FromFile,
-        };
-        Ok(AlbumChange {
-            album: text(&self.album),
-            album_artist: text(&self.album_artist),
-            disc,
-        })
+    /// The change the window asks for.
+    fn change(&self) -> Result<Change, Wrong> {
+        let mut change = Change::default();
+        for field in &self.fields {
+            let text = match field.mode {
+                Mode::Keep => continue,
+                Mode::Set => Some(field.text.trim()),
+                Mode::FromFile => None,
+            };
+            let name = || match text {
+                Some(text) => FieldChange::Set(text.to_string()),
+                None => FieldChange::FromFile,
+            };
+            let number = |most| {
+                Ok(match text {
+                    Some(text) => FieldChange::Set(parse_number(text, most)?),
+                    None => FieldChange::FromFile,
+                })
+            };
+            match field.part {
+                Part::Title if text == Some("") => return Err(Wrong::EmptyTitle),
+                Part::Title => change.title = name(),
+                Part::Artist => change.artist = name(),
+                Part::Album => change.album = name(),
+                Part::AlbumArtist => change.album_artist = name(),
+                Part::Genre => change.genre = name(),
+                Part::Year => {
+                    change.year = match number(9999)? {
+                        FieldChange::Set(year) => FieldChange::Set(year.map(u32::cast_signed)),
+                        _ => FieldChange::FromFile,
+                    }
+                }
+                Part::Disc => change.disc = number(999)?,
+                Part::Track => change.track = number(999)?,
+            }
+        }
+        Ok(change)
+    }
+
+    fn field(&mut self, key: &str) -> Option<&mut Field> {
+        self.fields.iter_mut().find(|field| field.part.key() == key)
     }
 }
 
@@ -130,19 +238,20 @@ impl OneumApp {
             .iter()
             .filter_map(|id| self.snapshot.get(*id).cloned())
             .collect();
-        let values = |pick: &dyn Fn(&crate::model::Track) -> String| -> Vec<String> {
-            tracks.iter().map(|track| pick(track)).collect()
-        };
+        let fields = Part::ALL
+            .into_iter()
+            .filter(|part| tracks.len() == 1 || !part.of_one_song())
+            .map(|part| {
+                let values: Vec<String> = tracks.iter().map(|track| part.of(track)).collect();
+                Field::of(part, &values)
+            })
+            .collect();
         let from_album = match &self.nav {
             Nav::Album(key) => Some(*key),
             _ => None,
         };
         self.correct = Some(CorrectWindow {
-            album: Field::of(&values(&|t| t.album.clone())),
-            album_artist: Field::of(&values(&|t| t.album_artist.clone())),
-            disc: Field::of(&values(&|t| {
-                t.disc_no.map(|d| d.to_string()).unwrap_or_default()
-            })),
+            fields,
             songs,
             preview: None,
             applying: false,
@@ -158,7 +267,7 @@ impl OneumApp {
 
     /// The lines of a change: each song that it changes, with what changes; and
     /// how many songs it changes.
-    fn correct_lines(&self, songs: &[TrackId], change: &AlbumChange) -> (Vec<Line>, usize) {
+    fn correct_lines(&self, songs: &[TrackId], change: &Change) -> (Vec<Line>, usize) {
         let s = self.s();
         let library = &self.core.library;
         let mut lines = Vec::new();
@@ -168,36 +277,19 @@ impl OneumApp {
                 continue;
             };
             let before = library.correction(*id).unwrap_or_default();
-            let (album, album_artist, disc) = match library.file_album(*id) {
-                Some(file) => (file.album, file.album_artist, file.disc_no),
-                None => (
-                    track.album.clone(),
-                    track.album_artist.clone(),
-                    track.disc_no,
-                ),
+            let file = match library.file_text(*id) {
+                Some(file) => file,
+                None => Arc::new(FileText::of(track)),
             };
-            let after = change.applied(&before).beyond(&album, &album_artist, disc);
-            let new_album = after.album.clone().unwrap_or(album);
-            let new_artist = after.album_artist.clone().unwrap_or(album_artist);
-            let new_disc = after.disc.unwrap_or(disc);
-            let mut changes = Vec::new();
-            if new_album != track.album {
-                changes.push((s.correct_album, track.album.clone(), new_album));
-            }
-            if new_artist != track.album_artist {
-                changes.push((
-                    s.correct_album_artist,
-                    track.album_artist.clone(),
-                    new_artist,
-                ));
-            }
-            if new_disc != track.disc_no {
-                changes.push((
-                    s.correct_disc,
-                    disc_words(track.disc_no),
-                    disc_words(new_disc),
-                ));
-            }
+            let after = change.applied(&before).beyond(&file);
+            let mut corrected = (**track).clone();
+            file.put_back(&mut corrected);
+            after.lay_over(&mut corrected, false);
+            let changes: Vec<_> = Part::ALL
+                .into_iter()
+                .map(|part| (part.name(s), part.of(track), part.of(&corrected)))
+                .filter(|(_, now, then)| now != then)
+                .collect();
             if changes.is_empty() {
                 continue;
             }
@@ -241,7 +333,7 @@ impl OneumApp {
 
     /// The songs could not be corrected (the database would not take it).
     pub(super) fn correct_failed(&mut self, error: &crate::library::LibraryError) {
-        tracing::warn!("album details could not be corrected: {error}");
+        tracing::warn!("details could not be corrected: {error}");
         if let Some(window) = self.correct.as_mut() {
             window.applying = false;
         }
@@ -316,16 +408,17 @@ impl OneumApp {
                 )
             })
             .collect();
-        serde_json::json!({
+        let mut state = serde_json::json!({
             "shown": shown,
             "songs": window.songs,
-            "album": field(&window.album),
-            "album_artist": field(&window.album_artist),
-            "disc": field(&window.disc),
             "lines": lines,
             "changed": changed,
             "applying": window.applying,
-        })
+        });
+        for shown in &window.fields {
+            state[shown.part.key()] = field(shown);
+        }
+        state
     }
 
     pub(super) fn correct_window(&mut self, ctx: &egui::Context) {
@@ -347,14 +440,16 @@ impl OneumApp {
         }
         let modal = self.modal(ctx, egui::Id::unique("oneum-correct"));
         let width = 560.0_f32.min(ctx.content_rect().width() - if touch { 32.0 } else { 56.0 });
-        let around = 330.0;
+        // The fields and the songs that change scroll together: the heading, the note
+        // and the buttons stay.
+        let around = if touch { 210.0 } else { 180.0 };
         let room = if touch {
             let gap = super::dialogs::phone_dialog_gap(ctx);
             super::dialogs::phone_dialog_room(ctx, gap) - around
         } else {
-            ctx.content_rect().height() - around - 100.0
+            (ctx.content_rect().height() - around - 100.0).min(560.0)
         }
-        .max(90.0);
+        .max(140.0);
         let (mut close, mut apply) = (false, false);
         window.shown.clear();
         let dim = |ui: &egui::Ui| theme::dim(ui);
@@ -383,120 +478,33 @@ impl OneumApp {
                 (Mode::Set, s.correct_set),
                 (Mode::FromFile, s.correct_from_file),
             ];
-            let field_row = |ui: &mut egui::Ui,
-                             field: &mut Field,
-                             name: &str,
-                             key: &str,
-                             shown: &mut Vec<(String, egui::Rect)>| {
-                ui.label(RichText::new(name).strong());
-                ui.horizontal_wrapped(|ui| {
-                    super::widgets::segmented(
-                        ui,
-                        &format!("correct-{key}"),
-                        &mut field.mode,
-                        &modes,
-                    );
-                    if field.values > 1 {
-                        ui.label(
-                            RichText::new(self.lang.correct_values(field.values))
-                                .small()
-                                .color(dim(ui)),
-                        );
-                    }
-                });
-                if field.mode == Mode::Set {
-                    let mut edit = egui::TextEdit::singleline(&mut field.text)
-                        .desired_width(ui.available_width())
-                        .id(egui::Id::unique(("oneum-correct", key.to_string())));
-                    if key == "disc" {
-                        edit = edit.hint_text(s.correct_disc_hint);
-                    }
-                    if touch {
-                        edit = edit
-                            .font(egui::FontId::proportional(17.0))
-                            .margin(egui::Margin::symmetric(10, 9));
-                    }
-                    let response = ui.add(edit);
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::TextInput, true, name)
-                    });
-                    shown.push((format!("{key}-text"), response.rect));
-                }
-                ui.add_space(6.0);
-            };
-            field_row(
-                ui,
-                &mut window.album,
-                s.correct_album,
-                "album",
-                &mut window.shown,
-            );
-            field_row(
-                ui,
-                &mut window.album_artist,
-                s.correct_album_artist,
-                "album_artist",
-                &mut window.shown,
-            );
-            field_row(
-                ui,
-                &mut window.disc,
-                s.correct_disc,
-                "disc",
-                &mut window.shown,
-            );
-            if change.is_err() {
-                ui.label(
-                    RichText::new(s.correct_disc_wrong)
-                        .small()
-                        .color(ui.visuals().error_fg_color),
-                );
-            }
-            ui.add_space(4.0);
-            let changed = window
-                .preview
-                .as_ref()
-                .map_or(0, |(_, _, changed)| *changed);
-            ui.label(
-                RichText::new(self.lang.correct_preview(changed))
-                    .small()
-                    .strong()
-                    .color(dim(ui)),
-            );
+            let mut changed = 0;
             egui::ScrollArea::vertical()
-                .id_salt("correct-preview")
+                .id_salt("correct-fields")
                 .max_height(room)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    if let Some((_, lines, changed)) = &window.preview {
-                        for line in lines {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&line.title).font(theme::semibold(13.0)),
-                                )
-                                .truncate(),
-                            );
-                            for (name, before, after) in &line.changes {
-                                let before = if before.is_empty() { "—" } else { before };
-                                let after = if after.is_empty() { "—" } else { after };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("{name}: {before} → {after}"))
-                                            .small()
-                                            .color(dim(ui)),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            ui.add_space(3.0);
-                        }
-                        if *changed > lines.len() {
-                            ui.label(
-                                RichText::new(self.lang.correct_more(*changed - lines.len()))
+                    for field in &mut window.fields {
+                        self.correct_field(ui, field, &modes, &mut window.shown);
+                    }
+                    if let Err(wrong) = &change {
+                        let text = match wrong {
+                            Wrong::Number => s.correct_number_wrong,
+                            Wrong::EmptyTitle => s.correct_title_empty,
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(text)
                                     .small()
-                                    .color(dim(ui)),
-                            );
-                        }
+                                    .color(ui.visuals().error_fg_color),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    if let Some((_, lines, count)) = &window.preview {
+                        changed = *count;
+                        self.correct_preview(ui, lines, *count);
                     }
                 });
             ui.add_space(6.0);
@@ -536,8 +544,90 @@ impl OneumApp {
         }
     }
 
+    /// A field of the window: its name, what becomes of it, and its value when it is
+    /// changed.
+    fn correct_field(
+        &self,
+        ui: &mut egui::Ui,
+        field: &mut Field,
+        modes: &[(Mode, &str)],
+        shown: &mut Vec<(String, egui::Rect)>,
+    ) {
+        let s = self.s();
+        let touch = self.phone_mode;
+        let key = field.part.key();
+        let name = field.part.name(s);
+        let dim = theme::dim(ui);
+        let choice = |ui: &mut egui::Ui, field: &mut Field| {
+            super::widgets::segmented(ui, &format!("correct-{key}"), &mut field.mode, modes);
+            if field.values > 1 {
+                ui.label(
+                    RichText::new(self.lang.correct_values(field.values))
+                        .small()
+                        .color(dim),
+                );
+            }
+        };
+        if touch {
+            ui.label(RichText::new(name).strong());
+            ui.horizontal_wrapped(|ui| choice(ui, field));
+        } else {
+            // (The names have a column of their own beside the choices.)
+            ui.horizontal(|ui| {
+                let size = egui::vec2(120.0, ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(
+                    size,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(size.x);
+                        ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+                    },
+                );
+                choice(ui, field);
+            });
+        }
+        if field.mode == Mode::Set {
+            let mut edit = egui::TextEdit::singleline(&mut field.text)
+                .desired_width(ui.available_width())
+                .id(egui::Id::unique(("oneum-correct", key)));
+            if field.part.is_number() {
+                edit = edit.hint_text(s.correct_number_hint);
+            }
+            if touch {
+                edit = edit
+                    .font(egui::FontId::proportional(17.0))
+                    .margin(egui::Margin::symmetric(10, 9));
+            }
+            let response = ui.add(edit);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+            shown.push((format!("{key}-text"), response.rect));
+        }
+        ui.add_space(6.0);
+    }
+
+    /// The songs that change, each with what it has now and what it will have.
+    fn correct_preview(&self, ui: &mut egui::Ui, lines: &[Line], changed: usize) {
+        let dim = theme::dim(ui);
+        let small = |text: String| RichText::new(text).small().color(dim);
+        ui.label(small(self.lang.correct_preview(changed)).strong());
+        for line in lines {
+            let title = RichText::new(&line.title).font(theme::semibold(13.0));
+            ui.add(egui::Label::new(title).truncate());
+            for (name, before, after) in &line.changes {
+                let before = if before.is_empty() { "—" } else { before };
+                let after = if after.is_empty() { "—" } else { after };
+                let text = small(format!("{name}: {before} → {after}"));
+                ui.add(egui::Label::new(text).wrap());
+            }
+            ui.add_space(3.0);
+        }
+        if changed > lines.len() {
+            ui.label(small(self.lang.correct_more(changed - lines.len())));
+        }
+    }
+
     /// Script commands of the window, as its controls do them (for verification):
-    /// `first_album`, `set <field> <text>` (field: album, album_artist, disc),
+    /// `first_album`, `set <field> <text>` (a field by its `Part::key`),
     /// `file <field>`, `keep <field>`, and `apply`.
     pub(super) fn correct_script(&mut self, command: &str) {
         // (`first_album`: opens the window for the songs of the first album, as the
@@ -560,12 +650,7 @@ impl OneumApp {
         };
         let (verb, rest) = command.split_once(' ').unwrap_or((command, ""));
         let (name, text) = rest.split_once(' ').unwrap_or((rest, ""));
-        let field = match name {
-            "album" => Some(&mut window.album),
-            "album_artist" => Some(&mut window.album_artist),
-            "disc" => Some(&mut window.disc),
-            _ => None,
-        };
+        let field = window.field(name);
         match (verb, field) {
             ("set", Some(field)) => {
                 field.mode = Mode::Set;
@@ -595,21 +680,66 @@ impl OneumApp {
 mod tests {
     use super::*;
 
+    fn window(fields: Vec<Field>) -> CorrectWindow {
+        CorrectWindow {
+            songs: vec![1],
+            fields,
+            preview: None,
+            applying: false,
+            from_album: None,
+            shown: Vec::new(),
+        }
+    }
+
     #[test]
-    fn a_disc_number_is_a_number_or_none() {
-        assert_eq!(parse_disc(""), Ok(None));
-        assert_eq!(parse_disc(" 2 "), Ok(Some(2)));
-        assert_eq!(parse_disc("0"), Err(()));
-        assert_eq!(parse_disc("1000"), Err(()));
-        assert_eq!(parse_disc("two"), Err(()));
+    fn a_number_is_a_number_or_none() {
+        assert_eq!(parse_number("", 999), Ok(None));
+        assert_eq!(parse_number(" 2 ", 999), Ok(Some(2)));
+        assert_eq!(parse_number("0", 999), Err(Wrong::Number));
+        assert_eq!(parse_number("1000", 999), Err(Wrong::Number));
+        assert_eq!(parse_number("1000", 9999), Ok(Some(1000)));
+        assert_eq!(parse_number("two", 999), Err(Wrong::Number));
     }
 
     #[test]
     fn a_field_begins_with_what_all_the_songs_say() {
-        let same = Field::of(&["A".into(), "A".into()]);
+        let same = Field::of(Part::Album, &["A".into(), "A".into()]);
         assert_eq!((same.text.as_str(), same.values), ("A", 1));
-        let mixed = Field::of(&["A".into(), "B".into(), "A".into()]);
+        let mixed = Field::of(Part::Album, &["A".into(), "B".into(), "A".into()]);
         assert_eq!((mixed.text.as_str(), mixed.values), ("", 2));
         assert_eq!(mixed.mode, Mode::Keep);
+    }
+
+    #[test]
+    fn the_change_is_what_the_fields_ask_for() {
+        let set = |part, text: &str| Field {
+            mode: Mode::Set,
+            ..Field::of(part, &[text.to_string()])
+        };
+        let mut open = window(vec![
+            Field::of(Part::Artist, &["Kept".into()]),
+            set(Part::Title, " Right "),
+            set(Part::Year, "1999"),
+            set(Part::Track, ""),
+        ]);
+        open.fields.push(Field {
+            mode: Mode::FromFile,
+            ..Field::of(Part::Genre, &["Pop".into()])
+        });
+        assert_eq!(
+            open.change(),
+            Ok(Change {
+                title: FieldChange::Set("Right".into()),
+                genre: FieldChange::FromFile,
+                year: FieldChange::Set(Some(1999)),
+                track: FieldChange::Set(None),
+                ..Change::default()
+            })
+        );
+        open.field("year").expect("shown").text = "12345".into();
+        assert_eq!(open.change(), Err(Wrong::Number));
+        // A title cannot be taken away from a song.
+        open.field("title").expect("shown").text = "  ".into();
+        assert_eq!(open.change(), Err(Wrong::EmptyTitle));
     }
 }

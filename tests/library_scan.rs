@@ -2563,9 +2563,9 @@ fn a_scan_whose_readings_could_not_be_written_is_not_recorded() {
 
 /// A title that an earlier version made Korean by mistake (a Western word in Latin-1
 /// with two accented letters in a row, kept as "CORA플O") is put right without the
-/// file changing: the first whole scan by the rules of now reads again, once, the
-/// songs whose words hold Hangul beside plain letters. What really is such a word
-/// ("MC몽") is read the same again, and none of them after that.
+/// file changing: the first whole scan by the rules of now reads every song again,
+/// once (an earlier version kept neither the separate names in a tag nor composers).
+/// What really is such a word ("MC몽") is read the same again, and none after that.
 #[test]
 fn text_an_earlier_version_made_korean_by_mistake_is_read_again_once() {
     let env = TestEnv::new();
@@ -2586,11 +2586,11 @@ fn text_an_earlier_version_made_korean_by_mistake_is_read_again_once() {
     assert_eq!(titles(&library), ["CORAÇÃO", "MC몽", "Plain"]);
     assert_eq!(
         library.debug_tag_reads(),
-        2,
-        "the two that hold Hangul beside letters"
+        3,
+        "every song, by the rules of now"
     );
     rescan(&library);
-    assert_eq!(library.debug_tag_reads(), 2, "once");
+    assert_eq!(library.debug_tag_reads(), 3, "once");
     assert_eq!(titles(&library), ["CORAÇÃO", "MC몽", "Plain"]);
     // Nor by the next run.
     drop(library);
@@ -2661,7 +2661,7 @@ fn text_made_korean_by_mistake_is_read_again_in_a_file_opened_by_itself() {
     rescan(&library);
     assert_eq!(titles(&library), ["CORAÇÃO", "CORAÇÃO", "Plain"]);
     let reads = library.debug_tag_reads();
-    assert_eq!(reads, 2, "the file, and the sheet's file");
+    assert_eq!(reads, 3, "the two files, and the sheet's file");
     rescan(&library);
     assert_eq!(library.debug_tag_reads(), reads, "once");
 }
@@ -2702,8 +2702,8 @@ fn text_made_korean_by_mistake_is_read_again_when_its_drive_is_back() {
 }
 
 /// Nor is such a song given up when what was read of it could not be written, or
-/// when the list of the songs still to be read cannot be read itself: then all that
-/// may have been misread are read again.
+/// when the list of the songs still to be read cannot be read itself: then all are
+/// read again.
 #[test]
 fn text_made_korean_by_mistake_is_read_again_until_it_is_in_the_library() {
     let env = TestEnv::new();

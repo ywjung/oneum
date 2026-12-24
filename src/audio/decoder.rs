@@ -2538,6 +2538,8 @@ pub(crate) struct MediaTags {
     pub album_artist: String,
     pub album: String,
     pub genre: String,
+    pub composers: Vec<String>,
+    pub conductors: Vec<String>,
     pub date: String,
     pub track_no: Option<u32>,
     pub disc_no: Option<u32>,
@@ -2604,6 +2606,10 @@ pub(crate) fn read_media_tags(path: &Path) -> MediaTags {
             (_, "ALBUM") => set(&mut tags.album, &text),
             (Some(StandardTag::Genre(v)), _) => set(&mut tags.genre, v),
             (_, "GENRE") => set(&mut tags.genre, &text),
+            (Some(StandardTag::Composer(v)), _) => tags.composers.push(v.to_string()),
+            (_, "COMPOSER") => tags.composers.push(text),
+            (Some(StandardTag::Conductor(v)), _) => tags.conductors.push(v.to_string()),
+            (_, "CONDUCTOR") => tags.conductors.push(text),
             (Some(StandardTag::RecordingDate(v) | StandardTag::ReleaseDate(v)), _) => {
                 set(&mut tags.date, v)
             }

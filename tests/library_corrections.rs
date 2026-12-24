@@ -6,7 +6,7 @@
 mod support;
 
 use oneum::library::Library;
-use oneum::library::correct::{AlbumChange, FieldChange};
+use oneum::library::correct::{Change, FieldChange};
 use oneum::library::duplicates::Kinship;
 use oneum::model::{Correction, Track};
 use std::fs;
@@ -89,10 +89,11 @@ fn album_details_are_corrected_in_the_library_and_not_in_the_files() {
     let one = by_title(&library, "One");
     let (two, three) = (by_title(&library, "Two"), by_title(&library, "Three"));
 
-    let change = AlbumChange {
+    let change = Change {
         album: FieldChange::Set("Greatest Hits".into()),
         album_artist: FieldChange::Set("The Band".into()),
         disc: FieldChange::Set(Some(1)),
+        ..Change::default()
     };
     let done = library
         .correct(&[one.id, two.id, three.id], &change)
@@ -111,12 +112,12 @@ fn album_details_are_corrected_in_the_library_and_not_in_the_files() {
     assert_eq!(
         library.correction(one.id),
         Some(Correction {
-            album: None,
             album_artist: Some("The Band".into()),
             disc: Some(Some(1)),
+            ..Correction::default()
         })
     );
-    let file = library.file_album(two.id).expect("corrected");
+    let file = library.file_text(two.id).expect("corrected");
     assert_eq!((file.album.as_str(), file.disc_no), ("Greatest Hitz", None));
     // Searching finds the corrected names.
     assert_eq!(snap.search("album:\"greatest hits\"").len(), 3);
@@ -136,7 +137,7 @@ fn album_details_are_corrected_in_the_library_and_not_in_the_files() {
     assert_eq!(library.snapshot().albums().len(), 2);
     assert_eq!(album_named(&library, "Two"), "Greatest Hitz");
     assert_eq!(library.correction(two.id), None);
-    assert!(library.file_album(two.id).is_none());
+    assert!(library.file_text(two.id).is_none());
 
     // Back to what the files say, field by field.
     library
@@ -145,9 +146,9 @@ fn album_details_are_corrected_in_the_library_and_not_in_the_files() {
     library
         .correct(
             &[two.id],
-            &AlbumChange {
+            &Change {
                 album: FieldChange::FromFile,
-                ..AlbumChange::default()
+                ..Change::default()
             },
         )
         .expect("the album from the file");
@@ -167,9 +168,9 @@ fn a_correction_lasts_until_the_file_says_the_same() {
     write_tagged_wav(&path, 3_000, "One", "Band", "Wrong");
     let (library, _) = env.open_scanned();
     let one = by_title(&library, "One");
-    let set_right = AlbumChange {
+    let set_right = Change {
         album: FieldChange::Set("Right".into()),
-        ..AlbumChange::default()
+        ..Change::default()
     };
     library.correct(&[one.id], &set_right).expect("corrected");
 
@@ -178,7 +179,7 @@ fn a_correction_lasts_until_the_file_says_the_same() {
     rescan(&library);
     wait_until("the new tag is read", TIMEOUT, || {
         library
-            .file_album(one.id)
+            .file_text(one.id)
             .is_some_and(|file| file.album == "Still Wrong")
     });
     assert_eq!(album_named(&library, "One"), "Right");
@@ -280,9 +281,9 @@ fn a_moved_song_keeps_what_was_corrected_of_it() {
     library
         .correct(
             &[one.id],
-            &AlbumChange {
+            &Change {
                 album: FieldChange::Set("Right".into()),
-                ..AlbumChange::default()
+                ..Change::default()
             },
         )
         .expect("corrected");

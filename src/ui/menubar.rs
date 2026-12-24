@@ -68,7 +68,7 @@ pub(super) fn menus(s: &'static Strings) -> Vec<(&'static str, Vec<Entry>)> {
                 Separator,
                 key(A::SongShowInFinder, s.show_in_finder, CMD_SHIFT, Key::F),
                 key(A::SongInfo, s.song_info, CMD_ALT, Key::I),
-                item(A::SongCorrectAlbum, s.menu_correct_album),
+                item(A::SongCorrect, s.menu_correct),
             ],
         ),
         (
@@ -356,7 +356,7 @@ mod tests {
             A::SongToggleFavorite,
             A::SongShowInFinder,
             A::SongInfo,
-            A::SongCorrectAlbum,
+            A::SongCorrect,
             A::StopAfterCurrent,
             A::RepeatSection,
             A::SeekForward,

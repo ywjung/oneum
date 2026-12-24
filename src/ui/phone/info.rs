@@ -245,13 +245,13 @@ impl OneumApp {
                 self.open_duplicates(Some(track.id));
             }
         }
-        // What the listener corrected of the album details in the library, and what
+        // What the listener corrected of the song in the library, and what
         // the file says.
-        if let Some(file) = self.core.library.file_album(track.id) {
+        if let Some(file) = self.core.library.file_text(track.id) {
             info_heading(ui, self.s().info_corrected);
             for (index, line) in self
                 .lang
-                .file_album_lines(&file, track)
+                .file_text_lines(&file, track)
                 .into_iter()
                 .enumerate()
             {

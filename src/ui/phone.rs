@@ -1554,7 +1554,7 @@ impl OneumApp {
                 self.open_duplicates(None);
             }
             // (No key chooses songs in a list here: the song that plays.)
-            UiRequest::SongCorrectAlbum => {
+            UiRequest::SongCorrect => {
                 if let Some(track) = current {
                     self.phone.player_open = false;
                     self.open_correct(vec![track]);
@@ -2855,7 +2855,7 @@ impl OneumApp {
                 );
             });
             ui.add_space(4.0);
-            if ui.button(s.menu_correct_album).clicked() {
+            if ui.button(s.menu_correct).clicked() {
                 let tracks: Vec<TrackId> = album
                     .tracks
                     .iter()

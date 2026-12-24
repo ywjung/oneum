@@ -910,11 +910,12 @@ fn home_dir() -> Option<PathBuf> {
         .and_then(|home| super::resolved(&home).ok())
 }
 
-/// The rules by which text of old tags is repaired (`legacy`), as a number that goes
-/// up when they change what an earlier reading made of a file.
+/// The rules by which a file's tags are read (which of them, and how text of old tags
+/// is repaired, `legacy`), as a number that goes up when they change what an earlier
+/// reading made of a file.
 ///
-/// A library whose text was last gone through by other rules has the songs listed
-/// that the change may concern, when it is opened (`Inner::text_owed`, see
+/// A library whose files were last read by other rules has its songs listed, all of
+/// them since 3, when it is opened (`Inner::text_owed`, see
 /// `text_owed_at_open`). Each is read again, though its file has not changed, by
 /// whatever comes to the file first and gets the reading into the library: a scan of
 /// its folder or of a part of it, the check of the files opened by themselves; in
@@ -924,7 +925,11 @@ fn home_dir() -> Option<PathBuf> {
 ///
 /// 2: Western words in Latin-1 with two accented letters in a row are no longer made
 /// Korean ("CORAÇÃO" was kept as "CORA플O").
-pub(super) const TEXT_RULES: &str = "2";
+///
+/// 3: The separate names of a tag with several artists, the composers, the conductor
+/// and the work are kept (`model::Credits`), and full names in an APEv2 tag come before
+/// those an ID3v1 tag cuts at 30 characters.
+pub(super) const TEXT_RULES: &str = "3";
 
 /// The `kv` keys of the rules the library's text was last gone through by, and of the
 /// list of the tracks still to be read again for them (their ids, as JSON).
@@ -942,17 +947,9 @@ fn old_texts(track: &Track) -> [&String; 5] {
     ]
 }
 
-/// Whether an earlier version may have made text of the track Korean by mistake
-/// (see `tags::may_have_been_misread`).
-pub(super) fn may_have_been_misread(track: &Track) -> bool {
-    old_texts(track)
-        .into_iter()
-        .any(|text| tags::may_have_been_misread(text))
-}
-
 /// Whether the track's file is read again though it has not changed: its text would
-/// be read differently today, or it is on the list of those an earlier version may
-/// have misread (`owed`).
+/// be read differently today, or it is on the list of those an earlier version read by
+/// other rules (`owed`).
 fn reads_again(track: &Track, owed: &HashSet<TrackId>) -> bool {
     owed.contains(&track.id)
         || old_texts(track)
@@ -1444,6 +1441,13 @@ pub(crate) fn read_sheet(
         ] {
             *text = tags::repaired(std::mem::take(text));
         }
+        // (The separate names are those of the file's tag: not of the sheet's text.)
+        if tags.artist != image.tags.artist {
+            tags.credits.artists.clear();
+        }
+        if tags.album_artist != image.tags.album_artist {
+            tags.credits.album_artists.clear();
+        }
         tags.duration_ms = length_ms;
         // The file's own leveling tags are the whole album's.
         let file_gain = &image.tags.replaygain;
@@ -1721,7 +1725,7 @@ fn scan_root(
     }
     tracing::debug!(root = %root_path.display(), full, dirs = scan_dirs.len(), "scan started");
 
-    // The songs whose text an earlier version may have got wrong, still to be read
+    // The songs an earlier version read by other rules, still to be read
     // again (see `TEXT_RULES`).
     let owed: HashSet<TrackId> = lock(&inner.text_owed).clone();
     // Tracks the library already has in the scanned area, including individually
@@ -3720,6 +3724,7 @@ mod tests {
             track_no: None,
             year: None,
             genre: String::new(),
+            credits: None,
             duration_ms,
             codec: "MP3".into(),
             container: "MP3".into(),

@@ -441,8 +441,8 @@ impl OneumApp {
             self.phone_end_selection();
             return true;
         }
-        if Self::sheet_item(ui, Icon::Tag, s.menu_correct_album, false) {
-            actions.push(Action::CorrectAlbum(tracks));
+        if Self::sheet_item(ui, Icon::Tag, s.menu_correct, false) {
+            actions.push(Action::CorrectSongs(tracks));
             self.phone_end_selection();
             return true;
         }

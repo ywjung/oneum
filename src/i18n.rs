@@ -810,13 +810,19 @@ strings! {
     dup_fold_failed: "빼지 못했습니다. 그 곡의 상태가 바뀌었습니다.", "It could not be removed: the song is not as it was.";
     dup_back_in: "보관함에 다시 넣었습니다.", "It is back in the library.";
     dup_undo_failed: "되돌릴 수 없습니다.", "It cannot be taken back.";
-    menu_correct_album: "앨범 정보 고치기…", "Correct Album Details…";
-    correct_title: "앨범 정보 고치기", "Correct Album Details";
+    menu_correct: "곡 정보 고치기…", "Correct Song Details…";
+    correct_title: "곡 정보 고치기", "Correct Song Details";
+    correct_song_title: "제목", "Title";
+    correct_artist: "아티스트", "Artist";
+    correct_genre: "장르", "Genre";
+    correct_year: "연도", "Year";
+    correct_track: "트랙 번호", "Track Number";
     correct_album: "앨범", "Album";
     correct_album_artist: "앨범 아티스트", "Album Artist";
     correct_disc: "디스크 번호", "Disc Number";
-    correct_disc_hint: "비우면 디스크 번호 없음", "Empty for no disc number";
-    correct_disc_wrong: "디스크 번호는 1부터 999까지의 숫자이거나 비어 있어야 합니다.", "A disc number is a number from 1 to 999, or empty.";
+    correct_number_hint: "비우면 없음", "Empty for none";
+    correct_number_wrong: "연도는 1부터 9999까지, 디스크와 트랙 번호는 1부터 999까지의 숫자이거나 비어 있어야 합니다.", "A year is a number from 1 to 9999, a disc or track number one from 1 to 999, or empty.";
+    correct_title_empty: "제목은 비울 수 없습니다.", "A title cannot be empty.";
     correct_keep: "그대로", "Keep";
     correct_set: "바꾸기", "Change";
     correct_from_file: "파일의 값", "From the File";
@@ -1570,39 +1576,46 @@ impl Lang {
     }
 
     /// What a song's file says of what was corrected of it in the library (Song Info).
-    pub fn file_album_lines(
+    pub fn file_text_lines(
         self,
-        file: &crate::library::FileAlbum,
+        file: &crate::model::FileText,
         track: &crate::model::Track,
     ) -> Vec<String> {
-        let mut lines = Vec::new();
-        let shown = |text: &str| match text {
-            "" => "—".to_string(),
-            text => text.to_string(),
-        };
-        let disc = |disc: Option<u32>| disc.map_or_else(|| "—".to_string(), |d| d.to_string());
-        if file.album != track.album {
-            lines.push(match self {
-                Lang::Ko => format!("앨범 — 파일: {}", shown(&file.album)),
-                Lang::En => format!("Album — the file says: {}", shown(&file.album)),
-            });
-        }
-        if file.album_artist != track.album_artist {
-            lines.push(match self {
-                Lang::Ko => format!("앨범 아티스트 — 파일: {}", shown(&file.album_artist)),
-                Lang::En => format!(
-                    "Album artist — the file says: {}",
-                    shown(&file.album_artist)
-                ),
-            });
-        }
-        if file.disc_no != track.disc_no {
-            lines.push(match self {
-                Lang::Ko => format!("디스크 번호 — 파일: {}", disc(file.disc_no)),
-                Lang::En => format!("Disc number — the file says: {}", disc(file.disc_no)),
-            });
-        }
-        lines
+        let s = self.strings();
+        let number = |number: Option<u32>| number.map(|n| n.to_string()).unwrap_or_default();
+        let year = |year: Option<i32>| year.map(|y| y.to_string()).unwrap_or_default();
+        [
+            (
+                s.correct_song_title,
+                file.title.clone(),
+                track.title.clone(),
+            ),
+            (s.correct_artist, file.artist.clone(), track.artist.clone()),
+            (s.correct_album, file.album.clone(), track.album.clone()),
+            (
+                s.correct_album_artist,
+                file.album_artist.clone(),
+                track.album_artist.clone(),
+            ),
+            (s.correct_genre, file.genre.clone(), track.genre.clone()),
+            (s.correct_year, year(file.year), year(track.year)),
+            (s.correct_disc, number(file.disc_no), number(track.disc_no)),
+            (
+                s.correct_track,
+                number(file.track_no),
+                number(track.track_no),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, in_file, now)| in_file != now)
+        .map(|(name, in_file, _)| {
+            let in_file = if in_file.is_empty() { "—" } else { &in_file };
+            match self {
+                Lang::Ko => format!("{name} — 파일: {in_file}"),
+                Lang::En => format!("{name} — the file says: {in_file}"),
+            }
+        })
+        .collect()
     }
 
     /// A copy was taken out of the library.
@@ -1704,12 +1717,12 @@ impl Lang {
     /// Songs were corrected.
     pub fn corrected(self, count: usize) -> String {
         match self {
-            Lang::Ko => format!("{count}곡의 앨범 정보를 고쳤습니다(파일은 그대로)."),
+            Lang::Ko => format!("{count}곡의 정보를 고쳤습니다(파일은 그대로)."),
             Lang::En if count == 1 => {
-                "Corrected the album details of 1 song (the file is unchanged).".to_string()
+                "Corrected the details of 1 song (the file is unchanged).".to_string()
             }
             Lang::En => {
-                format!("Corrected the album details of {count} songs (the files are unchanged).")
+                format!("Corrected the details of {count} songs (the files are unchanged).")
             }
         }
     }

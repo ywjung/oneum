@@ -8,7 +8,8 @@
 //! Two kinds of file are read without lofty's audio parsing: DSD (DSF and DSDIFF), whose
 //! headers are read by `audio::dsd` and whose ID3v2 tag is handed to lofty on its own,
 //! and Matroska/WebM, whose properties come from the decoder and tags from Symphonia.
-use crate::model::ReplayGainTags;
+use super::details;
+use crate::model::{Credits, ReplayGainTags};
 use lofty::ape::ApeFile;
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
@@ -20,7 +21,7 @@ use lofty::mpeg::{Layer, MpegFile};
 use lofty::ogg::{OpusFile, VorbisFile};
 use lofty::picture::PictureType;
 use lofty::probe::Probe;
-use lofty::tag::{ItemKey, Tag};
+use lofty::tag::{ItemKey, Tag, TagType};
 use lofty::wavpack::WavPackFile;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -108,6 +109,7 @@ pub(crate) struct FileTags {
     pub track_no: Option<u32>,
     pub year: Option<i32>,
     pub genre: String,
+    pub credits: Credits,
     pub duration_ms: u64,
     pub codec: &'static str,
     pub container: &'static str,
@@ -371,6 +373,11 @@ fn read_by_decoder(
         track_no: found.track_no,
         year: parse_year(&found.date),
         genre: clean(&found.genre),
+        credits: Credits {
+            composers: details::names(found.composers.iter().map(String::as_str)),
+            conductors: details::names(found.conductors.iter().map(String::as_str)),
+            ..Credits::default()
+        },
         duration_ms: audio.duration_ms,
         codec,
         container,
@@ -619,17 +626,7 @@ fn read_file(path: &Path, want_picture: bool, want_tags: bool) -> Result<FileTag
             .or(properties.overall_bitrate().filter(|&kbps| kbps > 0)),
     };
 
-    // Primary tag first (e.g. ID3v2 before ID3v1), then whatever else the file carries.
-    let mut tags: Vec<&Tag> = Vec::new();
-    if let Some(primary) = tagged.primary_tag() {
-        tags.push(primary);
-    }
-    for tag in tagged.tags() {
-        if !tags.iter().any(|known| std::ptr::eq(*known, tag)) {
-            tags.push(tag);
-        }
-    }
-
+    let tags = in_order(&tagged);
     let mut read = file_tags(path, &tags, audio, codec, container, want_picture);
     if read.year.is_none() {
         read.year = extras.date.as_deref().and_then(parse_year);
@@ -719,6 +716,16 @@ fn file_tags(
         .into_iter()
         .find_map(|key| first_parsed(&tags, key, parse_year)),
         genre: joined_text(&tags, ItemKey::Genre),
+        credits: Credits {
+            artists: several_values(&tags, ItemKey::TrackArtist),
+            album_artists: several_values(&tags, ItemKey::AlbumArtist),
+            composers: named(&tags, ItemKey::Composer),
+            conductors: named(&tags, ItemKey::Conductor),
+            work: named(&tags, ItemKey::Work)
+                .into_iter()
+                .next()
+                .unwrap_or_default(),
+        },
         duration_ms: audio.duration_ms,
         codec,
         container,
@@ -769,18 +776,6 @@ pub(crate) fn would_read_differently(text: &str) -> bool {
     super::legacy::repair(text).is_some()
 }
 
-/// True if a tag value that is in the library may have been made Korean by mistake
-/// by an earlier version: a word that holds a Hangul syllable beside a plain letter
-/// ("CORA플O" for "CORAÇÃO", read from a tag in Latin-1). Most such words are what
-/// they look like ("MC몽"); the file says which, so the scan reads it again once
-/// (see `scan::TEXT_RULES`).
-pub(crate) fn may_have_been_misread(text: &str) -> bool {
-    text.split_whitespace().any(|word| {
-        word.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
-            && word.chars().any(|c| c.is_ascii_alphabetic())
-    })
-}
-
 fn clean(text: &str) -> String {
     // Korean from an old code page, declared as Latin-1 by the tag.
     let repaired = super::legacy::repair(text);
@@ -801,9 +796,25 @@ fn first_text(tags: &[&Tag], key: ItemKey) -> String {
         .unwrap_or_default()
 }
 
-/// All values of `key` from the first tag that has any, joined with ", " (multi-valued
-/// artist and genre fields).
-fn joined_text(tags: &[&Tag], key: ItemKey) -> String {
+/// The tags of a file in the order they are asked in: the one that is usual for the
+/// format first (ID3v2 in an MP3), then the others, and an ID3v1 tag after them all,
+/// whose names are cut at 30 characters.
+pub(super) fn in_order(file: &TaggedFile) -> Vec<&Tag> {
+    let mut tags: Vec<&Tag> = Vec::new();
+    tags.extend(file.primary_tag());
+    for tag in file.tags() {
+        if !tags.iter().any(|known| std::ptr::eq(*known, tag)) {
+            tags.push(tag);
+        }
+    }
+    // (A stable sort: the others stay in their order.)
+    tags.sort_by_key(|tag| tag.tag_type() == TagType::Id3v1);
+    tags
+}
+
+/// All values of `key` from the first tag that has any (multi-valued artist and genre
+/// fields).
+fn all_values(tags: &[&Tag], key: ItemKey) -> Vec<String> {
     for tag in tags {
         let mut values: Vec<String> = Vec::new();
         for value in tag.get_strings(key).map(clean) {
@@ -812,10 +823,34 @@ fn joined_text(tags: &[&Tag], key: ItemKey) -> String {
             }
         }
         if !values.is_empty() {
-            return values.join(", ");
+            return values;
         }
     }
-    String::new()
+    Vec::new()
+}
+
+/// The values of `key` as one text, joined with ", ".
+fn joined_text(tags: &[&Tag], key: ItemKey) -> String {
+    all_values(tags, key).join(", ")
+}
+
+/// The values of `key` where it has more than one: what [`joined_text`] makes one of
+/// (see `model::Credits`). No more of them, and none longer, than names are kept.
+fn several_values(tags: &[&Tag], key: ItemKey) -> Vec<String> {
+    let mut values = all_values(tags, key);
+    if values.len() < 2 {
+        return Vec::new();
+    }
+    values.truncate(details::MAX_NAMES);
+    values
+}
+
+/// The names in the first tag that has any for `key` (composers and the like).
+fn named(tags: &[&Tag], key: ItemKey) -> Vec<String> {
+    tags.iter()
+        .map(|tag| details::names(tag.get_strings(key)))
+        .find(|names| !names.is_empty())
+        .unwrap_or_default()
 }
 
 fn first_parsed<T>(tags: &[&Tag], key: ItemKey, parse: fn(&str) -> Option<T>) -> Option<T> {
@@ -930,6 +965,77 @@ mod tests {
             "cut on a character boundary"
         );
         assert_eq!(clean(&"a".repeat(MAX_TAG_CHARS)).len(), MAX_TAG_CHARS);
+    }
+
+    fn tag(kind: TagType, items: &[(ItemKey, &str)]) -> Tag {
+        let mut tag = Tag::new(kind);
+        for (key, value) in items {
+            tag.push(lofty::tag::TagItem::new(
+                *key,
+                lofty::tag::ItemValue::Text((*value).to_string()),
+            ));
+        }
+        tag
+    }
+
+    fn read_of(tags: &[&Tag]) -> FileTags {
+        let audio = Audio {
+            sample_rate: 44_100,
+            channels: 2,
+            duration_ms: 1_000,
+            bit_depth: Some(16),
+            bitrate_kbps: None,
+        };
+        file_tags(Path::new("/m/a.flac"), tags, audio, "FLAC", "FLAC", false)
+    }
+
+    /// The names a tag holds as several values are kept apart beside the one text the
+    /// library shows; one value is only that text.
+    #[test]
+    fn separate_names_and_credits_are_kept() {
+        let several = tag(
+            TagType::VorbisComments,
+            &[
+                (ItemKey::TrackTitle, "Boogie Wonderland"),
+                (ItemKey::TrackArtist, "Earth, Wind & Fire"),
+                (ItemKey::TrackArtist, "The Emotions"),
+                (ItemKey::AlbumArtist, "Earth, Wind & Fire"),
+                (ItemKey::Composer, "Jon Lind; Allee Willis"),
+                (ItemKey::Conductor, "A. Conductor"),
+                (ItemKey::Work, "Opus 1"),
+            ],
+        );
+        let read = read_of(&[&several]);
+        assert_eq!(read.artist, "Earth, Wind & Fire, The Emotions");
+        assert_eq!(
+            read.credits,
+            Credits {
+                artists: vec!["Earth, Wind & Fire".into(), "The Emotions".into()],
+                album_artists: Vec::new(),
+                composers: vec!["Jon Lind".into(), "Allee Willis".into()],
+                conductors: vec!["A. Conductor".into()],
+                work: "Opus 1".into(),
+            }
+        );
+        let one = tag(TagType::VorbisComments, &[(ItemKey::TrackArtist, "IU")]);
+        assert_eq!(read_of(&[&one]).credits.kept(), None);
+    }
+
+    /// An ID3v1 tag cuts names at 30 characters: it is asked last, also where the MP3
+    /// has no ID3v2 tag but an APEv2 one with the whole names.
+    #[test]
+    fn names_cut_by_an_old_tag_do_not_come_before_whole_ones() {
+        let long = "A Title That Is Longer Than Thirty Characters";
+        let old = tag(TagType::Id3v1, &[(ItemKey::TrackTitle, &long[..30])]);
+        let ape = tag(TagType::Ape, &[(ItemKey::TrackTitle, long)]);
+        let file = TaggedFile::new(
+            FileType::Mpeg,
+            lofty::properties::FileProperties::default(),
+            vec![old, ape],
+        );
+        let tags = in_order(&file);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(read_of(&tags).title, long);
     }
 
     /// An ID3v2 frame can be stored compressed, and a few kilobytes can unpack to

@@ -52,5 +52,5 @@ pub enum MenuAction {
     SongShowInFinder,
     SongInfo,
     /// Open the window that corrects the album details of the songs the menu acts on.
-    SongCorrectAlbum,
+    SongCorrect,
 }
