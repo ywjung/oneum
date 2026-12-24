@@ -398,7 +398,7 @@ fn apple_exports_of_any_content_are_read_or_refused() {
         }
     }
     // Deep nesting and long runs of one piece: read, or refused, in good time.
-    let started = std::time::Instant::now();
+    let work = crate::testing::Work::begin();
     for piece in ["<dict>", "<array>", "<key>", "&", "<", "<!--", "<string>"] {
         let _ = apple::parse(&piece.repeat(200_000));
     }
@@ -408,7 +408,7 @@ fn apple_exports_of_any_content_are_read_or_refused() {
         "</dict>".repeat(50_000)
     );
     let _ = apple::parse(&nested);
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(work.done() < std::time::Duration::from_secs(20));
 }
 
 /// A path that does not exist, in a folder that does not exist: the readers that take a

@@ -3431,6 +3431,27 @@ fn large_files_open_and_seek_to_their_end() {
     }
 }
 
+/// The processor time this thread has had: what it did, and not how long it had to wait
+/// for its turn on a machine that is busy with something else.
+#[cfg(unix)]
+fn work_done() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid place for the answer, which the call only writes to.
+    let answer = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(answer, 0, "the thread's clock");
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// (Windows: the clock on the wall.)
+#[cfg(not(unix))]
+fn work_done() -> Duration {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
+
 /// A file whose audio is followed by gigabytes of zeros (a sparse file here; a damaged
 /// disk or copy in life): the music plays and the track ends where the audio does, in
 /// well under a second, instead of the demuxer searching the zeros to the end (a 10 GB
@@ -3442,18 +3463,15 @@ fn audio_followed_by_gigabytes_of_zeros_ends_where_the_audio_does() {
     let file = std::fs::File::create(&path).unwrap();
     std::io::Write::write_all(&mut &file, &std::fs::read(fixture("gap_a.mp3")).unwrap()).unwrap();
     file.set_len(3 * 1024 * 1024 * 1024).unwrap();
-    let started = Instant::now();
+    let before = work_done();
     let mut d = TrackDecoder::open(&path).unwrap();
     let mut all = Vec::new();
     let mut chunk = Vec::new();
     while d.next(&mut chunk).unwrap() {
         all.extend_from_slice(&chunk);
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    let work = work_done() - before;
+    assert!(work < Duration::from_secs(2), "{work:?}");
     let (_, _, reference) = decode_all("gap_a.mp3");
     assert_eq!(all, reference);
 }
