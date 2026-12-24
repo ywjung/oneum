@@ -2599,6 +2599,47 @@ fn text_an_earlier_version_made_korean_by_mistake_is_read_again_once() {
     assert_eq!(library.debug_tag_reads(), 0, "once for all");
 }
 
+/// How far the reading of every song has come is written down while the scan is under
+/// way: an app that is ended in the middle does not begin again with the first song.
+#[test]
+fn songs_that_were_read_again_are_not_read_again_after_an_interrupted_scan() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a.wav"), 300, "CORAÇÃO", "Artist", "Album");
+    write_tagged_wav(&music.join("b.wav"), 300, "Plain", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    drop(library);
+    as_an_earlier_version_left_it(&env);
+
+    let library = env.open();
+    library.debug_set_publish_interval(Duration::ZERO);
+    // What another start would find, asked whenever the library tells of a change.
+    let database = env.paths().data_dir.join("library.db");
+    let still_owed = move || -> Vec<i64> {
+        let list: String = rusqlite::Connection::open(&database)
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT value FROM kv WHERE key = 'text_rules_owed'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("the list is kept");
+        serde_json::from_str(&list).expect("a list of songs")
+    };
+    assert_eq!(still_owed().len(), 2);
+    let least = Arc::new(std::sync::Mutex::new(usize::MAX));
+    let (weak, seen) = (Arc::downgrade(&library), least.clone());
+    library.set_notifier(Box::new(move || {
+        if weak.upgrade().is_some_and(|l| l.scan_status().running) {
+            let mut least = seen.lock().unwrap();
+            *least = (*least).min(still_owed().len());
+        }
+    }));
+    rescan(&library);
+    assert_eq!(*least.lock().unwrap(), 0, "before the scan was over");
+}
+
 /// Makes the library (closed) what the version before left: the title "CORAÇÃO" as
 /// that one read it, and no word of the rules the library's text was read by. Gives
 /// the number of such words that were there.

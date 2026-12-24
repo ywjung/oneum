@@ -45,6 +45,9 @@ const BATCH_ROWS: usize = 200;
 const BATCH_MAX_WAIT: Duration = Duration::from_millis(250);
 /// Default minimum time between snapshot rebuilds while a scan is running.
 pub(crate) const PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
+/// How many publish intervals (ten seconds as the app has them) pass between two saves of
+/// the list of songs that are still to be read again, while a scan reads them.
+const OWED_SAVE_EVERY: u32 = 20;
 /// Capacity of the walker → reader and reader → writer channels.
 const CHANNEL_CAPACITY: usize = 256;
 const MAX_TAG_READERS: usize = 4;
@@ -1845,6 +1848,7 @@ fn scan_root(
         };
         let mut batch: Vec<Outcome> = Vec::with_capacity(BATCH_ROWS);
         let mut last_publish = Instant::now();
+        let mut owed_saved = Instant::now();
         loop {
             let received = out_rx.recv_timeout(BATCH_MAX_WAIT);
             let disconnected = matches!(received, Err(RecvTimeoutError::Disconnected));
@@ -1863,6 +1867,13 @@ fn scan_root(
                 );
                 let interval =
                     Duration::from_millis(inner.publish_interval_ms.load(Ordering::Relaxed));
+                // (After an update every song may be on the list. An app that is ended
+                // before the scan is through, as a phone does with one that is out of
+                // sight, goes on from here and does not read them all again.)
+                if owed_saved.elapsed() >= interval * OWED_SAVE_EVERY {
+                    inner.save_text_owed();
+                    owed_saved = Instant::now();
+                }
                 if last_publish.elapsed() >= interval {
                     inner.publish();
                     last_publish = Instant::now();
