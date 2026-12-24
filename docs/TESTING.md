@@ -1749,7 +1749,10 @@ wgpu는 프레임을 보낼 때마다 `vkGetSemaphoreCounterValue`로 장치가 
 
 다섯 실행 파일(Mac · Windows · Android 둘 · iPhone) 모두 이 컴퓨터의 경로가 없고, 이 버전에만 있는 말이 들어 있는 것을 보았다. 만든 앱을 실행해 본 것은 아니다(같은 코드의 검증용 빌드로 스모크를 돌렸다).
 
-**스토어에 내려면 남은 것**: 화면이 잠겨 있고 사용자가 자리에 없어 Apple 서명 빌드(iPhone의 `.ipa`, Mac App Store의 `.pkg`)는 만들지 않았다. 사용자가 Mac 앞에 있을 때 만든다(APP_STORE.md 19절). Google Play에는 위의 번들을 그대로 올릴 수 있다. 커밋이 더해지면 서명 빌드의 번호는 519보다 커진다.
+**서명 빌드 (520)**: 같은 날 아침, 사용자가 Mac 앞에 있고 화면이 풀려 있는 것을 보고 "Make signed builds"라는 말로 만들었다. `da2ed34`(커밋 520개)에서이고, 519의 `d5f3c7c`와는 문서만 다르다.
+- iPhone: `dist/ios/OnEum-0.5.0-520.ipa`(14,979,212바이트). Apple 배포 인증서, 스크립트의 검사 통과, `codesign --verify --deep --strict` 통과, 디버그 불가, 이 컴퓨터의 경로 없음. 73초, 보안 창 없음.
+- Mac App Store: `dist/mas/OnEum-0.5.0-520.pkg`(13,705,236바이트). 스크립트의 검사 12항목 통과. 4분쯤, 도중에 서명이 기다린 때가 있었다.
+- 두 앱을 실행해 보지는 않았다(샌드박스 앱을 이 Mac에서 켜면 스토어판과 같은 보관함을 새 스키마로 바꾸게 된다). **올리지 않았다.** Google Play에는 위의 번들(519)을 그대로 올릴 수 있다.
 
 체크섬은 `dist/SHA256SUMS.txt` · `SHA256SUMS-windows.txt` · `SHA256SUMS-android.txt`.
 
