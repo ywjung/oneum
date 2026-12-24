@@ -1,6 +1,7 @@
 //! "Radio": what to play when the queue runs out. Picks songs from the library that go
 //! with the one that just played, from what the library knows offline: genre, artist,
 //! year, favourites, and what has been heard lately.
+use super::{names, normalize};
 use crate::model::{Track, TrackId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -19,17 +20,23 @@ fn genres(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn artist_of(track: &Track) -> String {
-    let name = if track.album_artist.is_empty() {
-        &track.artist
-    } else {
-        &track.album_artist
-    };
-    name.trim().to_lowercase()
+/// The artists a song is filed under, folded for comparing: "A; B" goes with the songs
+/// of A and with those of B.
+fn artists_of(track: &Track) -> Vec<String> {
+    names::filed_under(track)
+        .iter()
+        .map(|name| normalize(name))
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// How well `candidate` goes with `seed`: 0 means nothing in common.
-fn kinship(seed: &Track, seed_genres: &[String], candidate: &Track) -> u32 {
+fn kinship(
+    seed: &Track,
+    seed_genres: &[String],
+    seed_artists: &[String],
+    candidate: &Track,
+) -> u32 {
     let mut score = 0;
     if !seed_genres.is_empty()
         && genres(&candidate.genre)
@@ -38,8 +45,11 @@ fn kinship(seed: &Track, seed_genres: &[String], candidate: &Track) -> u32 {
     {
         score += 4;
     }
-    let artist = artist_of(seed);
-    if !artist.is_empty() && artist_of(candidate) == artist {
+    if !seed_artists.is_empty()
+        && artists_of(candidate)
+            .iter()
+            .any(|artist| seed_artists.contains(artist))
+    {
         score += 3;
     }
     if let (Some(a), Some(b)) = (seed.year, candidate.year)
@@ -78,6 +88,7 @@ pub fn picks(
     dice_seed: u64,
 ) -> Vec<TrackId> {
     let seed_genres = genres(&seed.genre);
+    let seed_artists = artists_of(seed);
     let mut dice = Dice(dice_seed | 1);
     // (held back, kinship with a little chance mixed in) decides the order.
     let mut ranked: Vec<(bool, u32, u64, &Track)> = tracks
@@ -88,7 +99,7 @@ pub fn picks(
             let heard_lately = t
                 .last_played_at
                 .is_some_and(|at| now - at < HEARD_LATELY_SECONDS);
-            let score = kinship(seed, &seed_genres, t) * 2 + u32::from(t.favorite);
+            let score = kinship(seed, &seed_genres, &seed_artists, t) * 2 + u32::from(t.favorite);
             (heard_lately, score, dice.roll(), t)
         })
         .collect();
@@ -102,7 +113,9 @@ pub fn picks(
         if chosen.len() >= count {
             break;
         }
-        let seen = per_artist.entry(artist_of(track)).or_insert(0);
+        let seen = per_artist
+            .entry(artists_of(track).into_iter().next().unwrap_or_default())
+            .or_insert(0);
         if *seen >= PER_ARTIST {
             passed_over.push(track.id);
         } else {
@@ -177,6 +190,21 @@ mod tests {
         }
         // Jazz follows jazz.
         assert_eq!(pick(7, &[], 1, 3), [8]);
+    }
+
+    #[test]
+    fn a_song_of_several_artists_goes_with_the_songs_of_each() {
+        let tracks = vec![
+            song(1, "Queen; David Bowie", "", 1981),
+            song(2, "Queen", "", 1960),
+            song(3, "David Bowie", "", 1960),
+            song(4, "Miles Davis", "", 1960),
+        ];
+        for dice in 1..10 {
+            let mut chosen = picks(&tracks, &tracks[0], &HashSet::new(), 2, NOW, dice);
+            chosen.sort_unstable();
+            assert_eq!(chosen, [2, 3]);
+        }
     }
 
     #[test]

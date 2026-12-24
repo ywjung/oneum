@@ -47,6 +47,7 @@ pub enum MenuAction {
     /// The "Song" menu: these act on the rows selected in the window.
     SongPlay,
     SongPlayNext,
+    SongPlaySimilar,
     SongAddToQueue,
     SongToggleFavorite,
     SongShowInFinder,

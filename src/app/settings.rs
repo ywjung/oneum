@@ -192,6 +192,7 @@ pub enum Pin {
     Album(u64),
     Artist(String),
     Genre(String),
+    Composer(String),
     Playlist(i64),
     /// A smart playlist, by its name.
     Smart(String),
@@ -493,12 +494,13 @@ impl Settings {
             .map(|pin| match pin {
                 Pin::Artist(name) => Pin::Artist(tidy_text(&name, MAX_PIN_NAME_CHARS)),
                 Pin::Genre(name) => Pin::Genre(tidy_text(&name, MAX_PIN_NAME_CHARS)),
+                Pin::Composer(name) => Pin::Composer(tidy_text(&name, MAX_PIN_NAME_CHARS)),
                 Pin::Smart(name) => Pin::Smart(tidy_text(&name, MAX_SMART_NAME_CHARS)),
                 other => other,
             })
             .filter(|pin| {
                 let empty =
-                    matches!(pin, Pin::Artist(n) | Pin::Genre(n) | Pin::Smart(n) if n.is_empty());
+                    matches!(pin, Pin::Artist(n) | Pin::Genre(n) | Pin::Composer(n) | Pin::Smart(n) if n.is_empty());
                 let new = !seen.contains(pin);
                 if new {
                     seen.push(pin.clone());

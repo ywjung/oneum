@@ -59,10 +59,10 @@ done
 
 D="$OUT/Nova Lane/Greatest Hits"
 E="$OUT/한강 프로젝트/Greatest Hits"
-track "$D" "01 First Light.flac" "-c:a flac" 523 28 "First Light" "Nova Lane" "Greatest Hits" "" 1 2019 "Pop"
+track "$D" "01 First Light.flac" "-c:a flac" 523 28 "First Light" "Nova Lane" "Greatest Hits" "" 1 2019 "Pop" -metadata composer="Nova Lane"
 track "$D" "02 Second Wind.flac" "-c:a flac" 587 26 "Second Wind" "Nova Lane" "Greatest Hits" "" 2 2019 "Pop"
-track "$E" "01 강변북로.mp3" "-c:a libmp3lame -b:a 160k" 659 24 "강변북로" "한강 프로젝트" "Greatest Hits" "" 1 2020 "가요"
-track "$E" "02 잠수교.mp3" "-c:a libmp3lame -b:a 160k" 698 22 "잠수교" "한강 프로젝트" "Greatest Hits" "" 2 2020 "가요"
+track "$E" "01 강변북로.mp3" "-c:a libmp3lame -b:a 160k" 659 24 "강변북로" "한강 프로젝트" "Greatest Hits" "" 1 2020 "가요" -metadata composer="윤새벽"
+track "$E" "02 잠수교.mp3" "-c:a libmp3lame -b:a 160k" 698 22 "잠수교" "한강 프로젝트" "Greatest Hits" "" 2 2020 "가요" -metadata composer="윤새벽"
 
 # A file that is not audio at all, and one with a 48 kHz sample rate.
 head -c 30000 /dev/urandom > "$OUT/broken.mp3"

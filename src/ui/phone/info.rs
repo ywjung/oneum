@@ -3,10 +3,11 @@
 //! The same facts as the info panel on a desk (they come from the same place), laid out
 //! as lines one below the other; what leads somewhere is tapped.
 use super::super::icons::{self, Icon};
-use super::super::panels::{kilohertz, known_artist, role_label, signal_path_block};
+use super::super::panels::{credit_page, kilohertz, known_artist, role_label, signal_path_block};
 use super::super::{Action, Nav, OneumApp, lists, theme};
 use super::{SIDE, Sheet, font, held, in_library};
 use crate::i18n::Strings;
+use crate::library::details::Role;
 use crate::model::Track;
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Ui, pos2, vec2};
 use std::sync::Arc;
@@ -207,16 +208,26 @@ impl OneumApp {
             info_heading(ui, s.info_credits);
             for (index, credit) in details.credits.iter().enumerate() {
                 let role = role_label(s, credit.role);
-                let known = match credit.names.as_slice() {
-                    [only] => known_artist(&artists, only),
-                    _ => None,
+                let page_of = |name: &str| {
+                    credit_page(track, credit.role, name)
+                        .or_else(|| known_artist(&artists, name).map(Nav::Artist))
                 };
-                let names = credit.names.join(", ");
-                if info_line(ui, ("credit", index), role, &names, known.is_some())
-                    && let Some(known) = known
-                {
-                    actions.push(Action::Go(Nav::Artist(known)));
-                    close = true;
+                // A line leads to one place: names that lead to several have a line each.
+                let lines: Vec<(String, Option<Nav>)> = match credit.names.as_slice() {
+                    [only] => vec![(only.clone(), page_of(only))],
+                    several if credit.role == Role::Composer => several
+                        .iter()
+                        .map(|name| (name.clone(), page_of(name)))
+                        .collect(),
+                    several => vec![(several.join(", "), None)],
+                };
+                for (line, (names, page)) in lines.into_iter().enumerate() {
+                    if info_line(ui, ("credit", index, line), role, &names, page.is_some())
+                        && let Some(page) = page
+                    {
+                        actions.push(Action::Go(page));
+                        close = true;
+                    }
                 }
             }
         }

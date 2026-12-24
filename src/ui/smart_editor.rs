@@ -240,7 +240,7 @@ impl OneumApp {
         let year = |year: Option<u16>| year.map(|year| year.to_string()).unwrap_or_default();
         let mut codecs = codec_entries(&self.snapshot.tracks);
         codecs.truncate(CODECS_OFFERED);
-        let mut genres = super::lists::genre_entries(&self.snapshot.tracks);
+        let mut genres = super::lists::name_entries(&self.snapshot.tracks, super::NameKind::Genre);
         // (Stable: those with as many songs stay in the order of their names.)
         genres.sort_by_key(|genre| std::cmp::Reverse(genre.songs));
         self.smart_editor = Some(SmartEditor {

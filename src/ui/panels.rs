@@ -391,6 +391,23 @@ pub(super) fn known_artist(
         .flatten()
 }
 
+/// The page of the songs a composer wrote, for a name credited as the composer of
+/// `track`. None for another role, and for a name the library does not have the song
+/// under (one of a sheet, of a song of a media server): it would lead to an empty list.
+pub(super) fn credit_page(
+    track: &crate::model::Track,
+    role: crate::library::details::Role,
+    name: &str,
+) -> Option<Nav> {
+    let named = track
+        .credits
+        .as_deref()?
+        .composers
+        .iter()
+        .find(|composer| folded(composer) == folded(name))?;
+    (role == crate::library::details::Role::Composer).then(|| Nav::Composer(named.clone()))
+}
+
 /// (As the artist pages group names: see `LibrarySnapshot::artist_named`. A name in
 /// another case, width or Unicode form is the same artist.)
 fn folded(text: &str) -> String {
@@ -901,6 +918,7 @@ impl OneumApp {
                 },
             ),
             Pin::Genre(name) => (Icon::Tag, name.clone()),
+            Pin::Composer(name) => (Icon::Pen, name.clone()),
             Pin::Playlist(id) => (
                 Icon::Playlist,
                 self.playlists.iter().find(|p| p.id == *id)?.name.clone(),
@@ -999,6 +1017,7 @@ impl OneumApp {
                         (Nav::Albums, Icon::Album, s.albums, None),
                         (Nav::Artists, Icon::Person, s.artists, None),
                         (Nav::Genres, Icon::Tag, s.genres, None),
+                        (Nav::Composers, Icon::Pen, s.composers, None),
                         (Nav::Favorites, Icon::Heart, s.favorites, None),
                         (Nav::Recent, Icon::Clock, s.recently_played, None),
                         (
@@ -1017,6 +1036,7 @@ impl OneumApp {
                                 (Nav::Album(_), Nav::Albums)
                                     | (Nav::Artist(_), Nav::Artists)
                                     | (Nav::Genre(_), Nav::Genres)
+                                    | (Nav::Composer(_), Nav::Composers)
                             ) && self.history.first() == Some(&nav)
                             || matches!(&self.nav, Nav::Folder(_))
                                 && matches!(&nav, Nav::Folder(_));
@@ -2720,10 +2740,12 @@ impl OneumApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     for name in &credit.names {
-                                        match in_library(name) {
-                                            Some(known) => {
+                                        let page = credit_page(&track, credit.role, name)
+                                            .or_else(|| in_library(name).map(Nav::Artist));
+                                        match page {
+                                            Some(page) => {
                                                 if ui.link(name).clicked() {
-                                                    actions.push(Action::Go(Nav::Artist(known)));
+                                                    actions.push(Action::Go(page));
                                                 }
                                             }
                                             None => {
@@ -2836,6 +2858,26 @@ mod tests {
     };
     use crate::model::{Track, test_track};
     use std::sync::Arc;
+
+    /// A composer in Song Info leads to the songs the library has of that composer: to
+    /// none for another role, nor for a song whose composers the library does not know.
+    #[test]
+    fn a_credited_composer_leads_to_the_composers_songs() {
+        use super::credit_page;
+        use crate::library::details::Role;
+        use crate::ui::Nav;
+        let mut song = crate::model::test_track(1);
+        assert_eq!(credit_page(&song, Role::Composer, "Bach"), None);
+        song.credits = crate::model::Credits {
+            composers: vec!["J. S. Bach".into()],
+            ..Default::default()
+        }
+        .kept();
+        let page = Some(Nav::Composer("J. S. Bach".into()));
+        assert_eq!(credit_page(&song, Role::Composer, "j. s. bach"), page);
+        assert_eq!(credit_page(&song, Role::Composer, "C. P. E. Bach"), None);
+        assert_eq!(credit_page(&song, Role::Performer, "J. S. Bach"), None);
+    }
 
     #[test]
     fn the_same_song_elsewhere_in_the_library_is_found() {

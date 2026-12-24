@@ -34,6 +34,8 @@ pub enum Icon {
     Meter,
     Equalizer,
     Tag,
+    /// A pen: who wrote the music.
+    Pen,
     /// Three dots: more that can be done with a row.
     More,
     /// "Go on": a row that leads somewhere.
@@ -419,6 +421,20 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
             ));
             painter.circle_filled(p(0.40, 0.50), s * 0.07, color);
+        }
+        Icon::Pen => {
+            // The body from the upper right, its point at the lower left.
+            painter.add(Shape::closed_line(
+                vec![
+                    p(0.14, 0.86),
+                    p(0.20, 0.62),
+                    p(0.68, 0.14),
+                    p(0.86, 0.32),
+                    p(0.38, 0.80),
+                ],
+                stroke,
+            ));
+            painter.line_segment([p(0.56, 0.26), p(0.74, 0.44)], stroke);
         }
         Icon::Clock => {
             painter.circle_stroke(c, s * 0.38, stroke);

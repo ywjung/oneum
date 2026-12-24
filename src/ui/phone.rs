@@ -13,8 +13,8 @@ use super::dialogs::Dialog;
 use super::icons::{self, Icon};
 use super::lists::{self, Rediscover};
 use super::{
-    Action, Nav, OneumApp, Row, ToastAction, UiRequest, meter, next_repeat, spectrum, theme,
-    widgets,
+    Action, NameKind, Nav, OneumApp, Row, ToastAction, UiRequest, meter, next_repeat, spectrum,
+    theme, widgets,
 };
 use crate::app::settings::{MAX_PINS, Pin};
 use crate::i18n::format_time;
@@ -146,7 +146,7 @@ enum Sheet {
     Rating(Vec<TrackId>),
     Info(TrackId),
     Artist(String),
-    Genre(String),
+    Name(NameKind, String),
     /// The orders the songs of this list can be put in.
     Sort(Nav),
     /// What can be done with the songs chosen in this list.
@@ -161,6 +161,7 @@ enum SongLine {
     Relink,
     PlayNext,
     Enqueue,
+    PlaySimilar,
     AddToPlaylist,
     Rating,
     Favorite,
@@ -220,6 +221,8 @@ fn song_lines(facts: SongFacts) -> Vec<SongLine> {
     // "not for songs of the network" (its info shows no stars to give either).
     if !facts.remote {
         lines.extend([
+            // (What goes with it is looked for in the library: see above.)
+            SongLine::PlaySimilar,
             SongLine::AddToPlaylist,
             // The stars it has, and the way to give it others.
             SongLine::Rating,
@@ -300,6 +303,7 @@ fn song_sheet_lines(
             SongLine::Relink => (Icon::Search, s.relink_song, Plain, now.missing),
             SongLine::PlayNext => (Icon::Play, s.play_next, Plain, true),
             SongLine::Enqueue => (Icon::Queue, s.add_to_queue, Plain, true),
+            SongLine::PlaySimilar => (Icon::Shuffle, s.play_similar, Plain, true),
             SongLine::AddToPlaylist => (Icon::Playlist, s.add_to_playlist, Plain, true),
             SongLine::Rating => (Icon::Tag, now.rating, Plain, true),
             SongLine::Favorite if now.favorite => {
@@ -1263,7 +1267,8 @@ fn pin_sheet(pin: &Pin) -> Sheet {
     match pin {
         Pin::Album(key) => Sheet::Album(*key),
         Pin::Artist(name) => Sheet::Artist(name.clone()),
-        Pin::Genre(name) => Sheet::Genre(name.clone()),
+        Pin::Genre(name) => Sheet::Name(NameKind::Genre, name.clone()),
+        Pin::Composer(name) => Sheet::Name(NameKind::Composer, name.clone()),
         Pin::Playlist(id) => Sheet::Playlist(*id),
         Pin::Smart(name) => Sheet::Smart(name.clone()),
     }
@@ -1628,6 +1633,7 @@ impl OneumApp {
             | UiRequest::PlaylistDelete
             | UiRequest::SongPlay
             | UiRequest::SongPlayNext
+            | UiRequest::SongPlaySimilar
             | UiRequest::SongAddToQueue => {}
         }
     }
@@ -2110,7 +2116,10 @@ impl OneumApp {
             // (What holding the artist or genre in its list offers, on its own page
             // too: a screen reader cannot hold.)
             Some(Page::List(Nav::Artist(name))) => Some(Sheet::Artist(name.clone())),
-            Some(Page::List(Nav::Genre(name))) => Some(Sheet::Genre(name.clone())),
+            Some(Page::List(Nav::Genre(name))) => Some(Sheet::Name(NameKind::Genre, name.clone())),
+            Some(Page::List(Nav::Composer(name))) => {
+                Some(Sheet::Name(NameKind::Composer, name.clone()))
+            }
             _ => None,
         };
         if let Some(sheet) = more {
@@ -2256,6 +2265,7 @@ impl OneumApp {
             Nav::Albums => s.albums.into(),
             Nav::Artists => s.artists.into(),
             Nav::Genres => s.genres.into(),
+            Nav::Composers => s.composers.into(),
             Nav::Favorites => s.favorites.into(),
             Nav::Recent => s.recently_played.into(),
             Nav::Stats => s.stats.into(),
@@ -2276,7 +2286,7 @@ impl OneumApp {
                 "" => s.unknown_artist.into(),
                 shown => shown.into(),
             },
-            Nav::Genre(name) | Nav::Smart(name) => name.clone(),
+            Nav::Genre(name) | Nav::Composer(name) | Nav::Smart(name) => name.clone(),
             Nav::Playlist(id) => self
                 .playlists
                 .iter()
@@ -2314,7 +2324,7 @@ impl OneumApp {
                 count
             }
         };
-        let entries: [(Icon, &str, Option<usize>, Nav); 9] = [
+        let entries: [(Icon, &str, Option<usize>, Nav); 10] = [
             (
                 Icon::Note,
                 s.phone_songs,
@@ -2334,6 +2344,7 @@ impl OneumApp {
                 Nav::Artists,
             ),
             (Icon::Tag, s.genres, None, Nav::Genres),
+            (Icon::Pen, s.composers, None, Nav::Composers),
             (Icon::Heart, s.favorites, Some(favorites), Nav::Favorites),
             (Icon::Clock, s.recently_played, None, Nav::Recent),
             (Icon::Folder, s.folders, None, folders),
@@ -2663,7 +2674,8 @@ impl OneumApp {
                     self.phone_artist_rows(ui, &rows, actions);
                 });
             }
-            Nav::Genres => {
+            Nav::Genres | Nav::Composers => {
+                let kind = nav.lists_names().unwrap_or(NameKind::Genre);
                 list_area(nav, from_top).auto_shrink(false).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if rows.is_empty() {
@@ -2673,21 +2685,22 @@ impl OneumApp {
                             .is_some_and(|state| !state.query.trim().is_empty());
                         self.empty_list_message(ui, nav, searched);
                     }
-                    virtual_rows(ui, "genres", rows.len(), MENU_ROW, |ui, index| {
-                        let Some(genre) = self.genre_list.get(rows[index].idx as usize) else {
+                    virtual_rows(ui, "names", rows.len(), MENU_ROW, |ui, index| {
+                        let Some(entry) = self.names.of(kind).get(rows[index].idx as usize) else {
                             return;
                         };
-                        let count = self.lang.song_count(genre.songs);
+                        let count = self.lang.song_count(entry.songs);
+                        let name = entry.name.clone();
                         let rect = ui.max_rect();
                         let tapped =
-                            self.phone_menu_row(ui, Icon::Tag, &genre.name, Some(&count), true);
+                            self.phone_menu_row(ui, kind.icon(), &name, Some(&count), true);
                         let pressed = ui
                             .interact(rect, ui.scope_id().with("menu"), Sense::click())
                             .long_touched();
                         if pressed {
-                            self.phone.sheet = Some(Sheet::Genre(genre.name.clone()));
+                            self.phone.sheet = Some(Sheet::Name(kind, name));
                         } else if tapped {
-                            actions.push(Action::Go(Nav::Genre(genre.name.clone())));
+                            actions.push(Action::Go(kind.nav_of(name)));
                         }
                     });
                 });
@@ -5521,6 +5534,7 @@ impl OneumApp {
                         actions.push(Action::Enqueue(ids));
                         self.info_toast(self.lang.added_to_queue(1));
                     }
+                    SongLine::PlaySimilar => actions.push(Action::PlaySimilar(track.id)),
                     SongLine::AddToPlaylist => {
                         self.phone.sheet = Some(Sheet::AddToPlaylist(ids));
                         return false;
@@ -5633,9 +5647,7 @@ impl OneumApp {
                 let Some(artist) = self.snapshot.artist_named(name) else {
                     return true;
                 };
-                let summary = self
-                    .lang
-                    .artist_summary(artist.albums.len(), artist.track_count);
+                let summary = self.lang.artist_page_summary(artist);
                 // (The artist's own name, whatever spelling the sheet was asked for
                 // under: the pin is the artist's, one however its page was reached.)
                 let shown = if artist.name.is_empty() {
@@ -5652,10 +5664,14 @@ impl OneumApp {
                 }
                 self.sheet_pin_item(ui, pin, actions)
             }
-            Sheet::Genre(name) => {
-                Self::sheet_heading(ui, name, s.genres);
+            Sheet::Name(kind, name) => {
+                let of = match kind {
+                    NameKind::Genre => s.genres,
+                    NameKind::Composer => s.composers,
+                };
+                Self::sheet_heading(ui, name, of);
                 if let Some(close) = self.sheet_play_items(ui, actions, |app| {
-                    let rows = app.rows_for(&Nav::Genre(name.clone()), "");
+                    let rows = app.rows_for(&kind.nav_of(name.clone()), "");
                     rows.iter()
                         .filter_map(|row| app.snapshot.tracks.get(row.idx as usize))
                         .map(|track| track.id)
@@ -5663,7 +5679,7 @@ impl OneumApp {
                 }) {
                     return close;
                 }
-                self.sheet_pin_item(ui, Pin::Genre(name.clone()), actions)
+                self.sheet_pin_item(ui, kind.pin_of(name.clone()), actions)
             }
             Sheet::Sort(nav) => self.phone_sort_items(ui, nav),
             Sheet::Selection(nav) => self.phone_selection_items(ui, nav, actions),
@@ -5887,12 +5903,10 @@ fn artist_songs(snapshot: &crate::library::LibrarySnapshot, name: &str) -> Vec<T
     snapshot
         .artist_named(name)
         .map(|artist| {
-            artist
-                .albums
-                .iter()
-                .filter_map(|&index| snapshot.albums().get(index as usize))
-                .flat_map(|album| album.tracks.iter())
-                .filter_map(|&index| snapshot.tracks.get(index as usize))
+            snapshot
+                .artist_tracks(artist)
+                .into_iter()
+                .filter_map(|index| snapshot.tracks.get(index as usize))
                 .map(|track| track.id)
                 .collect()
         })
@@ -6372,8 +6386,8 @@ mod tests {
     #[test]
     fn the_lines_of_a_songs_sheet_are_in_their_places() {
         use SongLine::*;
-        // The song that plays, from the player's "more": thirteen lines, "Show in
-        // Songs" the ninth.
+        // The song that plays, from the player's "more": fourteen lines, "Show in
+        // Songs" the tenth.
         let playing = song_lines(SongFacts {
             playing: true,
             artist: true,
@@ -6384,6 +6398,7 @@ mod tests {
             [
                 PlayNext,
                 Enqueue,
+                PlaySimilar,
                 AddToPlaylist,
                 Rating,
                 Favorite,
@@ -6955,10 +6970,12 @@ mod tests {
                 Nav::Albums,
                 Nav::Artists,
                 Nav::Genres,
+                Nav::Composers,
                 Nav::Recent,
                 Nav::Album(1),
                 Nav::Artist("A".into()),
                 Nav::Genre("G".into()),
+                Nav::Composer("C".into()),
                 Nav::Smart("S".into()),
                 Nav::Folder(std::path::PathBuf::from("/music")),
             ];

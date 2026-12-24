@@ -82,6 +82,10 @@ strings! {
     col_last_played: "마지막 재생", "Last Played";
     columns_menu: "표시할 열", "Columns";
     genres: "장르", "Genres";
+    composers: "작곡가", "Composers";
+    col_composer: "작곡가", "Composer";
+    empty_composers: "작곡가가 적힌 곡이 없습니다", "No songs with a composer";
+    empty_composers_hint: "파일의 태그에 작곡가가 있으면 여기에 모입니다.", "Songs whose tags name a composer gather here.";
     empty_genres: "장르가 적힌 곡이 없습니다", "No songs with a genre";
     empty_genres_hint: "파일의 태그에 장르가 있으면 여기에 모입니다.", "Songs whose tags name a genre gather here.";
     go_to_album: "앨범으로 이동", "Go to Album";
@@ -590,6 +594,7 @@ strings! {
     correction_err_many: "필터가 너무 많은 파일입니다(32개까지).", "The file has too many filters (32 at most).";
     // Radio
     radio: "라디오", "Radio";
+    play_similar: "이 곡과 비슷한 곡 재생", "Play Songs Like This";
     radio_row: "대기열이 끝나면 이어서 재생", "Keep Playing When the Queue Ends";
     play_order: "재생 순서", "Playing Order";
     shuffle_by_album_row: "앨범 단위로 셔플", "Shuffle by Album";
@@ -1944,6 +1949,17 @@ impl Lang {
 
     pub fn artist_summary(self, albums: usize, songs: usize) -> String {
         format!("{} · {}", self.album_count(albums), self.song_count(songs))
+    }
+
+    /// The same on the artist's own page, which also has the albums of others with a
+    /// song that names the artist.
+    pub fn artist_page_summary(self, artist: &crate::library::Artist) -> String {
+        let own = self.artist_summary(artist.albums.len(), artist.track_count);
+        match (artist.appears_on.len(), self) {
+            (0, _) => own,
+            (others, Lang::Ko) => format!("{own} · 참여 앨범 {others}장"),
+            (others, Lang::En) => format!("{own} · appears on {}", self.album_count(others)),
+        }
     }
 }
 

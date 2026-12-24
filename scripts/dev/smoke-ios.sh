@@ -113,13 +113,13 @@ print(f"PLAY_X={28 + step * 2.5:.0f} NEXT_X={28 + step * 3.5:.0f} PLAY_Y={contro
 print(f"VOL_X={58 + (w - 90) * 0.25:.0f} VOL_Y={controls + 156 + 72:.0f} BESIDE_X={w - 40:.0f}")
 print(f"COVER_Y={top + 50 + 8 + 0.3 * spare + side / 2:.0f}")
 # The "more" button beside the title of the song that plays, and in the sheet it puts
-# up (thirteen lines under a heading, more than the sheet shows at once on most phones:
+# up (fourteen lines under a heading, more than the sheet shows at once on most phones:
 # then it is as tall as it may be and its lines are counted from the top) the line
-# that shows the song in the song list, the ninth.
+# that shows the song in the song list, the tenth.
 print(f"MORE_X={w - 42:.0f} MORE_Y={controls + 26:.0f}")
-shown = min(52 + 52 * 13, max((bottom - top) * 0.72, 200))
+shown = min(52 + 52 * 14, max((bottom - top) * 0.72, 200))
 sheet_top = full - (26 + shown + 8 + (full - bottom))
-print(f"IN_SONGS={sheet_top + 26 + 52 + 26 + 52 * 8:.0f}")
+print(f"IN_SONGS={sheet_top + 26 + 52 + 26 + 52 * 9:.0f}")
 # The queue: the words at the right of its first line, and its rows.
 print(f"QUEUE_TOOLS={top + 67:.0f} QUEUE_SELECT={w - 31:.0f} QUEUE_CHOSEN={w - 97:.0f}")
 print(f"QUEUE2={top + 127 + 124:.0f} QUEUE3={top + 127 + 186:.0f}")

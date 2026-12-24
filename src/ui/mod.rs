@@ -92,6 +92,9 @@ const QUIT_PATIENCE: Duration = Duration::from_secs(3);
 /// output device switches its format. Silence for this long means it is stuck.
 const PLAYER_STUCK_AFTER: Duration = Duration::from_secs(12);
 
+/// How many songs "Play Songs Like This" puts after the song it was asked for.
+const SIMILAR_SONGS: usize = 24;
+
 /// What the central area shows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Nav {
@@ -107,6 +110,10 @@ pub enum Nav {
     Genres,
     /// Every song of one genre.
     Genre(String),
+    /// The composers named in the library's tags.
+    Composers,
+    /// Every song of one composer.
+    Composer(String),
     /// A smart playlist (a saved search), by its name.
     Smart(String),
     /// Every song in a folder and the folders inside it; the empty path stands for
@@ -237,7 +244,48 @@ impl PlaybackMove {
     }
 }
 
+/// The names songs are gathered under beside those of artists and albums: each kind has
+/// a view that lists them, and a view of the songs of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NameKind {
+    Genre,
+    Composer,
+}
+
+impl NameKind {
+    fn icon(self) -> icons::Icon {
+        match self {
+            NameKind::Genre => icons::Icon::Tag,
+            NameKind::Composer => icons::Icon::Pen,
+        }
+    }
+
+    /// The view of the songs of `name`.
+    fn nav_of(self, name: String) -> Nav {
+        match self {
+            NameKind::Genre => Nav::Genre(name),
+            NameKind::Composer => Nav::Composer(name),
+        }
+    }
+
+    fn pin_of(self, name: String) -> Pin {
+        match self {
+            NameKind::Genre => Pin::Genre(name),
+            NameKind::Composer => Pin::Composer(name),
+        }
+    }
+}
+
 impl Nav {
+    /// The kind of names the view lists, if it is a list of names.
+    fn lists_names(&self) -> Option<NameKind> {
+        match self {
+            Nav::Genres => Some(NameKind::Genre),
+            Nav::Composers => Some(NameKind::Composer),
+            _ => None,
+        }
+    }
+
     /// The view is a list of songs, one row a song (not albums, artists or genres).
     fn lists_songs(&self) -> bool {
         matches!(
@@ -248,6 +296,7 @@ impl Nav {
                 | Nav::Album(_)
                 | Nav::Playlist(_)
                 | Nav::Genre(_)
+                | Nav::Composer(_)
                 | Nav::Smart(_)
                 | Nav::Folder(_)
         )
@@ -266,11 +315,34 @@ enum ColumnKind {
     Rating,
 }
 
-/// A genre and how many songs carry it.
+/// A name (of a genre, a composer) and how many songs carry it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct GenreEntry {
+struct NameEntry {
     name: String,
     songs: usize,
+}
+
+/// The names of one kind in the library, and the library generation they are of.
+#[derive(Debug, Default)]
+struct NameList {
+    entries: Vec<NameEntry>,
+    generation: Option<u64>,
+}
+
+/// The lists of names, each made when a view asks for it.
+#[derive(Debug, Default)]
+struct NameLists {
+    genres: NameList,
+    composers: NameList,
+}
+
+impl NameLists {
+    fn of(&self, kind: NameKind) -> &[NameEntry] {
+        match kind {
+            NameKind::Genre => &self.genres.entries,
+            NameKind::Composer => &self.composers.entries,
+        }
+    }
 }
 
 /// One row of a list: `key` identifies the row for selection (track id, playlist item
@@ -325,6 +397,8 @@ impl ListState {
 /// Things decided while drawing that are carried out after the frame's borrows end.
 enum Action {
     PlayTracks(Vec<TrackId>, usize),
+    /// The song, and after it songs of the library that go with it.
+    PlaySimilar(TrackId),
     PlayNext(Vec<TrackId>),
     Enqueue(Vec<TrackId>),
     AddToPlaylist(i64, Vec<TrackId>),
@@ -433,6 +507,8 @@ enum AppEvent {
     ),
     /// A library edit (see `background.rs`) failed.
     EditFailed(LibraryError),
+    /// The songs to play for [`Action::PlaySimilar`].
+    PlaySimilar(Vec<TrackId>),
     AddedToPlaylist {
         id: i64,
         count: usize,
@@ -527,6 +603,7 @@ enum UiRequest {
     PlaylistDelete,
     SongPlay,
     SongPlayNext,
+    SongPlaySimilar,
     SongAddToQueue,
     SongToggleFavorite,
     SongShowInFinder,
@@ -564,6 +641,7 @@ impl UiRequest {
             Self::ToggleMute
             | Self::SongPlay
             | Self::SongPlayNext
+            | Self::SongPlaySimilar
             | Self::SongAddToQueue
             | Self::SongToggleFavorite
             | Self::SongShowInFinder => false,
@@ -788,7 +866,7 @@ pub struct OneumApp {
     /// What a menu command does, shared by the system menu and the menu bar in the window.
     menu_dispatch: Option<Arc<dyn Fn(MenuAction) + Send + Sync>>,
     /// The genres of the library, for the genre view (built when that view is shown).
-    genre_list: Vec<GenreEntry>,
+    names: NameLists,
     /// The folders inside the open folder view: (folder, library generation, entries).
     folder_children: Option<(PathBuf, u64, Arc<Vec<lists::FolderEntry>>)>,
     /// The folder before (see `OneumApp::folder_entries_of`).
@@ -797,8 +875,6 @@ pub struct OneumApp {
     stats: Option<stats_view::StatsData>,
     /// The period whose statistics are being worked out.
     stats_pending: Option<stats_view::Period>,
-    /// Library generation `genre_list` was built from.
-    genre_list_generation: Option<u64>,
     /// Verification runs: whether the menu bar took each `menukey` so far.
     menu_keys: Vec<bool>,
     /// Draw the menu bar inside the window (always where there is no system menu bar;
@@ -997,13 +1073,12 @@ impl OneumApp {
             room_response: room,
             menu: None,
             menu_dispatch: None,
-            genre_list: Vec::new(),
+            names: NameLists::default(),
             folder_children: None,
             folder_children_before: None,
             stats_period: stats_view::Period::default(),
             stats: None,
             stats_pending: None,
-            genre_list_generation: None,
             menu_keys: Vec::new(),
             window_menu: crate::platform::MENU_IN_WINDOW
                 || std::env::var_os("ONEUM_WINDOW_MENU").is_some(),
@@ -1181,6 +1256,7 @@ impl OneumApp {
                 MenuAction::PlaylistDelete => UiRequest::PlaylistDelete,
                 MenuAction::SongPlay => UiRequest::SongPlay,
                 MenuAction::SongPlayNext => UiRequest::SongPlayNext,
+                MenuAction::SongPlaySimilar => UiRequest::SongPlaySimilar,
                 MenuAction::SongAddToQueue => UiRequest::SongAddToQueue,
                 MenuAction::SongToggleFavorite => UiRequest::SongToggleFavorite,
                 MenuAction::SongShowInFinder => UiRequest::SongShowInFinder,
@@ -1425,6 +1501,7 @@ impl OneumApp {
                     self.warn_toast(self.s().notice_import_failed);
                 }
                 AppEvent::EditFailed(error) => self.edit_error_toast(&error),
+                AppEvent::PlaySimilar(tracks) => self.apply(Action::PlayTracks(tracks, 0)),
                 AppEvent::AddedToPlaylist { id, count } => {
                     let name = self
                         .core
@@ -1597,6 +1674,7 @@ impl OneumApp {
         let action = match request {
             UiRequest::SongPlay => Action::PlayTracks(tracks, 0),
             UiRequest::SongPlayNext => Action::PlayNext(tracks),
+            UiRequest::SongPlaySimilar => Action::PlaySimilar(focus),
             UiRequest::SongAddToQueue => Action::Enqueue(tracks),
             UiRequest::SongToggleFavorite => {
                 let favorite = self.snapshot.get(focus).is_some_and(|t| t.favorite);
@@ -1754,6 +1832,7 @@ impl OneumApp {
             }
             UiRequest::SongPlay
             | UiRequest::SongPlayNext
+            | UiRequest::SongPlaySimilar
             | UiRequest::SongAddToQueue
             | UiRequest::SongToggleFavorite
             | UiRequest::SongShowInFinder
@@ -1891,7 +1970,10 @@ impl OneumApp {
         }
         self.key_pane = KeyPane::List;
         self.info_track = None;
-        let detail = matches!(nav, Nav::Album(_) | Nav::Artist(_) | Nav::Genre(_));
+        let detail = matches!(
+            nav,
+            Nav::Album(_) | Nav::Artist(_) | Nav::Genre(_) | Nav::Composer(_)
+        );
         // A smart playlist that is gone (renamed, deleted) has nothing to show.
         if let Nav::Smart(name) = &nav
             && !self
@@ -3094,6 +3176,12 @@ impl OneumApp {
                     start_index,
                 });
             }
+            // (They are looked for among all songs: not in a frame.)
+            Action::PlaySimilar(song) => self.edit(move |library| {
+                let mut tracks = vec![song];
+                tracks.extend(library.radio_picks(song, &[song], SIMILAR_SONGS));
+                Some(AppEvent::PlaySimilar(tracks))
+            }),
             Action::PlayNext(tracks) => self.core.player.send(Command::PlayNext(tracks)),
             Action::Enqueue(tracks) => self.core.player.send(Command::Enqueue(tracks)),
             // Library edits wait for the database (a scan holding it, another program
@@ -3940,6 +4028,7 @@ impl OneumApp {
                     let request = match id.as_str() {
                         "song_play" => Some(UiRequest::SongPlay),
                         "song_play_next" => Some(UiRequest::SongPlayNext),
+                        "song_play_similar" => Some(UiRequest::SongPlaySimilar),
                         "song_add_to_queue" => Some(UiRequest::SongAddToQueue),
                         "song_toggle_favorite" => Some(UiRequest::SongToggleFavorite),
                         "song_info" => Some(UiRequest::SongInfo),
@@ -4026,7 +4115,7 @@ impl OneumApp {
                 v.rows.iter().take(8).filter_map(|r| match self.nav {
                     Nav::Albums | Nav::Artist(_) => self.snapshot.albums().get(r.idx as usize).map(|a| a.title.clone()),
                     Nav::Artists => self.snapshot.artists().get(r.idx as usize).map(|a| a.name.clone()),
-                    Nav::Genres => self.genre_list.get(r.idx as usize).map(|g| g.name.clone()),
+                    Nav::Genres | Nav::Composers => self.nav.lists_names().and_then(|kind| self.names.of(kind).get(r.idx as usize)).map(|n| n.name.clone()),
                     _ => self.snapshot.tracks.get(r.idx as usize).map(|t| t.title.clone()),
                 }).collect()
             }),
@@ -4740,6 +4829,7 @@ fn pin_nav(pin: &Pin) -> Nav {
         Pin::Album(key) => Nav::Album(*key),
         Pin::Artist(name) => Nav::Artist(name.clone()),
         Pin::Genre(name) => Nav::Genre(name.clone()),
+        Pin::Composer(name) => Nav::Composer(name.clone()),
         Pin::Playlist(id) => Nav::Playlist(*id),
         Pin::Smart(name) => Nav::Smart(name.clone()),
     }
@@ -5317,6 +5407,7 @@ t8  INFO memory: mappings=3100 this run\n";
             R::ToggleMute,
             R::SongPlay,
             R::SongPlayNext,
+            R::SongPlaySimilar,
             R::SongAddToQueue,
             R::SongToggleFavorite,
             R::SongShowInFinder,

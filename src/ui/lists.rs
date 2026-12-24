@@ -1,8 +1,8 @@
 //! The central area: song tables, album grid, artist list and their detail views.
 use super::icons::Icon;
 use super::{
-    Action, ColumnKind, DragTracks, GenreEntry, KeyPane, ListState, Nav, OneumApp, Row,
-    TYPEAHEAD_TIMEOUT, theme, widgets,
+    Action, ColumnKind, DragTracks, KeyPane, ListState, NameEntry, NameKind, NameLists, Nav,
+    OneumApp, Row, TYPEAHEAD_TIMEOUT, theme, widgets,
 };
 use crate::app::settings::SmartPlaylist;
 use crate::i18n::format_time;
@@ -102,34 +102,59 @@ pub(super) fn genres(tag: &str) -> impl Iterator<Item = &str> {
         .filter(|genre| !genre.is_empty())
 }
 
-/// The genres of the library with their song counts, by name. Spellings that differ
-/// only in case are one genre, shown as it was first met.
-pub(super) fn genre_entries(tracks: &[std::sync::Arc<Track>]) -> Vec<GenreEntry> {
-    let mut found: HashMap<String, GenreEntry> = HashMap::new();
+/// The names of `kind` that a song carries, as written.
+fn names_of(track: &Track, kind: NameKind) -> Vec<&str> {
+    match kind {
+        NameKind::Genre => genres(&track.genre).collect(),
+        NameKind::Composer => track.credits.as_deref().map_or_else(Vec::new, |credits| {
+            credits.composers.iter().map(String::as_str).collect()
+        }),
+    }
+}
+
+/// The names of `kind` in the library with their song counts, by name. Spellings that
+/// differ only in case, width or Unicode form are one name, shown as it was first met.
+pub(super) fn name_entries(tracks: &[std::sync::Arc<Track>], kind: NameKind) -> Vec<NameEntry> {
+    let mut found: HashMap<String, NameEntry> = HashMap::new();
     for track in tracks {
-        // A song that names a genre twice still counts once.
+        // A song that has a name twice still counts once.
         let mut seen: Vec<String> = Vec::new();
-        for genre in genres(&track.genre) {
-            let key = genre.to_lowercase();
+        for name in names_of(track, kind) {
+            let key = normalize(name);
             if seen.contains(&key) {
                 continue;
             }
             found
                 .entry(key.clone())
-                .or_insert_with(|| GenreEntry {
-                    name: genre.to_string(),
+                .or_insert_with(|| NameEntry {
+                    name: name.to_string(),
                     songs: 0,
                 })
                 .songs += 1;
             seen.push(key);
         }
     }
-    let mut list: Vec<(String, GenreEntry)> = found
-        .into_values()
-        .map(|entry| (normalize(&entry.name), entry))
-        .collect();
+    let mut list: Vec<(String, NameEntry)> = found.into_iter().collect();
     list.sort_by(|a, b| a.0.cmp(&b.0));
     list.into_iter().map(|(_, entry)| entry).collect()
+}
+
+impl NameLists {
+    /// Makes the list the view `nav` is of, if it is a list of names and the library
+    /// has changed since it was made.
+    fn make_for(&mut self, nav: &Nav, tracks: &[std::sync::Arc<Track>], generation: u64) {
+        let Some(kind) = nav.lists_names() else {
+            return;
+        };
+        let list = match kind {
+            NameKind::Genre => &mut self.genres,
+            NameKind::Composer => &mut self.composers,
+        };
+        if list.generation != Some(generation) {
+            list.entries = name_entries(tracks, kind);
+            list.generation = Some(generation);
+        }
+    }
 }
 
 fn unix_now() -> i64 {
@@ -142,7 +167,7 @@ fn unix_now() -> i64 {
 #[derive(Clone, Copy)]
 struct Lists<'a> {
     smart: &'a [SmartPlaylist],
-    genre_list: &'a [GenreEntry],
+    names: &'a NameLists,
 }
 
 fn build_rows(
@@ -154,7 +179,7 @@ fn build_rows(
     mode: Rediscover,
     lists: Lists<'_>,
 ) -> Vec<Row> {
-    let Lists { smart, genre_list } = lists;
+    let Lists { smart, names } = lists;
     let q = LibrarySnapshot::prepare_query(query);
     let track_row = |idx: u32| Row {
         key: snap.tracks[idx as usize].id as u64,
@@ -168,6 +193,18 @@ fn build_rows(
             .find(|p| &p.name == name)
             .map(|p| PreparedQuery::new(&p.query)),
         _ => None,
+    };
+    let songs_named = |kind: NameKind, name: &str| -> Vec<Row> {
+        let wanted = normalize(name.trim());
+        (0..snap.len() as u32)
+            .filter(|&i| {
+                names_of(&snap.tracks[i as usize], kind)
+                    .iter()
+                    .any(|name| normalize(name) == wanted)
+                    && matches(i)
+            })
+            .map(track_row)
+            .collect()
     };
     let mut rows: Vec<Row> = match nav {
         Nav::Songs => {
@@ -206,17 +243,8 @@ fn build_rows(
                     .collect()
             })
             .unwrap_or_default(),
-        Nav::Genre(name) => {
-            let wanted = name.trim().to_lowercase();
-            (0..snap.len() as u32)
-                .filter(|&i| {
-                    genres(&snap.tracks[i as usize].genre)
-                        .any(|genre| genre.to_lowercase() == wanted)
-                        && matches(i)
-                })
-                .map(track_row)
-                .collect()
-        }
+        Nav::Genre(name) => songs_named(NameKind::Genre, name),
+        Nav::Composer(name) => songs_named(NameKind::Composer, name),
         // Not a list of songs: nothing to build.
         Nav::Stats | Nav::Network => Vec::new(),
         Nav::Folder(folder) => {
@@ -245,13 +273,14 @@ fn build_rows(
                     .collect()
             })
             .unwrap_or_default(),
-        Nav::Genres => {
+        Nav::Genres | Nav::Composers => {
             let wanted = normalize(query);
-            genre_list
+            nav.lists_names()
+                .map_or(&[][..], |kind| names.of(kind))
                 .iter()
                 .enumerate()
-                .filter(|(_, genre)| {
-                    let name = normalize(&genre.name);
+                .filter(|(_, entry)| {
+                    let name = normalize(&entry.name);
                     wanted.split_whitespace().all(|term| name.contains(term))
                 })
                 .map(|(i, _)| Row {
@@ -303,9 +332,12 @@ fn build_rows(
         Nav::Artist(name) => snap
             .artist_named(name)
             .map(|artist| {
+                // The artist's own albums, then those of others with a song that names
+                // the artist.
                 artist
                     .albums
                     .iter()
+                    .chain(&artist.appears_on)
                     .filter_map(|&a| snap.albums().get(a as usize).map(|album| (a, album)))
                     // What is typed narrows the albums as it does in the list of all
                     // albums: to those with a song it finds.
@@ -335,7 +367,7 @@ fn build_rows(
         {
             None
         }
-        (None, Nav::Songs | Nav::Favorites | Nav::Genre(_) | Nav::Smart(_)) => {
+        (None, Nav::Songs | Nav::Favorites | Nav::Genre(_) | Nav::Composer(_) | Nav::Smart(_)) => {
             Some((SortKey::Default, true))
         }
         _ => None,
@@ -720,10 +752,8 @@ enum Step {
 impl OneumApp {
     /// The rows `nav` would show for `query`, without keeping them (the phone's search).
     pub(super) fn rows_for(&mut self, nav: &Nav, query: &str) -> Vec<Row> {
-        if *nav == Nav::Genres && self.genre_list_generation != Some(self.lib_generation) {
-            self.genre_list = genre_entries(&self.snapshot.tracks);
-            self.genre_list_generation = Some(self.lib_generation);
-        }
+        self.names
+            .make_for(nav, &self.snapshot.tracks, self.lib_generation);
         build_rows(
             &self.snapshot,
             &self.core.library,
@@ -733,7 +763,7 @@ impl OneumApp {
             self.rediscover,
             Lists {
                 smart: &self.settings.smart_playlists,
-                genre_list: &self.genre_list,
+                names: &self.names,
             },
         )
     }
@@ -836,10 +866,8 @@ impl OneumApp {
                 .map_or(1, |p| crate::library::fnv1a64(p.query.as_bytes()) | 1),
             _ => 0,
         };
-        if *nav == Nav::Genres && self.genre_list_generation != Some(self.lib_generation) {
-            self.genre_list = genre_entries(&self.snapshot.tracks);
-            self.genre_list_generation = Some(self.lib_generation);
-        }
+        self.names
+            .make_for(nav, &self.snapshot.tracks, self.lib_generation);
         let stamp_generation = self
             .lib_generation
             .wrapping_add(extra.wrapping_mul(0x9E37_79B9));
@@ -875,7 +903,7 @@ impl OneumApp {
             mode,
             Lists {
                 smart: &self.settings.smart_playlists,
-                genre_list: &self.genre_list,
+                names: &self.names,
             },
         );
         let keys: HashSet<u64> = rows.iter().map(|r| r.key).collect();
@@ -895,7 +923,7 @@ impl OneumApp {
         }
         state.total_ms = if matches!(
             nav,
-            Nav::Albums | Nav::Artists | Nav::Artist(_) | Nav::Genres
+            Nav::Albums | Nav::Artists | Nav::Artist(_) | Nav::Genres | Nav::Composers
         ) {
             0
         } else {
@@ -982,7 +1010,7 @@ impl OneumApp {
                 };
                 self.track_list(ui, &nav, options, actions);
             }
-            Nav::Genre(name) => {
+            Nav::Genre(name) | Nav::Composer(name) => {
                 let count = self.views.get(&nav).map_or(0, |state| state.rows.len());
                 let summary = self.lang.song_count(count);
                 self.view_title(ui, name, Some(&summary));
@@ -990,7 +1018,11 @@ impl OneumApp {
             }
             Nav::Genres => {
                 self.view_title(ui, self.s().genres, None);
-                self.genre_list_view(ui, &nav, actions);
+                self.name_list_view(ui, &nav, NameKind::Genre, actions);
+            }
+            Nav::Composers => {
+                self.view_title(ui, self.s().composers, None);
+                self.name_list_view(ui, &nav, NameKind::Composer, actions);
             }
             Nav::Stats => self.stats_view(ui, actions),
             Nav::Network => self.network_view(ui, actions),
@@ -1025,8 +1057,7 @@ impl OneumApp {
                 // library shows it by (the page's albums are found the same way).
                 let snapshot = self.snapshot.clone();
                 let artist = snapshot.artist_named(name);
-                let summary =
-                    artist.map(|a| self.lang.artist_summary(a.albums.len(), a.track_count));
+                let summary = artist.map(|a| self.lang.artist_page_summary(a));
                 let name = artist.map_or(name.as_str(), |a| a.name.as_str());
                 let title = if name.is_empty() {
                     self.s().unknown_artist
@@ -1130,6 +1161,11 @@ impl OneumApp {
             },
             Nav::Playlist(_) => (Icon::Queue, s.empty_playlist, s.empty_playlist_hint),
             Nav::Genres => (Icon::Tag, s.empty_genres, s.empty_genres_hint),
+            Nav::Composers => (
+                NameKind::Composer.icon(),
+                s.empty_composers,
+                s.empty_composers_hint,
+            ),
             Nav::Smart(_) => (Icon::Search, s.empty_search, s.smart_hint),
             Nav::Folder(_) => (Icon::Folder, s.empty_search, ""),
             _ => (Icon::Note, s.empty_search, ""),
@@ -1751,6 +1787,15 @@ impl OneumApp {
             ui.close();
         }
         ui.separator();
+        // (Of one song, and of the library: what goes with a song of a media server is
+        // not known.)
+        if tracks.len() == 1
+            && snap.get(clicked_track.id).is_some()
+            && ui.button(s.play_similar).clicked()
+        {
+            actions.push(Action::PlaySimilar(clicked_track.id));
+            ui.close();
+        }
         ui.menu_button(s.add_to_playlist, |ui| {
             if ui.button(format!("{}…", s.new_playlist)).clicked() {
                 actions.push(Action::NewPlaylistWith(tracks.clone()));
@@ -2260,7 +2305,14 @@ impl OneumApp {
         ui.add_space(6.0);
     }
 
-    fn genre_list_view(&mut self, ui: &mut Ui, nav: &Nav, actions: &mut Vec<Action>) {
+    /// The names of one kind (genres, composers), each with its songs.
+    fn name_list_view(
+        &mut self,
+        ui: &mut Ui,
+        nav: &Nav,
+        kind: NameKind,
+        actions: &mut Vec<Action>,
+    ) {
         let mut state = self.views.remove(nav).unwrap_or_default();
         if state.rows.is_empty() {
             self.empty_list_message(ui, nav, !state.query.is_empty());
@@ -2270,7 +2322,11 @@ impl OneumApp {
         let s = self.s();
         let dim = theme::dim(ui);
         let lang = self.lang;
-        let list = &self.genre_list;
+        let list = self.names.of(kind);
+        let heading = match kind {
+            NameKind::Genre => s.col_genre,
+            NameKind::Composer => s.col_composer,
+        };
         let pinned = &self.live_pins();
         // (Another search or order is shown from its top, as the songs are.)
         let scroll_to = state.scroll_to.take().filter(|row| *row < state.rows.len());
@@ -2279,7 +2335,7 @@ impl OneumApp {
             table = table.scroll_to_row(row, None);
         }
         table
-            .id_salt("genres")
+            .id_salt(("names", kind))
             .striped(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
@@ -2288,13 +2344,13 @@ impl OneumApp {
             .column(Column::exact(120.0))
             .header(22.0, |mut header| {
                 header.col(|ui| {
-                    ui.label(RichText::new(s.col_genre).small().strong().color(dim));
+                    ui.label(RichText::new(heading).small().strong().color(dim));
                 });
                 header.col(|_| {});
             })
             .body(|body| {
                 body.rows(theme::ROW_HEIGHT + 6.0, state.rows.len(), |mut row| {
-                    let Some(genre) = list.get(state.rows[row.index()].idx as usize) else {
+                    let Some(entry) = list.get(state.rows[row.index()].idx as usize) else {
                         return;
                     };
                     row.col(|ui| {
@@ -2304,34 +2360,34 @@ impl OneumApp {
                         super::icons::paint(
                             ui.painter(),
                             mark,
-                            Icon::Tag,
+                            kind.icon(),
                             theme::accent(ui.visuals().dark_mode),
                         );
                         widgets::truncated(
                             ui,
-                            RichText::new(&genre.name)
+                            RichText::new(&entry.name)
                                 .font(theme::semibold(13.0))
                                 .strong(),
                         );
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(lang.song_count(genre.songs)).color(dim));
+                        ui.label(RichText::new(lang.song_count(entry.songs)).color(dim));
                     });
                     if row.response().clicked() {
-                        actions.push(Action::Go(Nav::Genre(genre.name.clone())));
+                        actions.push(Action::Go(kind.nav_of(entry.name.clone())));
                     }
-                    // (The menu stays open by the row's place; when another genre has
+                    // (The menu stays open by the row's place; when another name has
                     // come to it, the menu goes rather than pin that one: see songs.)
-                    let menu_of = egui::Id::unique("oneum-genre-menu-key");
+                    let menu_of = egui::Id::unique("oneum-name-menu-key");
                     let response = row.response();
                     if response.secondary_clicked() {
                         response
                             .ctx
-                            .data_mut(|d| d.insert_temp(menu_of, genre.name.clone()));
+                            .data_mut(|d| d.insert_temp(menu_of, entry.name.clone()));
                     }
                     response.context_menu(|ui| {
                         if ui.ctx().data(|d| d.get_temp::<String>(menu_of)).as_deref()
-                            != Some(genre.name.as_str())
+                            != Some(entry.name.as_str())
                         {
                             ui.close();
                             return;
@@ -2340,7 +2396,7 @@ impl OneumApp {
                             ui,
                             s,
                             pinned,
-                            crate::app::settings::Pin::Genre(genre.name.clone()),
+                            kind.pin_of(entry.name.clone()),
                             actions,
                         );
                     });
@@ -2463,10 +2519,10 @@ impl OneumApp {
 mod tests {
     use super::{
         Follow, Rediscover, RowKey, cursor_after, find_as_typed, folder_entries, follow_selection,
-        genre_entries, rediscover,
+        name_entries, rediscover,
     };
     use crate::model::{Track, TrackId, test_track};
-    use crate::ui::Row;
+    use crate::ui::{NameKind, NameLists, Nav, Row};
     use std::collections::HashSet;
     use std::sync::Arc;
 
@@ -2477,13 +2533,9 @@ mod tests {
     /// holding `tracks` (`build_rows` asks the library itself for playlists and plays
     /// only: one with nothing in it will do).
     fn albums_on_the_page_of(artist: &str, query: &str, tracks: Vec<Track>) -> Vec<String> {
-        use crate::library::{Library, LibraryPaths, LibrarySnapshot};
+        use crate::library::LibrarySnapshot;
         let dir = tempfile::tempdir().expect("temp dir");
-        let (library, _) = Library::open(LibraryPaths {
-            data_dir: dir.path().join("data"),
-            cache_dir: dir.path().join("cache"),
-        })
-        .expect("a library");
+        let library = library_in(&dir);
         let snap = LibrarySnapshot::from_tracks(tracks);
         let rows = super::build_rows(
             &snap,
@@ -2494,7 +2546,7 @@ mod tests {
             Rediscover::Added,
             super::Lists {
                 smart: &[],
-                genre_list: &[],
+                names: &NameLists::default(),
             },
         );
         library.shutdown();
@@ -2505,6 +2557,15 @@ mod tests {
                 album.title.clone()
             })
             .collect()
+    }
+
+    fn library_in(dir: &tempfile::TempDir) -> std::sync::Arc<crate::library::Library> {
+        let (library, _) = crate::library::Library::open(crate::library::LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .expect("a library");
+        library
     }
 
     /// Three songs of one artist spelled two ways, on two albums, and one of another.
@@ -2621,12 +2682,142 @@ mod tests {
             with(5, "가요"),
             with(6, "ROCK"),
         ];
-        let list = genre_entries(&tracks);
+        let list = name_entries(&tracks, NameKind::Genre);
         let shown: Vec<(&str, usize)> = list.iter().map(|g| (g.name.as_str(), g.songs)).collect();
         // By name; spellings that differ in case are one genre, as first written; a song
         // that names a genre twice counts once; songs without a genre are not listed.
         assert_eq!(shown, [("Indie", 1), ("Jazz", 1), ("Rock", 3), ("가요", 1)]);
-        assert!(genre_entries(&[]).is_empty());
+        assert!(name_entries(&[], NameKind::Genre).is_empty());
+    }
+
+    /// A song by `artist` on the album `album`, written by `composers`.
+    fn written_by(id: TrackId, artist: &str, album: &str, composers: &[&str]) -> Track {
+        Track {
+            title: format!("Song {id}"),
+            artist: artist.into(),
+            album: album.into(),
+            album_artist: artist.into(),
+            album_key: crate::library::fnv1a64(format!("{artist}/{album}").as_bytes()),
+            credits: crate::model::Credits {
+                composers: composers.iter().map(|name| (*name).into()).collect(),
+                ..Default::default()
+            }
+            .kept(),
+            ..test_track(id)
+        }
+    }
+
+    #[test]
+    fn the_composers_of_a_library_and_the_songs_of_one() {
+        let snap = crate::library::LibrarySnapshot::from_tracks(vec![
+            written_by(1, "Orchestra", "One", &["Dvořák", "Johannes Brahms"]),
+            // Another case and another Unicode form of the same name.
+            written_by(2, "Quartet", "Two", &["DVOR\u{30c}A\u{301}K"]),
+            written_by(
+                3,
+                "Pianist",
+                "Three",
+                &["Johannes Brahms", "Johannes Brahms"],
+            ),
+            written_by(4, "Singer", "Four", &[]),
+        ]);
+        let mut names = NameLists::default();
+        // Only a view of names makes a list, and only its own.
+        names.make_for(&Nav::Songs, &snap.tracks, 7);
+        assert!(names.of(NameKind::Composer).is_empty());
+        names.make_for(&Nav::Composers, &snap.tracks, 7);
+        assert!(names.of(NameKind::Genre).is_empty());
+        let shown: Vec<(&str, usize)> = names
+            .of(NameKind::Composer)
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.songs))
+            .collect();
+        assert_eq!(shown, [("Dvořák", 2), ("Johannes Brahms", 2)]);
+        // It is made again when the library has changed, and not before.
+        names.make_for(&Nav::Composers, &[], 7);
+        assert_eq!(names.of(NameKind::Composer).len(), 2);
+        names.make_for(&Nav::Composers, &[], 8);
+        assert!(names.of(NameKind::Composer).is_empty());
+        names.make_for(&Nav::Composers, &snap.tracks, 9);
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let library = library_in(&temp);
+        let rows = |nav: &Nav, query: &str| -> Vec<u32> {
+            super::build_rows(
+                &snap,
+                &library,
+                nav,
+                query,
+                None,
+                Rediscover::default(),
+                super::Lists {
+                    smart: &[],
+                    names: &names,
+                },
+            )
+            .iter()
+            .map(|row| row.idx)
+            .collect()
+        };
+        let songs = |name: &str| -> Vec<TrackId> {
+            let mut ids: Vec<TrackId> = rows(&Nav::Composer(name.into()), "")
+                .iter()
+                .map(|&i| snap.tracks[i as usize].id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(rows(&Nav::Composers, ""), [0, 1]);
+        assert_eq!(rows(&Nav::Composers, "brahms"), [1]);
+        assert_eq!(songs("dvořák"), [1, 2]);
+        assert_eq!(songs("Johannes Brahms"), [1, 3]);
+        assert!(songs("Mozart").is_empty());
+        library.shutdown();
+    }
+
+    #[test]
+    fn an_artists_page_has_the_albums_of_others_after_its_own() {
+        let mut guest = written_by(3, "Host", "Theirs", &[]);
+        guest.artist = "Host feat. Guest".into();
+        let snap = crate::library::LibrarySnapshot::from_tracks(vec![
+            written_by(1, "Guest", "Zeta", &[]),
+            written_by(2, "Host", "Alpha", &[]),
+            guest,
+        ]);
+        let artist = snap.artist_named("guest").expect("the guest has a page");
+        assert_eq!(artist.albums.len(), 1);
+        assert_eq!(artist.appears_on.len(), 1);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let library = library_in(&temp);
+        let titles: Vec<&str> = super::build_rows(
+            &snap,
+            &library,
+            &Nav::Artist("Guest".into()),
+            "",
+            None,
+            Rediscover::default(),
+            super::Lists {
+                smart: &[],
+                names: &NameLists::default(),
+            },
+        )
+        .iter()
+        .map(|row| snap.albums()[row.idx as usize].title.as_str())
+        .collect();
+        library.shutdown();
+        assert_eq!(titles, ["Zeta", "Theirs"]);
+        // What the artist's menus play is the artist's own songs.
+        let own: Vec<TrackId> = snap
+            .artist_tracks(artist)
+            .iter()
+            .map(|&i| snap.tracks[i as usize].id)
+            .collect();
+        assert_eq!(own, [1]);
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let own = lang.artist_summary(1, 1);
+            let said = lang.artist_page_summary(artist);
+            assert!(said.starts_with(&own) && said.len() > own.len(), "{said}");
+        }
     }
 
     #[test]

@@ -104,6 +104,7 @@ const ACTIONS: &[(&str, MenuAction)] = &[
     ("playlist_delete", MenuAction::PlaylistDelete),
     ("song_play", MenuAction::SongPlay),
     ("song_play_next", MenuAction::SongPlayNext),
+    ("song_play_similar", MenuAction::SongPlaySimilar),
     ("song_add_to_queue", MenuAction::SongAddToQueue),
     ("song_toggle_favorite", MenuAction::SongToggleFavorite),
     ("song_show_in_finder", MenuAction::SongShowInFinder),
@@ -229,6 +230,7 @@ impl AppMenu {
                     s.add_to_queue,
                     cmd_shift(Code::Enter),
                 ),
+                &item(MenuAction::SongPlaySimilar, s.play_similar, None),
                 &sep(),
                 &item(
                     MenuAction::SongToggleFavorite,

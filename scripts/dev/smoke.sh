@@ -196,14 +196,17 @@ check m5.json 'd["repeat"] == "Off"' "repeat off"
 
 echo "== views"
 ui 'click 60 129' 'wait 500' 'dump v1.json' 'click 60 159' 'wait 500' 'dump v2.json' \
-   'click 60 189' 'wait 500' 'dump v3.json' 'click 400 131' 'wait 500' 'dump v4.json' 'click 60 99' 'wait 300'
+   'click 60 189' 'wait 500' 'dump v3.json' 'click 400 131' 'wait 500' 'dump v4.json' \
+   'click 60 219' 'wait 500' 'dump v5.json' 'click 400 161' 'wait 500' 'dump v6.json' 'click 60 99' 'wait 300'
 check v1.json 'd["nav"] == "Albums" and d["rows"] == 7' "albums view"
 check v2.json 'd["nav"] == "Artists" and d["rows"] >= 5' "artists view"
 check v3.json 'd["nav"] == "Genres" and d["first_rows"] == ["Electronic", "Pop", "Rock", "가요"]' "genres view lists the genres of the tags"
 check v4.json 'd["nav"].startswith("Genre(") and d["rows"] == 4' "a genre opens its songs"
+check v5.json 'd["nav"] == "Composers" and d["first_rows"] == ["Nova Lane", "윤새벽"]' "composers view lists who wrote the songs"
+check v6.json 'd["nav"].startswith("Composer(") and sorted(d["first_rows"]) == ["강변북로", "잠수교"]' "a composer opens the songs of that composer"
 
 echo "== favourites and queue panel"
-ui 'click 228 157' 'wait 300' 'click 60 219' 'wait 400' 'dump f1.json' 'click 60 99' 'wait 300' 'click 1118 20' 'wait 400' 'dump f2.json' 'click 1118 20' 'wait 300'
+ui 'click 228 157' 'wait 300' 'click 60 249' 'wait 400' 'dump f1.json' 'click 60 99' 'wait 300' 'click 1118 20' 'wait 400' 'dump f2.json' 'click 1118 20' 'wait 300'
 check f1.json 'd["nav"] == "Favorites" and d["rows"] == 1' "heart marks a favourite"
 check f2.json 'd["right_panel"] == "Queue"' "queue panel opens"
 
@@ -247,6 +250,12 @@ check s2.json 'd["key_pane"] == "Queue" and d["queue_selected"] == 1' "the queue
 delta s1.json s3.json queue_len -1 "Delete removes the selected queue item"
 check s3.json 'd["rows"] == 20 and d["playlists"] == []' "…and nothing else"
 
+echo "== songs like this one"
+# Song ▸ Play Songs Like This: the song plays, and the rest of this small library
+# comes after it, what goes with it best first.
+ui 'click 400 93' 'wait 400' 'menu song_play_similar' 'wait 1500' 'dump sl.json' 'click 60 99' 'wait 300'
+check sl.json 'd["state"] == "Playing" and d["queue_len"] == d["library_tracks"] and d["current"] == d["selected_titles"][0] == d["queue"][0]' "Play Songs Like This plays the song and queues what goes with it"
+
 echo "== album play button"
 ui 'click 60 129' 'wait 500' 'move 300 150' 'wait 200' 'click 348 184' 'wait 1200' 'dump al.json' 'click 60 99' 'wait 400'
 check al.json 'd["nav"] == "Albums" and d["state"] == "Playing" and d["queue_len"] == 2' "the play button on a cover plays that album"
@@ -278,7 +287,7 @@ ui 'dclick 400 93' 'wait 1200' 'dump if1.json' 'menukey 124 cmd' 'wait 900' 'dum
    'key ArrowDown' 'key ArrowDown' 'wait 300' 'menukey 124 cmd' 'wait 900' 'dump if3.json' \
    'menukey 124 cmd' 'wait 900' 'key ArrowDown shift' 'wait 300' 'menukey 124 cmd' 'wait 900' 'dump if4.json' \
    'menu song_info' 'wait 500' 'menukey 124 cmd' 'wait 900' 'dump if5.json' 'menu toggle_info' 'wait 300' \
-   'dclick 400 125' 'wait 1200' 'menukey 124 cmd' 'wait 900' 'click 60 219' 'wait 500' 'key ArrowDown' 'wait 300' 'dump if6.json' \
+   'dclick 400 125' 'wait 1200' 'menukey 124 cmd' 'wait 900' 'click 60 249' 'wait 500' 'key ArrowDown' 'wait 300' 'dump if6.json' \
    'menukey 124 cmd' 'wait 900' 'dump if7.json' 'click 60 99' 'wait 400'
 check if1.json 'd["current"] == d["first_rows"][0] and d["selected_titles"] == [d["current"]] and d["info_title"] == d["current"]' "a double-click plays the song it selects, and the info shows it"
 check if2.json 'd["current"] == d["first_rows"][1] and d["selected_titles"] == [d["current"]] and d["info_title"] == d["current"]' "…the next song: the selection and the info go on to it"
@@ -387,7 +396,7 @@ check fd3.json 'not d["settings_open"]' "…and closes Settings"
 echo "== listen again"
 # The four lists behind "Listen Again": what was played, what came in, what is played
 # most, what has not been heard for long (nothing yet in a library this new).
-ui 'click 60 249' 'wait 500' 'dump la0.json' 'click 328 105' 'wait 500' 'dump la1.json' \
+ui 'click 60 279' 'wait 500' 'dump la0.json' 'click 328 105' 'wait 500' 'dump la1.json' \
    'click 503 105' 'wait 500' 'dump la2.json' 'click 255 105' 'wait 400' 'dump la3.json' 'click 60 99' 'wait 400' 'dump la4.json'
 check la0.json 'd["nav"] == "Recent" and d["rediscover"] == "Played" and d["rows"] > 0' "Listen Again opens on what was played"
 check la1.json 'd["rediscover"] == "Added" and d["rows"] == 20' "…Recently Added lists the whole new library"

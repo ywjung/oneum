@@ -678,6 +678,27 @@ impl LibrarySnapshot {
         self.artists().get(*position as usize)
     }
 
+    /// The songs filed under `artist`, album by album (indices into `tracks`). (An album
+    /// of the artist can hold songs of others: one tagged "A; B" lies between those of A.)
+    pub fn artist_tracks(&self, artist: &Artist) -> Vec<u32> {
+        let wanted = normalize(&artist.name);
+        artist
+            .albums
+            .iter()
+            .filter_map(|&album| self.albums().get(album as usize))
+            .flat_map(|album| album.tracks.iter().copied())
+            .filter(|&i| {
+                let i = i as usize;
+                match (self.tracks.get(i), self.index.per_track.get(i)) {
+                    (Some(track), Some(index)) => {
+                        index.filed_under(track).any(|(_, name)| name == wanted)
+                    }
+                    _ => false,
+                }
+            })
+            .collect()
+    }
+
     /// Position of the album with the given key in [`LibrarySnapshot::albums`].
     pub fn album_index(&self, key: u64) -> Option<u32> {
         self.index.album_by_key.get(&key).copied()
