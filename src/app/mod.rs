@@ -342,14 +342,12 @@ pub fn last_panic() -> Option<String> {
     LAST_PANIC.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-/// The app's own copies (files directly in `copies`) that no song stands for and that
-/// are older than `spare`: a file that turned out not to be music, a copy left half
-/// written when the app was ended, one whose song was removed while the file could not
-/// be. Nothing else would ever remove them, and the listener cannot reach the folder.
-/// A newer one is left alone: it may be on its way into the library.
-pub fn sweep_own_copies(
+/// Removes the app's own copies (files directly in `copies`) that are not to be kept
+/// (`keep`) and are older than `spare`. A newer one is left alone: it may be on its
+/// way into the library.
+fn sweep_own_copies(
     copies: &std::path::Path,
-    in_library: impl Fn(&std::path::Path) -> bool,
+    keep: impl Fn(&std::path::Path) -> bool,
     spare: std::time::Duration,
 ) {
     let Ok(copies) = std::fs::canonicalize(copies) else {
@@ -370,11 +368,36 @@ pub fn sweep_own_copies(
                     .and_then(|at| at.elapsed().ok())
                     .is_some_and(|age| age >= spare)
             });
-        if old_file && !in_library(&file) {
+        if old_file && !keep(&file) {
             tracing::info!("a copy that no song stands for is removed");
             delete_own_copies(&copies, std::slice::from_ref(&file));
         }
     }
+}
+
+/// Looks through the app's own copies of music (the files directly in `copies`). One
+/// the library does not know is taken into it: it may be the only copy the listener
+/// has, and the library a new one in the place of a damaged one. What is of no use is
+/// removed once it is older than `spare`: a file that turned out not to be music, a
+/// copy left half written when the app was ended, one whose song was removed while the
+/// file could not be. Nothing else would ever remove those, and the listener cannot
+/// reach the folder.
+fn look_through_copies(library: &Library, copies: &std::path::Path, spare: std::time::Duration) {
+    // (By the folder's real name, as the library names the files in it.)
+    let Ok(copies) = std::fs::canonicalize(copies) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&copies) else {
+        return;
+    };
+    let files: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| copies.join(entry.file_name()))
+        .collect();
+    let useless: std::collections::HashSet<std::path::PathBuf> =
+        library.copies_of_no_use(&files).into_iter().collect();
+    sweep_own_copies(&copies, |file| !useless.contains(file), spare);
 }
 
 /// What the system does to the sound (a phone: a call, headphones pulled out) is
@@ -597,24 +620,15 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     }));
     library.rescan();
     library.start_watching();
-    // Where the app keeps copies of its own (Android): those of earlier runs that no
-    // song stands for go. Not on this thread: it reads a folder.
+    // Where the app keeps copies of its own (Android): those of earlier runs that the
+    // library does not know are taken in, or go if they are of no use. Not on this
+    // thread: it reads files.
     if let Some(copies) = AppPaths::imported_copies_dir() {
         let library = library.clone();
         let swept = std::thread::Builder::new()
             .name("oneum-copies".into())
             .spawn(move || {
-                let songs: std::collections::HashSet<std::path::PathBuf> = library
-                    .snapshot()
-                    .tracks
-                    .iter()
-                    .map(|track| track.path.clone())
-                    .collect();
-                sweep_own_copies(
-                    &copies,
-                    |file| songs.contains(file),
-                    std::time::Duration::from_secs(3600),
-                );
+                look_through_copies(&library, &copies, std::time::Duration::from_secs(3600));
             });
         if let Err(error) = swept {
             tracing::warn!("no thread to look through the app's copies: {error}");
@@ -661,8 +675,14 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{delete_own_copies, is_called_otherwise, is_first_start, sweep_own_copies};
+    use super::{
+        delete_own_copies, is_called_otherwise, is_first_start, look_through_copies,
+        sweep_own_copies,
+    };
+    use crate::library::{Library, LibraryPaths};
     use crate::model::test_track;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     /// The system's display is told anew when the song that plays gets another title,
     /// artist, album or cover, and not for what it does not show (a play counted, a
@@ -766,6 +786,151 @@ mod tests {
         assert!(in_folder.exists() && copies.join("folder").is_dir());
         // A folder that is not there: nothing happens.
         sweep_own_copies(&temp.path().join("none"), |_| false, Duration::ZERO);
+    }
+
+    /// An hour: a copy that is newer is not looked at for removal.
+    const SPARE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// Makes `file` two hours old.
+    fn age(file: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * SPARE)
+            .unwrap();
+    }
+
+    /// Minimal 16-bit mono PCM WAV, a quarter of a second long, two hours old.
+    fn write_wav(path: &Path) {
+        let data = vec![0u8; 4000];
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&16000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&data);
+        std::fs::write(path, bytes).unwrap();
+        age(path);
+    }
+
+    /// A library in `dir` whose songs are the app's own copies in `dir/Imported`:
+    /// the library, that folder, and the copies.
+    fn with_copies(dir: &Path) -> (LibraryPaths, PathBuf, [PathBuf; 2]) {
+        let copies = dir.join("Imported");
+        std::fs::create_dir_all(&copies).unwrap();
+        let copies = std::fs::canonicalize(copies).unwrap();
+        let songs = [copies.join("one.wav"), copies.join("two.wav")];
+        for song in &songs {
+            write_wav(song);
+        }
+        let paths = LibraryPaths {
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+        };
+        let library = Library::open(paths.clone()).unwrap().0;
+        assert_eq!(library.import_files(&songs).len(), 2);
+        library.shutdown();
+        (paths, copies, songs)
+    }
+
+    fn songs_of(library: &Arc<Library>) -> Vec<PathBuf> {
+        let snapshot = library.snapshot();
+        let mut paths: Vec<PathBuf> = snapshot.tracks.iter().map(|t| t.path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    /// The library's database was damaged and a new, empty one took its place: the
+    /// app's own copies of music (the only ones there may be) are not swept away as
+    /// files no song stands for, but are songs of the new library. Also when the app
+    /// was ended before it came to that, and the next start finds a library that is
+    /// empty and not damaged. (Every copy older than an hour was deleted.)
+    #[test]
+    fn copies_are_taken_into_the_library_that_takes_the_place_of_a_damaged_one() {
+        for ended_before in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, copies, songs) = with_copies(temp.path());
+            let half = copies.join("copy123.part");
+            let no_music = copies.join("no music.wav");
+            for file in [&half, &no_music] {
+                std::fs::write(file, b"nothing that plays").unwrap();
+                age(file);
+            }
+            for file in std::fs::read_dir(&paths.data_dir).unwrap() {
+                std::fs::write(file.unwrap().path(), vec![0x5a_u8; 8192]).unwrap();
+            }
+            let (mut library, report) = Library::open(paths.clone()).unwrap();
+            assert!(report.recovered_corrupt_db.is_some());
+            assert!(library.snapshot().is_empty());
+            if ended_before {
+                library.shutdown();
+                drop(library);
+                let (again, report) = Library::open(paths.clone()).unwrap();
+                assert!(report.recovered_corrupt_db.is_none());
+                library = again;
+            }
+            // This start and the next.
+            for _ in 0..2 {
+                look_through_copies(&library, &copies, SPARE);
+                assert!(songs.iter().all(|song| song.exists()), "the copies stay");
+                assert_eq!(songs_of(&library), songs, "and are songs");
+                assert!(!half.exists() && !no_music.exists(), "what is none goes");
+                library.shutdown();
+                library = Library::open(paths.clone()).unwrap().0;
+            }
+            library.shutdown();
+        }
+    }
+
+    /// While the database does not take the copies in (a full disk), none is removed,
+    /// however often the app is started: they are taken in once it can.
+    #[test]
+    fn copies_the_library_cannot_take_in_yet_stay() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, copies, songs) = with_copies(temp.path());
+        let db = rusqlite::Connection::open(paths.data_dir.join("library.db")).unwrap();
+        // (An empty library that refuses songs: a trigger stands in for a full disk.)
+        db.execute_batch(
+            "DELETE FROM tracks; \
+             CREATE TRIGGER full BEFORE INSERT ON tracks \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let library = Library::open(paths.clone()).unwrap().0;
+            look_through_copies(&library, &copies, SPARE);
+            assert!(songs.iter().all(|song| song.exists()), "the copies stay");
+            assert!(library.snapshot().is_empty());
+            library.shutdown();
+        }
+        db.execute_batch("DROP TRIGGER full").unwrap();
+        let library = Library::open(paths).unwrap().0;
+        look_through_copies(&library, &copies, SPARE);
+        assert_eq!(songs_of(&library), songs);
+        library.shutdown();
+    }
+
+    /// A song the listener removed does not come back because its copy could not be
+    /// deleted then: the copy goes with the next start.
+    #[test]
+    fn a_copy_of_a_removed_song_goes_and_does_not_come_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, copies, songs) = with_copies(temp.path());
+        let library = Library::open(paths).unwrap().0;
+        let removed = library.import_files(&songs[..1]);
+        library.remove_tracks(&removed).unwrap();
+        look_through_copies(&library, &copies, SPARE);
+        assert!(!songs[0].exists() && songs[1].exists());
+        assert_eq!(songs_of(&library), songs[1..]);
+        library.shutdown();
     }
 
     /// Only the app's own copies are deleted: files directly in the folder it keeps

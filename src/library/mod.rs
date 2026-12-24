@@ -11,6 +11,7 @@ pub mod apple;
 mod art;
 pub mod backup;
 mod check;
+mod copies;
 pub mod correct;
 pub mod cue;
 pub mod details;
