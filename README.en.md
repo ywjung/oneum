@@ -58,7 +58,7 @@ open dist/OnEum.app
 `scripts/package.sh --dmg` makes a disk image for installing (`dist/OnEum-<version>-arm64.dmg`).
 A build made this way is not signed with a Developer ID and not notarised, so Gatekeeper warns on other Macs (the disk image on the releases page is signed and notarised).
 Details: [docs/RELEASE.md](docs/RELEASE.md) (Korean).
-For the Mac App Store (the same program, run inside the App Sandbox), 0.4.0 was sent to review on 2026-12-06 (in place of 0.2.0, 0.3.0 and 0.3.1, which were withdrawn before a result came); it is not in the store yet: [docs/MAC_APP_STORE.md](docs/MAC_APP_STORE.md) (Korean).
+For the Mac App Store (the same program, run inside the App Sandbox), 0.5.0 was sent to review on 2026-12-25 (in place of 0.2.0, 0.3.0, 0.3.1 and 0.4.0, which were withdrawn before a result came); it is not in the store yet: [docs/MAC_APP_STORE.md](docs/MAC_APP_STORE.md) (Korean).
 
 ## Windows
 
@@ -106,7 +106,7 @@ scripts/package-android.sh
 
 Packs the app (a shared library built from the Rust code) and a thin Java shell (`android/`) into an APK, `dist/OnEum-<version>-android-arm64.apk`. Needs the Android SDK with an NDK, `rustup target add aarch64-linux-android`, and a JDK 17 or 21.
 The APK is what installs the app: bring it to the phone (by cable, a cloud drive …) and open it in the Files app. The first time, that app has to be allowed to "install unknown apps", and where Google Play Protect recommends a scan of an app it has not seen, "More details → Install without scanning" goes on. It is for 64-bit ARM phones with Android 11 or later and, unless `ONEUM_ANDROID_KEYSTORE` names a key store, is signed with this computer's debug key (for your own phone, not for publishing).
-Without building it yourself, take the APK on the GitHub releases page (0.2.0, signed with the release key). On Google Play the app is only in a closed test, so not everyone can get it there yet (the app bundle for Play is made by `scripts/android-release.sh`; the procedure is in [docs/PLAY_STORE.md](docs/PLAY_STORE.md), Korean).
+Without building it yourself, take the APK on the GitHub releases page (0.5.0, signed with the release key). On Google Play the app is only in a closed test, so not everyone can get it there yet (the app bundle for Play is made by `scripts/android-release.sh`; the procedure is in [docs/PLAY_STORE.md](docs/PLAY_STORE.md), Korean).
 To install and start it straight away on a connected device or emulator (a device needs USB debugging switched on):
 
 ```bash

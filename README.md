@@ -58,7 +58,7 @@ open dist/OnEum.app
 설치용 디스크 이미지는 `scripts/package.sh --dmg`로 만듭니다(`dist/OnEum-<버전>-arm64.dmg`).
 이렇게 직접 만든 것은 Developer ID로 서명·공증하지 않은 빌드이므로 다른 Mac에서는 Gatekeeper 경고가 나옵니다(릴리스 페이지의 dmg는 서명·공증한 것입니다).
 자세한 내용은 [docs/RELEASE.md](docs/RELEASE.md).
-Mac App Store판(App Sandbox 안에서 도는 같은 프로그램)은 2026-12-06에 0.4.0을 심사에 냈고(먼저 냈던 0.2.0 · 0.3.0 · 0.3.1은 결과가 나오기 전에 바꿔 냈습니다), 스토어에는 아직 없습니다: [docs/MAC_APP_STORE.md](docs/MAC_APP_STORE.md).
+Mac App Store판(App Sandbox 안에서 도는 같은 프로그램)은 2026-12-25에 0.5.0을 심사에 냈고(먼저 냈던 0.2.0 · 0.3.0 · 0.3.1 · 0.4.0은 결과가 나오기 전에 바꿔 냈습니다), 스토어에는 아직 없습니다: [docs/MAC_APP_STORE.md](docs/MAC_APP_STORE.md).
 
 ## Windows
 ```bash
@@ -101,7 +101,7 @@ scripts/package-android.sh
 ```
 앱(Rust로 만든 공유 라이브러리)과 얇은 Java 껍데기(`android/`)를 APK로 묶어 `dist/OnEum-<버전>-android-arm64.apk`를 만듭니다. Android SDK와 NDK, `rustup target add aarch64-linux-android`, JDK 17 또는 21이 필요합니다.
 APK가 Android의 설치 파일입니다. 휴대폰으로 옮겨(케이블, 클라우드 등) 파일 앱에서 열면 설치됩니다. 처음에는 그 앱에 "출처를 알 수 없는 앱 설치"를 허용해야 하고, Google Play Protect가 처음 보는 앱이라며 검사를 권하면 "자세히 → 검사 없이 설치"를 고를 수 있습니다. 64비트 ARM, Android 11 이상용이며 `ONEUM_ANDROID_KEYSTORE`가 가리키는 키 저장소가 없으면 이 컴퓨터의 디버그 키로 서명됩니다(내 휴대폰용, 배포용 아님).
-직접 빌드하지 않으려면 GitHub 릴리스 페이지의 APK(0.2.0, 배포용 키로 서명)를 받습니다. Google Play에는 비공개 테스트로만 올라가 있어 아직 누구나 받을 수는 없습니다(Play에 낼 앱 번들은 `scripts/android-release.sh`, 절차는 [docs/PLAY_STORE.md](docs/PLAY_STORE.md)).
+직접 빌드하지 않으려면 GitHub 릴리스 페이지의 APK(0.5.0, 배포용 키로 서명)를 받습니다. Google Play에는 비공개 테스트로만 올라가 있어 아직 누구나 받을 수는 없습니다(Play에 낼 앱 번들은 `scripts/android-release.sh`, 절차는 [docs/PLAY_STORE.md](docs/PLAY_STORE.md)).
 케이블로 연결된 기기나 에뮬레이터에는 아래로 바로 설치해 실행합니다(USB 디버깅을 켠 기기).
 ```bash
 scripts/android-device.sh

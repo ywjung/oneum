@@ -4,7 +4,7 @@
 
 | 버전 | 날짜 | 어디에 나와 있나 |
 |---|---|---|
-| [0.5.0](#050--2026-12-25) | 2026-12-25 | iPhone과 Mac은 App Store 심사에, Android는 Google Play의 테스트 트랙에 냄(2026-12-25). Windows는 아직 내지 않음. |
+| [0.5.0](#050--2026-12-25) | 2026-12-25 | [GitHub 릴리스 v0.5.0](https://github.com/ywjung/oneum/releases/tag/v0.5.0)(시험판, 2026-12-25: macOS · Windows · Android). iPhone과 Mac은 App Store 심사에, Android는 Google Play의 테스트 트랙에도 냄(2026-12-25). |
 | [0.4.0](#040--2026-12-06) | 2026-12-06 | iPhone: App Store에 나감(2026-12-07). Mac: App Store 심사에 냈으나 결과가 나오기 전에 0.5.0으로 바꿔 냄(스토어에 나오지 않음). Android: Google Play 내부 테스트와 비공개 테스트에 나감(2026-12-06). Mac · Windows: 내려받는 빌드를 만들어 둠(올리지 않음). |
 | [0.3.1](#031--2026-12-02) | 2026-12-02 | Android: Google Play 내부 테스트에 나감, 비공개 테스트는 검토에 보냄(2026-12-02). iPhone · Mac: App Store 심사에 냄(2026-12-03, 빌드 298, 자동 출시; Mac은 대기 중이던 0.3.0을 바꿔 냄). Mac · Windows: 내려받는 빌드만 만들어 둠. |
 | [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: App Store에 나감(2026-12-03). Android: Google Play 내부 테스트와 비공개 테스트에 나감. Mac: Mac App Store 심사에 냈다가(2026-12-02, 대기 중이던 0.2.0을 바꿔 냄) 다음 날 0.3.1로 바꿔 냄, 내려받는 dmg는 빌드만 만들어 둠. Windows: 빌드만 만들어 둠. GitHub 릴리스에는 아직 없습니다. |

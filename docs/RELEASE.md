@@ -2,7 +2,7 @@
 
 기본 배포 형태는 직접 내려받는 `.dmg`(안에 `OnEum.app`)입니다. Mac App Store에 내는 준비는 [MAC_APP_STORE.md](MAC_APP_STORE.md)에 있고, 자동 업데이트는 범위 밖입니다. iPhone 앱을 App Store에 내는 절차는 [APP_STORE.md](APP_STORE.md)에, Android 앱을 Google Play에 내는 절차는 [PLAY_STORE.md](PLAY_STORE.md)에 있습니다.
 
-## 현재 상태 (2026-12-25, 버전 0.5.0: iPhone과 Mac을 App Store 심사에 냄, 결과는 아직 모름. App Store에 나와 있는 것은 iPhone 0.4.0)
+## 현재 상태 (2026-12-25, 버전 0.5.0: GitHub에 시험판 v0.5.0을 공개함. iPhone과 Mac은 App Store 심사에 냄, 결과는 아직 모름. App Store에 나와 있는 것은 iPhone 0.4.0)
 | 단계 | 상태 |
 |---|---|
 | 재현 가능한 빌드·번들·DMG | 완료 (`scripts/package.sh --dmg`) |
@@ -28,7 +28,8 @@
 | 0.3.1의 스토어 제출 | 2026-12-02 밤 — Google Play: 0.3.1 (296)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. 2026-12-03 아침 — 서명 빌드 0.3.1 (298, 코드는 296과 같음)로 iPhone 업데이트 제출, Mac은 심사 대기 중이던 0.3.0 (277)의 제출을 취소하고 0.3.1 (298)로 다시 제출. 둘 다 자동 출시, 결과는 아직 보지 못함(docs/APP_STORE.md 17절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 16절) |
 | 0.4.0의 스토어 제출 | 2026-12-06 오후 — `main` `aeaa602`(빌드 470)를 GitHub에 올리고 네 플랫폼의 빌드를 만든 뒤: Google Play 0.4.0 (470)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄(13분 뒤 나감). iPhone 업데이트 0.4.0 (470) 제출. Mac은 심사 대기 중이던 0.3.1 (298)의 제출을 취소하고 0.4.0 (470)으로 다시 제출(사용자의 선택). 둘 다 자동 출시. **iPhone 0.4.0은 2026-12-07(한국 시간)에 App Store에 나옴**(2026-12-25에 공개 조회로 확인), Mac의 결과는 아직 보지 못함(docs/APP_STORE.md 18절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 17절) |
 | 0.5.0의 준비 | 2026-12-25 — 사용자의 말("빌드 하고 머지하고 푸시하고 스토어 반영 준비까지 해줘")로 `main`에 합치고 GitHub에 올린 뒤 네 플랫폼의 빌드를 만듦(빌드 519: Mac은 ad-hoc 서명, Windows는 서명 없음, Android는 업로드 키; 스토어용으로 서명한 iPhone `.ipa`와 Mac App Store `.pkg`는 빌드 520; docs/TESTING.md "0.5.0 빌드 519"). 스토어 글은 초안까지(APP_STORE_LISTING.md, PLAY_STORE_LISTING.md). |
-| 0.5.0의 스토어 제출 | 2026-12-25 아침 — 사용자의 말("Upload and submit")로 iPhone 0.5.0 (520)과, 19일째 대기 중이던 0.4.0을 꺼내고 Mac 0.5.0 (520)을 App Store 심사에 냄(둘 다 "심사 대기 중", 자동 출시; docs/APP_STORE.md 19절, docs/MAC_APP_STORE.md 3절). Google Play는 0.5.0 (519)을 내부 테스트에 내고(6:48) 비공개 테스트는 검토를 거쳐 8:02에 나감(docs/PLAY_STORE.md 18절). **GitHub 릴리스는 만들지 않음** |
+| 0.5.0의 스토어 제출 | 2026-12-25 아침 — 사용자의 말("Upload and submit")로 iPhone 0.5.0 (520)과, 19일째 대기 중이던 0.4.0을 꺼내고 Mac 0.5.0 (520)을 App Store 심사에 냄(둘 다 "심사 대기 중", 자동 출시; docs/APP_STORE.md 19절, docs/MAC_APP_STORE.md 3절). Google Play는 0.5.0 (519)을 내부 테스트에 내고(6:48) 비공개 테스트는 검토를 거쳐 8:02에 나감(docs/PLAY_STORE.md 18절) |
+| 0.5.0의 GitHub 릴리스 | **v0.5.0 시험판**(pre-release, 2026-12-25 오전 8:28, 빌드 519): https://github.com/ywjung/oneum/releases/tag/v0.5.0 — 사용자의 말("Publish release"). 태그는 `fb359e0`이고, 앱에 들어가는 것은 빌드 519의 `d5f3c7c`와 같다(그 사이에는 문서와 패키징 스크립트만 바뀜). dmg는 519의 앱을 다시 빌드하지 않고 `scripts/mac-developer-id.sh … --notarize`로 서명 · 공증해 만들었다(50초, 검사 8항목). Windows 파일은 빌드한 컴퓨터의 폴더 이름을 지워 다시 쌌다(아래 "Windows판"). Android는 519의 APK 그대로(0.2.0과 같은 배포용 키). 공개한 뒤 로그인 없이 내려받아 만든 파일과 같은 것, 격리 표시를 붙인 dmg의 앱을 Gatekeeper가 받아들이는 것을 확인. 시험판 표시를 둔 까닭은 0.1.0 때와 같다: Windows는 서명이 없고 실제 PC에서 써 본 적이 없으며, 0.5.0을 실제 휴대폰과 다른 Mac에서 열어 보지 않았다 |
 
 서명·공증되지 않은 빌드를 정식 배포물로 취급하지 마세요. 다른 Mac에서는 Gatekeeper가 실행을 막습니다.
 
