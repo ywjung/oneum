@@ -1,11 +1,13 @@
 //! Lyrics of a song, for the info panel: from the file's own tags, or from a text file
-//! of the same name next to it (`Song.lrc`, `Song.txt`). Read when asked for, never
-//! stored: nothing about a file is kept that the scan did not need.
+//! of the same name next to it (`Song.lrc`, `Song.txt`; see [`of_song`] for which comes
+//! first). Read when asked for, never stored: nothing about a file is kept that the scan
+//! did not need.
 //!
 //! Lyrics with time stamps (the LRC format, in a file or pasted into a tag) are kept
 //! with their times as well, so that the line being sung can be shown as it is sung.
 use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::tag::ItemKey;
+use std::borrow::Cow;
 use std::path::Path;
 
 /// Larger than any lyrics; a bigger file of that name is something else.
@@ -68,14 +70,25 @@ impl Lyrics {
 }
 
 /// The lyrics of the song at `path`: from the tags of its file (`file`, where it
-/// could be read), else from a text file next to it.
+/// could be read), else from a text file next to it. One thing comes before the tags: a
+/// text file with times where the tags' lyrics have none. Those that follow the song say
+/// more, and with the tags first they were looked for on the internet while they lay on
+/// the disk.
 pub(crate) fn of_song(file: Option<&TaggedFile>, path: &Path) -> Option<Lyrics> {
     let length_ms = file
         .and_then(|file| u64::try_from(file.properties().duration().as_millis()).ok())
         // (A file whose length could not be told says nothing about it.)
         .filter(|length| *length > 0);
-    file.and_then(|file| from_tags(file, length_ms))
-        .or_else(|| sidecar(path, length_ms))
+    let in_tags = file.and_then(|file| from_tags(file, length_ms));
+    if in_tags.as_ref().is_some_and(|l| l.timed.is_some()) {
+        return in_tags;
+    }
+    let beside = sidecar(path, length_ms);
+    match in_tags {
+        Some(_) if beside.as_ref().is_some_and(|l| l.timed.is_some()) => beside,
+        Some(_) => in_tags,
+        None => beside,
+    }
 }
 
 /// Lyrics from the tags of an opened file.
@@ -202,9 +215,21 @@ fn stamp(tag: &str) -> Option<Stamp> {
     (stamp.alone.is_some() || stamp.with_colon.is_some()).then_some(stamp)
 }
 
-/// The text without the per-word time stamps of "enhanced" LRC (`<00:12.34>`).
+/// The text without the per-word time stamps of "enhanced" LRC (`<00:12.34>`), its
+/// words one space apart.
 fn without_word_stamps(text: &str) -> String {
+    one_space_apart(cut_word_stamps(text).as_deref().unwrap_or(text))
+}
+
+fn one_space_apart(words: &str) -> String {
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What is left of a text when its per-word time stamps are taken out; `None` for one
+/// that has none.
+fn cut_word_stamps(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
+    let mut stamped = false;
     let mut rest = text;
     while let Some(open) = rest.find('<') {
         let (before, after) = rest.split_at(open);
@@ -215,7 +240,10 @@ fn without_word_stamps(text: &str) -> String {
         // end once for each of them).
         let close = inner.bytes().take(MAX_STAMP_BYTES).position(|b| b == b'>');
         match close {
-            Some(close) if stamp(&inner[..close]).is_some() => rest = &inner[close + 1..],
+            Some(close) if stamp(&inner[..close]).is_some() => {
+                stamped = true;
+                rest = &inner[close + 1..];
+            }
             _ => {
                 out.push('<');
                 rest = inner;
@@ -223,7 +251,7 @@ fn without_word_stamps(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    stamped.then_some(out)
 }
 
 /// The fewest stamped lines that make lyrics "synchronised" (one stamp can be chance).
@@ -373,16 +401,21 @@ fn is_lrc_field(tag: &str) -> bool {
 }
 
 /// Lyrics as they are shown: one line per line whatever the line endings were, time
-/// stamps removed, no more than one empty line in a row, none at either end. `None`
-/// when nothing is left.
+/// stamps removed (those of lines and those of single words), no more than one empty
+/// line in a row, none at either end. `None` when nothing is left.
 pub(crate) fn clean(raw: &str) -> Option<String> {
     let raw = raw
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    let mut lines: Vec<&str> = Vec::new();
+    let mut lines: Vec<Cow<'_, str>> = Vec::new();
     for line in raw.split('\n').filter_map(without_time_stamps) {
-        let line = line.trim_end();
+        // (The spaces that stood around the stamps go with them. A line without such
+        // stamps keeps its spacing: it is as someone wrote it.)
+        let line = match cut_word_stamps(line) {
+            Some(words) => Cow::Owned(one_space_apart(&words)),
+            None => Cow::Borrowed(line.trim_end()),
+        };
         if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
             continue;
         }
@@ -665,6 +698,21 @@ mod tests {
         assert_eq!(clean("[1:2] x [not a tag").as_deref(), Some("x [not a tag"));
     }
 
+    /// The times of single words are taken out as well. A line without any is kept as
+    /// it is written, its spacing included.
+    #[test]
+    fn the_times_of_single_words_are_not_shown() {
+        let lrc = "[00:01.00]<00:01.00>Hold <00:01.50>the  line\n[00:04.00]<00:04.00>\n\
+                   [00:05.00] <00:05.00> 사랑이 <00:05.80> 늘 <00:06.20>\n[00:09.00]two   spaces";
+        assert_eq!(
+            clean(lrc).as_deref(),
+            Some("Hold the line\n\n사랑이 늘\ntwo   spaces")
+        );
+        // What only looks like one stays, and a text of nothing but times is no words.
+        assert_eq!(clean("a <3  b <c>").as_deref(), Some("a <3  b <c>"));
+        assert_eq!(clean("<00:01.00>\n<00:02.00> "), None);
+    }
+
     #[test]
     fn endless_lyrics_are_cut() {
         let long = "가나다라\n".repeat(30_000);
@@ -731,6 +779,25 @@ mod tests {
             // The tags win over a text file next to the song.
             std::fs::write(song.with_extension("txt"), "다른 가사").expect("write");
             assert_eq!(plain(&song).as_deref(), Some("첫 줄\n둘째 줄"), "{name}");
+            // And over a lyrics file that has no times either.
+            let beside = song.with_extension("lrc");
+            std::fs::write(&beside, "[ar:가수]\n다른 가사").expect("write");
+            assert_eq!(plain(&song).as_deref(), Some("첫 줄\n둘째 줄"), "{name}");
+            // One with times can follow the song, which the tag's words cannot: it
+            // comes first, and nothing has to be asked of the internet.
+            std::fs::write(&beside, "[00:01.00]하나\n[00:02.00]둘").expect("write");
+            let found = crate::library::details::read(&song);
+            assert!(!found.wants_online_lyrics(), "{name}");
+            let found = found.lyrics.expect("lyrics");
+            assert_eq!(found.plain, "하나\n둘", "{name}");
+            assert_eq!(found.line_at(2_500), Some(1), "{name}");
+            // Where the tag's words have times as well, they are the song's own.
+            tag.insert_text(key, "[00:01.00]첫 줄\n[00:03.00]둘째 줄".to_string());
+            tag.save_to_path(&song, WriteOptions::default())
+                .expect("tag written");
+            let found = read(&song).expect("lyrics");
+            assert_eq!(found.plain, "첫 줄\n둘째 줄", "{name}");
+            assert_eq!(found.line_at(2_500), Some(0), "{name}");
         }
     }
 
