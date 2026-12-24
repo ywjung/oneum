@@ -625,13 +625,18 @@ pub mod nowplaying {
         pub position_s: f64,
         pub playing: bool,
         /// How fast the song goes, as a multiple of its own speed. (Windows shows
-        /// the position it is told and does not move it by itself.)
+        /// the position it is told and does not move it by itself: it is told where
+        /// the song is every few seconds.)
         pub rate: f64,
         /// Cached cover image file, if any.
         pub art_path: Option<PathBuf>,
     }
 
+    use crate::platform::windows_rules::{timeline_due_in, timeline_position};
+    use std::path::Path;
     use std::sync::Arc;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+    use std::time::Instant;
     use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::{
         MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
@@ -639,17 +644,25 @@ pub mod nowplaying {
         SystemMediaTransportControlsButtonPressedEventArgs,
         SystemMediaTransportControlsTimelineProperties,
     };
+    use windows::Storage::StorageFile;
+    use windows::Storage::Streams::RandomAccessStreamReference;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
+    use windows::Win32::System::WinRT::{
+        ISystemMediaTransportControlsInterop, RO_INIT_MULTITHREADED, RoInitialize,
+    };
     use windows::core::{HSTRING, Ref};
+
+    /// What plays, and when that was so (`None`: nothing plays).
+    type Told = Option<(NowPlayingInfo, Instant)>;
 
     /// The System Media Transport Controls of the main window: the media keys of the
     /// keyboard and the media overlay of Windows. Without a main window (or where the
     /// system refuses them) there are none and nothing happens.
     pub struct MediaSession {
-        controls: Option<SystemMediaTransportControls>,
-        /// What the controls were told last, and when (`None` inside: nothing plays).
-        told: Option<Option<(NowPlayingInfo, std::time::Instant)>>,
+        /// To the thread that tells the controls (see [`tell`]).
+        controls: Option<Sender<Told>>,
+        /// What the controls were told last.
+        told: Option<Told>,
     }
 
     impl MediaSession {
@@ -660,6 +673,21 @@ pub mod nowplaying {
                         |e| tracing::warn!(error = %e, "Windows media controls are unavailable"),
                     )
                     .ok()
+            });
+            let controls = controls.and_then(|controls| {
+                let (sender, told) = channel();
+                std::thread::Builder::new()
+                    .name("oneum-media-overlay".into())
+                    .spawn(move || {
+                        // SAFETY: a plain call, for this thread alone, before it calls
+                        // anything of the system. (Not undone: the thread ends with
+                        // the app.)
+                        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+                        tell(&controls, &told);
+                    })
+                    .inspect_err(|e| tracing::warn!(error = %e, "no thread for the media overlay"))
+                    .ok()
+                    .map(|_| sender)
             });
             Self {
                 controls,
@@ -695,10 +723,45 @@ pub mod nowplaying {
             if same {
                 return;
             }
-            self.told = Some(info.map(|info| (info.clone(), std::time::Instant::now())));
-            if let Some(controls) = &self.controls
-                && let Err(e) = show(controls, info)
-            {
+            let now: Told = info.map(|info| (info.clone(), Instant::now()));
+            self.told = Some(now.clone());
+            if let Some(controls) = &self.controls {
+                let _ = controls.send(now);
+            }
+        }
+    }
+
+    /// Tells the controls what plays as it comes, and where the song is every few
+    /// seconds while it plays (see `windows_rules::timeline_due_in`). On a thread of
+    /// its own: nothing else happens in the app while a song simply plays, and the
+    /// file of a cover is waited for. Ends when the session is let go.
+    fn tell(controls: &SystemMediaTransportControls, told: &Receiver<Told>) {
+        let mut shown: Told = None;
+        let mut cover = None;
+        let mut timeline_at = Instant::now();
+        loop {
+            let due = shown
+                .as_ref()
+                .and_then(|(info, _)| timeline_due_in(info.playing, timeline_at.elapsed()));
+            let news = match due {
+                Some(due) => told.recv_timeout(due),
+                None => told.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let result = match news {
+                Ok(news) => {
+                    // (Of several that came meanwhile, the last is what is so.)
+                    shown = told.try_iter().last().unwrap_or(news);
+                    show(controls, shown.as_ref().map(|(info, _)| info), &mut cover)
+                }
+                Err(RecvTimeoutError::Timeout) => Ok(()),
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            let result = result.and_then(|()| match &shown {
+                Some((info, at)) => show_timeline(controls, info, at.elapsed().as_secs_f64()),
+                None => Ok(()),
+            });
+            timeline_at = Instant::now();
+            if let Err(e) = result {
                 tracing::debug!(error = %e, "could not update the Windows media controls");
             }
         }
@@ -757,9 +820,18 @@ pub mod nowplaying {
         }
     }
 
+    /// The picture of a cover, for the overlay to read when it shows it.
+    fn picture(path: &Path) -> windows::core::Result<RandomAccessStreamReference> {
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
+        RandomAccessStreamReference::CreateFromFile(&file)
+    }
+
+    /// Shows what plays. `cover` is the file of the cover that is shown, kept from
+    /// call to call: the same one is not looked up again for every pause and seek.
     fn show(
         controls: &SystemMediaTransportControls,
         info: Option<&NowPlayingInfo>,
+        cover: &mut Option<PathBuf>,
     ) -> windows::core::Result<()> {
         let Some(info) = info else {
             controls.SetPlaybackStatus(MediaPlaybackStatus::Stopped)?;
@@ -767,6 +839,7 @@ pub mod nowplaying {
             // alone changes only what will be told next, and the overlay would go on
             // naming the song that is no longer there.
             let updater = controls.DisplayUpdater()?;
+            *cover = None;
             updater.ClearAll()?;
             return updater.Update();
         };
@@ -781,13 +854,41 @@ pub mod nowplaying {
         music.SetTitle(&HSTRING::from(info.title.as_str()))?;
         music.SetArtist(&HSTRING::from(info.artist.as_str()))?;
         music.SetAlbumTitle(&HSTRING::from(info.album.as_str()))?;
-        updater.Update()?;
+        if *cover != info.art_path {
+            // A cover that cannot be read is none: the song is named all the same, and
+            // not under the cover of the one before.
+            let picture = info.art_path.as_deref().and_then(|path| {
+                picture(path)
+                    .inspect_err(|e| tracing::debug!(error = %e, "no cover for the overlay"))
+                    .ok()
+            });
+            *cover = info.art_path.clone().filter(|_| picture.is_some());
+            updater.SetThumbnail(picture.as_ref())?;
+        }
+        updater.Update()
+    }
+
+    /// Shows how long the song is, and where it is `elapsed_s` seconds after `info`
+    /// was so.
+    fn show_timeline(
+        controls: &SystemMediaTransportControls,
+        info: &NowPlayingInfo,
+        elapsed_s: f64,
+    ) -> windows::core::Result<()> {
+        let position = timeline_position(
+            info.position_s,
+            info.playing,
+            info.rate,
+            elapsed_s,
+            info.duration_s,
+        );
+        controls.SetPlaybackRate(info.rate)?;
         let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
         timeline.SetStartTime(span(0.0))?;
         timeline.SetMinSeekTime(span(0.0))?;
         timeline.SetEndTime(span(info.duration_s))?;
         timeline.SetMaxSeekTime(span(info.duration_s))?;
-        timeline.SetPosition(span(info.position_s))?;
+        timeline.SetPosition(span(position))?;
         controls.UpdateTimelineProperties(&timeline)
     }
 }

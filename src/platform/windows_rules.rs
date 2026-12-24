@@ -1,8 +1,39 @@
 //! What the Windows side decides without asking the system: how a start of the app
-//! comes to run or to leave, and how a path is named to File Explorer. Kept apart from
-//! `windows` (which is only built for Windows) so that it is tested on every system.
+//! comes to run or to leave, how a path is named to File Explorer, and when the media
+//! overlay is told where a song is. Kept apart from `windows` (which is only built for
+//! Windows) so that it is tested on every system.
 use std::ffi::OsString;
 use std::path::Path;
+use std::time::Duration;
+
+/// How often the media overlay is told where the song is that plays. It shows the
+/// position it was told and does not move it by itself; Microsoft asks for this
+/// about every five seconds.
+const TIMELINE_EVERY: Duration = Duration::from_secs(5);
+
+/// In how long the media overlay is to be told the position again, `since_told` after
+/// it was told last. `None`: not until something changes (nothing moves in a pause).
+pub(super) fn timeline_due_in(playing: bool, since_told: Duration) -> Option<Duration> {
+    playing.then(|| TIMELINE_EVERY.saturating_sub(since_told))
+}
+
+/// The position to tell the media overlay for a song of `duration_s` seconds that was
+/// at `told_s` `elapsed_s` seconds ago: not beyond its end, which the overlay would
+/// take for a mistake. (A length of nothing is one that is not known.)
+pub(super) fn timeline_position(
+    told_s: f64,
+    playing: bool,
+    rate: f64,
+    elapsed_s: f64,
+    duration_s: f64,
+) -> f64 {
+    let now = super::position_since(told_s, playing, rate, elapsed_s);
+    if duration_s > 0.0 {
+        now.min(duration_s)
+    } else {
+        now
+    }
+}
 
 /// Who holds the mark of the OnEum that runs (see `windows::hidden::holder`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +163,33 @@ mod tests {
 
     /// Looks at the mark that see what `seen` says, one after the other, and `Another`
     /// from then on; `asked` counts them.
+    /// The position in the media overlay goes on while a song plays: it is told again
+    /// every few seconds. (It was told when something changed, and stood still for the
+    /// whole song after that.)
+    #[test]
+    fn the_overlay_is_told_the_position_again_while_a_song_plays() {
+        let due = |playing, since_ms| timeline_due_in(playing, Duration::from_millis(since_ms));
+        assert_eq!(due(true, 0), Some(Duration::from_secs(5)));
+        assert_eq!(due(true, 4_000), Some(Duration::from_secs(1)));
+        // Late (the computer was busy, or slept): now.
+        assert_eq!(due(true, 5_000), Some(Duration::ZERO));
+        assert_eq!(due(true, 60_000), Some(Duration::ZERO));
+        // Nothing moves in a pause, and nobody is woken for it.
+        assert_eq!(due(false, 0), None);
+        assert_eq!(due(false, 60_000), None);
+    }
+
+    #[test]
+    fn the_overlay_is_told_where_the_song_is_by_now() {
+        assert_eq!(timeline_position(10.0, true, 1.0, 5.0, 200.0), 15.0);
+        // At the speed it is played at.
+        assert_eq!(timeline_position(10.0, true, 1.5, 4.0, 200.0), 16.0);
+        assert_eq!(timeline_position(10.0, false, 1.5, 4.0, 200.0), 10.0);
+        // Not beyond the end; and where the length is not known, on.
+        assert_eq!(timeline_position(198.0, true, 1.0, 5.0, 200.0), 200.0);
+        assert_eq!(timeline_position(198.0, true, 1.0, 5.0, 0.0), 203.0);
+    }
+
     fn looks<'a>(seen: &'a [Holder], asked: &'a Cell<usize>) -> impl FnMut() -> Holder + 'a {
         move || {
             let at = asked.get();

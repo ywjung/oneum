@@ -300,12 +300,17 @@ pub fn path_from_bytes(bytes: Vec<u8>) -> std::path::PathBuf {
 /// itself (at `rate`, while `playing`), and needs telling only when the position
 /// jumps (a seek, another song).
 pub fn position_as_told(told_s: f64, playing: bool, rate: f64, elapsed_s: f64, now_s: f64) -> bool {
-    let expected = if playing {
+    (now_s - position_since(told_s, playing, rate, elapsed_s)).abs() < 1.0
+}
+
+/// Where a song is that was at `told_s` `elapsed_s` seconds ago, and went on at `rate`
+/// while `playing`.
+fn position_since(told_s: f64, playing: bool, rate: f64, elapsed_s: f64) -> f64 {
+    if playing {
         told_s + elapsed_s * rate
     } else {
         told_s
-    };
-    (now_s - expected).abs() < 1.0
+    }
 }
 
 /// Whether a language tag as a system writes it ("ko", "ko-KR", "ko_KR", "en-US") names

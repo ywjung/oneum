@@ -121,7 +121,7 @@ objc2-uniform-type-identifiers = "0.3"
 # Windows' media controls (media keys and the system media overlay). The same version
 # cpal and wgpu already use; the features only select the parts that are compiled.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["std", "Foundation", "Media", "Win32_Foundation", "Win32_System_WinRT", "Win32_Security_Credentials", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows = { version = "0.62", default-features = false, features = ["std", "Foundation", "Media", "Storage", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT", "Win32_Security_Credentials", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tempfile = "3"
