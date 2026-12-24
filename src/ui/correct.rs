@@ -2,9 +2,9 @@
 //! (`library::correct`): the artist, album, album artist, genre, year and disc number,
 //! and of a single song its title and track number; each left as it is, set to one
 //! value for all the songs, or given back to what each file says; and before anything
-//! is changed, every song with what it has now and what it will have. The corrections are kept in the library: no music file is written to.
-//! What was changed can be taken back from the notice that says it. The same window
-//! on a desk and on a phone.
+//! is changed, every song with what it has now and what it will have. The corrections
+//! are kept in the library: no music file is written to. What was changed can be taken
+//! back from the notice that says it. The same window on a desk and on a phone.
 use super::{AppEvent, Nav, OneumApp, Toast, ToastAction, theme};
 use crate::app::settings::{Pin, Settings};
 use crate::i18n::Strings;
@@ -18,6 +18,12 @@ pub(super) const MAX_SONGS: usize = 5_000;
 /// The room that is kept for the line that says how many songs were left out (two
 /// lines of small text on a phone).
 const LEFT_OUT_HEIGHT: f32 = 36.0;
+/// In less height than this (a small window that is zoomed in, a phone on its side) only
+/// the buttons stay in their place, and all the rest scrolls.
+const LOW: f32 = 400.0;
+/// In a narrower window than this a field's name stands above its choices, not beside
+/// them.
+const NARROW: f32 = 420.0;
 /// The most songs whose change is listed (the rest are counted).
 const MAX_LISTED: usize = 300;
 
@@ -124,6 +130,8 @@ struct Field {
     text: String,
     /// How many values the songs have of it now (1: all the same).
     values: usize,
+    /// The value they all have, if they have one.
+    now: Option<String>,
 }
 
 /// A song's change, as the window lists it.
@@ -214,8 +222,32 @@ impl Field {
                 _ => String::new(),
             },
             values: distinct.len(),
+            now: match distinct.as_slice() {
+                [one] => Some((*one).clone()),
+                _ => None,
+            },
         }
     }
+}
+
+/// Whether the window is a low one (see `LOW`), and the height of what scrolls in it:
+/// `there` is the height the window can have.
+fn scroll_room(there: f32, touch: bool, left_out: bool) -> (bool, f32) {
+    let low = there < LOW;
+    // What stays in its place takes the rest: the buttons, and with more height the
+    // heading, the note and some room above and below the window too.
+    let around = match (low, touch) {
+        (true, true) => 96.0,
+        (true, false) => 84.0,
+        (false, true) => 210.0,
+        (false, false) => 280.0,
+    };
+    let line = if left_out && !low {
+        LEFT_OUT_HEIGHT
+    } else {
+        0.0
+    };
+    (low, (there - around - line).clamp(60.0, 560.0))
 }
 
 /// A number as it is typed: empty for none, else one from 1 to `most`.
@@ -497,19 +529,12 @@ impl OneumApp {
         let width = 560.0_f32.min(ctx.content_rect().width() - if touch { 32.0 } else { 56.0 });
         // The fields and the songs that change scroll together: the heading, the note
         // and the buttons stay.
-        let around = if touch { 210.0 } else { 180.0 }
-            + if window.left_out > 0 {
-                LEFT_OUT_HEIGHT
-            } else {
-                0.0
-            };
-        let room = if touch {
-            let gap = super::dialogs::phone_dialog_gap(ctx);
-            super::dialogs::phone_dialog_room(ctx, gap) - around
+        let there = if touch {
+            super::dialogs::phone_dialog_room(ctx, super::dialogs::phone_dialog_gap(ctx))
         } else {
-            (ctx.content_rect().height() - around - 100.0).min(560.0)
-        }
-        .max(140.0);
+            ctx.content_rect().height()
+        };
+        let (low, room) = scroll_room(there, touch, window.left_out > 0);
         let (mut close, mut apply) = (false, false);
         window.shown.clear();
         let dim = |ui: &egui::Ui| theme::dim(ui);
@@ -519,25 +544,36 @@ impl OneumApp {
             if touch {
                 ui.spacing_mut().button_padding = egui::vec2(14.0, 13.0);
             }
-            ui.label(
-                RichText::new(s.correct_title)
-                    .font(theme::semibold(if touch { 18.0 } else { 16.0 }))
-                    .strong(),
-            );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(self.lang.correct_songs(songs))
-                        .small()
-                        .color(dim(ui)),
-                )
-                .wrap(),
-            );
-            if window.left_out > 0 {
-                let words = self.lang.correct_left_out(songs, window.left_out);
-                let line = egui::Label::new(RichText::new(words).small()).wrap();
-                window.shown.push(("left-out".into(), ui.add(line).rect));
+            let left_out = window.left_out;
+            let heading = |ui: &mut egui::Ui, shown: &mut Vec<(String, egui::Rect)>| {
+                ui.label(
+                    RichText::new(s.correct_title)
+                        .font(theme::semibold(if touch { 18.0 } else { 16.0 }))
+                        .strong(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(self.lang.correct_songs(songs))
+                            .small()
+                            .color(dim(ui)),
+                    )
+                    .wrap(),
+                );
+                if left_out > 0 {
+                    let words = self.lang.correct_left_out(songs, left_out);
+                    let line = egui::Label::new(RichText::new(words).small()).wrap();
+                    shown.push(("left-out".into(), ui.add(line).rect));
+                }
+                ui.add_space(8.0);
+            };
+            let note = |ui: &mut egui::Ui| {
+                ui.add_space(6.0);
+                let words = RichText::new(s.correct_note).small().color(dim(ui));
+                ui.add(egui::Label::new(words).wrap());
+            };
+            if !low {
+                heading(ui, &mut window.shown);
             }
-            ui.add_space(8.0);
             let modes = [
                 (Mode::Keep, s.correct_keep),
                 (Mode::Set, s.correct_set),
@@ -547,8 +583,12 @@ impl OneumApp {
             egui::ScrollArea::vertical()
                 .id_salt("correct-fields")
                 .max_height(room)
+                .min_scrolled_height(room.min(64.0))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    if low {
+                        heading(ui, &mut window.shown);
+                    }
                     for field in &mut window.fields {
                         self.correct_field(ui, field, &modes, &mut window.shown);
                     }
@@ -571,9 +611,13 @@ impl OneumApp {
                         changed = *count;
                         self.correct_preview(ui, lines, *count);
                     }
+                    if low {
+                        note(ui);
+                    }
                 });
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(s.correct_note).small().color(dim(ui))).wrap());
+            if !low {
+                note(ui);
+            }
             ui.add_space(8.0);
             let line = ui.spacing().interact_size.y + if touch { 14.0 } else { 4.0 };
             ui.allocate_ui_with_layout(
@@ -609,8 +653,8 @@ impl OneumApp {
         }
     }
 
-    /// A field of the window: its name, what becomes of it, and its value when it is
-    /// changed.
+    /// A field of the window: its name, what the songs have in it now, what becomes of
+    /// it, and its value when it is changed.
     fn correct_field(
         &self,
         ui: &mut egui::Ui,
@@ -623,18 +667,23 @@ impl OneumApp {
         let key = field.part.key();
         let name = field.part.name(s);
         let dim = theme::dim(ui);
+        // What the songs have now: the value they share, or how many they have.
+        let now = match &field.now {
+            Some(value) if value.is_empty() => "—".to_string(),
+            Some(value) => value.clone(),
+            None => self.lang.correct_values(field.values),
+        };
+        let now = |ui: &mut egui::Ui| {
+            ui.add(egui::Label::new(RichText::new(&now).small().color(dim)).truncate());
+        };
         let choice = |ui: &mut egui::Ui, field: &mut Field| {
             super::widgets::segmented(ui, &format!("correct-{key}"), &mut field.mode, modes);
-            if field.values > 1 {
-                ui.label(
-                    RichText::new(self.lang.correct_values(field.values))
-                        .small()
-                        .color(dim),
-                );
-            }
         };
-        if touch {
-            ui.label(RichText::new(name).strong());
+        if touch || ui.available_width() < NARROW {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).strong());
+                now(ui);
+            });
             ui.horizontal_wrapped(|ui| choice(ui, field));
         } else {
             // (The names have a column of their own beside the choices.)
@@ -649,6 +698,8 @@ impl OneumApp {
                     },
                 );
                 choice(ui, field);
+                ui.add_space(4.0);
+                now(ui);
             });
         }
         if field.mode == Mode::Set {
@@ -800,6 +851,25 @@ mod tests {
         assert!(done.pins.is_none());
         done.pins_undone(&[(9, 1)], &mut settings);
         assert_eq!(settings.pinned, [Pin::Album(5)]);
+    }
+
+    /// The buttons are in the window whatever its size and zoom: what scrolls leaves them
+    /// their place. (With the least window at twice its size they lay below its edge.)
+    #[test]
+    fn what_scrolls_leaves_room_for_the_buttons() {
+        for (height, touch) in [(760.0, false), (480.0, false), (802.0, true), (330.0, true)] {
+            for percent in [100.0, 125.0, 150.0, 200.0, 300.0] {
+                let there: f32 = height * 100.0 / percent;
+                for left_out in [false, true] {
+                    let (low, room) = super::scroll_room(there, touch, left_out);
+                    let least = if low { 80.0 } else { 200.0 };
+                    assert!(room >= 60.0);
+                    if there >= 150.0 {
+                        assert!(room + least <= there, "{there}: {room}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
