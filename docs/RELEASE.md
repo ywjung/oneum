@@ -2,7 +2,7 @@
 
 기본 배포 형태는 직접 내려받는 `.dmg`(안에 `OnEum.app`)입니다. Mac App Store에 내는 준비는 [MAC_APP_STORE.md](MAC_APP_STORE.md)에 있고, 자동 업데이트는 범위 밖입니다. iPhone 앱을 App Store에 내는 절차는 [APP_STORE.md](APP_STORE.md)에, Android 앱을 Google Play에 내는 절차는 [PLAY_STORE.md](PLAY_STORE.md)에 있습니다.
 
-## 현재 상태 (2026-12-25, 버전 0.5.0: 빌드와 스토어 글을 준비함, 어느 스토어에도 아직 내지 않음. App Store에 나와 있는 것은 iPhone 0.4.0)
+## 현재 상태 (2026-12-25, 버전 0.5.0: iPhone과 Mac을 App Store 심사에 냄, 결과는 아직 모름. App Store에 나와 있는 것은 iPhone 0.4.0)
 | 단계 | 상태 |
 |---|---|
 | 재현 가능한 빌드·번들·DMG | 완료 (`scripts/package.sh --dmg`) |
@@ -27,7 +27,8 @@
 | 0.3.0의 스토어 제출 | 2026-12-02 — iPhone 0.3.0 (277) 업데이트 제출(자동 출시). Mac은 엿새째 심사 대기 중이던 0.2.0 (213)의 제출을 취소하고 0.3.0 (277)으로 다시 제출(자동 출시: Mac의 첫 출시가 0.3.0이 됨). Google Play는 0.3.0 (277)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. **iPhone 0.3.0은 2026-12-03(한국 시간 새벽)에 App Store에 나옴**, Play의 비공개 테스트도 승인됨. Mac 0.3.0은 다음 날 0.3.1로 바꿔 냄(docs/APP_STORE.md 16절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 15절) |
 | 0.3.1의 스토어 제출 | 2026-12-02 밤 — Google Play: 0.3.1 (296)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄. 2026-12-03 아침 — 서명 빌드 0.3.1 (298, 코드는 296과 같음)로 iPhone 업데이트 제출, Mac은 심사 대기 중이던 0.3.0 (277)의 제출을 취소하고 0.3.1 (298)로 다시 제출. 둘 다 자동 출시, 결과는 아직 보지 못함(docs/APP_STORE.md 17절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 16절) |
 | 0.4.0의 스토어 제출 | 2026-12-06 오후 — `main` `aeaa602`(빌드 470)를 GitHub에 올리고 네 플랫폼의 빌드를 만든 뒤: Google Play 0.4.0 (470)을 내부 테스트에 내고 비공개 테스트의 검토에 보냄(13분 뒤 나감). iPhone 업데이트 0.4.0 (470) 제출. Mac은 심사 대기 중이던 0.3.1 (298)의 제출을 취소하고 0.4.0 (470)으로 다시 제출(사용자의 선택). 둘 다 자동 출시. **iPhone 0.4.0은 2026-12-07(한국 시간)에 App Store에 나옴**(2026-12-25에 공개 조회로 확인), Mac의 결과는 아직 보지 못함(docs/APP_STORE.md 18절, docs/MAC_APP_STORE.md 3절, docs/PLAY_STORE.md 17절) |
-| 0.5.0의 준비 | 2026-12-25 — 사용자의 말("빌드 하고 머지하고 푸시하고 스토어 반영 준비까지 해줘")로 `main`에 합치고 GitHub에 올린 뒤 네 플랫폼의 빌드를 만듦(빌드 519: Mac은 ad-hoc 서명, Windows는 서명 없음, Android는 업로드 키; 스토어용으로 서명한 iPhone `.ipa`와 Mac App Store `.pkg`는 빌드 520; docs/TESTING.md "0.5.0 빌드 519"). 스토어 글은 초안까지(APP_STORE_LISTING.md, PLAY_STORE_LISTING.md). **스토어에 올리거나 심사에 내지 않았고, GitHub 릴리스도 만들지 않음** |
+| 0.5.0의 준비 | 2026-12-25 — 사용자의 말("빌드 하고 머지하고 푸시하고 스토어 반영 준비까지 해줘")로 `main`에 합치고 GitHub에 올린 뒤 네 플랫폼의 빌드를 만듦(빌드 519: Mac은 ad-hoc 서명, Windows는 서명 없음, Android는 업로드 키; 스토어용으로 서명한 iPhone `.ipa`와 Mac App Store `.pkg`는 빌드 520; docs/TESTING.md "0.5.0 빌드 519"). 스토어 글은 초안까지(APP_STORE_LISTING.md, PLAY_STORE_LISTING.md). |
+| 0.5.0의 스토어 제출 | 2026-12-25 아침 — 사용자의 말("Upload and submit")로 iPhone 0.5.0 (520)과, 19일째 대기 중이던 0.4.0을 꺼내고 Mac 0.5.0 (520)을 App Store 심사에 냄(둘 다 "심사 대기 중", 자동 출시; docs/APP_STORE.md 19절, docs/MAC_APP_STORE.md 3절). **Google Play에는 올리지 않았고, GitHub 릴리스도 만들지 않음** |
 
 서명·공증되지 않은 빌드를 정식 배포물로 취급하지 마세요. 다른 Mac에서는 Gatekeeper가 실행을 막습니다.
 

@@ -185,9 +185,9 @@ It is not a streaming service. You need music files of your own.
 • Open-source software (0BSD)
 ```
 
-## 업데이트 0.5.0의 "이 버전의 새로운 기능" (초안, 2026-12-25: 아직 넣지도 내지도 않음)
+## 업데이트 0.5.0의 "이 버전의 새로운 기능" (2026-12-25에 넣어 0.5.0 (520)과 함께 심사에 냄)
 
-0.4.0 (빌드 470) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.5.0). 첫 스캔이 모든 파일을 다시 읽는다는 것을 앞에 적었습니다. Mac은 첫 버전이 아직 심사 중이면 이 칸이 없습니다. 그 앞 버전들에 넣은 글은 아래에 있습니다.
+0.4.0 (빌드 470) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.5.0). 첫 스캔이 모든 파일을 다시 읽는다는 것을 앞에 적었습니다. Mac은 아직 첫 버전이라 이 칸이 없습니다. 그 앞 버전들에 넣은 글은 아래에 있습니다.
 
 <!-- field ko.whatsnew chars=4000 -->
 ```text
