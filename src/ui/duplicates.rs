@@ -6,7 +6,7 @@
 //! a desk and on a phone.
 use super::{Action, AppEvent, OneumApp, Toast, ToastAction, theme};
 use crate::i18n::format_time;
-use crate::library::duplicates::{Group, Kinship};
+use crate::library::duplicates::{Found, Group, Kinship};
 use crate::library::relink::Relinked;
 use crate::model::{Track, TrackId};
 use eframe::egui::{self, RichText, Sense};
@@ -17,6 +17,8 @@ pub(super) struct DuplicatesWindow {
     /// The groups, as of `found_at` (the library's generation they were looked for
     /// at); `None` while they are looked for the first time.
     groups: Option<Vec<Group>>,
+    /// How many more groups there are than those.
+    left_out: usize,
     found_at: Option<u64>,
     /// They are being looked for (again).
     looking: bool,
@@ -67,6 +69,7 @@ impl OneumApp {
     pub(super) fn open_duplicates(&mut self, song: Option<TrackId>) {
         self.duplicates = Some(DuplicatesWindow {
             groups: None,
+            left_out: 0,
             found_at: None,
             looking: false,
             chosen: song,
@@ -92,11 +95,14 @@ impl OneumApp {
         };
         window.looking = true;
         window.found_at = Some(generation);
-        self.edit(|library| Some(AppEvent::DuplicatesFound(library.duplicate_groups())));
+        // (The group that shows is found again, wherever it stands among the others.)
+        let asked = window.chosen;
+        self.edit(move |library| Some(AppEvent::DuplicatesFound(library.duplicate_groups(asked))));
     }
 
     /// The groups were found.
-    pub(super) fn duplicates_found(&mut self, groups: Vec<Group>) {
+    pub(super) fn duplicates_found(&mut self, found: Found) {
+        let Found { groups, left_out } = found;
         if let Some(window) = self.duplicates.as_mut() {
             window.looking = false;
             // (A song that went with the group it was in: the list shows.)
@@ -109,6 +115,7 @@ impl OneumApp {
                 window.from_top = true;
             }
             window.groups = Some(groups);
+            window.left_out = left_out;
         }
     }
 
@@ -171,6 +178,7 @@ impl OneumApp {
             .collect();
         serde_json::json!({
             "groups": groups,
+            "left_out": window.left_out,
             "chosen": window.chosen,
             "asking": window.asking,
             "looking": window.looking,
@@ -219,7 +227,9 @@ impl OneumApp {
         let touch = self.phone_mode;
         let modal = self.modal(ctx, egui::Id::unique("oneum-duplicates"));
         let width = 560.0_f32.min(ctx.content_rect().width() - if touch { 32.0 } else { 56.0 });
-        let around = if touch { 150.0 } else { 170.0 };
+        // (With the line that says that the list was cut, where it was.)
+        let around =
+            if touch { 150.0 } else { 170.0 } + if window.left_out > 0 { 36.0 } else { 0.0 };
         let room = if touch {
             let gap = super::dialogs::phone_dialog_gap(ctx);
             super::dialogs::phone_dialog_room(ctx, gap) - around
@@ -264,6 +274,11 @@ impl OneumApp {
                     ui.add(
                         egui::Label::new(RichText::new(s.dup_hint).small().color(dim(ui))).wrap(),
                     );
+                    if window.left_out > 0 {
+                        let cut = self.lang.duplicates_cut(groups.len(), window.left_out);
+                        let line = egui::Label::new(RichText::new(cut).small()).wrap();
+                        window.shown.push(("left-out".into(), ui.add(line).rect));
+                    }
                     ui.add_space(6.0);
                     let mut area = egui::ScrollArea::vertical()
                         .id_salt("duplicate-groups")

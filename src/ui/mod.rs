@@ -497,7 +497,7 @@ enum AppEvent {
     /// A missing song was linked to a file (or could not be).
     Relinked(Result<Box<crate::library::relink::Relinked>, LibraryError>),
     /// The songs that are in the library more than once were found.
-    DuplicatesFound(Vec<crate::library::duplicates::Group>),
+    DuplicatesFound(crate::library::duplicates::Found),
     /// Songs' album details were corrected (or could not be).
     Corrected(Result<Box<crate::library::correct::Corrected>, LibraryError>),
     /// A correction was taken back (with the albums that are gone by that: their keys,
@@ -1484,7 +1484,7 @@ impl OneumApp {
                 AppEvent::Relinked(Ok(linked)) => self.relinked(*linked),
                 AppEvent::Relinked(Err(error)) => self.relink_failed(&error),
                 AppEvent::RelinkUndone(linked, done) => self.relink_undone(linked, done),
-                AppEvent::DuplicatesFound(groups) => self.duplicates_found(groups),
+                AppEvent::DuplicatesFound(found) => self.duplicates_found(found),
                 AppEvent::Folded(Ok(folded)) => self.copy_folded(*folded),
                 AppEvent::Folded(Err(error)) => self.fold_failed(&error),
                 AppEvent::Corrected(Ok(done)) => self.corrected(*done),

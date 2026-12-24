@@ -243,7 +243,7 @@ fn songs_in_the_library_more_than_once_are_grouped_and_a_copy_folded() {
     library.fill_sound_prints();
     let files_before = files_of(&music);
 
-    let groups = library.duplicate_groups();
+    let groups = library.duplicate_groups(None).groups;
     assert_eq!(groups.len(), 1, "{groups:?}");
     let kin: Vec<Kinship> = groups[0].songs.iter().map(|(_, k)| *k).collect();
     assert_eq!(kin, [Kinship::First, Kinship::Copy, Kinship::OtherEdition]);
@@ -276,7 +276,7 @@ fn songs_in_the_library_more_than_once_are_grouped_and_a_copy_folded() {
             .all(|t| t.path != copy.path),
         "the copy's file is passed by"
     );
-    assert_eq!(library.duplicate_groups()[0].songs.len(), 2);
+    assert_eq!(library.duplicate_groups(None).groups[0].songs.len(), 2);
 
     library.unlink(&folded).expect("taken back");
     let back = library.track(copy.id).expect("back");
@@ -285,7 +285,7 @@ fn songs_in_the_library_more_than_once_are_grouped_and_a_copy_folded() {
     assert!(!kept.favorite && kept.rating == 0, "{kept:?}");
     rescan(&library);
     assert!(library.track(copy.id).is_some(), "it stays after a scan");
-    assert_eq!(library.duplicate_groups()[0].songs.len(), 3);
+    assert_eq!(library.duplicate_groups(None).groups[0].songs.len(), 3);
     assert_eq!(files_of(&music), files_before, "no file was touched");
 }
 

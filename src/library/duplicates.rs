@@ -9,7 +9,8 @@ use crate::model::{Track, TrackId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// The most groups that are listed (the first ones, by artist and title).
+/// The most groups that are listed (the first ones, by artist and title; and the one
+/// that is asked for).
 pub const MAX_GROUPS: usize = 2_000;
 /// Two files whose lengths are no further apart than this hold the same recording
 /// where nothing else tells them apart.
@@ -28,6 +29,15 @@ pub enum Kinship {
     OtherFormat,
     /// Another edition of the song: a live recording, a remaster, another version.
     OtherEdition,
+}
+
+/// The songs that are in the library more than once, as they are shown.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    /// The first [`MAX_GROUPS`] of the groups, and the one that was asked for.
+    pub groups: Vec<Group>,
+    /// How many more there are.
+    pub left_out: usize,
 }
 
 /// Songs that are one song, the best sounding first.
@@ -180,7 +190,6 @@ pub fn groups(tracks: &[Arc<Track>], print: impl Fn(TrackId) -> Option<[u8; 16]>
         .filter(|(_, songs)| songs.len() > 1)
         .collect();
     groups.sort_by(|a, b| a.0.cmp(&b.0));
-    groups.truncate(MAX_GROUPS);
     groups
         .into_iter()
         .map(|(_, mut songs)| {
@@ -215,13 +224,25 @@ pub fn groups(tracks: &[Arc<Track>], print: impl Fn(TrackId) -> Option<[u8; 16]>
         .collect()
 }
 
+/// Keeps the first [`MAX_GROUPS`] of the groups, and that of the song that is asked for
+/// wherever it stands. Says how many were cut.
+fn cut(groups: &mut Vec<Group>, asked: Option<TrackId>) -> usize {
+    let mut rest = groups.split_off(groups.len().min(MAX_GROUPS));
+    let has_asked = |group: &Group| group.songs.iter().any(|(song, _)| Some(song.id) == asked);
+    if let Some(at) = rest.iter().position(has_asked) {
+        groups.push(rest.remove(at));
+    }
+    rest.len()
+}
+
 impl Library {
-    /// The songs that are in the library more than once (see [`groups`]). Reads
-    /// the database (the prints of the songs that are grouped): not for the UI
-    /// thread.
-    pub fn duplicate_groups(&self) -> Vec<Group> {
+    /// The songs that are in the library more than once (see [`groups`]); of more
+    /// groups than are shown at once the first ones, and that of `asked`. Reads the
+    /// database (the prints of the songs that are grouped): not for the UI thread.
+    pub fn duplicate_groups(&self, asked: Option<TrackId>) -> Found {
         let snapshot = self.snapshot();
-        let grouped = groups(&snapshot.tracks, |_| None);
+        let mut grouped = groups(&snapshot.tracks, |_| None);
+        let left_out = cut(&mut grouped, asked);
         let ids: Vec<TrackId> = grouped
             .iter()
             .flat_map(|group| group.songs.iter().map(|(song, _)| song.id))
@@ -236,7 +257,10 @@ impl Library {
             .into_iter()
             .flat_map(|group| group.songs.into_iter().map(|(song, _)| song))
             .collect();
-        groups(&songs, |id| prints.get(&id).copied())
+        Found {
+            groups: groups(&songs, |id| prints.get(&id).copied()),
+            left_out,
+        }
     }
 
     /// Takes the song `gone` out of the library, as a copy of `keep`: `keep` takes
@@ -326,6 +350,35 @@ mod tests {
             "love me do - from the film"
         );
         assert_eq!(title_core("(Live)"), "(live)");
+    }
+
+    #[test]
+    fn the_group_that_is_asked_for_is_found_wherever_it_stands() {
+        let pairs = |n: usize| -> Vec<Arc<Track>> {
+            (0..n * 2)
+                .map(|i| {
+                    song(
+                        i as TrackId,
+                        &format!("Song {:05}", i / 2),
+                        "FLAC",
+                        1_000,
+                        1,
+                    )
+                })
+                .collect()
+        };
+        let found = |n: usize, asked: Option<TrackId>| {
+            let mut groups = groups(&pairs(n), |_| None);
+            let left_out = cut(&mut groups, asked);
+            let last = groups.last().expect("there").songs[0].0.id / 2;
+            (groups.len(), last as usize, left_out)
+        };
+        assert_eq!(found(MAX_GROUPS, None), (MAX_GROUPS, MAX_GROUPS - 1, 0));
+        let many = MAX_GROUPS + 3;
+        assert_eq!(found(many, None), (MAX_GROUPS, MAX_GROUPS - 1, 3));
+        assert_eq!(found(many, Some(7)), (MAX_GROUPS, MAX_GROUPS - 1, 3));
+        let last_song = (many * 2 - 1) as TrackId;
+        assert_eq!(found(many, Some(last_song)), (MAX_GROUPS + 1, many - 1, 2));
     }
 
     #[test]

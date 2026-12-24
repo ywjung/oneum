@@ -1677,6 +1677,32 @@ impl Lang {
         parts.join(" · ")
     }
 
+    /// The list of the duplicates window is cut: how many it has, and how many not.
+    pub fn duplicates_cut(self, listed: usize, left_out: usize) -> String {
+        let (listed, more) = (group_digits(listed), group_digits(left_out));
+        match self {
+            Lang::Ko => format!("{listed}개만 보여 줍니다. {more}개가 더 있습니다."),
+            Lang::En if left_out == 1 => format!("Showing {listed}. There is 1 more."),
+            Lang::En => format!("Showing {listed}. There are {more} more."),
+        }
+    }
+
+    /// More songs were chosen for the correction window than it takes at once.
+    pub fn correct_left_out(self, taken: usize, left_out: usize) -> String {
+        let (taken, more) = (group_digits(taken), group_digits(left_out));
+        match self {
+            Lang::Ko => {
+                format!("한 번에 {taken}곡까지 고칠 수 있어 나머지 {more}곡은 바뀌지 않습니다.")
+            }
+            Lang::En if left_out == 1 => {
+                format!("At most {taken} songs at once: the other song is not changed.")
+            }
+            Lang::En => {
+                format!("At most {taken} songs at once: the other {more} are not changed.")
+            }
+        }
+    }
+
     /// The songs the correction window was opened for.
     pub fn correct_songs(self, count: usize) -> String {
         match self {

@@ -15,6 +15,9 @@ use std::sync::Arc;
 
 /// The most songs the window takes at once.
 pub(super) const MAX_SONGS: usize = 5_000;
+/// The room that is kept for the line that says how many songs were left out (two
+/// lines of small text on a phone).
+const LEFT_OUT_HEIGHT: f32 = 36.0;
 /// The most songs whose change is listed (the rest are counted).
 const MAX_LISTED: usize = 300;
 
@@ -165,9 +168,24 @@ impl Done {
     }
 }
 
+/// The songs the window takes of those it is opened for (songs that are not in the
+/// library cannot be corrected), and how many of the library's it leaves out because
+/// they are more than it takes at once.
+fn songs_taken(songs: Vec<TrackId>, in_library: impl Fn(TrackId) -> bool) -> (Vec<TrackId>, usize) {
+    let mut taken: Vec<TrackId> = songs
+        .into_iter()
+        .filter(|id| *id >= 0 && in_library(*id))
+        .collect();
+    let left_out = taken.len().saturating_sub(MAX_SONGS);
+    taken.truncate(MAX_SONGS);
+    (taken, left_out)
+}
+
 /// The window while it is open.
 pub(super) struct CorrectWindow {
     songs: Vec<TrackId>,
+    /// How many more songs it was opened for than it takes.
+    left_out: usize,
     /// The details that can be corrected of these songs.
     fields: Vec<Field>,
     /// The change asked for, and the lines it makes (made again when it changes).
@@ -261,11 +279,7 @@ impl OneumApp {
     /// Opens the window for these songs (songs of media servers are left out: they
     /// are not the library's).
     pub(super) fn open_correct(&mut self, songs: Vec<TrackId>) {
-        let songs: Vec<TrackId> = songs
-            .into_iter()
-            .filter(|id| *id >= 0 && self.snapshot.get(*id).is_some())
-            .take(MAX_SONGS)
-            .collect();
+        let (songs, left_out) = songs_taken(songs, |id| self.snapshot.get(id).is_some());
         if songs.is_empty() {
             return;
         }
@@ -288,6 +302,7 @@ impl OneumApp {
         self.correct = Some(CorrectWindow {
             fields,
             songs,
+            left_out,
             preview: None,
             applying: false,
             from_album,
@@ -450,6 +465,7 @@ impl OneumApp {
         let mut state = serde_json::json!({
             "shown": shown,
             "songs": window.songs,
+            "left_out": window.left_out,
             "lines": lines,
             "changed": changed,
             "applying": window.applying,
@@ -481,7 +497,12 @@ impl OneumApp {
         let width = 560.0_f32.min(ctx.content_rect().width() - if touch { 32.0 } else { 56.0 });
         // The fields and the songs that change scroll together: the heading, the note
         // and the buttons stay.
-        let around = if touch { 210.0 } else { 180.0 };
+        let around = if touch { 210.0 } else { 180.0 }
+            + if window.left_out > 0 {
+                LEFT_OUT_HEIGHT
+            } else {
+                0.0
+            };
         let room = if touch {
             let gap = super::dialogs::phone_dialog_gap(ctx);
             super::dialogs::phone_dialog_room(ctx, gap) - around
@@ -511,6 +532,11 @@ impl OneumApp {
                 )
                 .wrap(),
             );
+            if window.left_out > 0 {
+                let words = self.lang.correct_left_out(songs, window.left_out);
+                let line = egui::Label::new(RichText::new(words).small()).wrap();
+                window.shown.push(("left-out".into(), ui.add(line).rect));
+            }
             ui.add_space(8.0);
             let modes = [
                 (Mode::Keep, s.correct_keep),
@@ -722,12 +748,26 @@ mod tests {
     fn window(fields: Vec<Field>) -> CorrectWindow {
         CorrectWindow {
             songs: vec![1],
+            left_out: 0,
             fields,
             preview: None,
             applying: false,
             from_album: None,
             shown: Vec::new(),
         }
+    }
+
+    /// More songs than the window takes at once are not left out without a word; songs
+    /// that are not the library's are none of them.
+    #[test]
+    fn songs_beyond_what_the_window_takes_are_counted() {
+        let all = |_| true;
+        let count = |(taken, left_out): (Vec<TrackId>, usize)| (taken.len(), left_out);
+        let most = MAX_SONGS as TrackId;
+        assert_eq!(count(songs_taken((0..most).collect(), all)), (MAX_SONGS, 0));
+        let more: Vec<TrackId> = (-3..most + 2).collect();
+        assert_eq!(count(songs_taken(more.clone(), all)), (MAX_SONGS, 2));
+        assert_eq!(count(songs_taken(more, |id| id < 7)), (7, 0));
     }
 
     /// The pins follow the albums on a correction and on its way back, also where two
