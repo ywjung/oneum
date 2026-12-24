@@ -28,7 +28,7 @@ The name is the Korean word **온음** ("on-eum"): a whole, unaltered sound, and
 - Lyrics from the internet (optional, off unless switched on): for songs whose file has no synced lyrics, looked up on LRCLIB by the song's title, artist, album and length, and nothing else.
 - Duplicates and other editions: copies of one file, the same recording in another format and other editions (live, remastered) side by side, to listen to and to take a copy out of the library (the song that stays takes over its record; it can be taken back).
 - A song whose tag names several artists is on the page of each, and the albums an artist appears on (`feat.`) come after the artist's own. Composers, conductors and works can be searched for.
-- Correcting song details (title, artist, album, album artist, genre, year, disc number and track number, of one song or of many): what changes is shown first, it can be taken back, and corrections are kept in the library only (files are left as they are).
+- Correcting song details (title, artist, album, album artist, genre, year, disc number and track number, of one song or of many; title and track number one song at a time): what changes is shown first, it can be taken back, and corrections are kept in the library only (files are left as they are).
 - Sound settings per output device (optional, macOS and Windows): a device that is given settings of its own keeps its equalizer, headphone correction, crossfeed, virtual speakers, room correction and output quality apart, and when the device changes its settings are in place before any sound goes out through it.
 - Optional output quality settings: set the device to the song's sample rate and play without resampling, exclusive output, memory playback. Dither is added only where an integer device needs it.
 - Where resampling is needed it is flat to 20 kHz (±0.001 dB; the measurements are in docs/ARCHITECTURE.md), and peaks above full scale are held down for that moment instead of being clipped (peak protection).
@@ -74,7 +74,7 @@ What differs there (a menu bar inside the window, Ctrl shortcuts, features that 
 
 ## iPhone
 
-The iPhone app is on the App Store (free, iOS 16 or later, now 0.2.0): **[OnEum on the App Store](https://apps.apple.com/app/id6838073525)**. It is not on the App Store of France, mainland China and the member states of the EU.
+The iPhone app is on the App Store (free, iOS 16 or later, now 0.4.0): **[OnEum on the App Store](https://apps.apple.com/app/id6838073525)**. It is not on the App Store of France, mainland China and the member states of the EU.
 
 To build and run it from source:
 
@@ -95,7 +95,7 @@ The team to sign with is taken from the development certificate in the keychain.
 The iPhone has screens of its own: tabs for the library, search, playlists and settings; a player that shows the cover, the lyrics, the VU meters with the spectrum, or the queue; pins, sorting, choosing several songs at once, reordering playlists and the queue by dragging, smart playlists, song info with credits and the signal path, the file check, the equalizer and headphone correction; playback in the background; searching inside a list; linking a folder in iCloud Drive or on a plugged-in drive without copying it; output at the song's sample rate (asked of the iPhone); importing an Apple Music library; widgets for the Home Screen and the Lock Screen; landscape.
 Not there: choosing an output device and exclusive output (the iPhone decides), the menu bar and keyboard shortcuts, the choice of list columns, and screens made for the iPad.
 
-**The iPhone version is verified in the iOS 27.0 Simulator. On a real iPhone (iOS 27.2.1) the screens of the build that is on the App Store (0.1.0) have been seen: the library, playing, the player, the equalizer, search and Control Center. Sound, the Lock Screen, earphone buttons, linked folders, and the 0.2.0 that is in the store now have not been checked by us on a real iPhone.**
+**The iPhone version is verified in the iOS 27.0 Simulator. On a real iPhone (iOS 27.2.1) the screens of the build that is on the App Store (0.1.0) have been seen: the library, playing, the player, the equalizer, search and Control Center. Sound, the Lock Screen, earphone buttons, linked folders, and the versions since then (0.4.0 is in the store now) have not been checked by us on a real iPhone.**
 Usage: [docs/USER_GUIDE_IOS.en.md](docs/USER_GUIDE_IOS.en.md). What differs and what was verified: [docs/adr/0002-iphone.md](docs/adr/0002-iphone.md) and the "iPhone" section of [docs/TESTING.md](docs/TESTING.md) (both Korean).
 
 ## Android
