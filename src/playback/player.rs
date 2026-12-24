@@ -2782,6 +2782,28 @@ impl<H: PlayerHost> Player<H> {
             self.save_session(false);
             return;
         }
+        // The song that is heard was decoded to its end, and it is one behind it that
+        // nothing comes of (the decode thread is at that one).
+        let behind = chain
+            .segments
+            .front()
+            .and_then(|heard| chain.slot.at().filter(|at| *at != heard.item_id));
+        if let Some(stuck) = behind {
+            let track = self.queue.items().iter().find(|i| i.id == stuck);
+            let track = track.map(|item| item.track);
+            tracing::warn!(?track, "no audio from the next track; skipping");
+            // The feed ends there, as if the file had been found not to open: the song
+            // before it was heard to its end, and playback goes on behind the file.
+            if let Some(chain) = self.chain.as_mut() {
+                chain.failed = Some(stuck);
+            }
+            // (Taken out of the queue meanwhile: nothing that is told of any more.)
+            if let Some(track) = track {
+                self.note_failure(track, PlaybackErrorKind::FileUnreadable);
+            }
+            self.on_drained();
+            return;
+        }
         let item = chain
             .segments
             .front()

@@ -1904,21 +1904,26 @@ fn position_and_volume_changed_while_paused_are_saved() {
     assert_eq!(saved(&rig).volume, 0.25);
 }
 
-// (Where there are FIFOs: Windows has no file that can be made to hang this way.)
+/// A host whose track `STUCK` is a file that never opens. Opening a FIFO for reading
+/// blocks until somebody writes: a stand-in for a read stuck on a dead network or USB
+/// drive.
 #[cfg(unix)]
-#[test]
-fn a_file_that_never_opens_is_skipped_after_the_stall_timeout() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    // Opening a FIFO for reading blocks until somebody writes: a stand-in for a read
-    // stuck on a dead network or USB drive.
+fn stuck_host(dir: &tempfile::TempDir) -> TestHost {
     let fifo = dir.path().join("stuck.wav");
     let made = std::process::Command::new("mkfifo")
         .arg(&fifo)
         .status()
         .expect("mkfifo runs");
     assert!(made.success());
-    let host = TestHost::new().with_track(STUCK, fifo, 1000);
-    let rig = Rig::start_with(host, Duration::from_millis(300));
+    TestHost::new().with_track(STUCK, fifo, 1000)
+}
+
+// (Where there are FIFOs: Windows has no file that can be made to hang this way.)
+#[cfg(unix)]
+#[test]
+fn a_file_that_never_opens_is_skipped_after_the_stall_timeout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rig = Rig::start_with(stuck_host(&dir), Duration::from_millis(300));
     rig.send(play(&[STUCK, A], 0));
     let s = rig.wait("skips the stuck file", |s| {
         Rig::track(s) == Some(A) && s.state == PlayState::Playing
@@ -1932,6 +1937,53 @@ fn a_file_that_never_opens_is_skipped_after_the_stall_timeout() {
     );
     rig.wait("end", |s| s.state == PlayState::Ended);
     assert_eq!(rig.host.plays(), vec![A]);
+}
+
+/// The file that hangs is the one that is skipped, and not the song before it, which
+/// has just been heard to its end. (That one was once told to be unreadable: the file
+/// that hung was tried after it, for as long again, and told as a second failure. Two
+/// songs, of which the second hung, then ended in "too many failures".)
+#[cfg(unix)]
+#[test]
+fn a_file_that_hangs_after_a_song_is_skipped_and_not_the_song_that_was_heard() {
+    let skipped = Some(Notice::TrackSkipped {
+        track_id: STUCK,
+        kind: PlaybackErrorKind::FileUnreadable,
+    });
+    // (With crossfade the end of the first song is held to be mixed with the file
+    // that never comes: it is heard all the same.)
+    for crossfade_secs in [0, 4] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut host = stuck_host(&dir);
+        host.tracks.get_mut(&STUCK).expect("track").album_key = 7;
+        let rig = Rig::start_with(host, Duration::from_millis(1_500));
+        rig.send(Command::SetCrossfade(crossfade_secs));
+        rig.wait("crossfade is set", |s| s.crossfade_secs == crossfade_secs);
+        rig.send(play(&[A, STUCK, B], 0));
+        let s = rig.wait("goes on behind the stuck file", |s| {
+            Rig::track(s) == Some(B) && s.state == PlayState::Playing
+        });
+        assert_eq!(s.notice, skipped);
+        assert_eq!(s.notice_seq, 1, "one file failed, and that is told once");
+        rig.wait("end", |s| s.state == PlayState::Ended);
+        assert_eq!(rig.host.plays(), vec![A, B]);
+        let frames = rig.audio.lock().expect("lock")[0].1.len() / 2;
+        // (All but the last millisecond and a half: that is in the peak limiter, which
+        // looks ahead, and goes with the feed.)
+        assert!(
+            (44_000..=44_100).contains(&frames),
+            "all of the first song was heard: {frames} frames"
+        );
+
+        // Nothing behind it: the queue is over, and one bad file is not too many.
+        rig.send(play(&[A, STUCK], 0));
+        let s = rig.wait("the queue is over", |s| {
+            matches!(s.state, PlayState::Ended | PlayState::Error) && s.notice_seq > 1
+        });
+        assert_eq!(s.state, PlayState::Ended);
+        assert_eq!((s.notice, s.notice_seq), (skipped.clone(), 2));
+        assert_eq!(rig.host.plays(), vec![A, B, A]);
+    }
 }
 
 /// A file that gives a first moment of sound and then nothing more (a server that

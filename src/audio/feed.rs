@@ -19,7 +19,7 @@ use crate::model::{ReplayGainTags, TrackId};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,13 +35,30 @@ const RING_FULL_SLEEP: Duration = Duration::from_millis(10);
 /// The decode thread waits for at least this much room (in seconds of audio) before
 /// writing again, instead of trickling a few frames in after every sleep.
 const RING_REFILL_SECONDS: f64 = 0.1;
-/// Memory playback: how often the decode thread looks whether the next track can be
-/// loaded ahead.
+/// How often the decode thread looks whether the next track can be opened or loaded
+/// ahead.
 const PRELOAD_CHECK: Duration = Duration::from_millis(250);
+/// Crossfade: how much earlier than its end is needed the file of the track that is to
+/// be mixed with it is opened. Time for a drive to spin up or a share to answer, and
+/// not so long that a file is kept open all through a long track.
+const OPEN_AHEAD_MS: u64 = 20_000;
+/// Crossfade: a track that is not open yet when the end of the one before it is decoded
+/// is waited for while the ring holds more than this (in seconds of audio)…
+const RING_LOW_SECONDS: f64 = 0.3;
+/// …and at least this long. (After a seek to the end of a song there may be next to
+/// nothing in the ring, and a file that is there opens in a few milliseconds.)
+const OPEN_WAIT: Duration = Duration::from_millis(500);
+/// How often it is looked meanwhile whether the feed is still wanted.
+const OPEN_LOOK: Duration = Duration::from_millis(5);
 
 /// Unit tests only: a feed whose first request has this item id panics while decoding.
 #[cfg(test)]
 pub(crate) const TEST_PANIC_ITEM: u64 = 0x0DEC_0DE0_DEAD;
+
+/// Unit tests only: a file whose name begins with this takes as many milliseconds to
+/// be opened as the rest of its name says.
+#[cfg(test)]
+const TEST_OPENS_AFTER: &str = "opens_after_";
 
 /// What to play: enough for the decode thread to work without touching the library.
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +183,10 @@ impl NextSlot {
         if let Ok(mut slot) = self.0.lock() {
             slot.at = Some(item_id);
         }
+    }
+    /// The item the decode thread is at, once a feed has taken the slot.
+    pub fn at(&self) -> Option<u64> {
+        self.0.lock().ok()?.at
     }
     /// How much of the end of the current track is to be held back for the track that
     /// follows, in milliseconds: for as long as that one is mixed with it (0: not at
@@ -441,7 +462,8 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     written: Arc<AtomicU64>,
-    /// Memory playback: the track after the current one, being opened and loaded ahead.
+    /// The track after the current one, being opened (and with memory playback loaded)
+    /// ahead.
     preload: Option<Preload>,
     /// Memory playback: turns true when the current track is entirely in memory.
     current_load: Option<LoadCompletion>,
@@ -459,42 +481,107 @@ struct Worker {
 /// thread must go on feeding the track that is playing meanwhile.
 struct Preload {
     path: PathBuf,
-    /// The opened file, once: `None` inside when it is not suited or could not be opened.
-    opened: Receiver<Option<FileInMemory>>,
+    opened: Receiver<OpenedAhead>,
+    /// What came of it, once it has come.
+    come: Option<OpenedAhead>,
+}
+
+/// What came of opening a file ahead.
+enum OpenedAhead {
+    /// The file, being read into memory.
+    File(FileInMemory),
+    /// Without memory playback: the file as it is decoded, or why it could not be opened.
+    Decoder(Result<TrackDecoder, PlaybackError>),
+    /// Nothing: the file is not suited for memory playback or could not be opened, or
+    /// the thread that opened it ended without a word.
+    Nothing,
 }
 
 impl Preload {
-    fn start(path: &std::path::Path) -> Option<Self> {
+    /// Begins to open `path`: for memory playback (`memory`; a track of a media server
+    /// is read into memory in any case), or to be decoded as it is read.
+    fn start(path: &std::path::Path, memory: bool) -> Option<Self> {
         let (tx, opened) = channel();
         let target = path.to_path_buf();
         std::thread::Builder::new()
             .name("oneum-preopen".into())
             .spawn(move || {
+                #[cfg(test)]
+                if let Some(ms) = target
+                    .file_stem()
+                    .and_then(|name| name.to_str()?.strip_prefix(TEST_OPENS_AFTER)?.parse().ok())
+                {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
                 // A failure is not reported from here: the track is opened again when
                 // its turn comes, and fails then if it is still unreadable.
-                let opened = match crate::model::http_address(&target) {
+                let file = match crate::model::http_address(&target) {
                     // A track of a media server: connected to, and loaded if it fits.
                     Some(url) => super::remote::RemoteFile::open(url)
                         .ok()
                         .and_then(|file| file.into_memory(Budget::global()).ok()),
+                    None if !memory => {
+                        let _ = tx.send(OpenedAhead::Decoder(TrackDecoder::open(&target)));
+                        return;
+                    }
                     // A track of a CUE sheet loads the sheet's audio file.
                     None => {
                         let file = crate::library::cue::real_file(&target);
                         FileInMemory::start(&file).ok().flatten()
                     }
                 };
-                let _ = tx.send(opened);
+                let _ = tx.send(file.map_or(OpenedAhead::Nothing, OpenedAhead::File));
             })
             .ok()?;
         Some(Self {
             path: path.to_path_buf(),
             opened,
+            come: None,
         })
     }
 
+    /// Whether it is known what came of it, now or within `up_to`.
+    fn has_come(&mut self, up_to: Duration) -> bool {
+        if self.come.is_none() {
+            self.come = match self.opened.recv_timeout(up_to) {
+                Ok(ahead) => Some(ahead),
+                Err(RecvTimeoutError::Disconnected) => Some(OpenedAhead::Nothing),
+                Err(RecvTimeoutError::Timeout) => None,
+            };
+        }
+        self.come.is_some()
+    }
+
+    /// Whether the file has been found not to open, by now.
+    fn has_failed(&mut self) -> bool {
+        self.has_come(Duration::ZERO) && matches!(self.come, Some(OpenedAhead::Decoder(Err(_))))
+    }
+
     /// The file, if it has been opened by now and is suited for memory playback.
-    fn take(self) -> Option<FileInMemory> {
-        self.opened.try_recv().ok().flatten()
+    fn file(mut self) -> Option<FileInMemory> {
+        self.has_come(Duration::ZERO);
+        match self.come {
+            Some(OpenedAhead::File(file)) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The decoder, or why there is none, as soon as that is known: a file that does
+    /// not open here would not open anywhere else. Not waited for once the feed is
+    /// given up (`cancel`). `None`: the thread has nothing to say of it.
+    fn decoder(mut self, cancel: &AtomicBool) -> Option<Result<TrackDecoder, PlaybackError>> {
+        while !self.has_come(RING_FULL_SLEEP) {
+            if cancel.load(Ordering::Relaxed) {
+                return Some(Err(PlaybackError {
+                    kind: PlaybackErrorKind::FileUnreadable,
+                    detail: "given up before it was open".into(),
+                }));
+            }
+        }
+        match self.come {
+            Some(OpenedAhead::Decoder(opened)) => Some(opened),
+            _ => None,
+        }
     }
 }
 
@@ -512,7 +599,7 @@ impl Worker {
                 .preload
                 .take()
                 .filter(|p| p.path == req.path)
-                .and_then(Preload::take);
+                .and_then(Preload::file);
             // What a feed before this one took into memory of this very track (it
             // was fed anew: a seek, the next round of a section, another setting)
             // is read on, and not asked of the server from its first byte again.
@@ -539,10 +626,12 @@ impl Worker {
             };
         }
         if !self.params.memory {
-            // (What was loaded ahead for a server's track that did not get its turn.)
-            self.preload = None;
+            // (What was opened ahead may be a track that did not get its turn.)
+            let ahead = self.preload.take().filter(|p| p.path == req.path);
             self.params.kept.clear(self.params.epoch);
-            return TrackDecoder::open(&req.path);
+            return ahead
+                .and_then(|p| p.decoder(&self.cancel))
+                .unwrap_or_else(|| TrackDecoder::open(&req.path));
         }
         // What is decided about the track after the one opened now is decided again.
         self.next_in_memory = None;
@@ -556,7 +645,7 @@ impl Worker {
             .preload
             .take()
             .filter(|p| p.path == req.path)
-            .and_then(Preload::take);
+            .and_then(Preload::file);
         // The same file as the track before (a CUE sheet's), or the one a feed
         // before this one has in memory of this very track (see above).
         let same_file = self
@@ -590,56 +679,89 @@ impl Worker {
         }
     }
 
-    /// Memory playback: once the current track is in memory, start loading the one the
-    /// controller has announced to follow (on a thread of its own, see [`Preload`]). One
-    /// file is read at a time, and the disk is
-    /// used long before the track boundary: a drive that went to sleep during a long
-    /// track has the whole track to wake up.
-    fn preload_next(&mut self) {
+    /// Opens the track the controller has announced to follow ahead of its turn, on a
+    /// thread of its own (see [`Preload`]). `left_ms`: how much of the current track is
+    /// still to be decoded, where that is known.
+    ///
+    /// Memory playback: once the current track is in memory. One file is read at a time,
+    /// and the disk is used long before the track boundary: a drive that went to sleep
+    /// during a long track has the whole track to wake up.
+    ///
+    /// A track that is to be mixed with the end of this one: shortly before that end is
+    /// needed. (One that follows without a fade is opened in its turn: what is decoded
+    /// of this one is in the ring by then, and plays meanwhile.)
+    fn preload_next(&mut self, left_ms: Option<u64>) {
         if self.last_preload_check.elapsed() < PRELOAD_CHECK {
             return;
         }
         // (Looked at this often, whatever is found: what follows is asked for under a
         // lock, and this runs for every block that is decoded.)
         self.last_preload_check = Instant::now();
-        // Memory playback, or the next track is one of a media server: that one is
-        // connected to (and loaded) before its turn whatever the setting says, so
-        // that the music does not wait for the network at the end of this track.
-        let remote_next = matches!(
-            self.params.next.peek(),
-            NextTrack::Track(next) if crate::model::http_address(&next.path).is_some()
-        );
-        if !self.params.memory && !remote_next {
-            return;
-        }
-        if self.current_load.as_ref().is_some_and(|c| !c.is_complete()) {
-            return;
-        }
         match self.params.next.peek() {
             NextTrack::Track(next) => {
-                // Once per track that is announced: a file that cannot be loaded ahead
-                // (too large, unreadable) is not tried again and again.
-                let decided = self.preload.as_ref().is_some_and(|p| p.path == next.path)
-                    || self.next_in_memory.as_ref() == Some(&next.path);
-                if decided {
-                    return;
-                }
-                // The next track of the same CUE sheet's file: it is in memory already.
-                let in_memory = crate::library::cue::sheet_of(&next.path).is_some()
-                    && self.current_file.as_ref().is_some_and(|(path, _)| {
-                        *path == crate::library::cue::real_file(&next.path).as_ref()
-                    });
-                if in_memory {
-                    self.preload = None;
-                    self.next_in_memory = Some(next.path.clone());
+                // Memory playback, or the next track is one of a media server: that one
+                // is connected to (and loaded) before its turn whatever the setting
+                // says, so that the music does not wait for the network at the end of
+                // this track.
+                let loads = self.params.memory || crate::model::http_address(&next.path).is_some();
+                let due = if loads {
+                    self.current_load.as_ref().is_none_or(|c| c.is_complete())
                 } else {
-                    self.preload = Preload::start(&next.path);
+                    let ahead = u64::from(next.crossfade_ms) + HOLD_AHEAD_MS + OPEN_AHEAD_MS;
+                    next.crossfade_ms > 0 && left_ms.is_none_or(|left| left <= ahead)
+                };
+                if due {
+                    self.open_ahead(&next);
                 }
             }
             NextTrack::End => self.preload = None,
             // Not decided yet (or already taken): keep what is there.
             NextTrack::Pending => {}
         }
+    }
+
+    /// Begins to open `next` ahead of its turn, unless that was begun already.
+    fn open_ahead(&mut self, next: &TrackRequest) {
+        // Once per track that is announced: a file that cannot be loaded ahead (too
+        // large, unreadable) is not tried again and again.
+        let decided = self.preload.as_ref().is_some_and(|p| p.path == next.path)
+            || self.next_in_memory.as_ref() == Some(&next.path);
+        if decided {
+            return;
+        }
+        // The next track of the same CUE sheet's file: it is in memory already.
+        let in_memory = crate::library::cue::sheet_of(&next.path).is_some()
+            && self.current_file.as_ref().is_some_and(|(path, _)| {
+                *path == crate::library::cue::real_file(&next.path).as_ref()
+            });
+        if in_memory {
+            self.preload = None;
+            self.next_in_memory = Some(next.path.clone());
+        } else {
+            self.preload = Preload::start(&next.path, self.params.memory);
+        }
+    }
+
+    /// Whether `next`, which is to be mixed with the end of the track that was just
+    /// decoded, is open, or is so before the ring runs low. That end is held back for
+    /// it, seconds of music that nobody hears while the file is waited for: it is
+    /// waited for only as long as there is something else to play.
+    fn opens_in_time(&mut self, next: &TrackRequest) -> bool {
+        // (A track so short that it was not looked at while it was decoded.)
+        self.open_ahead(next);
+        let low = (f64::from(self.params.out_rate) * RING_LOW_SECONDS) as usize * 2;
+        let since = Instant::now();
+        // (Without a file being opened: it is in memory, or no thread can be had.)
+        while let Some(ahead) = self.preload.as_mut() {
+            if ahead.has_come(OPEN_LOOK) {
+                break;
+            }
+            let in_ring = self.producer.buffer().capacity() - self.producer.slots();
+            if self.cancelled() || (in_ring < low && since.elapsed() >= OPEN_WAIT) {
+                return false;
+            }
+        }
+        true
     }
 
     fn cancelled(&self) -> bool {
@@ -707,11 +829,18 @@ impl Worker {
         self.push_all(ready).then_some((ready.len() / 2) as u64)
     }
 
-    fn wait_next(&self) -> Option<TrackRequest> {
+    fn wait_next(&mut self) -> Option<TrackRequest> {
         let deadline = Instant::now() + NEXT_WAIT;
         loop {
             match self.params.next.take() {
-                NextTrack::Track(req) => return Some(req),
+                NextTrack::Track(req) => {
+                    // What did not open ahead is tried once more now that its turn has
+                    // come: a share may have come back since.
+                    if self.preload.as_mut().is_some_and(Preload::has_failed) {
+                        self.preload = None;
+                    }
+                    return Some(req);
+                }
                 NextTrack::End => return None,
                 NextTrack::Pending => {
                     if self.cancelled() || Instant::now() >= deadline {
@@ -1171,7 +1300,7 @@ impl Worker {
                     self.params.first.item_id != TEST_PANIC_ITEM,
                     "test: decoder panic"
                 );
-                self.preload_next();
+                self.preload_next(left_ms(&info, begun_at, taken, speed));
                 let mut last = false;
                 match dec.next(&mut decoded) {
                     Ok(true) => {}
@@ -1289,7 +1418,19 @@ impl Worker {
                 Some(next) => next,
                 None => self.wait_next(),
             };
-            let mix_ms = next.as_ref().map_or(0, |next| next.crossfade_ms);
+            let mut mix_ms = next.as_ref().map_or(0, |next| next.crossfade_ms);
+            // A song that is not open when the ring runs low is not mixed in: the end
+            // of this one, which is held back for it, is played as it is, and the song
+            // follows whenever it opens. (Opened by this thread with that end in its
+            // hands, a drive that had to spin up silenced the end of the song for as
+            // long as it took.)
+            if mix_ms > 0
+                && opened.is_none()
+                && let Some(next) = &next
+                && !self.opens_in_time(next)
+            {
+                mix_ms = 0;
+            }
             // The end of a song that is mixed with the next one is whole as it is: what
             // the speakers still held of it would come under the beginning of the next
             // song, as long before that end as the two overlap. (So the last couple of
@@ -1665,6 +1806,10 @@ mod tests {
             p.memory = memory;
             p.first.path = a;
             p.next = NextSlot::new();
+            // Nothing of the second track is held back for a crossfade until this test
+            // has said below that nothing follows it: on a busy machine that was late
+            // enough for the whole track to be decoded before its file was emptied.
+            p.next.set_longest_fade(0);
             p.next.set(NextTrack::Track(TrackRequest {
                 item_id: 2,
                 track_id: 4,
@@ -1793,6 +1938,113 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, FeedEvent::TrackFailed { .. }))
         );
+    }
+
+    /// The first song of these tests, mixed for 300 ms with the one at `next`, read as
+    /// fast as it is decoded until the feed has ended or `frames` have come. Returns
+    /// the samples and where each song began.
+    fn mixed_with(next: PathBuf, frames: usize) -> (Vec<f32>, Vec<(u64, u64)>) {
+        let (tx, rx) = channel();
+        let mut p = params(1, tx);
+        p.next = NextSlot::new();
+        assert!(p.next.set_after_and_then(
+            1,
+            NextTrack::Track(TrackRequest {
+                item_id: 2,
+                track_id: 4,
+                path: next,
+                replaygain: ReplayGainTags::default(),
+                crossfade_ms: 300,
+            }),
+            NextTrack::End,
+        ));
+        let mut feed = FeedHandle::spawn(p).expect("spawn");
+        let mut consumer = feed.take_consumer().expect("consumer").consumer;
+        let mut pcm = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pcm.len() < frames * 2 {
+            let available = consumer.slots();
+            if available > 0 {
+                let chunk = consumer.read_chunk(available).expect("chunk");
+                let (a, b) = chunk.as_slices();
+                pcm.extend_from_slice(a);
+                pcm.extend_from_slice(b);
+                chunk.commit_all();
+            } else if feed.is_finished() && consumer.slots() == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "nothing came after {} frames",
+                pcm.len() / 2
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                FeedEvent::TrackStarted {
+                    item_id, at_frame, ..
+                } => Some((item_id, at_frame)),
+                _ => None,
+            })
+            .collect();
+        (pcm, started)
+    }
+
+    fn samples_of(name: &str) -> Vec<f32> {
+        let mut dec = TrackDecoder::open(&fixture(name)).expect("fixture opens");
+        let (mut all, mut buf) = (Vec::new(), Vec::new());
+        while dec.next(&mut buf).expect("fixture decodes") {
+            all.extend_from_slice(&buf);
+        }
+        all
+    }
+
+    /// The end of a song that is held to be mixed with the next one is let go when the
+    /// next file does not open: here a FIFO, whose open blocks for ever. (The decode
+    /// thread once opened that file itself with the end in its hands: the music
+    /// stopped a crossfade's length before the song's end, for as long as the drive or
+    /// the share took to answer, and those seconds were never heard when it did not.)
+    #[cfg(unix)]
+    #[test]
+    fn the_end_of_a_song_is_heard_while_the_song_to_mix_it_with_does_not_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stuck = dir.path().join("stuck.wav");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&stuck)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        // (The last millisecond and a half is in the peak limiter, which looks ahead: it
+        // comes out with whatever follows, or at the end of the feed.)
+        let mut limiter = PeakLimiter::new(44_100);
+        limiter.process(&[0.0; 8_820], &mut Vec::new());
+        let heard = 44_100 - limiter.held_frames() as usize;
+        let (pcm, started) = mixed_with(stuck, heard);
+        let song = samples_of("gap_a.wav");
+        assert!(pcm == song[..heard * 2], "the whole song as it is");
+        assert_eq!(started, vec![(1, 0)]);
+    }
+
+    /// A next file that opens too late to be mixed in follows without a fade, right
+    /// behind the end of the song; one that takes a moment is mixed in as asked.
+    #[test]
+    fn a_song_that_opens_late_follows_without_a_fade() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (samples_of("gap_a.wav"), samples_of("gap_b.wav"));
+        let late = dir.path().join(format!("{TEST_OPENS_AFTER}1500.wav"));
+        std::fs::copy(fixture("gap_b.wav"), &late).expect("copy");
+        let (pcm, started) = mixed_with(late, usize::MAX / 2);
+        assert_eq!(started, vec![(1, 0), (2, 44_100)]);
+        assert!(pcm == [a, b].concat(), "the one song and then the other");
+
+        let soon = dir.path().join(format!("{TEST_OPENS_AFTER}50.wav"));
+        std::fs::copy(fixture("gap_b.wav"), &soon).expect("copy");
+        let (pcm, started) = mixed_with(soon, usize::MAX / 2);
+        let fade = frames_of(300, 44_100) as u64;
+        assert_eq!(started, vec![(1, 0), (2, 44_100 - fade)]);
+        assert_eq!(pcm.len() as u64 / 2, 2 * 44_100 - fade);
     }
 
     /// The reader is slower than the decoder: everything still arrives, in order, although
