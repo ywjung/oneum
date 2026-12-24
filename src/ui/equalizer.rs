@@ -11,7 +11,17 @@ use crate::i18n::Strings;
 use crate::playback::Command;
 use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, pos2, vec2};
 
+/// Width of the sheet where there is room for it. In a small window, or one zoomed in
+/// (⌘+), the sheet shrinks to what there is, and what is under its title scrolls.
 pub(super) const WIDTH: f32 = 680.0;
+const MIN_WIDTH: f32 = 340.0;
+const MIN_BODY_HEIGHT: f32 = 80.0;
+/// Space kept free around the sheet when it has to shrink.
+const EDGE: f32 = 12.0;
+/// Where there is room the sheet sits this much above the centre.
+const LIFT: f32 = 12.0;
+/// Heights of the title row and of what is under it, until they have been measured.
+const HEIGHTS_GUESS: (f32, f32) = (50.0, 460.0);
 const SIDE_MARGIN: f32 = 20.0;
 /// Width of the pre-amp's column, to the left of the bands.
 const PREAMP_WIDTH: f32 = 76.0;
@@ -32,6 +42,16 @@ pub(super) enum PresetRef {
     Builtin(usize),
     /// Index into the user's presets.
     User(usize),
+}
+
+/// The sheet's width, the height there is for what is under its title, and its lift
+/// above the centre, for a window content area of `screen` points and a title row and
+/// a body of these heights.
+fn fit(screen: egui::Vec2, header: f32, body: f32) -> (f32, f32, f32) {
+    let width = WIDTH.min(screen.x - 2.0 * EDGE).max(MIN_WIDTH);
+    let room = (screen.y - 2.0 * EDGE - header).max(MIN_BODY_HEIGHT);
+    let lift = ((room - body) / 2.0).clamp(0.0, LIFT);
+    (width, room, lift)
 }
 
 fn same(a: f32, b: f32) -> bool {
@@ -405,16 +425,24 @@ impl OneumApp {
             close = true;
         }
         let before = self.settings.eq;
+        // The heights depend on the fonts and on what the sheet has to say: they are
+        // measured as it is laid out and used from the next frame on.
+        let heights_id = egui::Id::unique("eq-sheet-heights");
+        let heights = ctx
+            .data(|d| d.get_temp::<(f32, f32)>(heights_id))
+            .unwrap_or(HEIGHTS_GUESS);
+        let (width, room, lift) = fit(screen.size(), heights.0, heights.1);
         egui::Window::new(s.equalizer)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .frame(frame)
-            .fixed_size([WIDTH, 0.0])
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, -12.0])
+            .fixed_size([width, 0.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, -lift])
             .show(ctx, |ui| {
-                ui.set_width(WIDTH);
+                ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 0.0;
+                let top = ui.cursor().top();
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_space(SIDE_MARGIN);
@@ -432,11 +460,15 @@ impl OneumApp {
                     {
                         let name: String = device.name.chars().take(28).collect();
                         ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(format!("{} · {name}", s.eq_for_device))
-                                .small()
-                                .color(theme::dim(ui)),
-                        );
+                        let words = RichText::new(format!("{} · {name}", s.eq_for_device))
+                            .small()
+                            .color(theme::dim(ui));
+                        // (In a narrow sheet it leaves the switch and the close button
+                        // their place.)
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - 160.0).max(0.0));
+                            ui.add(egui::Label::new(words).truncate());
+                        });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(12.0);
@@ -456,15 +488,29 @@ impl OneumApp {
                 });
                 ui.add_space(10.0);
                 widgets::row_divider(ui);
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(SIDE_MARGIN);
-                    ui.vertical(|ui| {
-                        ui.set_width(WIDTH - SIDE_MARGIN * 2.0);
-                        self.equalizer_body(ui);
-                    });
-                });
-                ui.add_space(16.0);
+                let header = ui.cursor().top() - top;
+                let body = egui::ScrollArea::vertical()
+                    .id_salt("eq-body")
+                    .max_height(room)
+                    .min_scrolled_height(room)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(SIDE_MARGIN);
+                            ui.vertical(|ui| {
+                                ui.set_width(width - SIDE_MARGIN * 2.0);
+                                self.equalizer_body(ui);
+                            });
+                        });
+                        ui.add_space(16.0);
+                    })
+                    .content_size
+                    .y;
+                if (header - heights.0).abs() > 0.5 || (body - heights.1).abs() > 0.5 {
+                    ctx.data_mut(|d| d.insert_temp(heights_id, (header, body)));
+                    ctx.request_repaint();
+                }
             });
         self.settings.eq = self.settings.eq.sanitized();
         if self.settings.eq != before {
@@ -479,18 +525,20 @@ impl OneumApp {
         let s = self.s();
         let dim = theme::dim(ui);
         // On a phone the whole equalizer fits the width of the screen: a narrower
-        // pre-amp column, and taller sliders for a finger to travel.
+        // pre-amp column, and taller sliders for a finger to travel. So it does in a
+        // sheet that had to become narrow (see `fit`).
         let touch = theme::touch(ui.ctx());
+        let there = ui.available_width();
         let (preamp_width, slider_height) = if touch {
             (52.0, 190.0)
+        } else if there < 420.0 {
+            (52.0, SLIDER_HEIGHT)
         } else {
             (PREAMP_WIDTH, SLIDER_HEIGHT)
         };
-        let field_width = if touch {
-            (ui.available_width() - 150.0).clamp(110.0, 230.0)
-        } else {
-            230.0
-        };
+        let field_width = (there - if touch { 150.0 } else { 170.0 }).clamp(110.0, 230.0);
+        // Too narrow for the button that deletes a preset beside the one that saves.
+        let delete_below = !touch && there < 540.0;
         let current = matching_preset(&self.settings.eq, &self.settings.eq_presets);
 
         // Preset: what is chosen, and back to flat.
@@ -637,6 +685,7 @@ impl OneumApp {
         // The user's own presets: save what is set under a name, delete the chosen one.
         let mut save = false;
         let mut delete = None;
+        let delete_button = || egui::Button::new(s.eq_delete).min_size(vec2(0.0, 26.0));
         ui.horizontal(|ui| {
             let field = egui::TextEdit::singleline(&mut self.eq_name)
                 .hint_text(s.eq_name_hint)
@@ -650,15 +699,20 @@ impl OneumApp {
             ui.add_space(6.0);
             let button = egui::Button::new(s.eq_save).min_size(vec2(0.0, 26.0));
             save |= ui.add_enabled(named, button).clicked();
-            if let Some(PresetRef::User(i)) = current {
+            if let Some(PresetRef::User(i)) = current.filter(|_| !delete_below) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = egui::Button::new(s.eq_delete).min_size(vec2(0.0, 26.0));
-                    if ui.add(button).clicked() {
+                    if ui.add(delete_button()).clicked() {
                         delete = Some(i);
                     }
                 });
             }
         });
+        if let Some(PresetRef::User(i)) = current.filter(|_| delete_below) {
+            ui.add_space(6.0);
+            if ui.add(delete_button()).clicked() {
+                delete = Some(i);
+            }
+        }
         if save {
             let name = std::mem::take(&mut self.eq_name);
             let outcome = save_preset(&mut self.settings.eq_presets, &name, &self.settings.eq);
@@ -735,6 +789,32 @@ mod tests {
             SaveOutcome::Added
         );
         assert_eq!(matching_preset(&flat, &mine), Some(PresetRef::User(1)));
+    }
+
+    /// The sheet is never larger than the window it is in, whatever its size and zoom
+    /// (the smallest window, at up to twice its size), and has its whole size, a little
+    /// above the centre, where there is room for it. (It had one size for all: its
+    /// close button and its switch lay outside a small window that was zoomed in.)
+    #[test]
+    fn the_sheet_fits_the_window() {
+        let (header, body) = (49.0, 462.0);
+        assert_eq!(
+            fit(vec2(1180.0, 760.0), header, body),
+            (WIDTH, 760.0 - 2.0 * EDGE - header, LIFT),
+            "its whole size where there is room"
+        );
+        for window in [vec2(760.0, 480.0), vec2(1180.0, 760.0), vec2(760.0, 1000.0)] {
+            for percent in [100.0, 110.0, 125.0, 140.0, 150.0, 175.0, 200.0] {
+                let screen = window * 100.0 / percent;
+                let (width, room, lift) = fit(screen, header, body);
+                let height = header + body.min(room);
+                assert!(width + 2.0 * EDGE <= screen.x, "{screen:?}: {width} wide");
+                assert!(height + 2.0 * EDGE <= screen.y, "{screen:?}: {height} high");
+                // Lifted, it still keeps clear of the window's top.
+                let top = (screen.y - height) / 2.0 - lift;
+                assert!(top >= EDGE - 0.01, "{screen:?}: its top is at {top}");
+            }
+        }
     }
 
     #[test]
