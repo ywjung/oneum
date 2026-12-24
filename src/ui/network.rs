@@ -34,7 +34,8 @@ const DESCRIBE_WAIT: Duration = Duration::from_secs(6);
 const ADDRESS_WAIT: Duration = Duration::from_secs(2);
 /// A server's folder is read page by page (see `upnp::browse_all`), and no further
 /// than this many entries (a server's "all songs" can be very long). A folder that
-/// holds more says so under its entries (see `Browser::note`).
+/// holds more says so under its entries (see `Browser::note`), and so does a network
+/// folder that holds more than `dav::MAX_ENTRIES`.
 const MAX_ENTRIES: usize = 5000;
 
 /// Why a network folder could not be read or added.
@@ -138,7 +139,8 @@ enum Event {
     /// A network folder was read.
     FolderPage {
         ticket: u64,
-        result: Result<upnp::Page, Why>,
+        /// What it holds, and whether that is not all (see `dav::Listing::cut`).
+        result: Result<(upnp::Page, bool), Why>,
     },
     /// A folder the listener wants to add was asked whether it is there.
     Tried {
@@ -330,7 +332,14 @@ impl Browser {
                     }
                     self.loading = false;
                     match result {
-                        Ok(page) => {
+                        Ok((page, cut)) => {
+                            if cut && page.entries.is_empty() {
+                                // (Thousands of files, and none of those that were
+                                // read is music: there is no number to say.)
+                                self.unread = true;
+                            } else if cut {
+                                self.not_read = Some((page.entries.len() as u32, None));
+                            }
                             self.entries = page.entries;
                             self.note_entries();
                         }
@@ -578,8 +587,8 @@ impl Browser {
                 .map_or_else(|| folder.url.clone(), |(id, _)| id.clone());
             self.loading = self.run("oneum-net-folder", move |tx| {
                 let credentials = folders::credentials_for(&url);
-                let result = dav::list(&url, &credentials.access())
-                    .map(folder_page)
+                let result = dav::listing(&url, &credentials.access())
+                    .map(|listing| (folder_page(listing.entries), listing.cut))
                     .map_err(|error| match why_of(error) {
                         // Refused, and the name and password were not even given:
                         // the system's store did not hand the password out.
@@ -708,8 +717,8 @@ fn server_at(text: &str) -> Option<upnp::Server> {
 
 /// The file's kind as the app names kinds, from what the server calls it.
 fn container_of(mime: &str, url: &str) -> &'static str {
-    const KINDS: [&str; 11] = [
-        "flac", "wav", "aiff", "m4a", "mp3", "ogg", "opus", "wv", "ape", "dsf", "dff",
+    const KINDS: [&str; 12] = [
+        "flac", "wav", "aiff", "m4a", "mp3", "ogg", "opus", "wv", "ape", "dsf", "dff", "mka",
     ];
     let by_mime = match mime {
         "audio/flac" | "audio/x-flac" => "flac",
@@ -723,6 +732,7 @@ fn container_of(mime: &str, url: &str) -> &'static str {
         "audio/x-ape" | "audio/ape" | "audio/x-monkeys-audio" => "ape",
         "audio/x-dsf" | "audio/dsf" => "dsf",
         "audio/x-dff" | "audio/dff" | "audio/x-dsd" | "audio/dsd" => "dff",
+        "audio/x-matroska" | "audio/matroska" | "audio/webm" => "mka",
         _ => "",
     };
     if !by_mime.is_empty() {
@@ -734,6 +744,7 @@ fn container_of(mime: &str, url: &str) -> &'static str {
         "aif" => "aiff",
         "mp4" => "m4a",
         "oga" => "ogg",
+        "webm" => "mka",
         other => other,
     };
     KINDS
@@ -2037,6 +2048,8 @@ mod folder_tests {
             entry("book.m4b", false),
             entry("old.mp2", false),
             entry("noextension", false),
+            entry("sung.mka", false),
+            entry("web.webm", false),
         ]);
         let titles: Vec<String> = page
             .entries
@@ -2046,7 +2059,18 @@ mod folder_tests {
                 upnp::Entry::Item(item) => item.title.clone(),
             })
             .collect();
-        assert_eq!(titles, ["[Albums]", "01 First", "02 Second", "book", "old"]);
+        assert_eq!(
+            titles,
+            [
+                "[Albums]",
+                "01 First",
+                "02 Second",
+                "book",
+                "old",
+                "sung",
+                "web"
+            ]
+        );
         // Each can be queued, with its address as it is and the kind its name says.
         let tracks: Vec<RemoteTrack> = page
             .entries
@@ -2056,7 +2080,7 @@ mod folder_tests {
                 upnp::Entry::Folder(_) => None,
             })
             .collect();
-        assert_eq!(tracks.len(), 4);
+        assert_eq!(tracks.len(), 6);
         assert_eq!(
             tracks[0].url,
             "https://nas.local:5006/music/01%20First.flac"
@@ -2066,9 +2090,42 @@ mod folder_tests {
                 .iter()
                 .map(|t| t.container.as_str())
                 .collect::<Vec<_>>(),
-            ["flac", "wv", "m4a", "mp3"]
+            ["flac", "wv", "m4a", "mp3", "mka", "mka"]
         );
         assert_eq!(tracks[0].server, "NAS");
+    }
+
+    /// A folder that holds more than is taken of one says so under its songs, like a
+    /// media server's. Where nothing of what was taken is music there is no number to
+    /// give; it is not called empty, though.
+    #[test]
+    fn a_network_folder_that_is_longer_than_is_read_says_so() {
+        let shown = |names: &[&str], cut: bool| {
+            let mut browser = Browser::new(egui::Context::default());
+            browser.loading = true;
+            let entries = names.iter().map(|name| dav::Entry {
+                name: name.to_string(),
+                url: format!("https://nas.local:5006/music/{name}"),
+                folder: false,
+                size: None,
+            });
+            let sent = browser.tx.send(Event::FolderPage {
+                ticket: 0,
+                result: Ok((folder_page(entries.collect()), cut)),
+            });
+            assert!(sent.is_ok());
+            browser.poll();
+            assert!(!browser.loading);
+            browser.shown(Lang::En)
+        };
+        let songs = ["a.flac", "b.mp3", "cover.jpg"];
+        assert_eq!(shown(&songs, false), Shown::Entries(None));
+        let more = Lang::En.network_read_so_far(2, None);
+        assert_eq!(shown(&songs, true), Shown::Entries(Some(more)));
+        let words = |text: &str| Shown::Words(text.to_string());
+        let strings = Lang::En.strings();
+        assert_eq!(shown(&["c.jpg"], false), words(strings.network_empty));
+        assert_eq!(shown(&["c.jpg"], true), words(strings.network_partly_read));
     }
 
     /// A try the listener has left behind (its form was closed, or another address

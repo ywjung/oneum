@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The formats of the fixtures and what a server calls them.
-const KINDS: [(&str, &str); 10] = [
+const KINDS: [(&str, &str); 11] = [
     ("gap_a.flac", "audio/flac"),
     ("gap_a.wav", "audio/wav"),
     ("gap_a.aiff", "audio/aiff"),
@@ -24,6 +24,7 @@ const KINDS: [(&str, &str); 10] = [
     ("gap_a.opus", "audio/opus"),
     ("gap_a.wv", "audio/x-wavpack"),
     ("silence.ape", "audio/x-ape"),
+    ("clusters_48k.mka", "audio/x-matroska"),
 ];
 
 fn fixture(name: &str) -> PathBuf {
@@ -745,4 +746,49 @@ fn a_seek_the_server_cannot_answer_is_an_error_not_the_end() {
         failed.is_some(),
         "the seek or the read after it says the file could not be read"
     );
+}
+
+/// A place that has not arrived yet, asked for of a NAS whose disks have gone to sleep
+/// meanwhile (a long pause): the first answer does not come in time, and the place is
+/// asked for once more. (Takes as long as a server is waited for: ten seconds.)
+#[test]
+fn a_place_asked_of_a_server_that_was_asleep_is_asked_for_again() {
+    use net_support::{HttpServer, Reply, response};
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // (Longer than what is read through to get to a place that is near.)
+    let body: Vec<u8> = (0..2_000_000u32).map(|n| (n % 251) as u8).collect();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let (body, asked) = (body.clone(), asked.clone());
+        HttpServer::start(move |request| {
+            let from: usize = request
+                .header("range")
+                .and_then(|range| range.strip_prefix("bytes="))
+                .and_then(|range| range.trim_end_matches('-').parse().ok())
+                .unwrap_or(0);
+            if from > 0 && asked.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Reply::Stall;
+            }
+            let range = format!("bytes {from}-{}/{}", body.len() - 1, body.len());
+            Reply::Bytes(response(
+                206,
+                "Partial Content",
+                &[("Content-Type", "audio/wav"), ("Content-Range", &range)],
+                &body[from..],
+            ))
+        })
+    };
+    let mut source = RemoteFile::open(&server.url("/song.wav"))
+        .expect("the server answers")
+        .into_source();
+    let mut piece = [0u8; 100];
+    source.read_exact(&mut piece).expect("the beginning");
+    assert_eq!(piece[..], body[..100]);
+    source.seek(SeekFrom::Start(1_500_000)).expect("sought");
+    source
+        .read_exact(&mut piece)
+        .expect("the place it is at now");
+    assert_eq!(piece[..], body[1_500_000..1_500_100]);
+    assert_eq!(asked.load(Ordering::Acquire), 2);
 }

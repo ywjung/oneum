@@ -940,6 +940,22 @@ mod tests {
         assert_eq!(repaired("plain".into()), "plain");
     }
 
+    /// A file the scan takes in is one the same folder shows when it is opened over the
+    /// network: a kind added to one of the two lists and not to the other would be
+    /// songs that are there on this computer and missing on the NAS.
+    #[test]
+    fn what_the_scan_takes_in_is_shown_in_a_network_folder() {
+        use crate::net::upnp::type_of_name;
+        // (`m4p`: a purchase with copy protection. The scan counts it, to say so; it
+        // is not played, and a network folder has nothing to say of it.)
+        for extension in AUDIO_EXTENSIONS.iter().filter(|known| **known != "m4p") {
+            let name = format!("Song.{extension}");
+            assert!(type_of_name(&name).is_some(), "{name}");
+        }
+        assert_eq!(type_of_name("Song.m4p"), None);
+        assert_eq!(type_of_name("Song.txt"), None);
+    }
+
     #[test]
     fn endless_tag_values_are_cut() {
         assert_eq!(clean("  제목\0 "), "제목");

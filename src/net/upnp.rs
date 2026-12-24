@@ -776,11 +776,13 @@ enum Format {
     Opus,
     WavPack,
     Ape,
+    Matroska,
 }
 
 impl Format {
     /// MP4 holds ALAC as well as AAC and the server does not say which, so it is
-    /// ranked with the lossy formats: a FLAC or WAV of the same song goes first.
+    /// ranked with the lossy formats: a FLAC or WAV of the same song goes first. So is
+    /// Matroska (WebM is one), which holds anything.
     fn lossless(self) -> bool {
         matches!(
             self,
@@ -809,6 +811,7 @@ impl Format {
             "audio/opus" | "audio/x-opus" => Format::Opus,
             "audio/x-wavpack" | "audio/wavpack" => Format::WavPack,
             "audio/x-ape" | "audio/ape" | "audio/x-monkeys-audio" => Format::Ape,
+            "audio/x-matroska" | "audio/matroska" | "audio/webm" => Format::Matroska,
             _ => return None,
         })
     }
@@ -826,6 +829,7 @@ impl Format {
             "opus" => Format::Opus,
             "wv" => Format::WavPack,
             "ape" => Format::Ape,
+            "mka" | "webm" => Format::Matroska,
             _ => return None,
         })
     }
@@ -844,6 +848,7 @@ impl Format {
             Format::Opus => "audio/opus",
             Format::WavPack => "audio/x-wavpack",
             Format::Ape => "audio/x-ape",
+            Format::Matroska => "audio/x-matroska",
         }
     }
 
@@ -1211,6 +1216,9 @@ mod tests {
             "audio/opus",
             "audio/x-wavpack",
             "audio/x-ape",
+            "audio/x-matroska",
+            "audio/matroska",
+            "audio/webm",
         ] {
             let item = item(true, vec![resource(mime, "http://h/x")]);
             assert!(best_resource(&item).is_some(), "{mime}");
@@ -1223,6 +1231,8 @@ mod tests {
             "audio/x-ms-wma",
             "audio/x-tta",
             "video/mp4",
+            "video/webm",
+            "video/x-matroska",
             "image/jpeg",
             "text/plain",
         ] {

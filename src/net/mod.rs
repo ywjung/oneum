@@ -82,6 +82,16 @@ impl std::error::Error for NetError {
     }
 }
 
+/// What a server answers to `ask`, which is asked once more when the answer did not
+/// come in time: a NAS whose disks were asleep takes longer for its first answer than
+/// for any other. For requests that only read.
+pub(crate) fn asked_twice<T>(ask: impl Fn() -> Result<T, NetError>) -> Result<T, NetError> {
+    match ask() {
+        Err(NetError::Timeout) => ask(),
+        other => other,
+    }
+}
+
 /// The first `max` characters of `text` (titles and ids from a server are kept short:
 /// a list row shows a line, not a megabyte).
 pub(crate) fn capped(text: &str, max: usize) -> &str {
@@ -101,6 +111,31 @@ mod tests {
         assert_eq!(capped("abc", 3), "abc");
         assert_eq!(capped("abc", 10), "abc");
         assert_eq!(capped("", 0), "");
+    }
+
+    /// Only an answer that did not come in time is waited for again, and only once.
+    #[test]
+    fn a_server_that_is_late_is_asked_once_more_and_no_other() {
+        use std::cell::Cell;
+        let tries = Cell::new(0);
+        let ask = |outcomes: [Result<u8, NetError>; 2]| {
+            tries.set(0);
+            let outcomes = std::cell::RefCell::new(outcomes.into_iter());
+            asked_twice(|| {
+                tries.set(tries.get() + 1);
+                outcomes.borrow_mut().next().expect("asked twice at most")
+            })
+        };
+        assert!(matches!(ask([Err(NetError::Timeout), Ok(2)]), Ok(2)));
+        assert_eq!(tries.get(), 2);
+        let late = ask([Err(NetError::Timeout), Err(NetError::Timeout)]);
+        assert!(matches!(late, Err(NetError::Timeout)));
+        assert_eq!(tries.get(), 2);
+        assert!(matches!(ask([Ok(1), Ok(2)]), Ok(1)));
+        assert_eq!(tries.get(), 1);
+        let refused = ask([Err(NetError::Status(401)), Ok(2)]);
+        assert!(matches!(refused, Err(NetError::Status(401))));
+        assert_eq!(tries.get(), 1);
     }
 
     #[test]

@@ -55,23 +55,26 @@ pub struct Listing {
     /// whoever keeps the folder by this address gives its name and password to
     /// what lies under it.
     pub place: String,
+    /// The folder holds more than [`MAX_ENTRIES`]: the rest was not taken. What was is
+    /// what the server named first, in whatever order it has.
+    pub cut: bool,
 }
 
 /// [`list`], with the folder's own address.
 pub fn listing(url: &str, access: &Access<'_>) -> Result<Listing, NetError> {
+    listing_within(url, access, &Limits::new(MAX_LISTING_BYTES))
+}
+
+fn listing_within(url: &str, access: &Access<'_>, limits: &Limits) -> Result<Listing, NetError> {
     let asked = Url::parse_web(url)?;
     let headers = [
         ("Depth", "1"),
         ("Content-Type", "application/xml; charset=utf-8"),
     ];
-    let (status, body, answered) = http::send(
-        "PROPFIND",
-        url,
-        &headers,
-        QUESTION.as_bytes(),
-        &Limits::new(MAX_LISTING_BYTES),
-        access,
-    )?;
+    let (status, body, answered) = super::asked_twice(|| {
+        let question = QUESTION.as_bytes();
+        http::send("PROPFIND", url, &headers, question, limits, access)
+    })?;
     if status != 207 {
         return Err(NetError::Status(status));
     }
@@ -192,6 +195,7 @@ fn read_listing(text: &str, base: &Url) -> Result<Listing, NetError> {
     let mut reading: Option<&'static str> = None;
     let mut text_so_far = String::new();
     let mut seen_multistatus = false;
+    let mut cut = false;
     while let Some(event) = reader.next_event() {
         let event = event.map_err(|_| NetError::BadResponse("the listing is not XML"))?;
         match event {
@@ -248,12 +252,13 @@ fn read_listing(text: &str, base: &Url) -> Result<Listing, NetError> {
                     else {
                         continue;
                     };
-                    let path = decoded(trimmed(&url.path));
-                    found.push((url, path, response.folder, response.size));
                     // (The folder itself is one of them.)
                     if found.len() > MAX_ENTRIES {
+                        cut = true;
                         break;
                     }
+                    let path = decoded(trimmed(&url.path));
+                    found.push((url, path, response.folder, response.size));
                 }
                 _ => {}
             },
@@ -338,7 +343,11 @@ fn read_listing(text: &str, base: &Url) -> Result<Listing, NetError> {
     if !trimmed_ends_with_slash(&place) {
         place.push('/');
     }
-    Ok(Listing { entries, place })
+    Ok(Listing {
+        entries,
+        place,
+        cut,
+    })
 }
 
 /// The path an entry is named by. A server may name its entries by whole addresses,
@@ -666,6 +675,56 @@ mod tests {
         let entries = read_listing(&text, &base()).unwrap().entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].size, None);
+    }
+
+    /// A folder of more entries than are taken says that there are more; one of just
+    /// as many (beside the folder itself, which the answer names too) does not.
+    #[test]
+    fn a_folder_longer_than_is_read_says_so() {
+        let songs = |count: usize| {
+            let mut all = response("/music/My%20Albums/", true, None);
+            for n in 0..count {
+                all += &response(&format!("/music/My%20Albums/{n}.flac"), false, None);
+            }
+            read_listing(&listing(&all), &base()).unwrap()
+        };
+        let whole = songs(MAX_ENTRIES);
+        assert_eq!((whole.entries.len(), whole.cut), (MAX_ENTRIES, false));
+        let longer = songs(MAX_ENTRIES + 1);
+        assert_eq!((longer.entries.len(), longer.cut), (MAX_ENTRIES, true));
+    }
+
+    /// The disks of a NAS are asleep, and its first answer takes longer than is waited
+    /// for: the folder is asked for once more, by when they turn.
+    #[test]
+    fn a_server_that_was_asleep_is_asked_once_more() {
+        use std::io::{Read as _, Write as _};
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/music/", server.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (asleep, _) = server.accept().unwrap();
+            let (mut awake, _) = server.accept().unwrap();
+            let mut asked = Vec::new();
+            let mut piece = [0u8; 1024];
+            while !asked.ends_with(QUESTION.as_bytes()) {
+                let n = awake.read(&mut piece).unwrap();
+                assert!(n > 0, "the whole question comes");
+                asked.extend_from_slice(&piece[..n]);
+            }
+            let body = listing(&response("/music/a.flac", false, Some(5)));
+            let head = "HTTP/1.1 207 Multi-Status\r\nConnection: close\r\nContent-Length: ";
+            write!(awake, "{head}{}\r\n\r\n{body}", body.len()).unwrap();
+            drop(asleep);
+        });
+        let limits = Limits {
+            read: std::time::Duration::from_secs(2),
+            ..Limits::new(MAX_LISTING_BYTES)
+        };
+        let found = listing_within(&url, &Access::default(), &limits);
+        let found = found.expect("the second question is answered");
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].name, "a.flac");
+        thread.join().unwrap();
     }
 
     #[test]

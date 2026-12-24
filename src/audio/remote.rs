@@ -10,6 +10,7 @@
 //! `source.rs`), whatever the memory playback setting says: once it is there, the
 //! network dropping out for a moment cannot interrupt it.
 use super::source::{Ahead, Budget, FileInMemory, Origin};
+use crate::net::asked_twice;
 use crate::net::folders::{self, Credentials};
 use crate::net::http::{self, Limits, Stream};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -83,14 +84,8 @@ impl HttpOrigin {
     /// Connects, and tells the file's length if the server says it.
     fn connect(url: &str) -> io::Result<(Self, Option<u64>)> {
         let credentials = folders::credentials_for(url);
-        let open = || http::open_web(url, 0, &limits(), &credentials.access());
-        let stream = match open() {
-            // A server that did not answer in time is asked once more: a NAS whose
-            // disks were asleep takes longer for its first answer than for any other.
-            Err(crate::net::NetError::Timeout) => open(),
-            other => other,
-        }
-        .map_err(to_io)?;
+        let stream = asked_twice(|| http::open_web(url, 0, &limits(), &credentials.access()))
+            .map_err(to_io)?;
         let len = stream.total_len();
         // The request asked for "everything from 0 on" as a part: a server that
         // answers with the plain file does not give parts.
@@ -150,8 +145,10 @@ impl HttpOrigin {
                 "the server gives the file only from its start",
             ));
         }
-        let stream = http::open_web(&self.url, offset, &limits(), &self.credentials.access())
-            .map_err(to_io)?;
+        let stream = asked_twice(|| {
+            http::open_web(&self.url, offset, &limits(), &self.credentials.access())
+        })
+        .map_err(to_io)?;
         if offset > 0 && !stream.ranged() {
             self.ranges.store(false, Ordering::Release);
             return Err(io::Error::new(
