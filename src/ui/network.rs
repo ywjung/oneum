@@ -1310,6 +1310,9 @@ impl OneumApp {
         if tracks.is_empty() {
             return;
         }
+        if matches!(then, HandOn::PlayFrom(_) | HandOn::PlayAll) {
+            self.plays_asked += 1;
+        }
         let core = self.core.clone();
         self.edit(move |_| {
             let kept = core.library.add_remote(&tracks);

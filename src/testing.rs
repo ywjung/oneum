@@ -78,3 +78,52 @@ impl Noise {
             .collect()
     }
 }
+
+/// How much work the calling thread has done since it was made. A test that says "not
+/// quadratic" measures with this: the clock on the wall also counts the time in which the
+/// thread did not get to run, and such a test failed on a machine that was busy with
+/// something else.
+pub(crate) struct Work(std::time::Duration);
+
+impl Work {
+    pub(crate) fn begin() -> Self {
+        Self(thread_time())
+    }
+
+    pub(crate) fn done(&self) -> std::time::Duration {
+        thread_time().saturating_sub(self.0)
+    }
+}
+
+/// The processor time of the calling thread.
+#[cfg(unix)]
+fn thread_time() -> std::time::Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid place for the answer, which the call only writes to.
+    let answer = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(answer, 0, "the thread's clock");
+    std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// (Windows: the clock on the wall.)
+#[cfg(not(unix))]
+fn thread_time() -> std::time::Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+/// The measure counts what the thread does, and not what it waits for.
+#[cfg(unix)]
+#[test]
+fn work_is_what_the_thread_did() {
+    let work = Work::begin();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(work.done() < std::time::Duration::from_millis(100));
+    let mut noise = Noise::new(1);
+    while work.done() < std::time::Duration::from_millis(20) {
+        noise.next();
+    }
+}

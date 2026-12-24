@@ -76,7 +76,7 @@ const FACTS: [(Fact, &[ItemKey]); 6] = [
 
 /// A tag value as it is shown: Korean from an old code page read as Korean, one line,
 /// no longer than fits. `None` when nothing is left.
-fn value(text: &str) -> Option<String> {
+pub(super) fn value(text: &str) -> Option<String> {
     let repaired = super::legacy::repair(text);
     let text = repaired.as_deref().unwrap_or(text);
     let one_line = text

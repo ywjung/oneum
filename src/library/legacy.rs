@@ -737,13 +737,13 @@ mod tests {
         western.push(b'O');
         let mut korean = b"\xB0\xA1".to_vec();
         korean.extend(b"\xC7\xC3".repeat(500_000));
-        let started = std::time::Instant::now();
+        let started = crate::testing::Work::begin();
         assert!(!is_korean_cp949(&western));
         assert!(is_korean_cp949(&korean));
         // Western words by the hundred thousand, each with its pair.
         let many = b"CORA\xC7\xC3O ".repeat(100_000);
         assert!(!is_korean_cp949(&many));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(started.done() < std::time::Duration::from_secs(2));
     }
 
     #[cfg(any(target_os = "macos", windows))]

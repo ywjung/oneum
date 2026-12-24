@@ -651,9 +651,9 @@ mod tests {
         // Text full of `&` without `;` near: each one looks only a few bytes ahead
         // (looking to the end every time took minutes for a few megabytes).
         let ampersands = "&".repeat(2_000_000);
-        let started = std::time::Instant::now();
+        let started = crate::testing::Work::begin();
         assert_eq!(decode_entities(&ampersands), ampersands);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(started.done() < std::time::Duration::from_secs(2));
         assert_eq!(decode_entities("&amp;&&&lt;"), "&&&<");
     }
 }

@@ -41,7 +41,12 @@ fn starts_ascending(key: SortKey) -> bool {
 pub(super) fn sortable(nav: &Nav) -> bool {
     matches!(
         nav,
-        Nav::Songs | Nav::Favorites | Nav::Genre(_) | Nav::Smart(_) | Nav::Folder(_)
+        Nav::Songs
+            | Nav::Favorites
+            | Nav::Genre(_)
+            | Nav::Composer(_)
+            | Nav::Smart(_)
+            | Nav::Folder(_)
     )
 }
 
@@ -58,6 +63,7 @@ pub(super) fn selectable(nav: &Nav) -> bool {
         Nav::Songs
             | Nav::Favorites
             | Nav::Genre(_)
+            | Nav::Composer(_)
             | Nav::Smart(_)
             | Nav::Folder(_)
             | Nav::Album(_)
@@ -915,6 +921,9 @@ mod tests {
     fn the_lists_whose_order_is_their_own_are_not_sorted() {
         assert!(sortable(&Nav::Songs));
         assert!(sortable(&Nav::Genre("Jazz".into())));
+        assert!(sortable(&Nav::Composer("Bach".into())));
+        assert!(selectable(&Nav::Composer("Bach".into())));
+        assert!(!selectable(&Nav::Composers));
         assert!(!sortable(&Nav::Playlist(1)));
         assert!(!sortable(&Nav::Album(1)));
         assert!(!sortable(&Nav::Recent));

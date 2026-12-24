@@ -252,6 +252,9 @@ pub enum Command {
     SaveSession,
     /// Tracks may have left the library; drop them from the queue.
     LibraryChanged,
+    /// The library calls the song that plays something else now (its details were
+    /// corrected, its file read again): whoever shows it is told.
+    CurrentSongChanged,
     Shutdown,
 }
 
@@ -2138,6 +2141,7 @@ impl<H: PlayerHost> Player<H> {
                 self.host.interruption_settled(self.want_playing);
             }
             Command::SaveSession => self.save_session(false),
+            Command::CurrentSongChanged => self.dirty = true,
             Command::LibraryChanged => {
                 // A track taken into another stays in the queue as that one (the
                 // song that plays, found moved during a scan, plays on).

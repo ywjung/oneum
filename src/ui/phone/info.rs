@@ -148,7 +148,7 @@ impl OneumApp {
         // those lines join the others a moment later.
         let details = self.extras_of(track, false);
         let versions = self.other_versions_of(track.id);
-        let artists = self.artist_names();
+        let snapshot = self.snapshot.clone();
         let mut close = false;
         if !track.available {
             let (rect, _) =
@@ -167,8 +167,8 @@ impl OneumApp {
         }
         if !track.artist.is_empty() {
             // Only a name the library has as an artist leads somewhere.
-            let known = known_artist(&artists, &track.artist)
-                .or_else(|| known_artist(&artists, &track.album_artist));
+            let known = known_artist(&snapshot, &track.artist)
+                .or_else(|| known_artist(&snapshot, &track.album_artist));
             let leads_on = known.is_some();
             if info_line(ui, "artist", s.col_artist, &track.artist, leads_on)
                 && let Some(known) = known
@@ -210,7 +210,7 @@ impl OneumApp {
                 let role = role_label(s, credit.role);
                 let page_of = |name: &str| {
                     credit_page(track, credit.role, name)
-                        .or_else(|| known_artist(&artists, name).map(Nav::Artist))
+                        .or_else(|| known_artist(&snapshot, name).map(Nav::Artist))
                 };
                 // A line leads to one place: names that lead to several have a line each.
                 let lines: Vec<(String, Option<Nav>)> = match credit.names.as_slice() {

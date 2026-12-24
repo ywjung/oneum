@@ -184,6 +184,26 @@ fn update_media(info: Option<platform::nowplaying::NowPlayingInfo>) {
     }
 }
 
+/// Whether what the system's Now Playing display says of a song is out of date: `song` is
+/// the one that was there `before`, under another title, artist, album or cover.
+fn is_called_otherwise(
+    before: Option<&crate::model::Track>,
+    song: Option<&crate::model::Track>,
+) -> bool {
+    let (Some(before), Some(song)) = (before, song) else {
+        return false;
+    };
+    let shown = |track: &crate::model::Track| {
+        (
+            track.title.clone(),
+            track.artist.clone(),
+            track.album.clone(),
+            track.art_id.clone(),
+        )
+    };
+    !std::ptr::eq(before, song) && before.id == song.id && shown(before) != shown(song)
+}
+
 /// Pushes the current playback state to the system. Any thread.
 fn refresh_now_playing(core: &Arc<Core>) {
     // Until something has actually been played in this run, stay out of the system's
@@ -556,6 +576,10 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     // `LibraryChanged` has the player look up every track in its queue.
     let notify_core = core.clone();
     let seen_removals = std::sync::atomic::AtomicU64::new(library.removals());
+    // The system's Now Playing display is told by the player, when what it plays changes:
+    // a song that is only called something else now (its details were corrected, its file
+    // read again) kept its old name there until the next one.
+    let shown = Mutex::new(None::<Arc<crate::model::Track>>);
     library.set_notifier(Box::new(move || {
         notify_core.request_repaint();
         let removals = notify_core.library.removals();
@@ -563,6 +587,13 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         if seen_removals.fetch_max(removals, std::sync::atomic::Ordering::AcqRel) < removals {
             notify_core.player.send(Command::LibraryChanged);
         }
+        let current = notify_core.player.snapshot().current;
+        let song = current.and_then(|c| notify_core.library.snapshot().get(c.track_id).cloned());
+        let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+        if is_called_otherwise(shown.as_deref(), song.as_deref()) {
+            notify_core.player.send(Command::CurrentSongChanged);
+        }
+        *shown = song;
     }));
     library.rescan();
     library.start_watching();
@@ -630,7 +661,32 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{delete_own_copies, is_first_start, sweep_own_copies};
+    use super::{delete_own_copies, is_called_otherwise, is_first_start, sweep_own_copies};
+    use crate::model::test_track;
+
+    /// The system's display is told anew when the song that plays gets another title,
+    /// artist, album or cover, and not for what it does not show (a play counted, a
+    /// heart) or for another song (the player tells of that itself).
+    #[test]
+    fn a_song_that_is_called_something_else_is_told_to_the_system() {
+        let before = test_track(1);
+        let changed = |change: &dyn Fn(&mut crate::model::Track)| {
+            let mut song = before.clone();
+            change(&mut song);
+            is_called_otherwise(Some(&before), Some(&song))
+        };
+        assert!(changed(&|song| song.title = "Another".into()));
+        assert!(changed(&|song| song.artist = "Another".into()));
+        assert!(changed(&|song| song.album = "Another".into()));
+        assert!(changed(&|song| song.art_id = Some("cover".into())));
+        assert!(!changed(&|song| song.favorite = !song.favorite));
+        assert!(!changed(&|song| {
+            song.id = 2;
+            song.title = "Another".into();
+        }));
+        assert!(!is_called_otherwise(None, Some(&before)));
+        assert!(!is_called_otherwise(Some(&before), None));
+    }
 
     /// What an earlier installation left for an iPhone's widgets is taken away when
     /// the app starts for the first time in its data folder, and on no other start:

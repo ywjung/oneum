@@ -108,11 +108,6 @@ fn ranked<K: Clone + Ord>(counts: HashMap<K, usize>, limit: usize) -> Vec<(K, us
 pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> ListeningStats {
     let mut stats = ListeningStats::default();
     let mut songs: HashMap<TrackId, usize> = HashMap::new();
-    let mut artists: HashMap<String, usize> = HashMap::new();
-    // An artist is counted as the artist view groups it (by its normalised name:
-    // "IU" and "iu", a name in two Unicode forms) and named as that view names it:
-    // the name is what leads to the artist's page.
-    let mut artist_names: HashMap<String, String> = HashMap::new();
     let mut albums: HashMap<u64, usize> = HashMap::new();
     let mut genres: HashMap<String, usize> = HashMap::new();
     // Different spellings of a genre count as one: the first one met names it.
@@ -126,20 +121,6 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
             .listened_ms
             .saturating_add(listened_ms.unwrap_or(track.duration_ms));
         *songs.entry(id).or_default() += 1;
-        let artist = if track.album_artist.is_empty() {
-            &track.artist
-        } else {
-            &track.album_artist
-        };
-        let key = super::search::normalize(artist);
-        if !key.is_empty() {
-            artist_names.entry(key.clone()).or_insert_with(|| {
-                snapshot
-                    .artist_named(artist)
-                    .map_or_else(|| artist.clone(), |known| known.name.clone())
-            });
-            *artists.entry(key).or_default() += 1;
-        }
         // The album as the library shows it (tracks tagged inconsistently are merged
         // into one album there, and counted as one here).
         *albums
@@ -158,6 +139,28 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
                 .or_insert_with(|| genre.to_string());
             *genres.entry(key.clone()).or_default() += 1;
             counted.push(key);
+        }
+    }
+    // An artist is counted as the artist view groups it (by its normalised name: "IU" and
+    // "iu", a name in two Unicode forms; a song of several artists is a play of each) and
+    // named as that view names it: the name is what leads to the artist's page.
+    let mut artists: HashMap<String, usize> = HashMap::new();
+    let mut artist_names: HashMap<String, String> = HashMap::new();
+    for (&id, &played) in &songs {
+        let Some(track) = snapshot.get(id) else {
+            continue;
+        };
+        for name in super::names::filed_under(track) {
+            let key = super::search::normalize(&name);
+            if key.is_empty() {
+                continue;
+            }
+            *artists.entry(key.clone()).or_default() += played;
+            artist_names.entry(key).or_insert_with(|| {
+                snapshot
+                    .artist_named(&name)
+                    .map_or(name, |known| known.name.clone())
+            });
         }
     }
     stats.songs = songs.len();
@@ -321,6 +324,25 @@ mod tests {
         assert_eq!(stats.top_artists.len(), 2, "{:?}", stats.top_artists);
         assert!(stats.top_artists.iter().all(|(_, n)| *n == 2));
         assert_eq!(snap.artists().len(), 2, "as the artist view shows them");
+    }
+
+    /// A song of several artists is a play of each of them, and a song with a guest one of
+    /// the artist it is filed under: one row an artist, however the tags are written.
+    #[test]
+    fn a_song_of_several_artists_is_a_play_of_each() {
+        let mut tracks = Vec::new();
+        for (id, artist) in [(1, "IU"), (2, "IU feat. SUGA"), (3, "IU; SUGA")] {
+            let mut t = test_track(id);
+            t.artist = artist.into();
+            t.album_artist = String::new();
+            tracks.push(t);
+        }
+        let snap = LibrarySnapshot::from_tracks(tracks);
+        let stats = listening(&snap, &[(1, 0, None), (2, 1, None), (3, 2, None)]);
+        assert_eq!(
+            stats.top_artists,
+            [("IU".to_string(), 3), ("SUGA".to_string(), 1)]
+        );
     }
 
     /// The statistics call an artist what the artist view calls it, whichever

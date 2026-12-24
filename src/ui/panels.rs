@@ -336,9 +336,15 @@ pub(super) struct Extras {
     mtime_ns: i64,
     /// Whether the file was there: one that has come back is read then.
     available: bool,
+    /// What the song was called when `versions` and the lyrics were looked for: a song
+    /// whose details are corrected in the library is looked for anew.
+    called: SongName,
     /// Still being read while this is there.
     pending: Option<std::sync::mpsc::Receiver<crate::library::details::Details>>,
+    /// What the file says, with the lyrics found on the internet where it had none.
     pub(super) details: Option<std::sync::Arc<crate::library::details::Details>>,
+    /// What the file says, by itself.
+    of_file: Option<std::sync::Arc<crate::library::details::Details>>,
     /// The song's lyrics were looked for on the internet (or are being looked for:
     /// `lookup`). Only ever true for a listener who switched online lyrics on.
     asked_online: bool,
@@ -355,7 +361,29 @@ pub(super) struct Extras {
     scroll_due: bool,
 }
 
+/// Title, artist and album: what a song is looked for by.
+type SongName = (String, String, String);
+
+fn song_name(track: &crate::model::Track) -> SongName {
+    (
+        track.title.clone(),
+        track.artist.clone(),
+        track.album.clone(),
+    )
+}
+
 impl Extras {
+    /// The song is called something else now (its details were corrected): its other
+    /// versions are those of that name, and lyrics found under the old one are of another
+    /// song. The file says what it said.
+    fn renamed(&mut self, track: &crate::model::Track, versions: Vec<crate::model::TrackId>) {
+        self.called = song_name(track);
+        self.versions = versions;
+        self.details = self.of_file.clone();
+        self.lookup = None;
+        self.asked_online = false;
+    }
+
     /// How many other versions of the song the library has.
     pub(super) fn version_count(&self) -> usize {
         self.versions.len()
@@ -378,17 +406,16 @@ fn extras_scroll_pending(extras: Option<&Extras>) -> bool {
 /// The most "other versions" of a song that are listed.
 const MAX_VERSIONS: usize = 6;
 
-/// How a title or an artist is compared when looking for the same song again:
-/// without regard to case and to space around it.
-/// The library's own spelling of `name`, if it has an artist of that name.
+/// The library's own spelling of `name`, if it has an artist of that name (or of the first
+/// of the names in it that it has: "A feat. B").
 pub(super) fn known_artist(
-    artists: &std::collections::HashMap<String, String>,
+    snapshot: &crate::library::LibrarySnapshot,
     name: &str,
 ) -> Option<String> {
-    let wanted = folded(name);
-    (!wanted.is_empty())
-        .then(|| artists.get(&wanted).cloned())
+    (!name.trim().is_empty())
+        .then(|| snapshot.artist_named(name.trim()))
         .flatten()
+        .map(|artist| artist.name.clone())
 }
 
 /// The page of the songs a composer wrote, for a name credited as the composer of
@@ -408,34 +435,12 @@ pub(super) fn credit_page(
     (role == crate::library::details::Role::Composer).then(|| Nav::Composer(named.clone()))
 }
 
+/// How a title or a name is compared when looking for the same one again: without regard to
+/// case and to space around it.
 /// (As the artist pages group names: see `LibrarySnapshot::artist_named`. A name in
 /// another case, width or Unicode form is the same artist.)
 fn folded(text: &str) -> String {
     crate::library::normalize(text.trim())
-}
-
-impl OneumApp {
-    /// The library's artists by their folded name, for looking names up in: collected
-    /// once per change of the library, not once per frame. Of names that fold alike,
-    /// the first in the library's order is the one kept.
-    pub(super) fn artist_names(
-        &mut self,
-    ) -> std::sync::Arc<std::collections::HashMap<String, String>> {
-        match &self.artist_names {
-            Some((generation, names)) if *generation == self.lib_generation => names.clone(),
-            _ => {
-                let mut names = std::collections::HashMap::new();
-                for artist in self.snapshot.artists().iter() {
-                    names
-                        .entry(folded(&artist.name))
-                        .or_insert_with(|| artist.name.clone());
-                }
-                let names = std::sync::Arc::new(names);
-                self.artist_names = Some((self.lib_generation, names.clone()));
-                names
-            }
-        }
-    }
 }
 
 /// Other tracks in the library that are the same song as `track`: the same title by
@@ -572,7 +577,7 @@ pub(super) fn signal_path_block(ui: &mut Ui, s: &crate::i18n::Strings, path: &Si
 const SIDEBAR_ROW: f32 = 28.0;
 
 /// How tall the part of the sidebar above the list of playlists is with `pinned`
-/// pinned things: the pins under their heading, the library's nine rows under
+/// pinned things: the pins under their heading, the library's rows under
 /// theirs, and the heading of the playlists.
 fn sidebar_fixed_height(pinned: usize) -> f32 {
     const HEADING: f32 = 34.0;
@@ -582,8 +587,10 @@ fn sidebar_fixed_height(pinned: usize) -> f32 {
     } else {
         0.0
     };
-    pins + HEADING + 9.0 * row + 6.0 + 26.0
+    pins + HEADING + LIBRARY_ROWS as f32 * row + 6.0 + 26.0
 }
+/// The rows under "Library" in the sidebar.
+const LIBRARY_ROWS: usize = 10;
 const QUEUE_ROW: f32 = 44.0;
 
 /// Whether the library has the album `track` is of: only then does the album's name
@@ -1007,7 +1014,7 @@ impl OneumApp {
                     }
                     header(ui, s.library);
                     let total = self.snapshot.len();
-                    let entries = [
+                    let entries: [(Nav, Icon, &str, Option<String>); LIBRARY_ROWS] = [
                         (
                             Nav::Songs,
                             Icon::Note,
@@ -1444,6 +1451,7 @@ impl OneumApp {
                 match pending.try_recv() {
                     Ok(details) => {
                         extras.details = Some(std::sync::Arc::new(details));
+                        extras.of_file = extras.details.clone();
                         extras.pending = None;
                     }
                     Err(TryRecvError::Disconnected) => extras.pending = None,
@@ -1465,6 +1473,11 @@ impl OneumApp {
             e.track == track.id && e.mtime_ns == track.mtime_ns && e.available == track.available
         });
         if known {
+            if let Some(extras) = slot.as_mut()
+                && extras.called != song_name(track)
+            {
+                extras.renamed(track, other_versions(&self.snapshot.tracks, track));
+            }
             if words && self.settings.online_lyrics {
                 self.seek_lyrics_online(slot, track);
             }
@@ -1493,8 +1506,10 @@ impl OneumApp {
             track: track.id,
             mtime_ns: track.mtime_ns,
             available: track.available,
+            called: song_name(track),
             pending: started.then_some(rx),
             details: None,
+            of_file: None,
             asked_online: false,
             lookup: None,
             versions: other_versions(&self.snapshot.tracks, track),
@@ -2639,8 +2654,8 @@ impl OneumApp {
         let versions = self.other_versions_of(track.id);
         // The library's own spelling of a name, if it has an artist of that name:
         // only such names are links, so that a link always leads somewhere.
-        let artists = self.artist_names();
-        let in_library = move |name: &str| known_artist(&artists, name);
+        let snapshot = self.snapshot.clone();
+        let in_library = move |name: &str| known_artist(&snapshot, name);
         egui::ScrollArea::vertical()
             .id_salt("info")
             .auto_shrink([false, false])
@@ -2874,6 +2889,71 @@ mod tests {
         assert_eq!(credit_page(&song, Role::Composer, "j. s. bach"), page);
         assert_eq!(credit_page(&song, Role::Composer, "C. P. E. Bach"), None);
         assert_eq!(credit_page(&song, Role::Performer, "J. S. Bach"), None);
+    }
+
+    /// The artist line of Song Info leads to the artist, also where the tag names several
+    /// (their joined text is no artist of its own).
+    #[test]
+    fn the_artist_line_leads_to_the_first_artist_it_names() {
+        use super::known_artist;
+        let song = |id, artist: &str| {
+            let mut track = test_track(id);
+            track.artist = artist.into();
+            Arc::new(track)
+        };
+        let mut joined = test_track(3);
+        joined.artist = "A, B".into();
+        joined.credits = crate::model::Credits {
+            artists: vec!["A".into(), "B".into()],
+            ..Default::default()
+        }
+        .kept();
+        let library = crate::library::LibrarySnapshot::from_tracks(vec![
+            (*song(1, "A feat. C")).clone(),
+            (*song(2, "")).clone(),
+            joined,
+        ]);
+        let leads_to = |name: &str| known_artist(&library, name);
+        assert_eq!(leads_to("A feat. C").as_deref(), Some("A"));
+        assert_eq!(leads_to("a; b").as_deref(), Some("A"));
+        assert_eq!(leads_to("A, B").as_deref(), Some("A"));
+        assert_eq!(leads_to(" b ").as_deref(), Some("B"));
+        assert_eq!(leads_to("C"), None, "only a guest: no page");
+        assert_eq!(leads_to(""), None, "the unknown artist is nobody");
+    }
+
+    /// A song that is corrected while its info is open is looked for under its new name:
+    /// other versions, and lyrics on the internet. What was found under the old name goes,
+    /// what the file says stays.
+    #[test]
+    fn a_corrected_song_is_looked_for_anew() {
+        use crate::library::details::Details;
+        let mut song = test_track(1);
+        song.title = "Wrong".into();
+        let of_file = Arc::new(Details::default());
+        let mut extras = super::Extras {
+            track: 1,
+            mtime_ns: 0,
+            available: true,
+            called: super::song_name(&song),
+            pending: None,
+            details: Some(Arc::new(Details::default())),
+            of_file: Some(of_file.clone()),
+            asked_online: true,
+            lookup: Some(std::sync::mpsc::channel().1),
+            versions: vec![5],
+            shown_line: None,
+            line_top: None,
+            scroll_due: false,
+        };
+        assert!(extras.called == super::song_name(&song));
+        song.title = "Right".into();
+        assert!(extras.called != super::song_name(&song));
+        extras.renamed(&song, vec![7]);
+        assert!(extras.called == super::song_name(&song));
+        assert_eq!(extras.versions, [7]);
+        assert!(!extras.asked_online && extras.lookup.is_none());
+        assert!(Arc::ptr_eq(extras.details.as_ref().unwrap(), &of_file));
     }
 
     #[test]

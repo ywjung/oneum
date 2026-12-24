@@ -82,6 +82,9 @@ pub(crate) struct TrackIndex {
     /// `sort_artist` gives (see `names::filed_under`): as they are written, and
     /// normalised.
     filed: Box<[(String, String)]>,
+    /// Everybody the track's artist tag names (`names::performers`), normalised, the
+    /// guests last. Empty where the track is filed under each of them anyway.
+    performers: Box<[String]>,
     /// The disc the track is of (`ident::disc_of`: its tag, or the number of a disc's
     /// folder it lies in), worked out once: the order by track number asks for it of
     /// every track, and a folder's name is not read fifty thousand times a sort.
@@ -131,6 +134,19 @@ impl TrackIndex {
                 })
                 .collect()
         };
+        let performers: Vec<String> = super::names::performers(track)
+            .iter()
+            .map(|name| normalize(name))
+            .collect();
+        let has_page = |name: &String| match filed.is_empty() {
+            true if album_artist.is_empty() => *name == artist,
+            true => *name == album_artist,
+            false => filed.iter().any(|(_, norm)| norm == name),
+        };
+        let performers = match performers.iter().all(has_page) {
+            true => Box::default(),
+            false => performers.into(),
+        };
         TrackIndex {
             title,
             artist,
@@ -141,6 +157,7 @@ impl TrackIndex {
             conductors: joined(credits.map(|c| &c.conductors)),
             work: searched(credits.map_or("", |c| &c.work)),
             filed,
+            performers,
             cho,
             disc: super::ident::disc_of(track),
         }
@@ -238,6 +255,11 @@ impl TrackIndex {
                 .filed
                 .iter()
                 .map(|(name, norm)| name.capacity() + norm.capacity() + 2 * size_of::<String>())
+                .sum::<usize>()
+            + self
+                .performers
+                .iter()
+                .map(|name| name.capacity() + size_of::<String>())
                 .sum::<usize>()
     }
 }
@@ -673,8 +695,9 @@ impl LibrarySnapshot {
     /// album or from the statistics need not be the spelling the artist is shown
     /// under, and compared letter by letter it would lead to an empty page.
     ///
-    /// A text that names several artists ("A; B", "A feat. B") leads to the first of
-    /// them that has a page.
+    /// The whole text of a tag that names several artists leads to the first of them that
+    /// has a page, whether they can be told from it ("A; B", "A feat. B") or not ("A, B",
+    /// joined from two values).
     pub fn artist_named(&self, name: &str) -> Option<&Artist> {
         let by_name = &self.index.artist_by_name;
         let position = by_name.get(normalize(name).as_str()).or_else(|| {
@@ -1111,14 +1134,10 @@ fn build_artists(
     // Those a song names that it is not filed under: the guests, and the artists of the
     // songs of a compilation. (Whoever is named nowhere else has no page of their own:
     // a hundred compilations would fill the list with artists of one song.)
-    for (i, track) in tracks.iter().enumerate() {
-        if track.artist.is_empty() || (track.album_artist.is_empty() && indexes[i].filed.is_empty())
-        {
-            continue;
-        }
+    for (i, index) in indexes.iter().enumerate() {
         let album = album_of_track[i];
-        for name in super::names::performers(track) {
-            let Some(&slot) = slot_by_name.get(normalize(&name).as_str()) else {
+        for name in &index.performers {
+            let Some(&slot) = slot_by_name.get(name.as_str()) else {
                 continue;
             };
             let artist = &mut artists[slot].0;
@@ -1134,11 +1153,30 @@ fn build_artists(
         artist.appears_on.dedup();
     }
     artists.sort_by(|a, b| cmp_text(a.1, b.1));
-    let by_name = artists
+    let mut by_name: HashMap<String, u32> = artists
         .iter()
         .enumerate()
         .map(|(position, (_, norm))| (norm.to_string(), position as u32))
         .collect();
+    // The whole text of a tag that names several artists leads to the first of them: it
+    // is what the screens show of the song and ask with, and the values it was joined
+    // from cannot be told from it again ("Earth, Wind & Fire, The Emotions").
+    for index in indexes {
+        for (whole, of_artist) in [(&index.artist, true), (&index.album_artist, false)] {
+            let one_name = index.filed.is_empty() && index.performers.is_empty();
+            if one_name || whole.is_empty() || by_name.contains_key(whole.as_str()) {
+                continue;
+            }
+            let performers = index.performers.iter().filter(|_| of_artist);
+            let filed = index.filed.iter().map(|(_, norm)| norm);
+            let position = performers
+                .chain(filed)
+                .find_map(|name| by_name.get(name.as_str()).copied());
+            if let Some(position) = position {
+                by_name.insert(whole.clone(), position);
+            }
+        }
+    }
     let artists = artists.into_iter().map(|(artist, _)| artist).collect();
     (artists, by_name)
 }
@@ -1269,6 +1307,40 @@ mod tests {
         // filed the song under it, "Go to Artist").
         assert_eq!(snap.artist_named("아이유; SUGA"), Some(iu));
         assert_eq!(snap.artist_named("Nobody Else"), None);
+    }
+
+    /// The text joined from several values is what the screens show of the song and ask
+    /// with ("Go to Artist", the album's heading, a pin), and it cannot be told from it
+    /// where one name ends: it leads to the first artist all the same.
+    #[test]
+    fn the_joined_text_of_several_values_leads_to_the_first_artist() {
+        let values =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        let mut duet = track(1, "Boogie", "Earth, Wind & Fire, The Emotions", "I Am");
+        duet.credits = Credits {
+            artists: values(&["Earth, Wind & Fire", "The Emotions"]),
+            ..Default::default()
+        }
+        .kept();
+        // Filed under two album artists; its own artists have pages in another order.
+        let mut split = track(2, "Song", "The Emotions, Unheard, Nas", "Split");
+        split.album_artist = "Nas, Damian Marley".into();
+        split.credits = Credits {
+            artists: values(&["Unheard", "The Emotions", "Nas"]),
+            album_artists: values(&["Nas", "Damian Marley"]),
+            ..Default::default()
+        }
+        .kept();
+        let snap = LibrarySnapshot::from_tracks(vec![duet, split]);
+        let leads_to = |name: &str| snap.artist_named(name).map(|artist| artist.name.as_str());
+        assert_eq!(
+            leads_to("earth, wind & fire, the emotions"),
+            Some("Earth, Wind & Fire")
+        );
+        assert_eq!(leads_to("Nas, Damian Marley"), Some("Nas"));
+        assert_eq!(leads_to("The Emotions, Unheard, Nas"), Some("The Emotions"));
+        assert_eq!(leads_to("The Emotions"), Some("The Emotions"));
+        assert_eq!(leads_to("The Emotions, Nas"), None);
     }
 
     /// Composers are found by the plain search and by their field; conductor and work

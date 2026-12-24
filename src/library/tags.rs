@@ -721,9 +721,11 @@ fn file_tags(
             album_artists: several_values(&tags, ItemKey::AlbumArtist),
             composers: named(&tags, ItemKey::Composer),
             conductors: named(&tags, ItemKey::Conductor),
-            work: named(&tags, ItemKey::Work)
-                .into_iter()
-                .next()
+            // (One title, not names: "Sonata No. 11, K. 331 / 300i" is not two works.)
+            work: tags
+                .iter()
+                .flat_map(|tag| tag.get_strings(ItemKey::Work))
+                .find_map(details::value)
                 .unwrap_or_default(),
         },
         duration_ms: audio.duration_ms,
@@ -1018,7 +1020,7 @@ mod tests {
                 (ItemKey::AlbumArtist, "Earth, Wind & Fire"),
                 (ItemKey::Composer, "Jon Lind; Allee Willis"),
                 (ItemKey::Conductor, "A. Conductor"),
-                (ItemKey::Work, "Opus 1"),
+                (ItemKey::Work, "Sonata No. 11, K. 331 / 300i"),
             ],
         );
         let read = read_of(&[&several]);
@@ -1030,7 +1032,7 @@ mod tests {
                 album_artists: Vec::new(),
                 composers: vec!["Jon Lind".into(), "Allee Willis".into()],
                 conductors: vec!["A. Conductor".into()],
-                work: "Opus 1".into(),
+                work: "Sonata No. 11, K. 331 / 300i".into(),
             }
         );
         let one = tag(TagType::VorbisComments, &[(ItemKey::TrackArtist, "IU")]);

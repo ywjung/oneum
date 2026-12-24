@@ -1454,7 +1454,7 @@ mod tests {
         let mut q = Queue::with_seed(11);
         q.replace(&tracks, 20_000);
         let original: Vec<ItemId> = q.items().iter().map(|i| i.id).collect();
-        let started = std::time::Instant::now();
+        let started = crate::testing::Work::begin();
 
         q.set_shuffle(true);
         assert_eq!(q.current().map(|c| c.track), Some(20_000));
@@ -1488,9 +1488,9 @@ mod tests {
 
         // Quadratic versions of these took minutes at this size.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.done() < std::time::Duration::from_secs(2),
             "took {:?}",
-            started.elapsed()
+            started.done()
         );
     }
 

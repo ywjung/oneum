@@ -514,8 +514,9 @@ enum AppEvent {
     ),
     /// A library edit (see `background.rs`) failed.
     EditFailed(LibraryError),
-    /// The songs to play for [`Action::PlaySimilar`].
-    PlaySimilar(Vec<TrackId>),
+    /// The songs to play for [`Action::PlaySimilar`], and the count of `plays_asked` when
+    /// they were asked for.
+    PlaySimilar(u64, Vec<TrackId>),
     AddedToPlaylist {
         id: i64,
         count: usize,
@@ -701,11 +702,11 @@ pub struct OneumApp {
     /// are not part of the library), and the library's count of their changes.
     remote: Arc<HashMap<TrackId, Arc<Track>>>,
     remote_generation: u64,
+    /// How often songs were asked for to take the place of the queue: the songs like one,
+    /// which take a moment to find, are not played over what was asked for after them.
+    plays_asked: u64,
     /// The media servers of the network and the folder that is open on one.
     network: network::Browser,
-    /// The library's artist names by their folded form, and the library generation
-    /// they were collected for (the info panel looks credits up in it every frame).
-    artist_names: Option<(u64, Arc<HashMap<String, String>>)>,
     /// Bumped by the library when a cover it could not deliver has been regenerated.
     art_generation: u64,
     playlists: Vec<PlaylistInfo>,
@@ -998,8 +999,8 @@ impl OneumApp {
             counts: HashMap::new(),
             remote: core.library.remote_tracks(),
             remote_generation: core.library.remote_generation(),
+            plays_asked: 0,
             network: network::Browser::new(ctx.clone()),
-            artist_names: None,
             art_generation: core.library.art_generation(),
             playlists: core.library.playlists(),
             playlists_generation: core.library.playlists_generation(),
@@ -1471,6 +1472,7 @@ impl OneumApp {
                 AppEvent::LogNotSaved => self.warn_toast(self.s().notice_log_failed),
                 AppEvent::Picked(purpose, paths) => self.picked(purpose, paths),
                 AppEvent::FilesImported(ids) => {
+                    self.plays_asked += 1;
                     self.core.player.send(Command::PlayTracks {
                         tracks: ids,
                         start_index: 0,
@@ -1508,7 +1510,11 @@ impl OneumApp {
                     self.warn_toast(self.s().notice_import_failed);
                 }
                 AppEvent::EditFailed(error) => self.edit_error_toast(&error),
-                AppEvent::PlaySimilar(tracks) => self.apply(Action::PlayTracks(tracks, 0)),
+                AppEvent::PlaySimilar(asked, tracks) => {
+                    if asked == self.plays_asked {
+                        self.apply(Action::PlayTracks(tracks, 0));
+                    }
+                }
                 AppEvent::AddedToPlaylist { id, count } => {
                     let name = self
                         .core
@@ -1720,8 +1726,31 @@ impl OneumApp {
         });
     }
 
-    /// Runs a library edit on the edit thread (see `background.rs`), after the ones
-    /// before it. The event it returns, if any, is handled in a later frame.
+    /// Plays `song`, and after it songs of the library that go with it. (A song of a media
+    /// server is not of the library, and has no such songs.)
+    fn play_similar(&mut self, song: TrackId) {
+        if self.snapshot.get(song).is_none() {
+            return;
+        }
+        self.plays_asked += 1;
+        let asked = self.plays_asked;
+        let core = self.core.clone();
+        let events = self.events_tx.clone();
+        // They are looked for among all songs: not in a frame, and not behind the edits,
+        // which may be waiting for a scan to give the database free.
+        let started = std::thread::Builder::new()
+            .name("oneum-similar".into())
+            .spawn(move || {
+                let mut tracks = vec![song];
+                tracks.extend(core.library.radio_picks(song, &[song], SIMILAR_SONGS));
+                let _ = events.send(AppEvent::PlaySimilar(asked, tracks));
+                core.request_repaint();
+            });
+        if let Err(error) = started {
+            tracing::warn!("no thread to look for similar songs: {error}");
+        }
+    }
+
     /// Three numbers that `count` makes of the library's songs, counted anew only
     /// when the library has changed since they were last counted under `name`.
     pub(super) fn counted(
@@ -1740,6 +1769,8 @@ impl OneumApp {
         }
     }
 
+    /// Runs a library edit on the edit thread (see `background.rs`), after the ones
+    /// before it. The event it returns, if any, is handled in a later frame.
     fn edit(&self, job: impl FnOnce(&Library) -> Option<AppEvent> + Send + 'static) {
         let library = self.core.library.clone();
         let core = self.core.clone();
@@ -3213,17 +3244,13 @@ impl OneumApp {
             // "Play" on nothing (an empty playlist) must not stop what is playing.
             Action::PlayTracks(tracks, _) if tracks.is_empty() => {}
             Action::PlayTracks(tracks, start_index) => {
+                self.plays_asked += 1;
                 self.core.player.send(Command::PlayTracks {
                     tracks,
                     start_index,
                 });
             }
-            // (They are looked for among all songs: not in a frame.)
-            Action::PlaySimilar(song) => self.edit(move |library| {
-                let mut tracks = vec![song];
-                tracks.extend(library.radio_picks(song, &[song], SIMILAR_SONGS));
-                Some(AppEvent::PlaySimilar(tracks))
-            }),
+            Action::PlaySimilar(song) => self.play_similar(song),
             Action::PlayNext(tracks) => self.core.player.send(Command::PlayNext(tracks)),
             Action::Enqueue(tracks) => self.core.player.send(Command::Enqueue(tracks)),
             // Library edits wait for the database (a scan holding it, another program

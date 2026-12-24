@@ -822,11 +822,11 @@ mod tests {
     /// end of the line once for every opening one.
     #[test]
     fn a_line_of_opening_brackets_is_read_in_no_time() {
-        let started = std::time::Instant::now();
+        let started = crate::testing::Work::begin();
         let brackets = "<".repeat(400_000);
         assert_eq!(without_word_stamps(&brackets).len(), 400_000);
         assert_eq!(without_word_stamps(&format!("{brackets}>")).len(), 400_001);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(started.done() < std::time::Duration::from_secs(2));
         // Word stamps are still taken out, and what merely looks like one is kept.
         assert_eq!(without_word_stamps("<00:01.00>la <00:02.50>la"), "la la");
         assert_eq!(without_word_stamps("a < b > c <3"), "a < b > c <3");
