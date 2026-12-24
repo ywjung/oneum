@@ -290,16 +290,20 @@ fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
                     .ok()?;
                 // (Until it has the name: another file may be brought in meanwhile.)
                 let _naming = crate::storage::files::naming();
-                let to =
-                    crate::storage::files::free_name(&imported, path.file_name()?, Some(&path))
-                        .inspect_err(|error| {
-                            tracing::warn!("cannot keep an imported file: {error}")
-                        })
-                        .ok()?;
-                if to.exists() {
-                    let _ = std::fs::remove_file(&path);
-                    return Some(to);
-                }
+                let to = match crate::storage::files::free_name(
+                    &imported,
+                    path.file_name()?,
+                    Some(&path),
+                )
+                .inspect_err(|error| tracing::warn!("cannot keep an imported file: {error}"))
+                .ok()?
+                {
+                    crate::storage::files::Name::Same(there) => {
+                        let _ = std::fs::remove_file(&path);
+                        return Some(there);
+                    }
+                    crate::storage::files::Name::Free(to) => to,
+                };
                 // Moved, which is whole or not at all. Where it cannot be moved it is
                 // copied, and then has its name only when all of it is there: a copy
                 // that was cut off would be a song that ends early, and would keep

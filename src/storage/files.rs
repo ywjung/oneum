@@ -165,7 +165,7 @@ fn bring_in(
     let named = into.join(name);
     if kind.is_dir() {
         let to = if named.exists() && !named.is_dir() {
-            free_name(into, name, None)?
+            free_name(into, name, None)?.into_path()
         } else {
             named
         };
@@ -197,11 +197,9 @@ fn bring_in(
         if first_into {
             clear_leftovers(into);
         }
-        let there = free_name(into, name, Some(from))?;
-        let to = if there.exists() {
-            there
-        } else {
-            copy_beside(from, into, name)?
+        let to = match free_name(into, name, Some(from))? {
+            Name::Same(there) => there,
+            Name::Free(_) => copy_beside(from, into, name)?,
         };
         told.files += 1;
         Ok(to)
@@ -233,13 +231,16 @@ fn copy_beside(from: &Path, folder: &Path, name: &std::ffi::OsStr) -> io::Result
     std::fs::copy(from, &copying.part)
         .and_then(|_| {
             let _naming = naming();
-            let to = free_name(folder, name, Some(&copying.part))?;
-            if to.exists() {
-                copying.remove_what_it_wrote();
-            } else {
-                std::fs::rename(&copying.part, &to)?;
+            match free_name(folder, name, Some(&copying.part))? {
+                Name::Same(there) => {
+                    copying.remove_what_it_wrote();
+                    Ok(there)
+                }
+                Name::Free(to) => {
+                    std::fs::rename(&copying.part, &to)?;
+                    Ok(to)
+                }
             }
-            Ok(to)
         })
         .inspect_err(|_| copying.remove_what_it_wrote())
 }
@@ -399,6 +400,27 @@ pub fn add_samples(from: &Path, music: &Path, name: &str) -> io::Result<PathBuf>
     Ok(to)
 }
 
+/// What [`free_name`] found. Which of the two it is, is known when it looks and only
+/// then: whoever asked again whether a file is at the path could find another one that
+/// was given the free name meanwhile, and take it for the file with the same bytes. (A
+/// song was then told as brought in and was nowhere.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Name {
+    /// Nothing had this name. It is only sure to stay free while [`naming`] is held.
+    Free(PathBuf),
+    /// The file of this name has the same bytes as the one a name was looked for.
+    Same(PathBuf),
+}
+
+impl Name {
+    /// The path, whichever it is.
+    pub fn into_path(self) -> PathBuf {
+        match self {
+            Name::Free(path) | Name::Same(path) => path,
+        }
+    }
+}
+
 /// A path in `folder` for something named `name`: the name itself, or "name 2",
 /// "name 3" … (before the extension). With `same_as`, the first of them that is a
 /// file with the bytes of that one is the answer, though it is there; otherwise the
@@ -407,7 +429,7 @@ pub fn free_name(
     folder: &Path,
     name: &std::ffi::OsStr,
     same_as: Option<&Path>,
-) -> io::Result<PathBuf> {
+) -> io::Result<Name> {
     let as_path = Path::new(name);
     let stem = as_path
         .file_stem()
@@ -422,13 +444,13 @@ pub fn free_name(
     });
     for candidate in std::iter::once(folder.join(name)).chain(numbered) {
         if !candidate.exists() {
-            return Ok(candidate);
+            return Ok(Name::Free(candidate));
         }
         if let Some(same_as) = same_as
             && candidate.is_file()
             && same_content(same_as, &candidate).unwrap_or(false)
         {
-            return Ok(candidate);
+            return Ok(Name::Same(candidate));
         }
     }
     Err(io::Error::new(
@@ -705,7 +727,9 @@ mod tests {
     fn files_of_one_name_brought_in_at_once_are_all_there() {
         const AT_ONCE: usize = 4;
         let dir = tempfile::tempdir().unwrap();
-        for round in 0..50 {
+        // (Many rounds: with the free name looked at a second time, one in some hundreds
+        // took another song's file for its own.)
+        for round in 0..200 {
             let inside = dir.path().join(format!("inside {round}"));
             let ready = std::sync::Barrier::new(AT_ONCE);
             let taken: Vec<(PathBuf, Vec<u8>)> = std::thread::scope(|scope| {
