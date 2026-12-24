@@ -376,7 +376,7 @@ App Store Connect의 화면에서 본 것(2026-11-23 ~ 24, 8 ~ 11절의 내용�
 
 ## 19. 업데이트 0.5.0의 준비 (2026-12-25, 내지 않음)
 
-준비한 것: 버전 번호(`Cargo.toml`, Xcode 프로젝트, Android), "새로운 기능" 한국어 · 영어 초안([APP_STORE_LISTING.md](APP_STORE_LISTING.md)), 서명 없는 아카이브로 한 검사(docs/TESTING.md "0.5.0 빌드 516"). App Store Connect에는 아무것도 올리거나 적지 않았습니다.
+준비한 것: 버전 번호(`Cargo.toml`, Xcode 프로젝트, Android), "새로운 기능" 한국어 · 영어 초안([APP_STORE_LISTING.md](APP_STORE_LISTING.md)), 서명 없는 아카이브로 한 검사(docs/TESTING.md "0.5.0 빌드 519"). App Store Connect에는 아무것도 올리거나 적지 않았습니다.
 
 낼 때 남은 일(사용자의 말이 있어야 하고, 서명은 사용자가 화면이 풀린 Mac 앞에 있을 때):
 1. `ONEUM_IOS_TEAM=<팀 ID> scripts/ios-archive.sh --upload`, Mac은 `ONEUM_MAC_TEAM=<팀 ID> scripts/package.sh --app-store`와 업로드([MAC_APP_STORE.md](MAC_APP_STORE.md)).
