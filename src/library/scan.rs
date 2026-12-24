@@ -4333,7 +4333,7 @@ mod tests {
         let (_dir, library, root_id, music, mut known) = scanned_folder(&["a.wav", "r.wav"]);
         let inner = &library.inner;
         let (a, r) = (music.join("a.wav"), music.join("r.wav"));
-        library.remove_tracks(&[known[&r].id]);
+        library.remove_tracks(&[known[&r].id]).unwrap();
         known.remove(&r);
         assert!(inner.is_removed(&r));
         let newest = known[&a].id;

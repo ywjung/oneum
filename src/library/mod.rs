@@ -728,6 +728,9 @@ const ART_QUEUE_LIMIT: usize = 64;
 const SHUTDOWN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
 
 type Notifier = Arc<dyn Fn() + Send + Sync>;
+/// See `Inner::step_in`.
+#[cfg(test)]
+type StepIn = Box<dyn FnOnce() + Send>;
 
 pub(crate) struct Inner {
     db: Mutex<Db>,
@@ -803,6 +806,10 @@ pub(crate) struct Inner {
     /// Makes the next folder scan panic (tests of the scan thread's containment).
     #[cfg(test)]
     panic_in_next_scan: AtomicBool,
+    /// What a test has done at a place in the code, once, by the place's name (see
+    /// [`Inner::step_in`]).
+    #[cfg(test)]
+    steps_in: Mutex<HashMap<&'static str, StepIn>>,
     /// Directories a scan takes for ones that cannot be read (tests only, see
     /// [`Library::debug_fail_reading`]); empty in the app.
     fail_reading: Mutex<HashSet<PathBuf>>,
@@ -819,11 +826,11 @@ pub(crate) struct Inner {
 #[derive(Debug)]
 pub(crate) struct NotStored;
 
-/// Lock order: `db` before `state`; `publish_lock` before `state`. The notifier is never
-/// called with a lock held. Tracks in `state` are only changed while `db` is held, so
-/// holding `db` alone is enough to read a stable view; `state` itself is only ever held
-/// for short in-memory work (never across database or file access), which keeps
-/// `Library::track` and `Library::roots` fast at all times.
+/// Lock order: `db` before `state`, `playlists` and `removed`; `publish_lock` before
+/// `state`. The notifier is never called with a lock held. Tracks in `state` are only
+/// changed while `db` is held, so holding `db` alone is enough to read a stable view;
+/// `state` itself is only ever held for short in-memory work (never across database or
+/// file access), which keeps `Library::track` and `Library::roots` fast at all times.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1150,6 +1157,20 @@ fn to_stored(file: ScannedFile, now: i64) -> StoredTrack {
 }
 
 impl Inner {
+    /// Does what a test left to be done at `place` (another thread's work, at the
+    /// very moment where it matters). Nothing outside tests.
+    #[cfg(test)]
+    fn step_in(&self, place: &str) {
+        let step = lock(&self.steps_in).remove(place);
+        if let Some(step) = step {
+            step();
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn step_in(&self, _place: &str) {}
+
     fn notify(&self) {
         let notifier = self
             .notifier
@@ -1261,11 +1282,12 @@ impl Inner {
 
     /// Reloads the playlist cache from the database. Returns true if it changed.
     fn reload_playlists(&self) -> bool {
-        let loaded = {
-            let db = lock(&self.db);
-            db.playlists()
-                .and_then(|lists| Ok((lists, db.all_playlist_items()?)))
-        };
+        // Held until what was read is in its place: an edit made in between, and shown
+        // by its own reload, would be covered by the lists as they were before it.
+        let db = lock(&self.db);
+        let loaded = db
+            .playlists()
+            .and_then(|lists| Ok((lists, db.all_playlist_items()?)));
         let (lists, items) = match loaded {
             Ok(loaded) => loaded,
             Err(err) => {
@@ -1288,6 +1310,7 @@ impl Inner {
                 data[i].items.push(PlaylistItem { item_id, track_id });
             }
         }
+        self.step_in("playlists read");
         let mut current = lock(&self.playlists);
         if *current == data {
             return false;
@@ -1381,7 +1404,9 @@ impl Inner {
         touch_root: Option<i64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<(TrackId, bool)>, NotStored> {
-        if touch_root.is_some() {
+        // (Files that are opened by hand are not cancelled.)
+        let scanned = cancel.is_some();
+        if scanned {
             // A scan: what the user removed from the library stays out (a CUE sheet
             // that is read again gives all of its tracks, the removed ones too).
             let removed = lock(&self.removed);
@@ -1400,9 +1425,18 @@ impl Inner {
         let mut rows: Vec<StoredTrack> =
             files.into_iter().map(|file| to_stored(file, now)).collect();
 
+        self.step_in("files to be stored");
         let mut db = lock(&self.db);
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Ok(Vec::new());
+        }
+        if scanned {
+            // Asked again: a song that was removed while this waited for the database
+            // would be written back as a new one. (Songs are removed under it.)
+            let removed = lock(&self.removed);
+            if !removed.is_empty() {
+                rows.retain(|row| !removed.contains(&row.track.path));
+            }
         }
         {
             // A folder may have been removed since the file was read; such a file is
@@ -1434,8 +1468,8 @@ impl Inner {
 
         let mut state = lock(&self.state);
         let mut committed = Vec::with_capacity(ids.len());
-        for (row, id) in rows.into_iter().zip(ids) {
-            let mut track = row.track;
+        for (mut row, id) in rows.into_iter().zip(ids) {
+            let track = &mut row.track;
             track.id = id;
             let is_new = match state.tracks.get(&id) {
                 Some(old) => {
@@ -1460,7 +1494,8 @@ impl Inner {
                 None => true,
             };
             self.scan.note_stored(&state, &track.path);
-            state.insert(track, row.art_from_folder);
+            // (With the file's compilation mark, by which a corrected album is told.)
+            state.insert_stored(row);
             committed.push((id, is_new));
         }
         if touched {
@@ -2211,6 +2246,8 @@ impl Library {
             prints_due: AtomicBool::new(true),
             #[cfg(test)]
             panic_in_next_scan: AtomicBool::new(false),
+            #[cfg(test)]
+            steps_in: Mutex::new(HashMap::new()),
             fail_reading: Mutex::new(HashSet::new()),
             publish_interval_ms: AtomicU64::new(scan::PUBLISH_INTERVAL.as_millis() as u64),
             tag_reads: AtomicU64::new(0),
@@ -2908,10 +2945,11 @@ impl Library {
     /// Removes tracks from the library. Their files are not touched, and are
     /// remembered as removed: scans of their folders pass them by from now on, so the
     /// songs do not come back by themselves (see [`Inner::removed`]). Opening such a
-    /// file by hand takes it in again.
-    pub fn remove_tracks(&self, ids: &[TrackId]) {
+    /// file by hand takes it in again. All of them or none: where the database cannot
+    /// be written, every one is still there.
+    pub fn remove_tracks(&self, ids: &[TrackId]) -> Result<(), LibraryError> {
         if ids.is_empty() {
-            return;
+            return Ok(());
         }
         {
             let mut db = lock(&self.inner.db);
@@ -2922,10 +2960,7 @@ impl Library {
                     .filter_map(|&id| Some((id, state.tracks.get(&id)?.track.path.clone())))
                     .collect()
             };
-            if let Err(err) = db.delete_tracks_remembering(&tracks) {
-                tracing::warn!(%err, "could not remove tracks");
-                return;
-            }
+            db.delete_tracks_remembering(&tracks)?;
             let mut state = lock(&self.inner.state);
             let mut removed = lock(&self.inner.removed);
             for (id, path) in tracks {
@@ -2935,6 +2970,7 @@ impl Library {
         }
         self.inner.reload_playlists();
         self.inner.publish();
+        Ok(())
     }
 
     /// How many files are remembered as removed from the library (see
@@ -4199,6 +4235,137 @@ mod tests {
         // Unknown ids are ignored.
         inner.publish_patch(&[id + 1000]);
         assert_eq!(library.generation(), generation);
+    }
+
+    /// The lists of songs are read for the end of a scan, and the listener adds a song
+    /// to one before what was read is in its place: the song is in the list that is
+    /// shown afterwards. (The older lists took the place of the newer ones, and the
+    /// edit looked undone until the next start.)
+    #[test]
+    fn an_edit_of_a_playlist_is_not_covered_by_lists_read_before_it() {
+        let (_dir, library, id) = library_with_one_track();
+        let list = library.create_playlist("Mix").unwrap();
+        // (Something to put in place: lists that are as they were are left alone.)
+        lock(&library.inner.db).create_playlist("Other", 0).unwrap();
+
+        let (added, edit_done) = channel();
+        let edit = Arc::new(Mutex::new(None));
+        lock(&library.inner.steps_in).insert("playlists read", {
+            let (library, edit) = (Arc::downgrade(&library), Arc::clone(&edit));
+            Box::new(move || {
+                let library = library.upgrade().unwrap();
+                *lock(&edit) = Some(std::thread::spawn(move || {
+                    library.add_to_playlist(list, &[id]).unwrap();
+                    let _ = added.send(());
+                }));
+                // Long enough for the edit to be through, if it can be: it is not
+                // waited for without end, since it may have to wait for this reading.
+                let _ = edit_done.recv_timeout(Duration::from_secs(1));
+            })
+        });
+        library.inner.reload_playlists();
+        let edit = lock(&edit).take().expect("the edit came in between");
+        edit.join().unwrap();
+
+        assert_eq!(library.playlist_items(list).len(), 1, "the song is shown");
+        assert_eq!(library.playlists().len(), 2);
+    }
+
+    /// The listener removes a song from the library while a scan is about to write it
+    /// (its file was read again): it stays out. (The scan had looked at what was
+    /// removed before, and wrote the song back as a new one.) The same for a song in
+    /// no music folder, which was opened by itself.
+    #[test]
+    fn a_song_removed_while_a_scan_writes_it_stays_out() {
+        for in_folder in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let music = dir.path().join("music");
+            fs::create_dir_all(&music).unwrap();
+            let file = music.join("song.wav");
+            write_wav(&file);
+            let paths = LibraryPaths {
+                data_dir: dir.path().join("data"),
+                cache_dir: dir.path().join("cache"),
+            };
+            let (library, _) = Library::open(paths.clone()).unwrap();
+            if in_folder {
+                library.add_folder(&music).unwrap();
+            } else {
+                library.import_files(std::slice::from_ref(&file));
+            }
+            assert!(library.wait_for_scan(Duration::from_secs(30)));
+            let id = library.snapshot().tracks[0].id;
+            // The file is another one now: the scan reads it again.
+            let mut bytes = fs::read(&file).unwrap();
+            bytes.extend_from_slice(&[0u8; 2]);
+            fs::write(&file, bytes).unwrap();
+
+            lock(&library.inner.steps_in).insert("files to be stored", {
+                let library = Arc::downgrade(&library);
+                Box::new(move || {
+                    let library = library.upgrade().unwrap();
+                    library.remove_tracks(&[id]).unwrap();
+                    assert!(library.track(id).is_none());
+                })
+            });
+            library.rescan();
+            assert!(library.wait_for_scan(Duration::from_secs(30)));
+            assert!(
+                lock(&library.inner.steps_in).is_empty(),
+                "the scan had the song to write"
+            );
+            assert!(library.snapshot().is_empty(), "in a folder: {in_folder}");
+            // Also at the next start, where the database is what is shown.
+            library.shutdown();
+            drop(library);
+            let (library, _) = Library::open(paths).unwrap();
+            assert!(library.snapshot().is_empty());
+            assert_eq!(library.removed_count(), 1);
+        }
+    }
+
+    /// A song whose album the listener corrected, and whose file is marked as one of a
+    /// compilation (or no longer) since: the album it is on is the same right after
+    /// the scan as after a restart. (The scan went by the mark the file had before.)
+    #[test]
+    fn a_corrected_song_follows_the_compilation_mark_of_its_file() {
+        let (dir, library, id) = library_with_one_track();
+        let change = correct::Change {
+            album: correct::FieldChange::Set("Best Of".into()),
+            ..correct::Change::default()
+        };
+        library.correct(&[id], &change).unwrap();
+        let song = library.track(id).unwrap();
+        assert_eq!(song.album, "Best Of");
+        let root = song.root_id;
+
+        // (As a scan gives it: the file with other tags, the same path.)
+        for marked in [true, false] {
+            let meta = fs::metadata(&song.path).unwrap();
+            let art = Mutex::new(HashMap::new());
+            let mut file = scan::read_file(
+                &library.inner,
+                &song.path,
+                meta.len(),
+                scan::mtime_ns(&meta),
+                &art,
+            )
+            .unwrap();
+            file.root_id = root;
+            file.tags.compilation = marked;
+            let stored = library
+                .inner
+                .try_commit_scanned(vec![file], &[], root, None);
+            assert_eq!(stored.unwrap(), [(id, false)]);
+            let shown = library.track(id).unwrap();
+            assert_eq!(shown.album, "Best Of");
+            assert_eq!(
+                shown.album_key,
+                album_key("Best Of", "", marked, &song.path),
+                "marked: {marked}"
+            );
+        }
+        drop(dir);
     }
 
     #[test]

@@ -385,7 +385,7 @@ impl OneumApp {
                     None => Vec::new(),
                 };
                 self.edit(move |library| {
-                    library.remove_tracks(&tracks);
+                    let failed = library.remove_tracks(&tracks).err();
                     if let Some(copies) = copies {
                         // Only of the songs that are gone (removing can fail).
                         let gone: Vec<std::path::PathBuf> = files
@@ -395,7 +395,7 @@ impl OneumApp {
                             .collect();
                         crate::app::delete_own_copies(&copies, &gone);
                     }
-                    None
+                    failed.map(AppEvent::EditFailed)
                 });
                 Ok(())
             }

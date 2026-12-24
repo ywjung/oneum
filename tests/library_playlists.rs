@@ -204,13 +204,47 @@ fn deleting_tracks_cascades_to_playlists_history_and_queue() {
     ));
     let generation = library.playlists_generation();
 
-    library.remove_tracks(&[ids[0]]);
+    library.remove_tracks(&[ids[0]]).unwrap();
     assert_eq!(track_ids(&library, playlist), [ids[1], ids[2]]);
     assert!(library.playlists_generation() > generation);
     assert_eq!(library.recent_plays(10), [ids[1]]);
     assert_eq!(library.load_queue(), [(11, ids[1])]);
     assert_eq!(library.snapshot().len(), 4);
     assert!(library.snapshot().get(ids[0]).is_none());
+}
+
+/// Songs that cannot be taken out of the library (the database cannot be written) are
+/// told of, and all of them are there as they were: the listener is told, not left
+/// with a dialog that closed and songs that stayed.
+#[test]
+fn songs_that_cannot_be_removed_stay_and_are_told_of() {
+    let env = TestEnv::new();
+    let (library, ids) = library_with_tracks(&env);
+    let playlist = library.create_playlist("p").unwrap();
+    library.add_to_playlist(playlist, &ids).unwrap();
+    let removals = library.removals();
+    // (A trigger stands in for a full disk or a held file: the second song's.)
+    let db = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER fail_removal BEFORE DELETE ON tracks WHEN OLD.id = {} \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        ids[1]
+    ))
+    .unwrap();
+    assert!(matches!(
+        library.remove_tracks(&ids[..2]),
+        Err(LibraryError::Db(_))
+    ));
+    assert_eq!(library.snapshot().len(), ids.len());
+    assert!(library.track(ids[0]).is_some() && library.track(ids[1]).is_some());
+    assert_eq!(track_ids(&library, playlist), ids);
+    assert_eq!(library.removals(), removals);
+    assert_eq!(library.removed_count(), 0);
+
+    db.execute_batch("DROP TRIGGER fail_removal").unwrap();
+    library.remove_tracks(&ids[..2]).unwrap();
+    assert_eq!(library.snapshot().len(), ids.len() - 2);
+    assert_eq!(library.removed_count(), 2);
 }
 
 /// The count the app uses to decide whether the play queue must be checked again: it
@@ -227,7 +261,7 @@ fn only_removals_move_the_removal_count() {
     library.rescan();
     assert!(library.wait_for_scan(std::time::Duration::from_secs(30)));
     assert_eq!(library.removals(), start, "nothing left the library");
-    library.remove_tracks(&[ids[0], ids[1]]);
+    library.remove_tracks(&[ids[0], ids[1]]).unwrap();
     assert!(library.removals() > start);
 }
 

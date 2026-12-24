@@ -3297,7 +3297,7 @@ fn imported_files_are_reused_and_adopted_by_folders() {
     assert_eq!(library.roots()[0].track_count, 2);
 
     // remove_tracks is database-only.
-    library.remove_tracks(&[id_a]);
+    library.remove_tracks(&[id_a]).unwrap();
     assert!(library.track(id_a).is_none());
     assert!(a.is_file());
     assert_eq!(library.snapshot().len(), 1);
@@ -3516,7 +3516,7 @@ fn files_on_disk_are_never_modified() {
     library.set_favorite(&ids, true).unwrap();
     library.record_play(ids[0]);
     rescan(&library);
-    library.remove_tracks(&ids[..1]);
+    library.remove_tracks(&ids[..1]).unwrap();
     library.remove_folder(root).unwrap();
     library.shutdown();
     assert_eq!(snapshot_of(&music), before);
@@ -4915,7 +4915,9 @@ fn a_sheet_track_past_the_end_is_not_read_again_and_again() {
     rescan(&library);
     assert_eq!(library.debug_tag_reads(), reads, "not read again");
 
-    library.remove_tracks(&[by_title(&library, "Two").id]);
+    library
+        .remove_tracks(&[by_title(&library, "Two").id])
+        .unwrap();
     rescan(&library);
     rescan(&library);
     assert_eq!(titles(&library), ["One"], "what was removed stays out");
@@ -4950,7 +4952,7 @@ fn a_removed_song_stays_out_until_its_file_is_opened_again() {
             .find(|t| t.path == removed_file)
             .unwrap()
             .id;
-        library.remove_tracks(&[id]);
+        library.remove_tracks(&[id]).unwrap();
         assert!(removed_file.is_file(), "the file is not touched");
         assert_eq!(titles(&library), ["Other", "Same"]);
 
@@ -5082,10 +5084,12 @@ fn removed_songs_stay_out_when_the_apps_container_moves() {
         library.add_folder(&music).unwrap();
         wait_scan(&library);
         assert_eq!(titles(&library), ["First", "One", "Second", "Two"]);
-        library.remove_tracks(&[
-            by_title(&library, "Two").id,
-            by_title(&library, "Second").id,
-        ]);
+        library
+            .remove_tracks(&[
+                by_title(&library, "Two").id,
+                by_title(&library, "Second").id,
+            ])
+            .unwrap();
         rescan(&library);
         assert_eq!(titles(&library), ["First", "One"]);
         library.shutdown();
@@ -5121,7 +5125,9 @@ fn removed_songs_can_all_be_brought_back() {
     write_tagged_wav(&music.join("three.wav"), 340, "Three", "Artist", "Album");
     let (library, _) = env.open_scanned();
     assert_eq!(library.removed_count(), 0);
-    library.remove_tracks(&[by_title(&library, "One").id, by_title(&library, "Two").id]);
+    library
+        .remove_tracks(&[by_title(&library, "One").id, by_title(&library, "Two").id])
+        .unwrap();
     rescan(&library);
     assert_eq!(titles(&library), ["Three"]);
     assert_eq!(library.removed_count(), 2);
@@ -5145,7 +5151,9 @@ fn removed_songs_are_forgotten_with_their_folder_or_their_file() {
     write_tagged_wav(&music.join("one.wav"), 300, "One", "Artist", "Album");
     write_tagged_wav(&music.join("two.wav"), 320, "Two", "Artist", "Album");
     let (library, _) = env.open_scanned();
-    library.remove_tracks(&[by_title(&library, "Two").id]);
+    library
+        .remove_tracks(&[by_title(&library, "Two").id])
+        .unwrap();
     rescan(&library);
     assert_eq!(titles(&library), ["One"]);
 
@@ -5157,7 +5165,9 @@ fn removed_songs_are_forgotten_with_their_folder_or_their_file() {
     assert_eq!(titles(&library), ["One", "Two Again"]);
 
     // Removed, and then the folder is removed and added again: all of it is there.
-    library.remove_tracks(&[by_title(&library, "One").id]);
+    library
+        .remove_tracks(&[by_title(&library, "One").id])
+        .unwrap();
     rescan(&library);
     assert_eq!(titles(&library), ["Two Again"]);
     let root = library.roots()[0].id;
@@ -5178,7 +5188,9 @@ fn removed_songs_are_not_forgotten_while_their_folder_is_away() {
     write_tagged_wav(&music.join("a/one.wav"), 300, "One", "Artist", "Album");
     write_tagged_wav(&music.join("a/two.wav"), 320, "Two", "Artist", "Album");
     let (library, _) = env.open_scanned();
-    library.remove_tracks(&[by_title(&library, "Two").id]);
+    library
+        .remove_tracks(&[by_title(&library, "Two").id])
+        .unwrap();
     rescan(&library);
     assert_eq!(titles(&library), ["One"]);
     assert_eq!(library.removed_count(), 1);
@@ -5208,7 +5220,9 @@ fn removed_songs_of_a_folder_with_no_other_song_are_not_forgotten_while_it_is_aw
     write_tagged_wav(&music.join("a/one.wav"), 300, "One", "Artist", "Album");
     write_tagged_wav(&music.join("a/two.wav"), 320, "Two", "Artist", "Album");
     let (library, _) = env.open_scanned();
-    library.remove_tracks(&[by_title(&library, "One").id, by_title(&library, "Two").id]);
+    library
+        .remove_tracks(&[by_title(&library, "One").id, by_title(&library, "Two").id])
+        .unwrap();
     rescan(&library);
     assert!(titles(&library).is_empty());
     assert_eq!(library.removed_count(), 2);
@@ -5253,7 +5267,9 @@ fn removed_songs_behind_a_link_are_not_forgotten_while_its_drive_is_away() {
     symlink(&external, music.join("linked")).unwrap();
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["Far", "Here", "Near"]);
-    library.remove_tracks(&[by_title(&library, "Far").id]);
+    library
+        .remove_tracks(&[by_title(&library, "Far").id])
+        .unwrap();
     rescan(&library);
     assert_eq!(library.removed_count(), 1);
 
@@ -5321,7 +5337,7 @@ fn removing_every_track_of_a_sheet_does_not_bring_its_file_back_whole() {
             .iter()
             .map(|title| by_title(&library, title).id)
             .collect();
-        library.remove_tracks(&ids);
+        library.remove_tracks(&ids).unwrap();
         rescan(&library);
         assert_eq!(titles(&library), ["Single"]);
         library.shutdown();
@@ -5790,7 +5806,7 @@ fn sheet_model_run(seed: u64, steps: usize) {
                             unreadable[a] && track.path.starts_with(music.join(format!("A{a}")))
                         }) =>
                     {
-                        library.remove_tracks(&[track.id]);
+                        library.remove_tracks(&[track.id]).unwrap();
                         removed.insert(track.path.clone());
                     }
                     12 => {}
