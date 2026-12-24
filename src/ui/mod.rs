@@ -369,12 +369,17 @@ type RowsStamp = (
 struct ListState {
     query: String,
     sort: Option<(SortKey, bool)>,
+    /// The keys of the rows that are selected. (On a phone, while songs are chosen in
+    /// a list that is searched, also rows the search does not show: see `unsearched`.)
     selection: HashSet<u64>,
     /// Row the keyboard cursor / shift-range starts from.
     anchor: Option<u64>,
     /// Row the keyboard cursor is on; a shift-range spans from `anchor` to here.
     cursor: Option<u64>,
     rows: Vec<Row>,
+    /// All rows of the list, in the order it has, while `rows` are those a search
+    /// found of them and songs are being chosen on a phone (see `ensure_rows`).
+    unsearched: Option<Vec<Row>>,
     /// The state of the library `rows` was built from (its generation).
     rows_generation: Option<u64>,
     /// Inputs `rows` was built from: library generation, playlists generation, query, sort.
@@ -568,6 +573,28 @@ enum PickFor {
     ExportPlaylist(i64),
     /// Where to write a copy of the log.
     SaveLog,
+}
+
+impl PickFor {
+    /// Whether an answer without a path (on a phone: something was chosen, and none
+    /// of it could be read) is told as just that. The music that is brought in and
+    /// the music folder have words of their own for it (see `OneumApp::picked`), and
+    /// where a place to write to is asked for, nothing is read.
+    fn tells_unread(self) -> bool {
+        match self {
+            Self::Open
+            | Self::Correction
+            | Self::Room
+            | Self::Playlist
+            | Self::AppleLibrary
+            | Self::ImportData => true,
+            Self::ImportMusic
+            | Self::MusicFolder
+            | Self::ExportData
+            | Self::ExportPlaylist(_)
+            | Self::SaveLog => false,
+        }
+    }
 }
 
 /// Requests from the menu bar that need the window.
@@ -1590,6 +1617,11 @@ impl OneumApp {
         if !opened.is_empty() {
             self.open_paths(opened);
         }
+        // Another app handed something over, and none of it could be read.
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if app_hooks::take_unread() {
+            self.tell_unread();
+        }
         // While the window shows nothing, no pass draws to make the move at its end.
         if !ctx
             .input(|input| input.viewport().visible())
@@ -2136,6 +2168,19 @@ impl OneumApp {
         });
     }
 
+    /// Says that what was chosen, or handed over by another app, could not be read (on
+    /// a phone, where it is copied before it comes here: a file that is not
+    /// downloaded from a cloud drive yet, one the app was given no right to). By name
+    /// where the names are known.
+    fn tell_unread(&mut self) {
+        let told = crate::storage::files::brought_in();
+        if told.left_out.is_empty() {
+            self.warn_toast(self.s().phone_file_unread);
+        } else {
+            self.tell_left_out(&told, false);
+        }
+    }
+
     /// The button of [`Self::tell_links_not_kept`].
     fn keep_links_again(&mut self) {
         if files::keep_links_again() {
@@ -2264,6 +2309,10 @@ impl OneumApp {
 
     /// What was chosen in a file dialog shown by [`Self::pick`].
     fn picked(&mut self, purpose: PickFor, mut paths: Vec<PathBuf>) {
+        // (A picker that is put away answers nothing at all.)
+        if crate::platform::PHONE && paths.is_empty() && purpose.tells_unread() {
+            return self.tell_unread();
+        }
         match purpose {
             // On a phone what was chosen has been copied into the app's own music
             // folder, which is in the library already: it only has to be read.
@@ -5241,6 +5290,34 @@ impl Drop for OneumApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file that was chosen on a phone and could not be read is told, whatever it
+    /// was chosen for. (Only music that was brought in was: a playlist, a correction
+    /// or a song that did not come went without a word.)
+    #[test]
+    fn a_chosen_file_that_cannot_be_read_is_told_for_every_purpose() {
+        for purpose in [
+            PickFor::Open,
+            PickFor::Correction,
+            PickFor::Room,
+            PickFor::Playlist,
+            PickFor::AppleLibrary,
+            PickFor::ImportData,
+        ] {
+            assert!(purpose.tells_unread());
+        }
+        // These say it themselves, and more; and where the app writes to a place it
+        // asked for, there is nothing to read.
+        for purpose in [
+            PickFor::ImportMusic,
+            PickFor::MusicFolder,
+            PickFor::ExportData,
+            PickFor::ExportPlaylist(1),
+            PickFor::SaveLog,
+        ] {
+            assert!(!purpose.tells_unread());
+        }
+    }
 
     #[test]
     fn the_report_to_copy_has_every_part_that_has_something() {

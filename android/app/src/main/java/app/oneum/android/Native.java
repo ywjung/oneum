@@ -66,7 +66,17 @@ final class Native {
      */
     static native void onHandedOut(int id, int outcome);
 
-    /** Files another app asked to have opened: paths, one a line. */
+    /**
+     * Some of the files that were chosen, or that another app asked to have opened,
+     * could not be read: how many could, and the names of the others, one a line. Told
+     * before the paths of those that could.
+     */
+    static native void onLeftOut(int brought, String names);
+
+    /**
+     * Files another app asked to have opened: paths, one a line (none: the file could
+     * not be read).
+     */
     static native void onOpen(String paths);
 
     /**

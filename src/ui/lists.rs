@@ -533,6 +533,23 @@ pub(super) fn song_of_anchor(
     snapshot.tracks.get(row.idx as usize).map(|t| t.id)
 }
 
+/// Keeps of a selection the rows that are still in the list: among `rows`, or, where
+/// `unsearched` is given (songs are chosen on a phone, in a list that is searched for
+/// more of them), in the list as it is without the search.
+pub(super) fn keep_selected(
+    selection: &mut HashSet<u64>,
+    rows: &HashSet<u64>,
+    unsearched: Option<&[Row]>,
+) {
+    match unsearched {
+        Some(all) => {
+            let all: HashSet<u64> = all.iter().map(|row| row.key).collect();
+            selection.retain(|key| all.contains(key));
+        }
+        None => selection.retain(|key| rows.contains(key)),
+    }
+}
+
 fn click_select(
     state_rows: &[Row],
     selection: &mut HashSet<u64>,
@@ -922,20 +939,35 @@ impl OneumApp {
             state.scroll_to = Some(0);
         }
         let build_started = std::time::Instant::now();
-        let rows = build_rows(
-            &self.snapshot,
-            &self.core.library,
-            nav,
-            &state.query,
-            state.sort,
-            mode,
-            Lists {
-                smart: &self.settings.smart_playlists,
-                names: &self.names,
-            },
-        );
+        let build = |query: &str| {
+            build_rows(
+                &self.snapshot,
+                &self.core.library,
+                nav,
+                query,
+                state.sort,
+                mode,
+                Lists {
+                    smart: &self.settings.smart_playlists,
+                    names: &self.names,
+                },
+            )
+        };
+        let rows = build(&state.query);
+        // On a phone songs are chosen one search after another: what was chosen before
+        // stays chosen while the search shows other songs. (On a desk a selection is
+        // of rows that are seen: Delete acts on it.) The whole list is made once, not
+        // again with every letter.
+        let choosing = self.phone.chooses_in(nav);
+        let same_list = state.built.as_ref().is_some_and(|(g, p, _, s, _)| {
+            *g == stamp_generation && *p == playlists_generation && *s == state.sort
+        });
+        state.unsearched = (choosing && !state.query.is_empty()).then(|| {
+            let known = state.unsearched.take().filter(|_| same_list);
+            known.unwrap_or_else(|| build(""))
+        });
         let keys: HashSet<u64> = rows.iter().map(|r| r.key).collect();
-        state.selection.retain(|k| keys.contains(k));
+        keep_selected(&mut state.selection, &keys, state.unsearched.as_deref());
         if state.anchor.is_some_and(|a| !keys.contains(&a)) {
             state.anchor = None;
         }

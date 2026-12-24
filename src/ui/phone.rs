@@ -57,6 +57,17 @@ const FIELD_BUTTON: f32 = if cfg!(target_os = "android") {
 const CONTROLS_MIN_WIDTH: f32 = 260.0;
 /// Below this a cover in the full player is no cover any more.
 const COVER_MIN_SIDE: f32 = 72.0;
+/// Below this the words of a song and the meters, which stand in the place of the
+/// cover, cannot be read there.
+const VIEW_MIN_SIDE: f32 = 160.0;
+/// What the words or the meters are left of a low window at the least: below it the
+/// buttons under them go too.
+const VIEW_MIN_HEIGHT: f32 = 110.0;
+/// Height of the full player's controls below the cover: the song, the seek bar, the
+/// buttons, the volume.
+const CONTROLS: f32 = 292.0;
+/// Height of the row of the buttons among them (shuffle, previous, play, next, repeat).
+const TRANSPORT: f32 = 76.0;
 
 /// What shows behind a button of the search field that the pointer is over or that
 /// has the keyboard, as the icon buttons show it (`widgets::icon_button`).
@@ -635,6 +646,113 @@ struct Reorder {
     seen: u64,
 }
 
+/// Which of the full player's controls there is room for, and where.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Controls {
+    /// All of them: the song, the seek bar, the buttons and the volume.
+    All(Rect),
+    /// The row of buttons alone.
+    Buttons(Rect),
+    None,
+}
+
+/// Where the parts of the full player lie below its bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlayerLayout {
+    /// The cover, or what is shown in its place (without a size where the window is
+    /// too low for a cover).
+    art: Rect,
+    controls: Controls,
+}
+
+/// Shares out `body`, what the full player has below its bar, while it shows `view`.
+/// (The queue takes all of it and asks for none of this.)
+fn player_layout(body: Rect, view: PlayerView) -> PlayerLayout {
+    // A screen that is wider than it is tall (a phone on its side) has no room for
+    // the controls below the cover: there the cover stands at the left and they beside
+    // it. (Only where they have the room they need beside it: a small screen that is
+    // nearly square, like the outer one of a phone that folds, is wider than it is
+    // tall and still too narrow for that. Its buttons would lie on each other.)
+    let wide_side = (body.height() - 2.0 * 14.0)
+        .min(body.width() * 0.42)
+        .max(120.0);
+    let wide = body.width() > body.height() * 1.25
+        && body.width() - 3.0 * 28.0 - wide_side >= CONTROLS_MIN_WIDTH;
+    // The cover has what the controls leave of the height. Where that is too little
+    // for a cover (a small screen), there is none: the controls are what the screen is
+    // for.
+    let room = body.height() - CONTROLS - 16.0;
+    let side = if wide {
+        wide_side
+    } else {
+        let side = (body.width() - 2.0 * 28.0).min(room);
+        if side < COVER_MIN_SIDE { 0.0 } else { side }
+    };
+    // The words and the meters are what the listener asked to see: in a low window
+    // (half of a split screen) they do not go with the cover. They have the window,
+    // and of the controls the buttons stay, where there is room for those.
+    if matches!(view, PlayerView::Lyrics | PlayerView::Meters) && side < VIEW_MIN_SIDE {
+        let inner = body.shrink2(vec2(SIDE, 0.0));
+        let buttons = inner.height() - TRANSPORT - 8.0 >= VIEW_MIN_HEIGHT;
+        let end = if buttons {
+            inner.bottom() - TRANSPORT
+        } else {
+            inner.bottom()
+        };
+        return PlayerLayout {
+            art: Rect::from_min_max(inner.min, pos2(inner.right(), end - 8.0)),
+            controls: if buttons {
+                Controls::Buttons(Rect::from_min_max(pos2(inner.left(), end), inner.max))
+            } else {
+                Controls::None
+            },
+        };
+    }
+    if wide {
+        let art = Rect::from_center_size(
+            pos2(body.left() + 28.0 + side / 2.0, body.center().y),
+            egui::Vec2::splat(side),
+        );
+        let top = (body.center().y - CONTROLS / 2.0).max(body.top());
+        let column = Rect::from_min_max(
+            pos2(art.right() + 28.0, top),
+            pos2(body.right() - 28.0, body.bottom()),
+        );
+        return PlayerLayout {
+            art,
+            controls: Controls::All(column),
+        };
+    }
+    // What the screen has to spare is shared out above and below the cover.
+    let spare = (room - side).max(0.0);
+    let art = Rect::from_center_size(
+        pos2(body.center().x, body.top() + 8.0 + spare * 0.3 + side / 2.0),
+        egui::Vec2::splat(side),
+    );
+    let top = if side > 0.0 {
+        art.bottom() + 16.0 + spare * 0.3
+    } else {
+        body.top() + ((body.height() - CONTROLS) / 2.0).max(0.0)
+    };
+    let column = Rect::from_min_max(
+        pos2(body.left() + 28.0, top),
+        pos2(body.right() - 28.0, body.bottom()),
+    );
+    PlayerLayout {
+        art,
+        controls: Controls::All(column),
+    }
+}
+
+/// How wide each of the two dials of the meters is, `gap` apart in a deck of the size
+/// `deck` that keeps `below` free under them: as wide as fits beside the other, and
+/// no taller than there is room for (a deck in a low window is wide and not tall).
+fn dial_width(deck: egui::Vec2, gap: f32, below: f32) -> f32 {
+    let beside = (deck.x - gap) / 2.0;
+    let tall = (deck.y - below).max(0.0) * meter::DIAL_ASPECT;
+    beside.min(tall)
+}
+
 /// What the player shows in the place of the cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PlayerView {
@@ -795,6 +913,26 @@ impl Phone {
 
     fn page(&self) -> Option<&Page> {
         self.stacks[self.tab_index()].last()
+    }
+
+    /// Whether several songs are being chosen in the list of `nav`.
+    pub(super) fn chooses_in(&self, nav: &Nav) -> bool {
+        self.selecting.as_ref() == Some(nav)
+    }
+
+    /// Whether the page that is seen is the list of `nav`.
+    fn sees(&self, nav: Option<&Nav>) -> bool {
+        matches!((nav, self.page()), (Some(nav), Some(Page::List(seen))) if nav == seen)
+    }
+
+    /// Takes away the pages of lists that are no more (`there` says no to them), and
+    /// with them what they were in the middle of.
+    fn keep_lists(&mut self, there: impl Fn(&Nav) -> bool) {
+        for stack in &mut self.stacks {
+            stack.retain(|page| !matches!(page, Page::List(nav) if !there(nav)));
+        }
+        self.selecting.take_if(|nav| !there(nav));
+        self.searching.take_if(|nav| !there(nav));
     }
 
     /// Whether a page of Settings is among the pages of any tab (shown, or under
@@ -1759,12 +1897,6 @@ impl OneumApp {
     /// What is open now. (Not what only the UI library knows, a menu of choices and
     /// who has the keyboard: [`Self::phone_back`] asks it for those.)
     fn phone_shown(&self) -> Shown {
-        // (Only the search of the list that is seen: one of another list is not put
-        // away out of sight.)
-        let searching = match (&self.phone.searching, self.phone.page()) {
-            (Some(nav), Some(Page::List(seen))) => nav == seen,
-            _ => false,
-        };
         Shown {
             popup: false,
             windows: WINDOWS.map(|window| self.phone_window_open(window)),
@@ -1773,8 +1905,10 @@ impl OneumApp {
             focused: false,
             player: self.phone.player_open,
             queue_selecting: self.phone.queue_selecting,
-            selecting: self.phone.selecting.is_some(),
-            searching,
+            // (Only of the list that is seen: what another one is in the middle of,
+            // also one that is gone, is not put away out of sight.)
+            selecting: self.phone.sees(self.phone.selecting.as_ref()),
+            searching: self.phone.sees(self.phone.searching.as_ref()),
             page: self.phone.page().is_some(),
             first_tab: self.phone.tab == Tab::Library,
         }
@@ -1864,13 +1998,11 @@ impl OneumApp {
         // (Every frame: the few pages of the stacks are looked up in the lists as they
         // are, nothing is made anew.)
         let (playlists, smart) = (&self.playlists, &self.settings.smart_playlists);
-        for stack in &mut self.phone.stacks {
-            stack.retain(|page| match page {
-                Page::List(Nav::Playlist(id)) => playlists.iter().any(|p| p.id == *id),
-                Page::List(Nav::Smart(name)) => smart.iter().any(|p| p.name == *name),
-                _ => true,
-            });
-        }
+        self.phone.keep_lists(|nav| match nav {
+            Nav::Playlist(id) => playlists.iter().any(|p| p.id == *id),
+            Nav::Smart(name) => smart.iter().any(|p| p.name == *name),
+            _ => true,
+        });
         if self.nav == self.phone.seen_nav {
             return;
         }
@@ -4219,54 +4351,7 @@ impl OneumApp {
 
         let header = Rect::from_min_max(safe.min, pos2(safe.right(), safe.top() + HEADER));
         let body = Rect::from_min_max(pos2(safe.left(), header.bottom()), safe.max);
-        // Below the cover: the song, the seek bar, the buttons, the volume.
-        let controls = 292.0;
-        // A screen that is wider than it is tall (a phone on its side) has no room for
-        // them below the cover: there the cover stands at the left and they beside it.
-        // (Only where they have the room they need beside it: a small screen that is
-        // nearly square, like the outer one of a phone that folds, is wider than it
-        // is tall and still too narrow for that. Its buttons would lie on each other.)
-        let wide_side = (body.height() - 2.0 * 14.0)
-            .min(body.width() * 0.42)
-            .max(120.0);
-        let wide = body.width() > body.height() * 1.25
-            && body.width() - 3.0 * 28.0 - wide_side >= CONTROLS_MIN_WIDTH;
-        let (art, column) = if wide {
-            let side = wide_side;
-            let art = Rect::from_center_size(
-                pos2(body.left() + 28.0 + side / 2.0, body.center().y),
-                egui::Vec2::splat(side),
-            );
-            let top = (body.center().y - controls / 2.0).max(body.top());
-            let column = Rect::from_min_max(
-                pos2(art.right() + 28.0, top),
-                pos2(body.right() - 28.0, body.bottom()),
-            );
-            (art, column)
-        } else {
-            // The cover has what the controls leave of the height. Where that is
-            // too little for a cover (a small screen), there is none: the controls
-            // are what the screen is for.
-            let room = body.height() - controls - 16.0;
-            let side = (body.width() - 2.0 * 28.0).min(room);
-            let side = if side < COVER_MIN_SIDE { 0.0 } else { side };
-            // What the screen has to spare is shared out above and below the cover.
-            let spare = (room - side).max(0.0);
-            let art = Rect::from_center_size(
-                pos2(body.center().x, body.top() + 8.0 + spare * 0.3 + side / 2.0),
-                egui::Vec2::splat(side),
-            );
-            let top = if side > 0.0 {
-                art.bottom() + 16.0 + spare * 0.3
-            } else {
-                body.top() + ((body.height() - controls) / 2.0).max(0.0)
-            };
-            let column = Rect::from_min_max(
-                pos2(body.left() + 28.0, top),
-                pos2(body.right() - 28.0, body.bottom()),
-            );
-            (art, column)
-        };
+        let PlayerLayout { art, controls } = player_layout(body, self.phone.player_view);
 
         // Pulled down by its bar (or by the cover), the player goes away. This lies
         // under the buttons of the bar: a sensor for dragging that lay over them would
@@ -4398,6 +4483,9 @@ impl OneumApp {
             }
         }
 
+        let (Controls::All(column) | Controls::Buttons(column)) = controls else {
+            return;
+        };
         let mut column_ui = ui.new_child(
             UiBuilder::new()
                 .id_salt("phone-player-controls")
@@ -4406,6 +4494,10 @@ impl OneumApp {
         );
         let ui = &mut column_ui;
         ui.spacing_mut().item_spacing.y = 0.0;
+        if matches!(controls, Controls::Buttons(_)) {
+            self.phone_transport(ui);
+            return;
+        }
 
         // Title and artist, the heart and "more" beside them.
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -4537,17 +4629,40 @@ impl OneumApp {
         let levels = playing.then(|| self.core.player.levels());
         let mut busy = self.meter.update(levels, now);
 
+        // At the bottom: the file, and what it is played through.
+        let lines: Vec<String> = match self.signal_path() {
+            Some(path) => {
+                let mut source = format!("{} · {}", path.codec, path.source_format);
+                if path.in_memory {
+                    source.push_str(" · ");
+                    source.push_str(s.info_memory);
+                }
+                let mut output = format!("{} · {}", path.device, path.format);
+                for stage in &path.stages {
+                    output.push_str(" · ");
+                    output.push_str(&stage.name);
+                }
+                vec![source, output]
+            }
+            None => Vec::new(),
+        };
+        // (Not in a deck so low that the dials would have no room beside them.)
+        let lines = if inner.height() < 120.0 {
+            Vec::new()
+        } else {
+            lines
+        };
+        let readout = lines.len() as f32 * 18.0;
+
         let gap = 10.0;
-        let dial_width = (inner.width() - gap) / 2.0;
+        let dial_width = dial_width(inner.size(), gap, readout);
         let dial_height = dial_width / meter::DIAL_ASPECT;
+        let left = inner.center().x - dial_width - gap / 2.0;
         let names = [s.meter_left_name, s.meter_right_name];
         let letters = [s.meter_left, s.meter_right];
         for channel in 0..2 {
             let dial = Rect::from_min_size(
-                pos2(
-                    inner.left() + channel as f32 * (dial_width + gap),
-                    inner.top(),
-                ),
+                pos2(left + channel as f32 * (dial_width + gap), inner.top()),
                 vec2(dial_width, dial_height),
             );
             let response = ui.interact(
@@ -4567,24 +4682,6 @@ impl OneumApp {
             );
         }
 
-        // At the bottom: the file, and what it is played through.
-        let lines: Vec<String> = match self.signal_path() {
-            Some(path) => {
-                let mut source = format!("{} · {}", path.codec, path.source_format);
-                if path.in_memory {
-                    source.push_str(" · ");
-                    source.push_str(s.info_memory);
-                }
-                let mut output = format!("{} · {}", path.device, path.format);
-                for stage in &path.stages {
-                    output.push_str(" · ");
-                    output.push_str(&stage.name);
-                }
-                vec![source, output]
-            }
-            None => Vec::new(),
-        };
-        let readout = lines.len() as f32 * 18.0;
         let mut y = inner.bottom() - readout;
         for (index, line) in lines.iter().enumerate() {
             let line_rect = Rect::from_min_max(
@@ -4759,7 +4856,8 @@ impl OneumApp {
     fn phone_transport(&mut self, ui: &mut Ui) {
         let s = self.s();
         let player = self.core.player.clone();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), TRANSPORT), Sense::hover());
         let dark = ui.visuals().dark_mode;
         let playing = matches!(
             self.player.state,
@@ -6093,6 +6191,123 @@ mod tests {
                 Back::Leave,
             ]
         );
+    }
+
+    /// Songs are chosen in a playlist, and the playlist is deleted: its page goes, and
+    /// so does the choosing. Back then acts on the page that is seen. (It ended the
+    /// choosing in the list that was no more: nothing was seen to happen.)
+    #[test]
+    fn back_is_not_spent_on_a_list_that_is_not_seen() {
+        let mut phone = Phone::new();
+        phone.show_tab(Tab::Playlists);
+        phone.push(Page::List(Nav::Playlist(7)));
+        phone.selecting = Some(Nav::Playlist(7));
+        phone.searching = Some(Nav::Playlist(7));
+        assert!(phone.sees(phone.selecting.as_ref()));
+        assert!(phone.sees(phone.searching.as_ref()));
+        // Another playlist goes: nothing changes here.
+        phone.keep_lists(|nav| *nav != Nav::Playlist(8));
+        assert!(phone.sees(phone.selecting.as_ref()));
+        // Another tab is shown, and this list is not seen.
+        phone.tab = Tab::Library;
+        assert!(!phone.sees(phone.selecting.as_ref()));
+        phone.tab = Tab::Playlists;
+        // The playlist itself goes.
+        phone.keep_lists(|nav| *nav != Nav::Playlist(7));
+        assert_eq!(phone.page(), None);
+        assert!(!phone.sees(phone.selecting.as_ref()));
+        assert_eq!((&phone.selecting, &phone.searching), (&None, &None));
+    }
+
+    const VIEWS: [PlayerView; 4] = [
+        PlayerView::Cover,
+        PlayerView::Meters,
+        PlayerView::Lyrics,
+        PlayerView::Queue,
+    ];
+
+    /// What the full player has below its bar in a window of this size.
+    fn below_the_bar(width: f32, height: f32) -> Rect {
+        Rect::from_min_max(pos2(0.0, 24.0 + HEADER), pos2(width, height - 16.0))
+    }
+
+    /// In a low window (the upper or lower half of an Android screen) the cover makes
+    /// room for the controls. The words and the meters do not go with it: they are
+    /// what the listener asked to see, and are there in a size that can be read.
+    /// (They were given the place of the cover, which was none: the player showed
+    /// its controls and nothing else, whichever of the two was asked for.)
+    #[test]
+    fn the_words_and_the_meters_are_seen_in_a_low_window() {
+        for width in [320.0, 360.0, 412.0, 600.0, 840.0] {
+            for height in (260..=900).step_by(10) {
+                let body = below_the_bar(width, height as f32);
+                for view in [PlayerView::Lyrics, PlayerView::Meters] {
+                    let at = format!("{view:?} at {width} × {height}");
+                    let PlayerLayout { art, controls } = player_layout(body, view);
+                    assert!(body.contains_rect(art), "{at}: {art:?} in {body:?}");
+                    // (What is left of it for the words: see `phone_lyrics`.)
+                    let words = art.shrink2(vec2(16.0, 12.0));
+                    assert!(words.width() >= 120.0, "{at}: {words:?}");
+                    assert!(words.height() >= 80.0, "{at}: {words:?}");
+                    let (Controls::All(rest) | Controls::Buttons(rest)) = controls else {
+                        continue;
+                    };
+                    assert!(!art.intersects(rest), "{at}: {art:?} under {rest:?}");
+                    assert!(rest.height() >= TRANSPORT, "{at}: {rest:?}");
+                }
+            }
+        }
+        // Half of an ordinary phone: the words, and the buttons below them.
+        let half = player_layout(below_the_bar(360.0, 390.0), PlayerView::Lyrics);
+        assert!(half.art.height() > 200.0, "{half:?}");
+        assert!(matches!(half.controls, Controls::Buttons(_)), "{half:?}");
+        // The cover still makes room for the controls there.
+        let cover = player_layout(below_the_bar(360.0, 390.0), PlayerView::Cover);
+        assert_eq!(cover.art.size(), egui::Vec2::ZERO);
+        assert!(matches!(cover.controls, Controls::All(_)));
+    }
+
+    /// Where there is room for a cover, what is shown in its place has that place, and
+    /// all of the controls are there.
+    #[test]
+    fn an_ordinary_screen_lays_out_every_view_as_the_cover() {
+        // Upright, and on its side.
+        for (width, height, side) in [(390.0, 844.0, 334.0), (844.0, 390.0, 272.0)] {
+            let body = below_the_bar(width, height);
+            let cover = player_layout(body, PlayerView::Cover);
+            assert_eq!(cover.art.size(), egui::Vec2::splat(side));
+            assert!(body.contains_rect(cover.art));
+            let Controls::All(column) = cover.controls else {
+                panic!("the controls are cut: {cover:?}");
+            };
+            assert!(!column.intersects(cover.art));
+            assert!(column.width() >= CONTROLS_MIN_WIDTH);
+            for view in VIEWS {
+                assert_eq!(player_layout(body, view), cover, "{view:?}");
+            }
+        }
+        assert!(
+            below_the_bar(390.0, 844.0).height() - CONTROLS > 334.0,
+            "the controls have all of their height below the cover"
+        );
+    }
+
+    /// The dials stand beside each other as wide as the deck lets them, and in a deck
+    /// that is low they are smaller rather than cut off at its end.
+    #[test]
+    fn the_dials_fit_the_deck_they_are_in() {
+        // The square deck of an ordinary screen: half of its width each.
+        assert_eq!(dial_width(vec2(310.0, 310.0), 10.0, 36.0), 150.0);
+        for height in (86..400).step_by(7) {
+            let deck = vec2(304.0, height as f32);
+            for below in [0.0, 36.0] {
+                let width = dial_width(deck, 10.0, below);
+                assert!(width >= 60.0, "{deck:?}: {width}");
+                assert!(2.0 * width + 10.0 <= deck.x, "{deck:?}: {width}");
+                let tall = width / meter::DIAL_ASPECT;
+                assert!(tall + below <= deck.y + 0.01, "{deck:?}: {tall}");
+            }
+        }
     }
 
     /// The lines of a song's sheet on the screen of a phone, from the top of the screen.

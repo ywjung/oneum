@@ -186,7 +186,26 @@ pub extern "system" fn Java_app_oneum_android_Native_onPicked<'caller>(
     app_hooks::wake();
 }
 
-/// Files another app asked OnEum to open (paths, one a line).
+/// Of the files that were chosen, or that another app asked to have opened, some could
+/// not be read: how many could, and the names of the others, one a line. Comes before
+/// the paths of those that could (`onPicked`, `onOpen`), or the word that none could
+/// (`onPickFailed`, `onOpen` with none).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_oneum_android_Native_onLeftOut<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    brought: jint,
+    names: JString<'caller>,
+) {
+    let names = text(&mut env, &names);
+    crate::storage::files::note_brought_in(crate::storage::files::BroughtIn {
+        files: usize::try_from(brought).unwrap_or(0),
+        left_out: names.lines().map(str::to_owned).collect(),
+    });
+}
+
+/// Files another app asked OnEum to open (paths, one a line; none if the file could
+/// not be read).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_oneum_android_Native_onOpen<'caller>(
     mut env: EnvUnowned<'caller>,

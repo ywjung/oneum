@@ -1020,7 +1020,9 @@ public final class MainActivity extends NativeActivity {
      * Paths the app can read for these files, one a line: the files themselves where
      * they lie in shared storage and can be read there (then they are used where they
      * are, like the music folders), copies of the others. With `keep`, the copies of
-     * music are kept (see importedFolder); otherwise they are in the cache.
+     * music are kept (see importedFolder); otherwise they are in the cache. The app is
+     * told the names of those that could not be read, which the listener would
+     * otherwise miss without a word.
      */
     private String pathsOf(List<Uri> from, boolean keep) {
         StringBuilder paths = new StringBuilder();
@@ -1035,8 +1037,12 @@ public final class MainActivity extends NativeActivity {
                 elsewhere.add(uri);
             }
         }
+        List<String> leftOut = new ArrayList<>();
         if (!elsewhere.isEmpty()) {
-            paths.append(copyIn(elsewhere, keep));
+            paths.append(copyIn(elsewhere, keep, leftOut));
+        }
+        if (!leftOut.isEmpty()) {
+            Native.onLeftOut(from.size() - leftOut.size(), String.join("\n", leftOut));
         }
         return paths.toString();
     }
@@ -1160,8 +1166,10 @@ public final class MainActivity extends NativeActivity {
      * Copies files into the app's own storage and returns the paths of the copies, one
      * a line. Every file gets a name of its own (two files called the same do not
      * become one), and a copy that is there already, name and content, is used again.
+     * The names of the files that could not be copied (one of a cloud drive without a
+     * network, one the app was given no right to) are added to `leftOut`.
      */
-    private String copyIn(List<Uri> from, boolean keep) {
+    private String copyIn(List<Uri> from, boolean keep, List<String> leftOut) {
         StringBuilder paths = new StringBuilder();
         File once = new File(getCacheDir(), "picked/" + System.nanoTime());
         ContentResolver resolver = getContentResolver();
@@ -1180,7 +1188,7 @@ public final class MainActivity extends NativeActivity {
                 try (InputStream in = resolver.openInputStream(uri);
                         OutputStream out = new FileOutputStream(part)) {
                     if (in == null) {
-                        continue;
+                        throw new IOException("nothing to read it from");
                     }
                     copy(in, out);
                 }
@@ -1189,6 +1197,7 @@ public final class MainActivity extends NativeActivity {
                 paths.append(kept.getAbsolutePath()).append('\n');
             } catch (IOException | RuntimeException error) {
                 Log.w(TAG, "cannot copy a chosen file", error);
+                leftOut.add(name);
             } finally {
                 if (part != null && part.exists() && !part.delete()) {
                     Log.w(TAG, "cannot remove " + part);

@@ -3,13 +3,14 @@
 //!
 //! What a desk does with column headers, ⌘-clicks and dragging rows.
 use super::super::icons::{self, Icon};
-use super::super::{Action, Nav, OneumApp, Row, theme};
+use super::super::{Action, ListState, Nav, OneumApp, Row, theme};
 use super::{Phone, Reorder, ReorderList, SIDE, Sheet, font, held, pill_button};
 use crate::i18n::Strings;
 use crate::library::SortKey;
 use crate::model::TrackId;
 use crate::playback::Command;
 use eframe::egui::{self, Align, Align2, Layout, Rect, RichText, Sense, Ui, pos2, vec2};
+use std::collections::HashSet;
 
 /// The orders a list of songs can be put in, with what each is called.
 fn sort_choices(s: &Strings) -> [(SortKey, &'static str); 10] {
@@ -163,6 +164,37 @@ fn choice_item(ui: &mut Ui, label: &str, mark: Option<Mark>) -> bool {
         None => {}
     }
     response.clicked()
+}
+
+/// Whether every row that is shown is chosen. (Rows a search does not show may be
+/// chosen too: as many as are shown are not all of these.)
+fn all_chosen(selection: &HashSet<u64>, rows: &[Row]) -> bool {
+    !rows.is_empty()
+        && selection.len() >= rows.len()
+        && rows.iter().all(|row| selection.contains(&row.key))
+}
+
+/// Chooses all rows that are shown, or none of them. What is chosen beside them, out
+/// of sight while the list is searched, stays as it is.
+fn choose_all(selection: &mut HashSet<u64>, rows: &[Row], choose: bool) {
+    for row in rows {
+        if choose {
+            selection.insert(row.key);
+        } else {
+            selection.remove(&row.key);
+        }
+    }
+}
+
+/// The chosen rows of a list in the order it has, those among them that a search does
+/// not show just now.
+fn chosen_rows(state: &ListState) -> impl Iterator<Item = &Row> {
+    state
+        .unsearched
+        .as_ref()
+        .unwrap_or(&state.rows)
+        .iter()
+        .filter(|row| state.selection.contains(&row.key))
 }
 
 impl OneumApp {
@@ -344,8 +376,9 @@ impl OneumApp {
     /// with the chosen ones, and all of them at once.
     pub(super) fn phone_selection_bar(&mut self, ui: &mut Ui, nav: &Nav, rows: &[Row]) {
         let s = self.s();
-        let chosen = self.views.get(nav).map_or(0, |state| state.selection.len());
-        let all = !rows.is_empty() && chosen >= rows.len();
+        let (chosen, all) = self.views.get(nav).map_or((0, false), |state| {
+            (state.selection.len(), all_chosen(&state.selection, rows))
+        });
         let mut act = false;
         let mut toggle = false;
         ui.horizontal(|ui| {
@@ -369,11 +402,7 @@ impl OneumApp {
         }
         if toggle {
             let state = self.views.entry(nav.clone()).or_default();
-            if all {
-                state.selection.clear();
-            } else {
-                state.selection = rows.iter().map(|row| row.key).collect();
-            }
+            choose_all(&mut state.selection, rows, !all);
         }
     }
 
@@ -387,10 +416,8 @@ impl OneumApp {
         let mut tracks = Vec::new();
         let mut keys = Vec::new();
         if let Some(state) = self.views.get(nav) {
-            for row in &state.rows {
-                if state.selection.contains(&row.key)
-                    && let Some(track) = self.snapshot.tracks.get(row.idx as usize)
-                {
+            for row in chosen_rows(state) {
+                if let Some(track) = self.snapshot.tracks.get(row.idx as usize) {
                     tracks.push(track.id);
                     keys.push(row.key);
                 }
@@ -656,9 +683,84 @@ impl Phone {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::lists::keep_selected;
     use super::super::{ROW, virtual_rows};
     use super::*;
     use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    /// A list of the rows with these keys, in this order; `found` are those a search
+    /// shows of them, if one is typed. Made as `ensure_rows` makes it while songs are
+    /// being chosen.
+    fn searched(state: &mut ListState, all: &[u64], found: Option<&[u64]>) {
+        let rows = |keys: &[u64]| -> Vec<Row> {
+            keys.iter()
+                .map(|key| Row {
+                    key: *key,
+                    idx: *key as u32,
+                })
+                .collect()
+        };
+        state.rows = rows(found.unwrap_or(all));
+        state.unsearched = found.map(|_| rows(all));
+        let shown = state.rows.iter().map(|row| row.key).collect();
+        keep_selected(&mut state.selection, &shown, state.unsearched.as_deref());
+    }
+
+    fn chosen(state: &ListState) -> Vec<u64> {
+        chosen_rows(state).map(|row| row.key).collect()
+    }
+
+    /// Songs are chosen one search after another, as they come to mind: what was
+    /// chosen before is chosen still while the search shows other songs, and after it.
+    /// (Each search let go of everything it did not show: with "3 selected" on the
+    /// screen, a second search began at none.)
+    #[test]
+    fn a_search_leaves_the_songs_that_were_chosen_before_it() {
+        let all = [1, 2, 3, 4, 5];
+        let mut state = ListState::default();
+        searched(&mut state, &all, None);
+        choose_all(&mut state.selection, &[Row { key: 4, idx: 4 }], true);
+        // A search that finds others: one of them is chosen as well.
+        searched(&mut state, &all, Some(&[1, 2]));
+        assert_eq!(chosen(&state), [4]);
+        state.selection.insert(1);
+        // Another search, and none: the chosen songs come in the order of the list.
+        searched(&mut state, &all, Some(&[5]));
+        assert_eq!(chosen(&state), [1, 4]);
+        searched(&mut state, &all, None);
+        assert_eq!(chosen(&state), [1, 4]);
+        // A song that has gone from the library is not chosen any more, whether the
+        // search shows it or not.
+        searched(&mut state, &[1, 2, 3, 5], Some(&[2]));
+        assert_eq!(chosen(&state), [1]);
+    }
+
+    /// "Select all" and "Deselect" are about the songs that are shown: those of the
+    /// search, while there is one.
+    #[test]
+    fn all_songs_are_all_that_are_shown() {
+        let all = [1, 2, 3, 4];
+        let mut state = ListState {
+            selection: HashSet::from([3, 4]),
+            ..Default::default()
+        };
+        searched(&mut state, &all, Some(&[1, 2]));
+        // (As many are chosen as are shown, and they are others.)
+        assert!(!all_chosen(&state.selection, &state.rows));
+        choose_all(&mut state.selection, &state.rows, true);
+        assert!(all_chosen(&state.selection, &state.rows));
+        assert_eq!(chosen(&state), [1, 2, 3, 4]);
+        choose_all(&mut state.selection, &state.rows, false);
+        assert_eq!(chosen(&state), [3, 4]);
+        // Without a search: all of the list, and nothing.
+        searched(&mut state, &all, None);
+        choose_all(&mut state.selection, &state.rows, true);
+        assert!(all_chosen(&state.selection, &state.rows));
+        choose_all(&mut state.selection, &state.rows, false);
+        assert_eq!(chosen(&state), [0u64; 0]);
+        // An empty list has nothing to deselect.
+        assert!(!all_chosen(&state.selection, &[]));
+    }
 
     /// A list whose rows are carried by their handles, as the queue draws it, on the
     /// screen of a phone.

@@ -355,6 +355,12 @@ fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
                     })
                     .ok()
                     .map(|()| to)
+            })
+            .or_else(|| {
+                // (Told on the screen, as below. One that came is read, and says
+                // itself what became of it.)
+                note_one(&path, false);
+                None
             }),
         Keep::Music | Keep::InPlace => {
             // (What was left out of a folder, or the file itself, is told on the
