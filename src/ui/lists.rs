@@ -2,7 +2,7 @@
 use super::icons::Icon;
 use super::{
     Action, ColumnKind, DragTracks, KeyPane, ListState, NameEntry, NameKind, NameLists, Nav,
-    OneumApp, Row, TYPEAHEAD_TIMEOUT, theme, widgets,
+    OneumApp, Row, RowsStamp, TYPEAHEAD_TIMEOUT, theme, widgets,
 };
 use crate::app::settings::SmartPlaylist;
 use crate::i18n::format_time;
@@ -642,6 +642,8 @@ struct Typed {
     /// The letters changed: they are forgotten a while after, in a pass that has to
     /// come for it.
     typing: bool,
+    /// They found a song: its row is the one that is selected now.
+    found: bool,
 }
 
 /// Typing letters selects the first song of `state` whose title starts with them (or,
@@ -686,6 +688,7 @@ fn find_as_typed<'a>(
     let made = Typed {
         took_backspace,
         typing: true,
+        found: false,
     };
     // (No letters left, or none changed: what is selected stays.)
     if state.typeahead.is_empty() || (typed.is_empty() && !taken_back) {
@@ -727,7 +730,30 @@ fn find_as_typed<'a>(
         state.cursor = Some(key);
         state.scroll_to = Some(index);
     }
-    made
+    Typed {
+        found: found.is_some(),
+        ..made
+    }
+}
+
+/// Where the rows that are `moved` go when they are dropped before the row at `target`:
+/// its index in the list with them taken out.
+pub(super) fn index_without<T>(rows: &[T], target: usize, moved: impl Fn(&T) -> bool) -> usize {
+    let target = target.min(rows.len());
+    target - rows[..target].iter().filter(|row| moved(row)).count()
+}
+
+/// Whether what is asked for now (`query`, `sort`, and `again`: which of the lists of
+/// Listen Again) is another list than the one the rows were `built` for, not the same
+/// one after a change of the library.
+fn is_another_list(
+    built: &RowsStamp,
+    query: &str,
+    sort: Option<(SortKey, bool)>,
+    again: Option<Rediscover>,
+) -> bool {
+    let (_, _, was_query, was_sort, was_again) = built;
+    was_query != query || *was_sort != sort || *was_again != again
 }
 
 /// What a row of a list is told apart by.
@@ -872,8 +898,10 @@ impl OneumApp {
             .lib_generation
             .wrapping_add(extra.wrapping_mul(0x9E37_79B9));
         let playlists_generation = self.playlists_generation;
+        // (The lists of Listen Again share one view.)
+        let again = (*nav == Nav::Recent).then_some(mode);
         let state = self.views.entry(nav.clone()).or_default();
-        let current = state.built.as_ref().is_some_and(|(g, p, q, s)| {
+        let current = state.built.as_ref().is_some_and(|(g, p, q, s, _)| {
             *g == stamp_generation
                 && *p == playlists_generation
                 && *q == state.query
@@ -882,14 +910,14 @@ impl OneumApp {
         if current {
             return;
         }
-        // Another search or another order is another list: it is shown from its top,
-        // not at the place the list before was scrolled to (where egui would keep the
-        // offset, at the end of a shorter list). A list that only changed with the
-        // library stays where it is.
+        // Another search, another order or another of the lists of Listen Again is
+        // another list: it is shown from its top, not at the place the list before was
+        // scrolled to (where egui would keep the offset, at the end of a shorter
+        // list). A list that only changed with the library stays where it is.
         let asked_anew = state
             .built
             .as_ref()
-            .is_some_and(|(_, _, q, s)| *q != state.query || *s != state.sort);
+            .is_some_and(|built| is_another_list(built, &state.query, state.sort, again));
         if asked_anew && state.scroll_to.is_none() {
             state.scroll_to = Some(0);
         }
@@ -942,6 +970,7 @@ impl OneumApp {
             playlists_generation,
             state.query.clone(),
             state.sort,
+            again,
         ));
     }
 
@@ -1177,13 +1206,16 @@ impl OneumApp {
     /// The keys only belong to the list when nothing else has a claim on them: no text
     /// field (also not one that gives up focus with this very key press), no focused
     /// control, no dialog, and the list — not the queue — was clicked last.
+    ///
+    /// Returns whether a row was chosen with them, as with a click (see
+    /// [`Self::chose_row`]).
     fn list_keys(
         &self,
         ui: &Ui,
         state: &mut ListState,
         options: TableOptions,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         // (While a menu is open the keys are its own: moved under it, the selection
         // would be what the menu then acts on, another song than the one it is of.)
         if self.typing
@@ -1196,7 +1228,7 @@ impl OneumApp {
             || egui::Popup::is_any_open(ui.ctx())
             || state.rows.is_empty()
         {
-            return;
+            return false;
         }
         // Edit ▸ Select All arrives as a key event carrying its own modifiers, so the
         // event is matched rather than the keyboard state.
@@ -1240,8 +1272,8 @@ impl OneumApp {
         }
         // Backspace right after letters that were typed to find a song takes the last
         // of them back: it is not "remove from the playlist" then.
-        let erased = self.typeahead(ui, state, backspaces);
-        let delete = delete_key || (backspaces > 0 && !erased);
+        let typed = self.typeahead(ui, state, backspaces);
+        let delete = delete_key || (backspaces > 0 && !typed.took_backspace);
         let position =
             |rows: &[Row], key: Option<u64>| key.and_then(|k| rows.iter().position(|r| r.key == k));
         if let Some(step) = step {
@@ -1289,14 +1321,14 @@ impl OneumApp {
                 state.selection.iter().map(|k| *k as i64).collect(),
             ));
         }
+        select_all || step.is_some() || typed.found
     }
 
     /// Typing letters selects the first song whose title starts with them (see
-    /// [`find_as_typed`]). `backspaces`: how often Backspace was pressed in this pass;
-    /// returns whether it was the letters' key.
-    fn typeahead(&self, ui: &Ui, state: &mut ListState, backspaces: usize) -> bool {
+    /// [`find_as_typed`]). `backspaces`: how often Backspace was pressed in this pass.
+    fn typeahead(&self, ui: &Ui, state: &mut ListState, backspaces: usize) -> Typed {
         if egui::Popup::is_any_open(ui.ctx()) {
-            return false;
+            return Typed::default();
         }
         let typed: String = ui.input(|i| {
             if i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt {
@@ -1320,7 +1352,18 @@ impl OneumApp {
         if made.typing {
             ui.ctx().request_repaint_after(TYPEAHEAD_TIMEOUT);
         }
-        made.took_backspace
+        made
+    }
+
+    /// A row of the list `nav` was chosen, by a click or with a key: the list has the
+    /// keys now, and the info panel follows the selection again.
+    fn chose_row(&mut self, nav: &Nav) {
+        self.key_pane = KeyPane::List;
+        self.info_track = None;
+        // Chosen now: it is not moved on with a song that changed before.
+        if let Some(moved) = self.playback_moved.as_mut() {
+            moved.chose_in(nav);
+        }
     }
 
     fn track_list(
@@ -1336,7 +1379,9 @@ impl OneumApp {
             self.views.insert(nav.clone(), state);
             return;
         }
-        self.list_keys(ui, &mut state, options, actions);
+        if self.list_keys(ui, &mut state, options, actions) {
+            self.chose_row(nav);
+        }
         let this = &*self;
         let s = this.s();
         let snap = this.snapshot.clone();
@@ -1698,17 +1743,13 @@ impl OneumApp {
                             egui::Stroke::new(2.0, accent),
                         );
                         if response.ctx.input(|i| i.pointer.any_released()) {
-                            // Index in the list with the moved items taken out.
-                            let target = (index + usize::from(after)).min(rows.len());
-                            let removed_before = rows[..target]
-                                .iter()
-                                .filter(|r| items.contains(&(r.key as i64)))
-                                .count();
-                            actions.push(Action::MovePlaylistItems(
-                                playlist,
-                                items.clone(),
-                                target - removed_before,
-                            ));
+                            // (Each row is looked up once, not compared with every
+                            // item that is moved: there may be thousands of both.)
+                            let moved: HashSet<i64> = items.iter().copied().collect();
+                            let to = index_without(rows, index + usize::from(after), |r| {
+                                moved.contains(&(r.key as i64))
+                            });
+                            actions.push(Action::MovePlaylistItems(playlist, items.clone(), to));
                             egui::DragAndDrop::clear_payload(&response.ctx);
                         }
                     }
@@ -1736,13 +1777,7 @@ impl OneumApp {
                 });
             });
         if row_clicked {
-            // The list has the keys now, and the info panel follows the selection again.
-            self.key_pane = KeyPane::List;
-            self.info_track = None;
-            // Chosen now: it is not moved on with a song that changed before.
-            if let Some(moved) = self.playback_moved.as_mut() {
-                moved.chose_in(nav);
-            }
+            self.chose_row(nav);
         }
         self.views.insert(nav.clone(), state);
     }
@@ -2519,7 +2554,7 @@ impl OneumApp {
 mod tests {
     use super::{
         Follow, Rediscover, RowKey, cursor_after, find_as_typed, folder_entries, follow_selection,
-        name_entries, rediscover,
+        index_without, is_another_list, name_entries, rediscover,
     };
     use crate::model::{Track, TrackId, test_track};
     use crate::ui::{NameKind, NameLists, Nav, Row};
@@ -2566,6 +2601,82 @@ mod tests {
         })
         .expect("a library");
         library
+    }
+
+    /// Letters that find a song choose its row as a click does (the info panel then
+    /// shows that song, not the one it was asked for before). Letters that find none
+    /// choose nothing, and neither does Backspace once no letter is left.
+    #[test]
+    fn letters_choose_the_song_they_find() {
+        let titles = ["Dynamite", "Eight"];
+        let mut state = crate::ui::ListState {
+            rows: (0..2u32)
+                .map(|idx| Row {
+                    key: u64::from(idx) + 10,
+                    idx,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let now = std::time::Instant::now();
+        let title_of = |row: &Row| titles[row.idx as usize];
+        assert!(find_as_typed(&mut state, "e", 0, now, title_of).found);
+        assert_eq!(state.selection, HashSet::from([11]));
+        assert!(!find_as_typed(&mut state, "x", 0, now, title_of).found);
+        assert_eq!(state.selection, HashSet::from([11]), "as it was");
+        assert!(!find_as_typed(&mut state, "", 0, now, title_of).found);
+        assert!(!find_as_typed(&mut state, "", 2, now, title_of).found);
+    }
+
+    /// Rows dropped in their own list go before the row they were dropped at, counted
+    /// without those that are moved themselves.
+    #[test]
+    fn rows_that_are_dropped_go_where_they_were_dropped() {
+        let rows = [10, 11, 12, 13, 14];
+        let to = |target: usize, moved: &[u64]| index_without(&rows, target, |r| moved.contains(r));
+        assert_eq!(to(0, &[13]), 0, "to the top");
+        assert_eq!(
+            to(3, &[10]),
+            2,
+            "further down: the place it left does not count"
+        );
+        assert_eq!(to(1, &[13]), 1, "further up");
+        assert_eq!(to(5, &[10, 12]), 3, "to the end");
+        assert_eq!(to(3, &[11, 12, 13]), 1, "within themselves: as it was");
+        assert_eq!(to(9, &[10]), 4, "past the end is the end");
+        // Each row before the place is asked about once.
+        let asked = std::cell::Cell::new(0);
+        index_without(&rows, 4, |_| {
+            asked.set(asked.get() + 1);
+            true
+        });
+        assert_eq!(asked.get(), 4);
+    }
+
+    /// Another of the lists of Listen Again is another list, as another search and
+    /// another order are: it is shown from its top. The same list with other songs in it
+    /// (the library changed) stays where it was scrolled to.
+    #[test]
+    fn what_is_another_list_and_what_only_changed() {
+        use crate::library::SortKey;
+        let added = Some(Rediscover::Added);
+        let built = (7, 3, "iu".to_string(), Some((SortKey::Title, true)), added);
+        let sort = Some((SortKey::Title, true));
+        assert!(!is_another_list(&built, "iu", sort, added));
+        assert!(is_another_list(&built, "i", sort, added));
+        assert!(is_another_list(&built, "iu", None, added));
+        assert!(is_another_list(
+            &built,
+            "iu",
+            Some((SortKey::Title, false)),
+            added
+        ));
+        assert!(is_another_list(
+            &built,
+            "iu",
+            sort,
+            Some(Rediscover::MostPlayed)
+        ));
     }
 
     /// Three songs of one artist spelled two ways, on two albums, and one of another.

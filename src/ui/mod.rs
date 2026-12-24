@@ -354,8 +354,15 @@ struct Row {
     idx: u32,
 }
 
-/// `(library generation, playlists generation, query, sort)` a row list was built from.
-type RowsStamp = (u64, u64, String, Option<(SortKey, bool)>);
+/// `(library generation, playlists generation, query, sort, which list of Listen Again)`
+/// a row list was built from.
+type RowsStamp = (
+    u64,
+    u64,
+    String,
+    Option<(SortKey, bool)>,
+    Option<lists::Rediscover>,
+);
 
 /// Per-view state that survives switching views.
 #[derive(Default)]
@@ -1999,6 +2006,7 @@ impl OneumApp {
             &self.playlists,
         );
         if let Some(previous) = back {
+            self.info_track = None;
             self.nav = previous;
         }
     }

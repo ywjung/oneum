@@ -2261,16 +2261,11 @@ impl OneumApp {
                             .filter(|q| self.queue_selection.contains(&q.id))
                             .map(|q| q.id)
                             .collect();
-                        // Index in the list with the moved items taken out.
-                        let target = index + usize::from(after);
-                        let removed_before = queue[..target.min(queue.len())]
-                            .iter()
-                            .filter(|q| ids.contains(&q.id))
-                            .count();
-                        commands.push(Command::MoveItems {
-                            ids,
-                            to_index: target - removed_before,
-                        });
+                        let to_index =
+                            super::lists::index_without(&queue, index + usize::from(after), |q| {
+                                self.queue_selection.contains(&q.id)
+                            });
+                        commands.push(Command::MoveItems { ids, to_index });
                     }
                 }
 
@@ -2280,9 +2275,11 @@ impl OneumApp {
                         .filter(|q| self.queue_selection.contains(&q.id))
                         .map(|q| q.id)
                         .collect();
+                    // (Asked of the set, not of `ids`: this is laid out in every frame
+                    // while the menu is open, and both may be thousands long.)
                     let first = queue
                         .iter()
-                        .position(|q| ids.contains(&q.id))
+                        .position(|q| self.queue_selection.contains(&q.id))
                         .unwrap_or(index);
                     ui.set_min_width(180.0);
                     if ui.button(s.play_now).clicked() {
