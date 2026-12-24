@@ -49,7 +49,7 @@ use crate::platform::menu::AppMenu;
 use crate::platform::responder::{self, EditAction};
 use crate::platform::{HandedOut, PickKind, PickRequest, app_hooks, files, finder, window};
 use crate::playback::{
-    Command, Notice, PlayState, PlayerSnapshot, RepeatMode, SoundDevice, Sounds,
+    Command, Notice, PlayState, PlayerSnapshot, QueueItem, RepeatMode, SoundDevice, Sounds,
 };
 use art::ArtCache;
 use dialogs::Dialog;
@@ -1668,6 +1668,17 @@ impl OneumApp {
     /// A "Song" menu command. Without a selection it applies to the playing track (as
     /// shown: see `song_without_selection`).
     fn song_command(&mut self, request: UiRequest) {
+        // A song of the queue is played where it is in it, as with Return and with the
+        // queue's own menu. (Played as songs of a list are, it took the place of the
+        // whole queue, and there is no way back from that.)
+        if request == UiRequest::SongPlay && self.key_pane == KeyPane::Queue {
+            let current = self.player.current.map(|current| current.item_id);
+            let item = queue_item_to_play(&self.player.queue, &self.queue_selection, current);
+            if let Some(item) = item {
+                self.core.player.send(Command::JumpTo(item));
+            }
+            return;
+        }
         let (mut tracks, mut focus) = self.selected_tracks();
         if tracks.is_empty()
             && let Some(current) = self.song_without_selection()
@@ -1692,6 +1703,9 @@ impl OneumApp {
             UiRequest::SongCorrect => Action::CorrectSongs(tracks),
             _ => return,
         };
+        if request == UiRequest::SongInfo {
+            self.leave_mini();
+        }
         self.apply(action);
     }
 
@@ -1795,15 +1809,18 @@ impl OneumApp {
                     // back for it, as for everything else that needs it. (Left to
                     // wait, the search field took the keyboard whenever the whole
                     // window was next shown.)
-                    if self.mini.is_some() {
-                        self.mini_toggle = true;
-                    }
+                    self.leave_mini();
                 }
             }
             UiRequest::GoToCurrent => self.go_to_current(),
             UiRequest::ToggleQueue => self.toggle_right_panel(RightPanel::Queue),
             UiRequest::ToggleInfo => self.toggle_right_panel(RightPanel::Info),
-            UiRequest::ToggleMeter => self.settings.show_meter = !self.settings.show_meter,
+            UiRequest::ToggleMeter => {
+                // (From the mini player it is asked for to be seen, as the panels are:
+                // see `panel_after`.)
+                self.settings.show_meter = self.mini.is_some() || !self.settings.show_meter;
+                self.leave_mini();
+            }
             UiRequest::MiniPlayer => self.mini_toggle = true,
             UiRequest::UserGuide => self.open_guide(),
             UiRequest::Equalizer => {
@@ -1825,9 +1842,17 @@ impl OneumApp {
                     _ => None,
                 };
                 match (open, request) {
-                    (None, _) => self.info_toast(self.s().notice_open_playlist_first),
+                    (None, _) => {
+                        self.info_toast(self.s().notice_open_playlist_first);
+                        self.leave_mini();
+                    }
                     (Some((id, name)), UiRequest::PlaylistRename) => {
-                        self.renaming = Some((id, name, true));
+                        // The name is typed into the sidebar: as for Find, not behind a
+                        // sheet, and not without the whole window.
+                        if !self.sheet_open() {
+                            self.renaming = Some((id, name, true));
+                            self.leave_mini();
+                        }
                     }
                     (Some((id, name)), UiRequest::PlaylistExport) => {
                         self.export_playlist(id, &name);
@@ -1848,12 +1873,16 @@ impl OneumApp {
         }
     }
 
+    /// What was asked for is in the full window only: the mini player gives way to it
+    /// (in the next pass, see `ui`).
+    fn leave_mini(&mut self) {
+        self.mini_toggle |= self.mini.is_some();
+    }
+
     fn toggle_right_panel(&mut self, panel: RightPanel) {
-        self.settings.right_panel = if self.settings.right_panel == panel {
-            RightPanel::Hidden
-        } else {
-            panel
-        };
+        self.settings.right_panel =
+            panel_after(self.settings.right_panel, panel, self.mini.is_some());
+        self.leave_mini();
         if panel == RightPanel::Queue {
             self.queue_scroll_to_current = true;
             self.queue_scroll_forced = true;
@@ -2018,7 +2047,9 @@ impl OneumApp {
         let Some(track) = player_bar::song_to_show(&self.snapshot, playing) else {
             return;
         };
+        self.leave_mini();
         self.history.clear();
+        self.info_track = None;
         self.nav = Nav::Songs;
         let state = self.views.entry(Nav::Songs).or_default();
         state.query.clear();
@@ -2784,6 +2815,9 @@ impl OneumApp {
                 // (The window that links missing songs is a form like those: left
                 // open unseen, it kept Space and Escape from the player.)
                 self.relink = None;
+                // (A playlist's name that is being typed is given up, as when anything
+                // else is clicked: its field would come back without the keyboard.)
+                self.renaming = None;
                 // The search field is not there to have the keyboard: Escape does
                 // not empty the search of a list that is not shown, and a "Find"
                 // that has not reached the field yet does not wait for the whole
@@ -4843,6 +4877,32 @@ fn pin_nav(pin: &Pin) -> Nav {
     }
 }
 
+/// The item of the queue that Song ▸ Play Selection goes to while the queue has the
+/// keys: the first one that is `selected`, or without any the one that plays (`current`),
+/// which is what the commands of that menu are for then.
+fn queue_item_to_play(
+    queue: &[QueueItem],
+    selected: &HashSet<u64>,
+    current: Option<u64>,
+) -> Option<u64> {
+    queue
+        .iter()
+        .map(|item| item.id)
+        .find(|id| selected.contains(id))
+        .or(current)
+}
+
+/// The panel at the right once `asked` is asked for while `now` is the one that is open:
+/// asked for again, it is put away. Not from the mini player (`unseen`), where no panel
+/// shows and it is asked for to be seen.
+fn panel_after(now: RightPanel, asked: RightPanel, unseen: bool) -> RightPanel {
+    if now == asked && !unseen {
+        RightPanel::Hidden
+    } else {
+        asked
+    }
+}
+
 /// "Pin to Sidebar" (or "Unpin") in a context menu.
 fn pin_menu_item(
     ui: &mut egui::Ui,
@@ -5430,6 +5490,38 @@ t8  INFO memory: mappings=3100 this run\n";
             assert!(request.goes_ahead(false), "{request:?} with nothing open");
             assert!(request.goes_ahead(true), "{request:?} over a question");
         }
+    }
+
+    /// Song ▸ Play Selection, while the queue has the keys, goes to the song in the
+    /// queue as Return does there. (It played the selected songs as those of a list:
+    /// they took the place of the whole queue.)
+    #[test]
+    fn a_song_of_the_queue_is_played_where_it_is_in_it() {
+        let queue: Vec<QueueItem> = [(1, 100), (2, 200), (3, 100)]
+            .map(|(id, track)| QueueItem { id, track })
+            .into();
+        let play = |selected: &[u64], current: Option<u64>| {
+            queue_item_to_play(&queue, &selected.iter().copied().collect(), current)
+        };
+        assert_eq!(play(&[2], Some(1)), Some(2));
+        // (The second copy of a song, not the first.)
+        assert_eq!(play(&[3], Some(1)), Some(3));
+        assert_eq!(play(&[3, 2], Some(1)), Some(2), "from the first of several");
+        assert_eq!(play(&[], Some(1)), Some(1), "with none, the one that plays");
+        assert_eq!(play(&[9], Some(1)), Some(1), "one that has left the queue");
+        assert_eq!(play(&[], None), None);
+    }
+
+    /// A panel asked for again is put away; from the mini player, where no panel is to
+    /// be seen, it is there to be seen once the whole window is back.
+    #[test]
+    fn a_panel_asked_for_from_the_mini_player_is_shown() {
+        use RightPanel::{Hidden, Info, Queue};
+        assert_eq!(panel_after(Hidden, Queue, false), Queue);
+        assert_eq!(panel_after(Info, Queue, false), Queue);
+        assert_eq!(panel_after(Queue, Queue, false), Hidden);
+        assert_eq!(panel_after(Hidden, Queue, true), Queue);
+        assert_eq!(panel_after(Queue, Queue, true), Queue);
     }
 
     /// A library in a temporary folder with three songs, and their ids.
