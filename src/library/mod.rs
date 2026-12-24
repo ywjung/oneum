@@ -3142,18 +3142,25 @@ impl Library {
     /// and last-played time. A track whose row was taken into another in this run is
     /// played as that one (see `written_as`).
     pub fn record_play(&self, id: TrackId) {
-        let now = unix_now();
+        if let Err(err) = self.try_record_play(id, unix_now()) {
+            tracing::warn!(%err, "could not record play");
+        }
+    }
+
+    /// [`Library::record_play`] of a song that was heard at `at` (Unix seconds),
+    /// telling when it could not be written: nothing of the play was then, and it can
+    /// be told again later.
+    pub fn try_record_play(&self, id: TrackId, at: i64) -> Result<(), LibraryError> {
         let played = {
             let mut db = lock(&self.inner.db);
             let played = self.written_as(id);
-            let row = match db.record_play_row(played, now) {
+            let row = match db.record_play_row(played, at) {
                 Ok(Some(row)) => row,
-                Ok(None) => return,
+                Ok(None) => return Ok(()),
                 Err(err) => {
-                    tracing::warn!(%err, "could not record play");
                     // (What is told of how long it was heard is not put on another.)
                     lock(&self.inner.counted_plays).remove(&id);
-                    return;
+                    return Err(err.into());
                 }
             };
             {
@@ -3167,7 +3174,7 @@ impl Library {
             }
             lock(&self.inner.state).update(played, |t| {
                 t.play_count = t.play_count.saturating_add(1);
-                t.last_played_at = Some(now);
+                t.last_played_at = Some(at);
             });
             let mut recent = lock(&self.inner.recent_plays);
             recent.retain(|earlier| *earlier != played);
@@ -3176,19 +3183,26 @@ impl Library {
             played
         };
         self.inner.publish_patch(&[played]);
+        Ok(())
     }
 
     /// Notes how long the play that was counted last for a track has been listened to
     /// (see `model::Play` and the player's `PlayerHost::record_listened`).
     pub fn record_listened(&self, id: TrackId, listened_ms: u64) {
+        if let Err(err) = self.try_record_listened(id, listened_ms) {
+            tracing::warn!(%err, "could not note how long a play was listened to");
+        }
+    }
+
+    /// [`Library::record_listened`], telling when it could not be written.
+    pub fn try_record_listened(&self, id: TrackId, listened_ms: u64) -> Result<(), LibraryError> {
         // The play that was counted last for the track in this run: not another one
         // of it (an earlier play, when this one could not be written).
         let Some(row) = lock(&self.inner.counted_plays).get(&id).copied() else {
-            return;
+            return Ok(());
         };
-        if let Err(err) = lock(&self.inner.db).set_listened_row(row, listened_ms) {
-            tracing::warn!(%err, "could not note how long a play was listened to");
-        }
+        lock(&self.inner.db).set_listened_row(row, listened_ms)?;
+        Ok(())
     }
 
     /// Every counted play at or after `since` (Unix seconds), oldest first. Blocking;
@@ -3783,11 +3797,23 @@ impl Library {
     /// whose row was taken into another in this run is that one (see `written_as`):
     /// the place went over with the row, and is kept or forgotten where it is now.
     pub fn set_resume_point(&self, track: TrackId, position_ms: Option<u64>) {
-        let db = lock(&self.inner.db);
-        let track = self.written_as(track);
-        if let Err(err) = db.set_resume_point(track, position_ms, unix_now()) {
+        if let Err(err) = self.try_set_resume_point(track, position_ms, unix_now()) {
             tracing::warn!(%err, "could not save a resume point");
         }
+    }
+
+    /// [`Library::set_resume_point`] of a place that was left off at `at` (Unix
+    /// seconds), telling when it could not be written.
+    pub fn try_set_resume_point(
+        &self,
+        track: TrackId,
+        position_ms: Option<u64>,
+        at: i64,
+    ) -> Result<(), LibraryError> {
+        let db = lock(&self.inner.db);
+        let track = self.written_as(track);
+        db.set_resume_point(track, position_ms, at)?;
+        Ok(())
     }
 
     /// The saved play queue (entries whose track no longer exists are dropped), or

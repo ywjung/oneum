@@ -3,16 +3,19 @@ use crate::library::Library;
 use crate::model::TrackId;
 use crate::playback::{PlayableTrack, PlayerHost, QueueItem, QueueState, RepeatMode, Session};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How long after a session could not be written the writing thread tries again by
+/// How long after something could not be written the writing thread tries again by
 /// itself (see [`Pending`]).
-const SESSION_RETRY: Duration = Duration::from_secs(2);
+const WRITE_RETRY: Duration = Duration::from_secs(2);
+/// The most notes about songs that are kept while the database cannot be written (see
+/// [`Pending`]): about a day of music, and next to no memory.
+const NOTES_KEPT: usize = 1000;
 /// How often the stored session is asked for at the start while the database does not
 /// answer, and how long apart (see `LibraryHost::load_session`).
 const READ_TRIES: u32 = 3;
@@ -106,10 +109,38 @@ struct Place {
     saved_at: i64,
 }
 
+/// What the player says of a song, to be written into the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Note {
+    /// It counts as played, `at` that moment (Unix seconds): a play that is written
+    /// late is still dated when it was heard.
+    Play { track: TrackId, at: i64 },
+    /// How long the play that was counted last for it was listened to.
+    Listened { track: TrackId, ms: u64 },
+    /// Where it was left off (`None`: nowhere any more), and when.
+    Place {
+        track: TrackId,
+        position_ms: Option<u64>,
+        at: i64,
+    },
+}
+
+impl Note {
+    fn write(self, library: &Library) -> Result<(), crate::library::LibraryError> {
+        match self {
+            Note::Play { track, at } => library.try_record_play(track, at),
+            Note::Listened { track, ms } => library.try_record_listened(track, ms),
+            Note::Place {
+                track,
+                position_ms,
+                at,
+            } => library.try_set_resume_point(track, position_ms, at),
+        }
+    }
+}
+
 enum Job {
-    Play(TrackId),
-    Listened(TrackId, u64),
-    Resume(TrackId, Option<u64>),
+    Note(Note),
     Session {
         queue: Option<Vec<(u64, TrackId)>>,
         values: Vec<(&'static str, String)>,
@@ -204,21 +235,30 @@ impl Drop for LibraryHost {
     }
 }
 
-/// What of the session the writing thread has not written yet. A save that failed
-/// stays here whole: its queue, when it brought one, and the latest of each of its
-/// values (the order before shuffling is that queue's, and the queue is not written
-/// without it). It is written with the next save that comes, the queue's own or not,
-/// and until then tried again every few seconds by the thread itself: the player is
-/// told that a session is saved as soon as it is handed over (it must not wait for
-/// the database), so it does not ask again, and a queue that was changed while
-/// nothing plays is followed by no other save.
+/// What the writing thread has not written yet: of the session, and what was said of
+/// songs. It is tried again with the next thing that comes to be written, and until
+/// then every few seconds by the thread itself: the player is told that it is written
+/// as soon as it is handed over (it must not wait for the database), so it does not
+/// ask again, and a queue that was changed while nothing plays is followed by no other
+/// save.
+///
+/// A save of the session that failed stays here whole: its queue, when it brought
+/// one, and the latest of each of its values (the order before shuffling is that
+/// queue's, and the queue is not written without it).
+///
+/// The notes are written in the order they came, each once and taken off the list as
+/// it is written: one that is refused keeps those behind it waiting (how long a play
+/// was listened to is told of the play before it), and not the ones before it, which
+/// are in the library.
 #[derive(Default)]
 struct Pending {
     queue: Option<Vec<(u64, TrackId)>>,
     values: Vec<(&'static str, String)>,
-    /// Whether the failure has been told already.
+    notes: VecDeque<Note>,
+    /// Whether the failure has been told already (the session's, the notes').
     failing: bool,
-    /// When it is tried again, if no save comes before.
+    notes_failing: bool,
+    /// When it is tried again, if nothing comes before.
     retry_at: Option<Instant>,
 }
 
@@ -236,10 +276,64 @@ impl Pending {
         }
     }
 
-    /// Writes what is still to be written, all of it together or none of it.
+    /// A note that came. One that says anew what the last of its kind about the song
+    /// said (how long, where) takes its place: only the latest counts.
+    fn take_note(&mut self, note: Note) {
+        match note {
+            Note::Play { .. } => {}
+            Note::Listened { track, ms } => {
+                // (Of the play it follows: one that was told of an earlier play stays.)
+                let last = self.notes.iter_mut().rev().find(|known| {
+                    matches!(known, Note::Play { track: of, .. } | Note::Listened { track: of, .. }
+                        if *of == track)
+                });
+                if let Some(Note::Listened { ms: known, .. }) = last {
+                    *known = ms;
+                    return;
+                }
+            }
+            Note::Place { track, .. } => self
+                .notes
+                .retain(|known| !matches!(known, Note::Place { track: of, .. } if *of == track)),
+        }
+        self.notes.push_back(note);
+        // (The oldest goes. How long a play was listened to, when the play itself was
+        // let go, finds none that it belongs to: see `Library::record_listened`.)
+        if self.notes.len() > NOTES_KEPT {
+            self.notes.pop_front();
+        }
+    }
+
+    /// Writes what is still to be written.
     fn write(&mut self, library: &Library) {
+        let session = self.write_session(library);
+        let notes = self.write_notes(library);
+        self.retry_at = (!session || !notes).then(|| Instant::now() + WRITE_RETRY);
+    }
+
+    /// Writes the notes, in their order, as far as they can be. Whether none is left.
+    fn write_notes(&mut self, library: &Library) -> bool {
+        while let Some(note) = self.notes.front() {
+            if let Err(err) = note.write(library) {
+                // (Told once, like the session's.)
+                if !std::mem::replace(&mut self.notes_failing, true) {
+                    tracing::warn!(%err, "could not note what was played: trying again");
+                }
+                return false;
+            }
+            self.notes.pop_front();
+        }
+        if std::mem::take(&mut self.notes_failing) {
+            tracing::info!("what was played is noted again");
+        }
+        true
+    }
+
+    /// Writes what there is of the session, all of it together or none of it. Whether
+    /// nothing of it is left.
+    fn write_session(&mut self, library: &Library) -> bool {
         if self.queue.is_none() && self.values.is_empty() {
-            return;
+            return true;
         }
         let values: Vec<(&str, &str)> = self
             .values
@@ -249,16 +343,16 @@ impl Pending {
         if library.save_session_quietly(self.queue.as_deref(), &values) {
             self.queue = None;
             self.values.clear();
-            self.retry_at = None;
             if std::mem::take(&mut self.failing) {
                 tracing::info!("the playback session is saved again");
             }
+            true
         } else {
-            self.retry_at = Some(Instant::now() + SESSION_RETRY);
             // (Told once: it is tried again every few seconds, and with each save.)
             if !std::mem::replace(&mut self.failing, true) {
                 tracing::warn!("could not save the playback session: trying again");
             }
+            false
         }
     }
 }
@@ -266,8 +360,8 @@ impl Pending {
 fn write_all(library: &Library, jobs: &std::sync::mpsc::Receiver<Job>) {
     let mut pending = Pending::default();
     loop {
-        // (With a session that could not be written: no longer than until it is
-        // tried again.)
+        // (With something that could not be written: no longer than until it is tried
+        // again.)
         let job = match pending.retry_at {
             None => match jobs.recv() {
                 Ok(job) => job,
@@ -284,20 +378,23 @@ fn write_all(library: &Library, jobs: &std::sync::mpsc::Receiver<Job>) {
         };
         write_one(library, job, &mut pending);
     }
+    // The app is quitting: what could not be written gets a last try.
+    pending.write(library);
 }
 
 fn write_one(library: &Library, job: Job, pending: &mut Pending) {
     match job {
-        Job::Play(id) => library.record_play(id),
-        Job::Listened(id, ms) => library.record_listened(id, ms),
-        Job::Resume(id, position) => library.set_resume_point(id, position),
+        Job::Note(note) => {
+            pending.take_note(note);
+            pending.write(library);
+        }
         Job::Session { queue, values } => {
             pending.take_in(queue, values);
             pending.write(library);
         }
         Job::Flush(done) => {
-            // (A session that could not be written before is tried now: whoever
-            // waits for what was handed over waits for that too.)
+            // (What could not be written before is tried now: whoever waits for what
+            // was handed over waits for that too.)
             pending.write(library);
             let _ = done.send(());
         }
@@ -336,11 +433,17 @@ impl PlayerHost for LibraryHost {
     }
 
     fn record_play(&self, id: TrackId) {
-        self.write(Job::Play(id));
+        self.write(Job::Note(Note::Play {
+            track: id,
+            at: crate::library::unix_now(),
+        }));
     }
 
     fn record_listened(&self, id: TrackId, listened_ms: u64) {
-        self.write(Job::Listened(id, listened_ms));
+        self.write(Job::Note(Note::Listened {
+            track: id,
+            ms: listened_ms,
+        }));
     }
 
     fn may_sound(&self) -> bool {
@@ -377,6 +480,7 @@ impl PlayerHost for LibraryHost {
         // was taken into another since, the place is that one's, here as in the
         // database, which looks again as it writes.)
         let id = self.as_it_is_now(id);
+        let at = crate::library::unix_now();
         {
             let mut resume = held(&self.resume);
             resume.retain(|was, _| self.library.merged_into(*was) != Some(id));
@@ -384,14 +488,18 @@ impl PlayerHost for LibraryHost {
                 Some(position_ms) => {
                     let place = Place {
                         position_ms,
-                        saved_at: crate::library::unix_now(),
+                        saved_at: at,
                     };
                     resume.insert(id, place)
                 }
                 None => resume.remove(&id),
             };
         }
-        self.write(Job::Resume(id, position_ms));
+        self.write(Job::Note(Note::Place {
+            track: id,
+            position_ms,
+            at,
+        }));
     }
 
     fn radio_picks(&self, seed: TrackId, exclude: &[TrackId], count: usize) -> Vec<TrackId> {
@@ -603,6 +711,56 @@ mod tests {
         assert_eq!(loaded.queue.items.len(), 2);
         assert_eq!(library.resume_point(ids[0]), Some(90_000));
         assert_eq!(library.track(ids[0]).unwrap().play_count, 1);
+    }
+
+    /// What is kept of songs while the database cannot be written: the latest of what
+    /// is said anew (how long the last play was listened to, where a song was left
+    /// off), every play, and no more than so many of all of it, the oldest let go.
+    #[test]
+    fn what_is_kept_of_songs_is_the_latest_and_not_without_end() {
+        let mut pending = Pending::default();
+        let play = |track, at| Note::Play { track, at };
+        let listened = |track, ms| Note::Listened { track, ms };
+        let place = |track, position_ms, at| Note::Place {
+            track,
+            position_ms,
+            at,
+        };
+        for note in [
+            // (Told of a play that is written already.)
+            listened(1, 10),
+            place(2, Some(5), 1),
+            play(1, 100),
+            listened(1, 20),
+            listened(1, 30),
+            play(3, 200),
+            listened(1, 40),
+            place(2, None, 2),
+            play(1, 300),
+            listened(1, 50),
+        ] {
+            pending.take_note(note);
+        }
+        assert_eq!(
+            pending.notes,
+            [
+                listened(1, 10),
+                play(1, 100),
+                listened(1, 40),
+                play(3, 200),
+                place(2, None, 2),
+                play(1, 300),
+                listened(1, 50),
+            ]
+        );
+
+        let more = NOTES_KEPT as i64 + 5;
+        for at in 0..more {
+            pending.take_note(play(9, at));
+        }
+        assert_eq!(pending.notes.len(), NOTES_KEPT);
+        assert_eq!(pending.notes.front(), Some(&play(9, 5)));
+        assert_eq!(pending.notes.back(), Some(&play(9, more - 1)));
     }
 
     /// Minimal 16-bit mono PCM WAV, a quarter of a second long.

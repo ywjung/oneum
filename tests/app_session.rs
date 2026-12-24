@@ -285,6 +285,129 @@ fn stored_queue(db: &rusqlite::Connection) -> Vec<i64> {
     rows.collect::<Result<_, _>>().expect("queue")
 }
 
+/// Plays, how long they were listened to and the places left off in songs, which the
+/// database refused for a while (a full disk, another program that holds it), are
+/// written once it can be asked again: each play once, at the time it was heard, in
+/// their order, though the player says nothing more. (They were lost for good.)
+#[test]
+fn plays_that_could_not_be_written_are_written_once_they_can_be() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (library, host, ids) = hosted(dir.path(), 3);
+    host.record_play(ids[2]);
+    host.record_listened(ids[2], 1_000);
+    host.flush();
+    let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+    let history = |db: &rusqlite::Connection| -> Vec<(i64, i64, Option<i64>)> {
+        let mut stmt = db
+            .prepare("SELECT track_id, played_at, listened_ms FROM history ORDER BY id")
+            .expect("query");
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("rows");
+        rows.collect::<Result<_, _>>().expect("history")
+    };
+    let before = history(&db);
+    assert_eq!(before.len(), 1);
+
+    // (Triggers stand in for a full disk or a held file.)
+    db.execute_batch(
+        "CREATE TRIGGER fail_plays BEFORE INSERT ON history \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END; \
+         CREATE TRIGGER fail_places BEFORE INSERT ON resume_points \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .expect("triggers");
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs() as i64
+    };
+    let from = now();
+    host.record_play(ids[0]);
+    host.record_listened(ids[0], 2_000);
+    host.record_listened(ids[0], 3_000);
+    host.set_resume_point(ids[1], Some(60_000));
+    host.set_resume_point(ids[1], Some(90_000));
+    // (Heard again, after the play above: how long is told of this one.)
+    host.record_play(ids[2]);
+    host.record_listened(ids[2], 4_000);
+    // (Tried, and failed, by the time this returns.)
+    host.flush();
+    let until = now();
+    assert_eq!(
+        history(&db),
+        before,
+        "nothing of it, and the first play as it was"
+    );
+    assert_eq!(library.track(ids[0]).expect("track").play_count, 0);
+
+    // (A while later: a play written late must not be dated then.)
+    while now() <= until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    db.execute_batch("DROP TRIGGER fail_plays; DROP TRIGGER fail_places;")
+        .expect("drop triggers");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while history(&db).len() < 3 || library.resume_point(ids[1]).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the plays that could not be written were never written"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    host.flush();
+    let after = history(&db);
+    assert_eq!(after[0], before[0], "the earlier play is left as it was");
+    let told: Vec<(i64, Option<i64>)> = after[1..].iter().map(|play| (play.0, play.2)).collect();
+    assert_eq!(told, [(ids[0], Some(3_000)), (ids[2], Some(4_000))]);
+    for (_, at, _) in &after[1..] {
+        assert!((from..=until).contains(at), "dated when it was heard");
+    }
+    assert_eq!(library.resume_point(ids[1]), Some(90_000));
+    assert_eq!(library.recent_plays(10), [ids[2], ids[0]]);
+    let heard = library.track(ids[2]).expect("track");
+    assert_eq!(heard.play_count, 2, "each play once");
+    assert!((from..=until).contains(&heard.last_played_at.expect("played")));
+
+    // Nothing is written a second time.
+    host.flush();
+    assert_eq!(history(&db), after);
+    library.shutdown();
+}
+
+/// A play that was written is not written again because what followed it was refused:
+/// how long it was listened to is all that is still to come.
+#[test]
+fn a_play_that_was_written_is_not_counted_again_for_what_followed_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (library, host, ids) = hosted(dir.path(), 2);
+    let db = rusqlite::Connection::open(dir.path().join("data/library.db")).expect("db");
+    db.execute_batch(
+        "CREATE TRIGGER fail_length BEFORE UPDATE OF listened_ms ON history \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .expect("trigger");
+    host.record_play(ids[0]);
+    host.record_listened(ids[0], 5_000);
+    // (Behind it: it comes after it once both can be written.)
+    host.record_play(ids[1]);
+    host.flush();
+    host.flush();
+    assert_eq!(library.track(ids[0]).expect("track").play_count, 1);
+    db.execute_batch("DROP TRIGGER fail_length")
+        .expect("drop trigger");
+    host.flush();
+    let plays = library.plays_since(0);
+    let told: Vec<(i64, Option<u64>)> = plays
+        .iter()
+        .map(|(track, _, listened_ms)| (*track, *listened_ms))
+        .collect();
+    assert_eq!(told, [(ids[0], Some(5_000)), (ids[1], None)]);
+    library.shutdown();
+}
+
 /// A session that could not be written (the database refused it for a while) is
 /// written by the host itself once it can be, though the player does not save
 /// again: the host told it that the session was handed over, and a queue changed
