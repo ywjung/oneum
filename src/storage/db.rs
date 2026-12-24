@@ -7,6 +7,7 @@ use crate::model::{
     CheckVerdict, Correction, Credits, FileCheck, FileText, Play, ReplayGainTags, Track, TrackId,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -323,6 +324,16 @@ struct KeptState {
     added_at: i64,
     /// What the listener corrected of its album details (see `model::Correction`).
     correction: Correction,
+}
+
+/// What [`Db::follow_folder`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Followed {
+    /// How many paths were rewritten: none where there was nothing to follow.
+    pub paths: usize,
+    /// Rows that went into others (the row that is gone, and the one that took over
+    /// what was done with it).
+    pub merged: Vec<(TrackId, TrackId)>,
 }
 
 /// What [`Db::absorb_track_undoable`] changed (see [`Db::undo_absorb`]).
@@ -1180,7 +1191,8 @@ impl Db {
         let Some(target) = self.get_track(keep)? else {
             return Ok(None);
         };
-        let tx = self.conn.transaction()?;
+        // (A savepoint: this is done as a part of more, too. See `Db::whole`.)
+        let tx = self.conn.savepoint()?;
         for table in ["playlist_items", "queue", "history"] {
             tx.execute(
                 &format!("UPDATE {table} SET track_id = ?1 WHERE track_id = ?2"),
@@ -2173,7 +2185,7 @@ impl Db {
 
     /// Gives tracks other album keys, all of them or none.
     pub fn set_album_keys(&mut self, keys: &[(TrackId, u64)]) -> SqlResult<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         {
             let mut stmt = tx.prepare("UPDATE tracks SET album_key = ?2 WHERE id = ?1")?;
             for (id, key) in keys {
@@ -2188,36 +2200,97 @@ impl Db {
     /// the folder the library lives in. For a folder the system can still tell after it
     /// was moved (one linked on an iPhone, found again by its bookmark).
     ///
-    /// Nothing happens unless `before` is a music folder of the library. If something
-    /// is already known at the new place (the folder was added there as well) this
-    /// fails and nothing is changed.
-    ///
-    /// Returns how many paths were rewritten.
+    /// Nothing happens unless `before` is a music folder of the library. A file at the
+    /// new place that the library knows by itself (it was opened from there before the
+    /// folder was followed) is the song that lay in the folder: that song takes over
+    /// what was done with it. (Such a file is known by its resolved path: `resolved` is
+    /// the new place spelled so.) If something else is known at the new place (it was
+    /// added as a music folder as well) this fails and nothing is changed.
     pub fn follow_folder(
         &mut self,
         before: &Path,
         now: &Path,
+        resolved: &Path,
         sheets_key: &str,
-    ) -> SqlResult<usize> {
+    ) -> SqlResult<Followed> {
         let text = |path: &Path| path.to_str().map(|p| p.trim_end_matches('/').to_string());
         let (Some(before), Some(now)) = (text(before), text(now)) else {
-            return Ok(0);
+            return Ok(Followed::default());
         };
+        let resolved = text(resolved).filter(|resolved| *resolved != now);
         if before.is_empty() || now.is_empty() || before == now {
-            return Ok(0);
+            return Ok(Followed::default());
         }
-        let tx = self.conn.transaction()?;
-        let known: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM roots WHERE path = ?1)",
-            params![before.as_bytes()],
-            |row| row.get(0),
-        )?;
-        if !known {
-            return Ok(0);
+        self.whole(|db| {
+            let known: bool = db.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM roots WHERE path = ?1)",
+                params![before.as_bytes()],
+                |row| row.get(0),
+            )?;
+            if !known {
+                return Ok(Followed::default());
+            }
+            let mut merged = Vec::new();
+            for now in [Some(&now), resolved.as_ref()].into_iter().flatten() {
+                for (gone, keep) in db.opened_where_moved(&before, now)? {
+                    db.absorb_track(keep, gone)?;
+                    merged.push((gone, keep));
+                }
+            }
+            let paths = rewrite_below(&db.conn, &before, &now, sheets_key)?;
+            Ok(Followed { paths, merged })
+        })
+    }
+
+    /// The songs that belong to no music folder and lie where a song at or below
+    /// `before` comes to lie once that folder is at `now`: each with that song.
+    fn opened_where_moved(&self, before: &str, now: &str) -> SqlResult<Vec<(TrackId, TrackId)>> {
+        let opened: HashMap<Vec<u8>, TrackId> = self
+            .conn
+            .prepare("SELECT path, id FROM tracks WHERE root_id IS NULL")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<SqlResult<_>>()?;
+        if opened.is_empty() {
+            return Ok(Vec::new());
         }
-        let moved = rewrite_below(&tx, &before, &now, sheets_key)?;
-        tx.commit()?;
-        Ok(moved)
+        let mut stmt = self.conn.prepare("SELECT path, id FROM tracks")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (path, id): (Vec<u8>, TrackId) = row?;
+            if let Some(&there) = moved_path(&path, before, now).and_then(|at| opened.get(&at)) {
+                found.push((there, id));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Does several things to the database as one: all that `work` does with it is
+    /// kept, or (when it fails) none of it. Only what changes the database by
+    /// savepoints can be a part of `work`: a transaction does not begin inside of
+    /// another one.
+    pub fn whole<T, E: From<rusqlite::Error>>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.conn.execute_batch("SAVEPOINT whole")?;
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self)));
+        let done = match done {
+            Ok(Ok(value)) => match self.conn.execute_batch("RELEASE whole") {
+                Ok(()) => return Ok(value),
+                Err(error) => Ok(Err(error.into())),
+            },
+            other => other,
+        };
+        // (Where the failure ended the transaction by itself, as a full disk does,
+        // there is nothing to take back.)
+        if let Err(error) = self.conn.execute_batch("ROLLBACK TO whole; RELEASE whole") {
+            tracing::debug!(%error, "nothing was left to take back in the database");
+        }
+        match done {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     /// Saves the playback session in one transaction: the play queue when `queue` is
@@ -2825,21 +2898,20 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// `path`, which lies at or below the folder `before`, as it is with that folder at
+/// `now`; `None` for a path elsewhere.
+fn moved_path(path: &[u8], before: &str, now: &str) -> Option<Vec<u8>> {
+    // What follows `before` in it (nothing, for the folder itself).
+    let rest = path.strip_prefix(before.as_bytes())?;
+    (rest.is_empty() || rest[0] == b'/').then(|| [now.as_bytes(), rest].concat())
+}
+
 /// Rewrites every path at or below the folder `before` to lie at or below `now`: music
 /// folders, tracks, the files remembered as removed from the library, and the record
 /// of read CUE sheets (the JSON under `sheets_key`, a list of pairs keyed by path).
 /// Returns how many paths were rewritten.
-fn rewrite_below(
-    tx: &rusqlite::Transaction<'_>,
-    before: &str,
-    now: &str,
-    sheets_key: &str,
-) -> SqlResult<usize> {
-    // What follows `before` in a path below it (or nothing, for the folder itself).
-    let below = |path: &[u8]| -> Option<Vec<u8>> {
-        let rest = path.strip_prefix(before.as_bytes())?;
-        (rest.is_empty() || rest[0] == b'/').then(|| [now.as_bytes(), rest].concat())
-    };
+fn rewrite_below(tx: &Connection, before: &str, now: &str, sheets_key: &str) -> SqlResult<usize> {
+    let below = |path: &[u8]| moved_path(path, before, now);
     let mut moved = 0;
     for table in ["roots", "tracks"] {
         let rows: Vec<(i64, Vec<u8>)> = tx

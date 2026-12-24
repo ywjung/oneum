@@ -1,7 +1,8 @@
 //! The copies of music the app made for itself (Android: a file of a cloud drive or of
 //! another app, which cannot be read where it is). They may be the only ones the
 //! listener has, in a folder the listener cannot reach.
-use super::{Library, lock, tags};
+use super::{Library, lock, resolved, tags};
+use crate::model::TrackId;
 use std::path::{Path, PathBuf};
 
 impl Library {
@@ -23,23 +24,36 @@ impl Library {
             .cloned()
             .partition(|file| inner.is_removed(file));
         let taken = self.import_paths(&unknown);
-        let no_music = |file: &Path| {
-            !tags::has_audio_extension(file)
-                || lock(&inner.skipped)
-                    .get(file)
-                    .is_some_and(|skipped| !skipped.is_temporary())
-        };
         let songs = taken.iter().filter(|tracks| !tracks.is_empty()).count();
         if songs > 0 {
             tracing::info!(songs, "copies the library did not know were taken in");
         }
-        useless.extend(
-            unknown
-                .into_iter()
-                .zip(taken)
-                .filter(|(file, tracks)| tracks.is_empty() && no_music(file))
-                .map(|(file, _)| file),
-        );
+        useless.extend(self.not_music(&unknown, &taken));
         useless
+    }
+
+    /// Of `files`, which were handed to [`Library::import_paths`] just now (`taken` is
+    /// what it gave for each of them), those that are no music. Not those that are and
+    /// could not be stored or opened this time (see [`Library::copies_of_no_use`]).
+    pub fn not_music(&self, files: &[PathBuf], taken: &[Vec<TrackId>]) -> Vec<PathBuf> {
+        let no_music = |file: &Path| {
+            // (What could not be read is noted under the library's name of the file.)
+            let named = |file: &Path| {
+                let resolved = resolved(file).ok()?;
+                Some(lock(&self.inner.state).library_path(&resolved).0)
+            };
+            !tags::has_audio_extension(file)
+                || named(file).is_some_and(|name| {
+                    lock(&self.inner.skipped)
+                        .get(&name)
+                        .is_some_and(|skipped| !skipped.is_temporary())
+                })
+        };
+        files
+            .iter()
+            .zip(taken)
+            .filter(|(file, tracks)| tracks.is_empty() && no_music(file))
+            .map(|(file, _)| file.clone())
+            .collect()
     }
 }

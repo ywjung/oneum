@@ -301,7 +301,8 @@ impl Library {
             state.remove(gone);
             let mut albums = HashSet::new();
             loudness::insert_merged(&mut state, row, &mut albums);
-            loudness::forget_albums(&mut db, &mut state, &albums);
+            drop(state);
+            loudness::forget_albums(&mut db, &self.inner.state, &albums);
             lock(&self.inner.removed).insert(song.path.clone());
             undo
         };

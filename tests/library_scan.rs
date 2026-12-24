@@ -10,7 +10,7 @@ use oneum::library::{Library, LibraryError};
 use oneum::model::Track;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6668,10 +6668,11 @@ fn a_library_follows_a_music_folder_that_was_moved() {
     // (An album without an album artist is told by its folder: its key is another one
     // now, and what is pinned by it has to be told.)
     let before = library.snapshot().get(ids[1]).unwrap().album_key;
-    let changed = library.follow_folder(&renamed, &again).unwrap();
+    assert_eq!(library.take_albums_gone(), []);
+    library.follow_folder(&renamed, &again).unwrap();
     let now = library.snapshot().get(ids[1]).unwrap().album_key;
     assert_ne!(before, now);
-    assert_eq!(changed, [(before, now)]);
+    assert_eq!(library.take_albums_gone(), [(before, now)]);
     wait_scan(&library);
     let two = library
         .snapshot()
@@ -6706,4 +6707,145 @@ fn a_library_follows_a_music_folder_that_was_moved() {
     roots.sort();
     assert_eq!(roots, expected);
     assert_eq!(library.snapshot().len(), 2);
+}
+
+/// The music folder of a drive, renamed while the library is open.
+fn a_renamed_folder(env: &TestEnv) -> (PathBuf, PathBuf) {
+    let (linked, renamed) = (
+        env.dir.path().join("Drive/Music"),
+        env.dir.path().join("Drive/Records"),
+    );
+    for (number, title) in ["One", "Two"].into_iter().enumerate() {
+        let song = linked.join(format!("Live/{number}.wav"));
+        write_tagged_wav(&song, 1000, title, "Band", "Live");
+    }
+    (linked, renamed)
+}
+
+/// A song was opened from the new place of a music folder (from the system's file
+/// manager) before the library followed the folder there: the library follows it all
+/// the same, and the two are one song, with what was done with either. (The database
+/// has one row for a file: the folder could not be followed, was added as another one,
+/// and what the listener had removed from it was back.)
+#[test]
+fn a_moved_folder_is_followed_though_a_song_was_opened_at_its_new_place() {
+    let env = TestEnv::new();
+    let (linked, renamed) = a_renamed_folder(&env);
+    let library = env.open();
+    library.add_folder(&linked).unwrap();
+    wait_scan(&library);
+    let ids = ["One", "Two"].map(|title| by_title(&library, title).id);
+    library.set_favorite(&ids, true).unwrap();
+    library.remove_tracks(&ids[1..]).unwrap();
+
+    fs::rename(&linked, &renamed).unwrap();
+    // (On a Mac the folder of the test is spelled otherwise than the system does it:
+    // the opened song has the system's spelling.)
+    let opened = library.import_files(&[renamed.join("Live/0.wav")]);
+    assert_eq!(opened.len(), 1);
+    assert_ne!(
+        opened[0], ids[0],
+        "a song of its own until the folder is followed"
+    );
+    library.set_rating(&opened, 4).unwrap();
+    let playlist = library.create_playlist("Mix").unwrap();
+    library.add_to_playlist(playlist, &opened).unwrap();
+
+    library.follow_folder(&linked, &renamed).unwrap();
+    wait_scan(&library);
+    assert_eq!(titles(&library), ["One"], "a removed song came back");
+    let song = library.snapshot().get(ids[0]).cloned().unwrap();
+    assert!(
+        song.available && song.favorite && song.rating == 4,
+        "{song:?}"
+    );
+    assert!(song.path.starts_with(&renamed));
+    assert_eq!(library.merged_into(opened[0]), Some(ids[0]));
+    let items = library.playlist_items(playlist);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].track_id, ids[0]);
+    let roots: Vec<_> = library.roots().into_iter().map(|root| root.path).collect();
+    assert_eq!(roots, [renamed]);
+}
+
+/// A moved music folder is followed as a whole or not at all: where the database does
+/// not take a part of it, the folder is still where it was, in the database and in
+/// what is shown, and can be followed once the database takes it. (The paths stayed
+/// written when the albums' keys could not be: the library looked for the songs where
+/// they were, and could not add the folder where they are.)
+#[test]
+fn a_moved_folder_is_followed_as_a_whole_or_not_at_all() {
+    let env = TestEnv::new();
+    let (linked, renamed) = a_renamed_folder(&env);
+    let library = env.open();
+    library.add_folder(&linked).unwrap();
+    wait_scan(&library);
+    let id = by_title(&library, "One").id;
+    fs::rename(&linked, &renamed).unwrap();
+
+    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_keys BEFORE UPDATE OF album_key ON tracks \
+             BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        )
+        .unwrap();
+    assert!(library.follow_folder(&linked, &renamed).is_err());
+    let root: Vec<u8> = database
+        .query_row("SELECT path FROM roots", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(root, linked.to_str().unwrap().as_bytes());
+    assert!(
+        library
+            .snapshot()
+            .get(id)
+            .unwrap()
+            .path
+            .starts_with(&linked)
+    );
+    assert_eq!(library.take_albums_gone(), []);
+
+    database.execute_batch("DROP TRIGGER fail_keys").unwrap();
+    library.follow_folder(&linked, &renamed).unwrap();
+    wait_scan(&library);
+    assert!(
+        library
+            .snapshot()
+            .get(id)
+            .unwrap()
+            .path
+            .starts_with(&renamed)
+    );
+    assert!(library.snapshot().get(id).unwrap().available);
+    assert_eq!(library.take_albums_gone().len(), 1);
+}
+
+/// Of the files that were opened, those that are no music are told apart from those
+/// that are and could not be stored: a copy the app made for itself is deleted for the
+/// first reason only.
+#[test]
+fn a_file_that_could_not_be_stored_is_not_taken_for_one_that_is_no_music() {
+    let env = TestEnv::new();
+    let library = env.open();
+    let (song, noise) = (env.music().join("song.wav"), env.music().join("noise.wav"));
+    write_tagged_wav(&song, 1000, "Song", "Band", "Album");
+    fs::write(&noise, b"this is not music at all").unwrap();
+    let files = [song.clone(), noise.clone(), env.music().join("text.txt")];
+    fs::write(&files[2], b"words").unwrap();
+
+    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_songs BEFORE INSERT ON tracks \
+             BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        )
+        .unwrap();
+    let taken = library.import_paths(&files);
+    assert!(taken.iter().all(Vec::is_empty));
+    assert!(!library.not_music(&files, &taken).contains(&song));
+
+    database.execute_batch("DROP TRIGGER fail_songs").unwrap();
+    let taken = library.import_paths(&files);
+    assert_eq!(taken[0].len(), 1);
+    assert_eq!(library.not_music(&files, &taken), files[1..]);
 }

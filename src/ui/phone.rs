@@ -166,6 +166,17 @@ enum Sheet {
     QueueSelection,
 }
 
+impl Sheet {
+    /// See [`Phone::follow_album`].
+    fn follow_album(&mut self, moved: (u64, u64)) {
+        match self {
+            Self::Album(key) if *key == moved.0 => *key = moved.1,
+            Self::Sort(nav) | Self::Selection(nav) => nav.follow_album(moved),
+            _ => {}
+        }
+    }
+}
+
 /// A line of the sheet of a song.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SongLine {
@@ -933,6 +944,52 @@ impl Phone {
         }
         self.selecting.take_if(|nav| !there(nav));
         self.searching.take_if(|nav| !there(nav));
+    }
+
+    /// Whether the list of `nav` is what is on the screen: on the open tab, and with
+    /// the player down.
+    pub(super) fn shows(&self, nav: &Nav) -> bool {
+        !self.player_open && self.sees(Some(nav))
+    }
+
+    /// An album is another one now (`moved`: its key before, and now): its pages on
+    /// every tab are the pages of that one, where they are, with what they and the
+    /// sheets were in the middle of (see `OneumApp::album_pages_follow`).
+    pub(super) fn follow_album(&mut self, moved: (u64, u64)) {
+        let page_follows = |page: &mut Page| {
+            if let Page::List(nav) = page {
+                nav.follow_album(moved);
+            }
+        };
+        for stack in &mut self.stacks {
+            stack.iter_mut().for_each(page_follows);
+            // (The page that is another one's now can have been opened from that one.)
+            stack.dedup();
+        }
+        if let Some(transition) = &mut self.transition {
+            transition.other.iter_mut().for_each(page_follows);
+        }
+        // (One page is not drawn twice.)
+        let open = self.page().cloned();
+        self.transition
+            .take_if(|transition| open.is_some() && transition.other == open);
+        self.seen_nav.follow_album(moved);
+        for nav in [&mut self.selecting, &mut self.searching]
+            .into_iter()
+            .flatten()
+        {
+            nav.follow_album(moved);
+        }
+        if let Some((nav, _)) = &mut self.reveal {
+            nav.follow_album(moved);
+        }
+        let leaving = self.sheet_leaving.as_mut().map(|(_, sheet)| sheet);
+        for sheet in [self.sheet.as_mut(), self.sheet_drawn.as_mut(), leaving]
+            .into_iter()
+            .flatten()
+        {
+            sheet.follow_album(moved);
+        }
     }
 
     /// Whether a page of Settings is among the pages of any tab (shown, or under
@@ -6071,6 +6128,50 @@ mod tests {
                 "{window:?} over a sheet, the player and a page"
             );
         }
+    }
+
+    /// An album became another one (a scan in the background found new tags): its pages
+    /// are the ones of that album, where they are, on every tab. Nothing opens, closes
+    /// or slides by it. (The page of the other album was opened: with it the player
+    /// went down, a sheet closed, and the tab changed, by themselves.)
+    #[test]
+    fn an_album_that_is_another_now_moves_nothing_on_the_screen() {
+        let album = |key| Page::List(Nav::Album(key));
+        let artist = || Page::List(Nav::Artist("Band".into()));
+        let mut phone = Phone::new();
+        phone.push(artist());
+        phone.push(album(1));
+        phone.transition = None;
+        phone.seen_nav = Nav::Album(1);
+        phone.selecting = Some(Nav::Album(1));
+        phone.searching = Some(Nav::Album(1));
+        phone.sheet = Some(Sheet::Selection(Nav::Album(1)));
+        phone.player_open = true;
+        phone.follow_album((1, 2));
+        assert!(phone.player_open && phone.transition.is_none() && phone.sheet_leaving.is_none());
+        assert_eq!(phone.stacks[0], [artist(), album(2)]);
+        assert_eq!(phone.seen_nav, Nav::Album(2));
+        assert_eq!(phone.selecting, Some(Nav::Album(2)));
+        assert_eq!(phone.searching, Some(Nav::Album(2)));
+        assert_eq!(phone.sheet, Some(Sheet::Selection(Nav::Album(2))));
+        // (With the player up the page is not what is seen.)
+        assert!(!phone.shows(&Nav::Album(2)));
+        phone.player_open = false;
+        assert!(phone.shows(&Nav::Album(2)));
+        // On another tab, under its first page.
+        phone.show_tab(Tab::Settings);
+        phone.sheet = Some(Sheet::Album(2));
+        phone.follow_album((2, 3));
+        assert!(phone.tab == Tab::Settings && phone.page().is_none());
+        assert_eq!(phone.stacks[0], [artist(), album(3)]);
+        assert_eq!(phone.sheet, Some(Sheet::Album(3)));
+        assert!(!phone.shows(&Nav::Album(3)));
+        // Two albums that are one now: one page of it, and nothing slides over itself.
+        phone.show_tab(Tab::Library);
+        phone.push(album(4));
+        phone.follow_album((4, 3));
+        assert_eq!(phone.stacks[0], [artist(), album(3)]);
+        assert!(phone.transition.is_none());
     }
 
     /// Of two windows the one drawn last lies on top, and goes first.

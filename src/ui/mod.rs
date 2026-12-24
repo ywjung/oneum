@@ -125,6 +125,16 @@ pub enum Nav {
     Network,
 }
 
+impl Nav {
+    /// The album `before` is `now` (their keys): the page of the one is that of the
+    /// other.
+    fn follow_album(&mut self, (before, now): (u64, u64)) {
+        if *self == Self::Album(before) {
+            *self = Self::Album(now);
+        }
+    }
+}
+
 /// The song that plays went from `from` to `to`, and what showed the song that played
 /// when it changed waits to be moved on to `to` (see `OneumApp::settle_playback_move`).
 #[derive(Debug, Clone, PartialEq)]
@@ -563,6 +573,18 @@ fn reach_linked_folders(events: &Sender<AppEvent>) {
     let moved = files::reach_linked_folders();
     if !moved.is_empty() {
         let _ = events.send(AppEvent::FoldersMoved(moved));
+    }
+}
+
+/// See `OneumApp::follow_folders`: where each folder was, and where it is.
+fn follow_folders(library: &Library, moved: &[(PathBuf, PathBuf)]) {
+    for (was, now) in moved {
+        if let Err(error) = library.follow_folder(was, now) {
+            tracing::warn!("a music folder that was moved cannot be followed: {error}");
+            if let Err(error) = library.add_folder(now) {
+                tracing::warn!("cannot add a linked folder at its new place: {error}");
+            }
+        }
     }
 }
 
@@ -1490,7 +1512,7 @@ impl OneumApp {
                     );
                     self.info_toast(self.lang.folder_added(&name));
                 }
-                AppEvent::FoldersMoved(moved) => self.follow_folders(&moved),
+                AppEvent::FoldersMoved(moved) => self.follow_folders(moved),
                 AppEvent::PlaylistExported(Some(count)) => {
                     self.info_toast(self.lang.playlist_exported(count));
                 }
@@ -2092,13 +2114,26 @@ impl OneumApp {
         self.nav = nav;
     }
 
-    /// The album `before` is `now` (their keys): a pin of it follows, and so does its
-    /// page if that is open.
-    fn album_is_another(&mut self, (before, now): (u64, u64)) {
+    /// An album is another one now (`moved`: its key before, and now): a pin of it
+    /// follows, and so do its pages.
+    fn album_is_another(&mut self, moved: (u64, u64)) {
         // (The changed settings are saved as any other change of them.)
-        self.settings.follow_album_keys(&[(before, now)]);
-        if self.nav == Nav::Album(before) {
-            self.go(Nav::Album(now));
+        self.settings.follow_album_keys(&[moved]);
+        self.album_pages_follow(moved);
+    }
+
+    /// The pages of an album that is another one now (`moved`: its key before, and now)
+    /// are the pages of that one, where they are: the one that is open, and those that
+    /// Back leads to. No page is opened by it: a scan in the background finds such
+    /// albums, and the listener may be anywhere (on a phone in the player, or on
+    /// another tab, where `nav` still says what was opened last).
+    fn album_pages_follow(&mut self, moved: (u64, u64)) {
+        album_pages_follow(&mut self.nav, &mut self.history, moved);
+        self.phone.follow_album(moved);
+        // What was searched for on the page, and what is selected there.
+        if let Some(mut state) = self.views.remove(&Nav::Album(moved.0)) {
+            state.built = None;
+            self.views.insert(Nav::Album(moved.1), state);
         }
     }
 
@@ -2312,22 +2347,14 @@ impl OneumApp {
 
     /// The library follows linked folders that were found at another place, as it does
     /// when the app starts (see `app::run`): one that cannot be followed is at least
-    /// read at its new place.
-    fn follow_folders(&mut self, moved: &[(PathBuf, PathBuf)]) {
-        let library = self.core.library.clone();
-        for (was, now) in moved {
-            match library.follow_folder(was, now) {
-                Ok(keys) => {
-                    self.settings.follow_album_keys(&keys);
-                }
-                Err(error) => {
-                    tracing::warn!("a music folder that was moved cannot be followed: {error}");
-                    if let Err(error) = library.add_folder(now) {
-                        tracing::warn!("cannot add a linked folder at its new place: {error}");
-                    }
-                }
-            }
-        }
+    /// read at its new place. (On the edit thread: the drive was plugged in just now,
+    /// and a scan may hold the database. The albums that are others by it are told by
+    /// the library, see `album_is_another`.)
+    fn follow_folders(&self, moved: Vec<(PathBuf, PathBuf)>) {
+        self.edit(move |library| {
+            follow_folders(library, &moved);
+            None
+        });
     }
 
     /// Shows a file dialog. What the user chooses arrives as [`AppEvent::Picked`] (at
@@ -3250,14 +3277,10 @@ impl OneumApp {
             .spawn(move || {
                 let each = library.import_paths(&files);
                 // A copy the app made of a file (Android: one it could not read in
-                // place) that turns out to stand for no song is not kept.
+                // place) that turns out to be no music is not kept. (One that is, and
+                // could not be stored, is tried again at the next start.)
                 if let Some(copies) = crate::app::paths::AppPaths::imported_copies_dir() {
-                    let unused: Vec<PathBuf> = files
-                        .iter()
-                        .zip(&each)
-                        .filter(|(_, tracks)| tracks.is_empty())
-                        .map(|(file, _)| file.clone())
-                        .collect();
+                    let unused = library.not_music(&files, &each);
                     crate::app::delete_own_copies(&copies, &unused);
                 }
                 let ids = each.into_iter().flatten().collect();
@@ -4878,6 +4901,20 @@ fn still_there(
     }
 }
 
+/// The open view and the ones Back leads to, after an album became another one (`moved`:
+/// its key before, and now). Where that makes two views in a row the same one (it was
+/// opened from the other), Back does not lead from one to the other.
+fn album_pages_follow(nav: &mut Nav, history: &mut Vec<Nav>, moved: (u64, u64)) {
+    for page in history.iter_mut() {
+        page.follow_album(moved);
+    }
+    nav.follow_album(moved);
+    history.dedup();
+    if history.last() == Some(nav) {
+        history.pop();
+    }
+}
+
 /// The view Back leads to: the last one of `history` that is still there. A playlist
 /// deleted since (while an album reached from it was open), or a smart playlist
 /// renamed or deleted since, is passed over and dropped: going back to it would show
@@ -5559,6 +5596,67 @@ t8  INFO memory: mappings=3100 this run\n";
         let mut history = vec![Nav::Playlist(6)];
         assert_eq!(back_from(&mut history, &smarts, &playlists), None);
         assert!(history.is_empty());
+    }
+
+    /// An album that became another one (a scan found new tags) keeps its place among
+    /// the views: the view it was opened from is still where Back leads. (Its page was
+    /// opened anew: Back led to the page of the album that is gone, and from there to
+    /// all albums.)
+    #[test]
+    fn the_page_of_an_album_that_is_another_now_stays_where_it_is() {
+        let artist = || Nav::Artist("Band".into());
+        let mut nav = Nav::Album(1);
+        let mut history = vec![Nav::Artists, artist()];
+        album_pages_follow(&mut nav, &mut history, (1, 2));
+        assert_eq!(nav, Nav::Album(2));
+        assert_eq!(history, [Nav::Artists, artist()]);
+        // Under another view, and where nothing of it is open.
+        let mut nav = artist();
+        let mut history = vec![Nav::Albums, Nav::Album(2)];
+        album_pages_follow(&mut nav, &mut history, (2, 3));
+        assert_eq!(
+            (&nav, &history[..]),
+            (&artist(), &[Nav::Albums, Nav::Album(3)][..])
+        );
+        album_pages_follow(&mut nav, &mut history, (7, 8));
+        assert_eq!(
+            (&nav, &history[..]),
+            (&artist(), &[Nav::Albums, Nav::Album(3)][..])
+        );
+        // Two albums that are one now: Back does not lead from it to itself.
+        let mut nav = Nav::Album(4);
+        let mut history = vec![artist(), Nav::Album(3), Nav::Album(5)];
+        album_pages_follow(&mut nav, &mut history, (5, 3));
+        assert_eq!(
+            (&nav, &history[..]),
+            (&Nav::Album(4), &[artist(), Nav::Album(3)][..])
+        );
+        album_pages_follow(&mut nav, &mut history, (4, 3));
+        assert_eq!((&nav, &history[..]), (&Nav::Album(3), &[artist()][..]));
+    }
+
+    /// A linked folder that was moved is followed to its new place; one the library does
+    /// not know under its old place is at least read where it is.
+    #[test]
+    fn a_moved_folder_is_followed_or_added_where_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::library::LibraryPaths {
+            data_dir: temp.path().join("data"),
+            cache_dir: temp.path().join("cache"),
+        };
+        let library = Library::open(paths).unwrap().0;
+        let folder = |name: &str| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let (was, unknown) = (folder("Music"), temp.path().join("Unknown"));
+        library.add_folder(&was).unwrap();
+        let (now, other) = (temp.path().join("Records"), folder("Other"));
+        std::fs::rename(&was, &now).unwrap();
+        follow_folders(&library, &[(was, now.clone()), (unknown, other.clone())]);
+        let roots: Vec<PathBuf> = library.roots().into_iter().map(|root| root.path).collect();
+        assert_eq!(roots, [now, other]);
     }
 
     /// While a question or a form is open over the window, a command of the menus (or

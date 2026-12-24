@@ -327,8 +327,10 @@ impl OneumApp {
                 Field::of(part, &values)
             })
             .collect();
+        // (On a phone `nav` is what was opened last: the player may be up, or another
+        // tab be open.)
         let from_album = match &self.nav {
-            Nav::Album(key) => Some(*key),
+            Nav::Album(key) if !self.phone_mode || self.phone.shows(&self.nav) => Some(*key),
             _ => None,
         };
         self.correct = Some(CorrectWindow {
@@ -394,7 +396,12 @@ impl OneumApp {
             self.info_toast(self.s().correct_nothing);
             return;
         }
-        // (The album page the window was opened from follows the songs.)
+        // The pages of an album that is gone by it are those of the one its songs are on
+        // now. One that is still there (some of its songs went) stays where Back leads:
+        // the page the window was opened from is followed by that of the songs.
+        for &moved in &done.album_keys_changed {
+            self.album_pages_follow(moved);
+        }
         if let (Some(old), Some(now)) = (from_album, done.album_key)
             && old != now
             && self.nav == Nav::Album(old)
@@ -440,6 +447,9 @@ impl OneumApp {
         match result {
             Ok(changed) => {
                 done.pins_undone(&changed, &mut self.settings);
+                for moved in changed {
+                    self.album_pages_follow(moved);
+                }
                 self.info_toast(self.s().correct_undone);
             }
             Err(error) => {

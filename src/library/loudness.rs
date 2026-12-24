@@ -217,11 +217,14 @@ pub fn songs_to_measure(tracks: &[Arc<Track>]) -> usize {
 /// them than were (a correction put a song on another album), and their songs would play
 /// at the levels of two albums. What was measured of each song stays. The next run
 /// measures these albums again (see [`albums_to_measure_again`]).
-pub(super) fn forget_albums(db: &mut Db, state: &mut State, keys: &HashSet<u64>) {
+///
+/// The caller holds the database and not the state, which is not held while the
+/// database is written to: the player and the window look songs up in it.
+pub(super) fn forget_albums(db: &mut Db, state: &Mutex<State>, keys: &HashSet<u64>) {
     if keys.is_empty() {
         return;
     }
-    let ids: Vec<TrackId> = state
+    let ids: Vec<TrackId> = lock(state)
         .tracks
         .values()
         .map(|entry| &entry.track)
@@ -235,6 +238,7 @@ pub(super) fn forget_albums(db: &mut Db, state: &mut State, keys: &HashSet<u64>)
         tracing::warn!(%err, "could not let go of the measured loudness of changed albums");
         return;
     }
+    let mut state = lock(state);
     for id in ids {
         state.update(id, |track| {
             if let Some(measured) = track.measured.as_mut() {
@@ -291,8 +295,7 @@ impl Inner {
     /// [`forget_albums`], for a caller that holds neither lock.
     pub(super) fn forget_albums(&self, keys: &HashSet<u64>) {
         if !keys.is_empty() {
-            let mut db = lock(&self.db);
-            forget_albums(&mut db, &mut lock(&self.state), keys);
+            forget_albums(&mut lock(&self.db), &self.state, keys);
         }
     }
 

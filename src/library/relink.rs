@@ -275,7 +275,8 @@ impl Library {
             state.remove(gone);
             let mut albums = HashSet::new();
             loudness::insert_merged(&mut state, row, &mut albums);
-            loudness::forget_albums(&mut db, &mut state, &albums);
+            drop(state);
+            loudness::forget_albums(&mut db, &self.inner.state, &albums);
             undo
         };
         self.inner.reload_playlists();
@@ -328,7 +329,8 @@ impl Library {
             let mut albums = HashSet::new();
             loudness::insert_merged(&mut state, back, &mut albums);
             loudness::insert_merged(&mut state, kept, &mut albums);
-            loudness::forget_albums(&mut db, &mut state, &albums);
+            drop(state);
+            loudness::forget_albums(&mut db, &self.inner.state, &albums);
         }
         self.inner.reload_playlists();
         self.inner.publish();

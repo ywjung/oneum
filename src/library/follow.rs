@@ -5,8 +5,8 @@
 //! ([`Library::open_following`]). A folder on a drive that is plugged in later is
 //! reached only then, and is followed here.
 use super::{
-    Library, LibraryError, SHEETS_READ_KEY, corrected_album_keys, lock, m3u, rekey_albums,
-    resolve_dir,
+    Library, LibraryError, SHEETS_READ_KEY, corrected_album_keys, lock, m3u, note_merged,
+    rekey_albums, resolve_dir,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -26,16 +26,15 @@ fn moved_with(path: &Path, before: &Path, now: &Path) -> Option<PathBuf> {
 impl Library {
     /// Follows the music folder `before`, which has been moved or renamed, to `now`:
     /// its songs keep what the listener did with them, and are read where they are.
-    /// Tells which album keys became which (see `OpenReport::album_keys_changed`).
+    /// Albums that have another key by it (one without an album artist is told by its
+    /// folder) are told by [`Library::take_albums_gone`]. Blocking.
     ///
     /// Nothing is changed if this fails: where `before` is no music folder, where
-    /// nothing is at `now`, or where the library knows that place already (by itself,
-    /// or as a part of another music folder).
-    pub fn follow_folder(
-        &self,
-        before: &Path,
-        now: &Path,
-    ) -> Result<Vec<(u64, u64)>, LibraryError> {
+    /// nothing is at `now`, where the library knows that place already (by itself, or
+    /// as a part of another music folder), or where the database would not take it. A
+    /// song that was opened from the new place before this is one with the song that
+    /// lay in the folder.
+    pub fn follow_folder(&self, before: &Path, now: &Path) -> Result<(), LibraryError> {
         let now = m3u::lexical_normalize(&std::path::absolute(now)?);
         // (Before any lock is taken, as when a folder is added.)
         if !now.is_dir() {
@@ -43,7 +42,7 @@ impl Library {
         }
         let canonical = resolve_dir(&now);
         let inner = &self.inner;
-        let (root_id, album_keys_changed) = {
+        let (root_id, merged) = {
             let mut db = lock(&inner.db);
             let root_id = {
                 let state = lock(&inner.state);
@@ -69,14 +68,29 @@ impl Library {
             // the database is held (as when a folder is removed): its batches look at
             // that under the same lock, and none is written after this.
             inner.scan.cancel_root(root_id);
-            let corrected = corrected_album_keys(&db)?;
-            let moved = db.follow_folder(before, &now, SHEETS_READ_KEY)?;
-            let keys = rekey_albums(&mut db, &corrected)?;
-            let rows = db.load_tracks()?;
+            let (followed, rows) = db.whole(|db| {
+                let corrected = corrected_album_keys(db)?;
+                let followed = db.follow_folder(before, &now, &canonical, SHEETS_READ_KEY)?;
+                if followed.paths == 0 {
+                    return Err(LibraryError::NotFound);
+                }
+                rekey_albums(db, &corrected)?;
+                Ok((followed, db.load_tracks()?))
+            })?;
             let mut state = lock(&inner.state);
+            let mut left = Vec::new();
+            for &(gone, keep) in &followed.merged {
+                note_merged(inner, gone, keep);
+                left.extend(state.remove(gone).map(|song| (song.album_key, keep)));
+            }
             for row in rows {
                 if row.track.root_id == Some(root_id) {
                     state.insert_stored(row);
+                }
+            }
+            for (album, keep) in left {
+                if let Some(now) = state.tracks.get(&keep).map(|song| song.track.album_key) {
+                    state.album_moved(album, now);
                 }
             }
             // (The links in it are met again by the scan, at their new place.)
@@ -86,8 +100,9 @@ impl Library {
                 root.canonical = canonical;
                 root.online = true;
             }
+            let moved = followed.paths;
             tracing::info!(root_id, moved, "a music folder was moved: it is followed");
-            (root_id, keys)
+            (root_id, !followed.merged.is_empty())
         };
         {
             let mut removed = lock(&inner.removed);
@@ -113,8 +128,11 @@ impl Library {
         // (A folder without a song in the library changes no track: it counts as a
         // change all the same.)
         inner.folders_changed();
+        if merged {
+            inner.reload_playlists();
+        }
         inner.publish();
-        Ok(album_keys_changed)
+        Ok(())
     }
 }
 
