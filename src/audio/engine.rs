@@ -215,6 +215,12 @@ pub struct Engine {
     /// Offline engines only: the device the sound is said to go to (`(id, name)`),
     /// which a test may change while the engine runs (see [`Engine::sound_device`]).
     offline_device: Option<Arc<Mutex<(String, String)>>>,
+    /// Offline engines only: `Some` pretends the output is a stream that runs on a
+    /// device of its own, and says which device the system's default is.
+    offline_default: Option<String>,
+    /// Offline engines only: counts how often the output was closed (see
+    /// [`Engine::count_offline_closes`]).
+    offline_closes: Option<Arc<AtomicU64>>,
     /// The stream would not start (see `wake_stream`), and whether it had run before.
     /// Answered in the next poll.
     start_failed: Option<bool>,
@@ -285,6 +291,8 @@ impl Engine {
             offline_routed: None,
             offline_asked: None,
             offline_device: None,
+            offline_default: None,
+            offline_closes: None,
             start_failed: None,
             reroutes: RerouteRow::default(),
         }
@@ -355,6 +363,12 @@ impl Engine {
     /// on a desk. So that what follows a lost stream can be tested without a phone.
     pub fn set_offline_routed(&mut self, present: Option<bool>) {
         self.offline_routed = present;
+    }
+
+    /// Offline engines: counts in `closes` how often the output is closed, after which
+    /// a real one is opened anew by whatever plays next (the pretend one stays).
+    pub fn count_offline_closes(&mut self, closes: Arc<AtomicU64>) {
+        self.offline_closes = Some(closes);
     }
 
     /// True while the device is claimed (exclusive access or a changed format). Such a
@@ -672,19 +686,18 @@ impl Engine {
     /// it: to get to it, the fade itself, and what the device still holds of it.
     /// Nothing is waited for when the stream stopped sounding a while ago.
     fn fade_out_before_closing(&mut self) {
-        let Sink::Device(stream) = &self.sink else {
-            return;
+        let rate = match &self.sink {
+            Sink::Device(stream) if stream.is_running() => stream.sample_rate(),
+            Sink::Offline(link) if self.offline_default.is_some() => link.sample_rate,
+            _ => return,
         };
-        if !stream.is_running() {
-            return;
-        }
         let just_stopped = self
             .idle_since
             .is_some_and(|since| since.elapsed() < FADE_WAIT_MAX);
         if !self.shared.is_playing() && !just_stopped {
             return;
         }
-        let held = f64::from(self.shared.latency_frames()) / f64::from(stream.sample_rate().max(1));
+        let held = f64::from(self.shared.latency_frames()) / f64::from(rate.max(1));
         self.set_playing(false);
         // The callback fades when it next runs; the one after it writes silence.
         let (seen, started) = (self.shared.callbacks(), Instant::now());
@@ -705,9 +718,12 @@ impl Engine {
         self.drop_output();
     }
 
-    /// [`Engine::close_output`] without the fade: for a device that is gone, or a
-    /// stream the system has stopped already.
-    fn drop_output(&mut self) {
+    /// [`Engine::close_output`] without the fade: for a device that is gone or does
+    /// not ask for audio any more, or a stream the system has stopped already.
+    pub fn drop_output(&mut self) {
+        if let Some(closes) = &self.offline_closes {
+            closes.fetch_add(1, Ordering::Relaxed);
+        }
         // The stream goes first; the device is only reconfigured once nothing plays.
         self.close_stream();
         self.hold = None;
@@ -1044,6 +1060,7 @@ impl Engine {
         // Only a real device can tell us whether it is still there; offline sinks trust the signal.
         let device_id = match &self.sink {
             Sink::Device(stream) => Some(stream.device_id.clone()),
+            Sink::Offline(_) if self.offline_default.is_some() => Some(String::new()),
             _ => None,
         };
         let start_failed = self.start_failed.take();
@@ -1126,7 +1143,16 @@ impl Engine {
             // replaced. One failed lookup proves nothing (the device list is briefly
             // incomplete while the system reconfigures), so it takes two in a row.
             self.last_device_poll = Instant::now();
-            match output::device_present(&current_id) {
+            let present = match &self.offline_default {
+                Some(_) => Some(true),
+                None => output::device_present(&current_id),
+            };
+            let default_id = || {
+                self.offline_default
+                    .clone()
+                    .or_else(output::default_output_id)
+            };
+            match present {
                 Some(false) => {
                     self.device_missing_polls += 1;
                     if self.device_missing_polls >= DEVICE_MISSING_POLLS {
@@ -1142,9 +1168,9 @@ impl Engine {
                     let exclusive = self.hold.as_ref().is_some_and(DeviceHold::is_exclusive);
                     if self.device_pref.is_none()
                         && !exclusive
-                        && output::default_output_id().is_some_and(|id| id != current_id)
+                        && default_id().is_some_and(|id| id != current_id)
                     {
-                        self.drop_output();
+                        self.close_output();
                         events.push(EngineEvent::OutputChanged);
                     }
                 }
@@ -1245,6 +1271,61 @@ mod tests {
             assert_eq!(loss_of(true, Some(false), start_failed), Loss::Device);
             assert_eq!(loss_of(true, None, start_failed), Loss::Device);
         }
+    }
+
+    /// The listener chooses another default output in the system while music plays:
+    /// what still sounds through the old one, which is there and running, is faded out
+    /// before its stream is closed, as when a device is chosen in the app. (It was
+    /// once cut off where the music stood: a click.)
+    #[test]
+    fn another_default_output_ends_the_old_stream_with_a_fade() {
+        let (mut engine, mut renderer) =
+            Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+        // Ten seconds of a level that a cut would leave standing.
+        let (mut tx, rx) = rtrb::RingBuffer::new(960_000);
+        for _ in 0..960_000 {
+            tx.push(0.5f32).expect("room");
+        }
+        let consumer = FeedConsumer {
+            epoch: 1,
+            consumer: rx,
+            finished: Arc::new(AtomicBool::new(false)),
+            from_start: true,
+        };
+        let link = engine.link_mut().expect("an offline output");
+        assert!(link.incoming.push(consumer).is_ok());
+        engine.active = Some(FeedHandle::stand_in(1, 480_000, false));
+        engine.shared.set_playing(true);
+        // The device: it asks for a block every few milliseconds.
+        let stop = Arc::new(AtomicBool::new(false));
+        let last = Arc::new(Mutex::new(0f32));
+        let (stopped, heard) = (stop.clone(), last.clone());
+        let device = std::thread::spawn(move || {
+            let mut out = vec![0f32; 512];
+            while !stopped.load(Ordering::Relaxed) {
+                renderer.render(&mut out, 2);
+                *heard.lock().expect("lock") = out[511];
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        });
+        let level = || *last.lock().expect("lock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while level() != 0.5 {
+            assert!(Instant::now() < deadline, "the music never sounded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine.offline_default = Some("another device".to_string());
+        let mut events = Vec::new();
+        while events.is_empty() {
+            assert!(Instant::now() < deadline, "the change was not seen");
+            engine.poll(&mut events);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let at_the_close = level();
+        stop.store(true, Ordering::Relaxed);
+        device.join().expect("the device's thread");
+        assert_eq!(events, vec![EngineEvent::OutputChanged]);
+        assert_eq!(at_the_close, 0.0, "faded out, not cut off");
     }
 
     /// What the engine tells the player when the stream's error callback reports the

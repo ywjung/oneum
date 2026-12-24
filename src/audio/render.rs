@@ -392,6 +392,12 @@ impl Renderer {
             if fading_out && self.fade <= 0.0 {
                 break; // paused or superseded: hold silently without consuming
             }
+            // Nothing was heard just before: there is no level to come down (or up)
+            // from, and the volume that was set meanwhile is there from the first
+            // sample. (The way to it is only gone along while something sounds.)
+            if self.fade <= 0.0 {
+                self.vol = vol_target;
+            }
             if self.consumed == 0 && cur.from_start && !fading_out {
                 self.fade = 1.0; // see `FeedConsumer::from_start`
             }
@@ -772,6 +778,42 @@ mod tests {
         let left: Vec<f32> = out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
         assert!(left.windows(2).all(|w| (w[1] - w[0]).abs() < 0.01));
         assert!((left.last().expect("sample") - 0.1).abs() < 1e-4);
+    }
+
+    /// The volume that was set while nothing sounded (paused, muted, another song
+    /// chosen) is the one the next sound begins with: there is nothing to ramp from.
+    /// (The ramp stands still while nothing plays. It once began where the last sound
+    /// had left it: a song that had been muted while it was paused was heard for some
+    /// thirty milliseconds at nearly its old loudness.)
+    #[test]
+    fn a_volume_set_while_paused_is_there_from_the_first_sample() {
+        for from_start in [false, true] {
+            let (shared, mut r, mut link) = setup(48_000);
+            let (a, _atx, _) = feed(1, &[0.5; 96_000], false);
+            link.incoming.push(a).expect("push");
+            shared.set_playing(true);
+            let mut out = vec![0.0; 4_800];
+            r.render(&mut out, 2);
+            assert_eq!(*out.last().expect("sample"), 0.5);
+            shared.set_playing(false);
+            r.render(&mut out, 2);
+            assert_eq!(*out.last().expect("sample"), 0.0);
+            shared.set_volume_gain(0.01);
+            // The same song goes on, or another begins on the same stream.
+            let (mut b, _btx, _) = feed(2, &[0.5; 96_000], false);
+            if from_start {
+                b.from_start = true;
+                link.incoming.push(b).expect("push");
+            }
+            shared.set_playing(true);
+            r.render(&mut out, 2);
+            let loudest = out.iter().fold(0f32, |most, s| most.max(s.abs()));
+            assert!(
+                loudest <= 0.005 + 1e-6,
+                "another song: {from_start}; as loud as {loudest}"
+            );
+            assert!((out[4_798] - 0.005).abs() < 1e-6, "and it plays");
+        }
     }
 
     /// The output is opened anew (the route changed, the system reset its audio, the

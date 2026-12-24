@@ -2005,7 +2005,11 @@ fn a_file_that_stops_coming_after_its_first_moment_is_skipped_not_blamed_on_the_
 #[test]
 fn a_device_that_stops_asking_for_audio_is_reported_not_blamed_on_the_track() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let rig = Rig::start_with(long_host(&dir), Duration::from_millis(300));
+    let closed = Arc::new(AtomicU64::new(0));
+    let count = closed.clone();
+    let rig = Rig::start_configured(long_host(&dir), Duration::from_millis(300), |engine| {
+        engine.count_offline_closes(count);
+    });
     rig.send(play(&[LONG, A], 0));
     rig.wait("playing", |s| s.state == PlayState::Playing);
     rig.frozen.store(true, Ordering::Relaxed);
@@ -2016,6 +2020,10 @@ fn a_device_that_stops_asking_for_audio_is_reported_not_blamed_on_the_track() {
         Some(Notice::OutputUnavailable(OutputError::Backend(_)))
     ));
     assert_eq!(Rig::track(&s), Some(LONG), "the track is not skipped");
+    // Its stream is given up: what plays next opens a new one. (Left open, every retry
+    // went into the stream that had stopped asking, for another silence and the same
+    // notice.)
+    assert_eq!(closed.load(Ordering::Relaxed), 1, "the output was closed");
     // The device is back.
     rig.frozen.store(false, Ordering::Relaxed);
     rig.send(Command::RetryOutput);

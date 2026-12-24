@@ -2775,6 +2775,9 @@ impl<H: PlayerHost> Player<H> {
             self.output_failed(OutputError::Backend(
                 "the output device stopped responding".into(),
             ));
+            // The stream does not come back by itself: what plays next opens a new
+            // one. (Not faded out first: that is done by the device, and waited for.)
+            self.engine.drop_output();
             self.resume_ms = position;
             self.save_session(false);
             return;
