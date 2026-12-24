@@ -69,6 +69,17 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
+        <!-- The button of headphones while the playback service is gone (a while after a
+             pause). Named to the system by the media session; only the system sends
+             to it. -->
+        <receiver
+            android:name=".MediaButtonReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
         <!-- The home screen widget: the song that plays. The launcher asks it what to
              show when a widget is added and after the phone started. -->
         <receiver

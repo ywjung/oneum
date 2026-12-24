@@ -20,10 +20,12 @@ import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import android.view.KeyEvent;
 
@@ -49,6 +51,7 @@ public final class PlaybackService extends Service {
     private static final String TAG = "OnEum";
     private static final String CHANNEL = "playback";
     private static final int NOTIFICATION = 1;
+    static final String ACTION_PLAY = "app.oneum.android.PLAY";
     static final String ACTION_PREVIOUS = "app.oneum.android.PREVIOUS";
     static final String ACTION_TOGGLE = "app.oneum.android.TOGGLE";
     static final String ACTION_NEXT = "app.oneum.android.NEXT";
@@ -157,22 +160,93 @@ public final class PlaybackService extends Service {
         }
     };
 
-    /** The app says what plays. The service is started when something first plays. */
+    /**
+     * The app says what plays. The service is started when something first plays; and
+     * when something changes while a notification is on show that no service holds any
+     * more (the system stopped the service a while after a pause): it would go on
+     * naming a song that is no longer the one its buttons play.
+     */
     static void update(Context context, State state) {
         latest = state;
         NowPlayingWidget.show(context, state);
         PlaybackService service = running;
         if (service != null) {
             service.show(state);
-        } else if (state.playing) {
+        } else if (state.playing || isLeftOnShow(context)) {
             try {
                 context.startForegroundService(new Intent(context, PlaybackService.class));
             } catch (RuntimeException error) {
                 // Not allowed from the background on newer Androids: the music still
                 // plays for as long as the system leaves the app alone.
                 Log.w(TAG, "cannot start the playback service", error);
+                if (!state.playing) {
+                    // Rather no notification than one of another song.
+                    context.getSystemService(NotificationManager.class).cancel(NOTIFICATION);
+                }
             }
         }
+    }
+
+    /** Whether the notification is on show. */
+    private static boolean isLeftOnShow(Context context) {
+        for (StatusBarNotification shown : context.getSystemService(NotificationManager.class)
+                .getActiveNotifications()) {
+            if (shown.getId() == NOTIFICATION) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** What a media key asks of the app (see Native.onMedia); -1 for any other key. */
+    private static int commandOf(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+                return 0;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                return 1;
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case KeyEvent.KEYCODE_HEADSETHOOK:
+                return 2;
+            case KeyEvent.KEYCODE_MEDIA_STOP:
+                return 3;
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+                return 4;
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                return 5;
+            default:
+                return -1;
+        }
+    }
+
+    /**
+     * A media key that found no session of this app (see {@link MediaButtonReceiver}):
+     * the service, and the session with it, is gone a while after a pause, and the
+     * button of the headphones is still this app's, which played last. To play, the
+     * service comes first: from behind the screen an app is given the sound only while
+     * it has a service in the foreground (Android 15), and a media key is what the
+     * system lets one be started for.
+     *
+     * Nothing without the app: in a process the system made for the key there is no
+     * player to tell.
+     */
+    static void keyWithoutSession(Context context, KeyEvent event) {
+        int command = commandOf(event.getKeyCode());
+        // (A press is told as the key going down and coming up.)
+        if (command < 0 || event.getAction() != KeyEvent.ACTION_DOWN
+                || event.getRepeatCount() != 0 || !MainActivity.up) {
+            return;
+        }
+        if ((command == 0 || command == 2) && running == null && latest != null) {
+            try {
+                context.startForegroundService(new Intent(context, PlaybackService.class)
+                        .setAction(command == 0 ? ACTION_PLAY : ACTION_TOGGLE));
+                return;
+            } catch (RuntimeException error) {
+                Log.w(TAG, "cannot start the playback service for a media key", error);
+            }
+        }
+        Native.onMedia(command, 0);
     }
 
     /**
@@ -183,29 +257,9 @@ public final class PlaybackService extends Service {
      * no session, and the app is told directly. False for any other key.
      */
     static boolean mediaKey(KeyEvent event) {
-        int command;
-        switch (event.getKeyCode()) {
-            case KeyEvent.KEYCODE_MEDIA_PLAY:
-                command = 0;
-                break;
-            case KeyEvent.KEYCODE_MEDIA_PAUSE:
-                command = 1;
-                break;
-            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-            case KeyEvent.KEYCODE_HEADSETHOOK:
-                command = 2;
-                break;
-            case KeyEvent.KEYCODE_MEDIA_STOP:
-                command = 3;
-                break;
-            case KeyEvent.KEYCODE_MEDIA_NEXT:
-                command = 4;
-                break;
-            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
-                command = 5;
-                break;
-            default:
-                return false;
+        int command = commandOf(event.getKeyCode());
+        if (command < 0) {
+            return false;
         }
         PlaybackService service = running;
         if (service != null
@@ -365,6 +419,18 @@ public final class PlaybackService extends Service {
             }
         }, MAIN);
         session.setSessionActivity(openApp());
+        // Where the system takes a media key once this session is gone (it remembers
+        // that of the app that played last).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            session.setMediaButtonBroadcastReceiver(
+                    new ComponentName(this, MediaButtonReceiver.class));
+        } else {
+            // (The system writes the key into the intent: it may not be immutable.)
+            session.setMediaButtonReceiver(PendingIntent.getBroadcast(this, 0,
+                    new Intent(Intent.ACTION_MEDIA_BUTTON)
+                            .setClass(this, MediaButtonReceiver.class),
+                    PendingIntent.FLAG_MUTABLE));
+        }
 
         prepareFocus(this);
         PowerManager power = getSystemService(PowerManager.class);
@@ -377,11 +443,14 @@ public final class PlaybackService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         started = true;
         String action = intent == null ? null : intent.getAction();
-        // A button of the notification, where the app is. In a process the system has
-        // just made for this service (the notification outlived the app) there is no
-        // player to tell, and its code is not loaded.
+        // A button of the notification (or of headphones, see keyWithoutSession), where
+        // the app is. In a process the system has just made for this service (the
+        // notification outlived the app) there is no player to tell, and its code is
+        // not loaded.
         if (MainActivity.up) {
-            if (ACTION_PREVIOUS.equals(action)) {
+            if (ACTION_PLAY.equals(action)) {
+                Native.onMedia(0, 0);
+            } else if (ACTION_PREVIOUS.equals(action)) {
                 Native.onMedia(5, 0);
             } else if (ACTION_TOGGLE.equals(action)) {
                 Native.onMedia(2, 0);
