@@ -9,7 +9,8 @@
 //! lost by opening the editor.
 use super::search::yes_or_no;
 use super::search::{
-    FIELD_NAMES, Field, Subject, minutes_range, normalize, sort_order, time_since, year_range,
+    FIELD_NAMES, Field, Subject, is_quote, minutes_range, normalize, sort_order, time_since,
+    year_range,
 };
 use super::snapshot::SortKey;
 
@@ -89,7 +90,7 @@ fn raw_tokens(query: &str) -> Vec<String> {
     let mut quoted = false;
     for c in query.chars() {
         match c {
-            '"' | '“' | '”' => {
+            c if is_quote(c) => {
                 quoted = !quoted;
                 token.push('"');
             }
@@ -108,12 +109,12 @@ fn raw_tokens(query: &str) -> Vec<String> {
     out
 }
 
-/// A value as it goes into a search: without quotes of its own, and between quotes
-/// where it holds a space.
+/// A value as it goes into a search: without quotes of its own (a search does not look
+/// for any), and between quotes where it holds a space.
 fn quoted(value: &str) -> String {
     let clean: String = value
         .chars()
-        .filter(|c| !matches!(c, '"' | '“' | '”') && !c.is_control())
+        .filter(|c| !is_quote(*c) && !c.is_control())
         .collect();
     let clean = clean.trim();
     if clean.chars().any(char::is_whitespace) {

@@ -5,7 +5,9 @@
 //! never lock. Everything that depends on a track's text (normalised strings, choseong
 //! form) is cached per track in [`TrackIndex`], so rebuilding after a scan batch only
 //! pays for sorting and concatenation, not for re-normalising unchanged tracks.
-use super::search::{FIELD_SEP, Field, Filter, PreparedQuery, Term, choseong_form, normalize};
+use super::search::{
+    FIELD_SEP, Field, Filter, PreparedQuery, Term, choseong_form, normalize, searchable,
+};
 use crate::model::{Track, TrackId};
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
@@ -59,6 +61,9 @@ pub struct Artist {
 /// Normalised text of one track, computed once when the track is loaded or changed.
 #[derive(Debug)]
 pub(crate) struct TrackIndex {
+    /// The four names are kept with the quotes they have: tracks are ordered and put
+    /// under an artist by them. A search looks through them without (`searchable`); all
+    /// that is only searched is kept without from the start.
     title: String,
     artist: String,
     album: String,
@@ -92,16 +97,17 @@ impl TrackIndex {
         let album = normalize(&track.album);
         let album_artist = normalize(&track.album_artist);
         let credits = track.credits.as_deref();
+        let searched = |text: &str| searchable(&normalize(text)).into_owned();
         let joined = |names: Option<&Vec<String>>| {
-            let names: Vec<String> = names.into_iter().flatten().map(|n| normalize(n)).collect();
+            let names: Vec<String> = names.into_iter().flatten().map(|n| searched(n)).collect();
             names.join(FIELD_SEP.encode_utf8(&mut [0; 4]))
         };
         let composers = joined(credits.map(|c| &c.composers));
-        let fields = [&title, &artist, &album, &album_artist, &composers];
-        let forms = fields.map(|s| choseong_form(s));
+        let fields = [&title, &artist, &album, &album_artist, &composers].map(|s| searchable(s));
+        let forms = fields.each_ref().map(|s| choseong_form(s));
         let mut cho = String::new();
         if forms.iter().any(Option::is_some) {
-            for (i, (form, field)) in forms.iter().zip(fields).enumerate() {
+            for (i, (form, field)) in forms.iter().zip(&fields).enumerate() {
                 if i > 0 {
                     cho.push(FIELD_SEP);
                 }
@@ -131,9 +137,9 @@ impl TrackIndex {
             album,
             album_artist,
             composers,
-            genre: normalize(&track.genre),
+            genre: searched(&track.genre),
             conductors: joined(credits.map(|c| &c.conductors)),
-            work: normalize(credits.map_or("", |c| &c.work)),
+            work: searched(credits.map_or("", |c| &c.work)),
             filed,
             cho,
             disc: super::ident::disc_of(track),
@@ -177,10 +183,11 @@ impl TrackIndex {
                 wanted && form.contains(text)
             });
         }
+        let named = |name: &str| searchable(name).contains(text);
         match field {
-            Field::Title => self.title.contains(text),
-            Field::Artist => self.artist.contains(text) || self.album_artist.contains(text),
-            Field::Album => self.album.contains(text),
+            Field::Title => named(&self.title),
+            Field::Artist => named(&self.artist) || named(&self.album_artist),
+            Field::Album => named(&self.album),
             Field::Composer => self.composers.contains(text),
             Field::Conductor => self.conductors.contains(text),
             Field::Work => self.work.contains(text),
@@ -389,7 +396,7 @@ impl LibrarySnapshot {
                 *root_counts.entry(root).or_default() += 1;
             }
             for field in [&ix.title, &ix.artist, &ix.album, &ix.album_artist] {
-                text.data.push_str(field);
+                text.data.push_str(&searchable(field));
                 text.data.push(FIELD_SEP);
             }
             if !ix.composers.is_empty() {
@@ -1634,6 +1641,83 @@ mod tests {
         let q = LibrarySnapshot::prepare_query("artist:beatles");
         let by_matches: Vec<u32> = (0..5).filter(|&i| s.matches(i, &q)).collect();
         assert_eq!(by_matches, s.search("artist:beatles"));
+    }
+
+    /// Double quotes hold the words of a search together and are not looked for: a name
+    /// that has some of its own is found all the same, typed with them or without, in
+    /// every field, and by the smart playlist made for it. The names themselves keep
+    /// them: a list shows and orders them as they are, and an artist's page is found.
+    #[test]
+    fn a_name_with_quotes_in_it_is_found() {
+        use crate::library::smart::Rules;
+        let mut tracks = vec![
+            track(1, "Blue Monday (12\" Mix)", "New Order", "Substance"),
+            track(2, "Eat It", "\"Weird Al\" Yankovic", "\"In 3-D\""),
+            track(3, "“봄날”의 노래", "가수", "앨범"),
+            track(4, "Plain", "Nobody", "Nothing"),
+        ];
+        tracks[0].genre = "12\" Single".into();
+        tracks[1].album_artist = "\"Weird Al\" Yankovic".into();
+        tracks[3].credits = Credits {
+            composers: vec!["Joe \"King\" Oliver".into()],
+            conductors: vec!["Leopold \"Stoki\" Stokowski".into()],
+            work: "Symphony \"From the New World\"".into(),
+            ..Credits::default()
+        }
+        .kept();
+        let s = LibrarySnapshot::from_tracks(tracks);
+        let found = |query: &str| titles(&s, &s.search(query));
+        let (monday, eat, spring) = ("blue monday (12\" mix)", "eat it", "“봄날”의 노래");
+        for (query, title) in [
+            ("12\" mix", monday),
+            ("monday (12", monday),
+            ("title:12\"", monday),
+            ("genre:\"12 single\"", monday),
+            ("weird al yankovic", eat),
+            ("\"weird al\" yankovic", eat),
+            ("“Weird Al” Yankovic", eat),
+            ("artist:\"weird al yankovic\"", eat),
+            ("album:\"in 3-d\"", eat),
+            ("봄날의", spring),
+            ("“봄날”의", spring),
+            ("ㅂㄴㅇ", spring),
+            ("title:ㅂㄴㅇ", spring),
+            ("king oliver", "plain"),
+            ("composer:\"joe king oliver\"", "plain"),
+            ("conductor:\"stoki stokowski\"", "plain"),
+            ("work:\"symphony from the new\"", "plain"),
+        ] {
+            assert_eq!(found(query), [title], "{query}");
+            // (One by one the songs are told the same way.)
+            let q = LibrarySnapshot::prepare_query(query);
+            let one_by_one: Vec<u32> = (0..s.len() as u32).filter(|&i| s.matches(i, &q)).collect();
+            assert_eq!(one_by_one, s.search(query), "{query}");
+        }
+        // The smart playlist for the artist, with whichever quotes the name is given.
+        for artist in [
+            "\"Weird Al\" Yankovic",
+            "“Weird Al” Yankovic",
+            "＂Weird Al＂ Yankovic",
+        ] {
+            let rules = Rules {
+                artist: artist.into(),
+                ..Rules::default()
+            };
+            assert_eq!(rules.query(), "artist:\"Weird Al Yankovic\"");
+            assert_eq!(found(&rules.query()), [eat], "{artist}");
+        }
+
+        // Shown, ordered (a quote comes before every letter) and looked up as written.
+        let names: Vec<&str> = s.artists().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["\"Weird Al\" Yankovic", "New Order", "Nobody", "가수"]
+        );
+        assert!(s.artist_named("\"weird al\" yankovic").is_some());
+        assert!(s.artist_named("weird al yankovic").is_none());
+        let mut order: Vec<u32> = (0..s.len() as u32).collect();
+        s.sort(&mut order, SortKey::Album, true);
+        assert_eq!(s.tracks[order[0] as usize].album, "\"In 3-D\"");
     }
 
     #[test]

@@ -2,10 +2,13 @@
 //!
 //! Policy (docs/UX.md, "검색"): text is normalised with NFKC and Unicode lowercase, so
 //! case, full-width/half-width forms and NFC/NFD differences are ignored. A query is
-//! split on whitespace and every term must occur as a substring. A term made only of
+//! split on whitespace and every term must occur as a substring. Double quotes hold the
+//! words of a term together and are looked for neither in the query nor in the text
+//! ([`searchable`]). A term made only of
 //! Hangul initial consonants (ㄱ…ㅎ) is matched against the "choseong" form of the
 //! text, where every Hangul syllable is replaced by its initial consonant.
 use super::snapshot::SortKey;
+use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization;
 
 /// Separator between the fields (and records) of the search blobs. Normalised text never
@@ -52,6 +55,24 @@ pub fn normalize(text: &str) -> String {
         }
     }
     out
+}
+
+/// The quotes that hold the words of a query together (the last one is the full-width
+/// form, which [`normalize`] makes the first).
+pub(super) fn is_quote(c: char) -> bool {
+    matches!(c, '"' | '“' | '”' | '\u{FF02}')
+}
+
+/// Already-normalised text as a query looks through it: without its quotes. Those of a
+/// query are never looked for (see [`tokens`]), so with quotes left in, a title like
+/// `Blue Monday (12" Mix)` could not be found by typing it. Only for searching: what
+/// names are ordered and looked up by keeps them.
+pub(crate) fn searchable(normalized: &str) -> Cow<'_, str> {
+    if normalized.contains(is_quote) {
+        Cow::Owned(normalized.chars().filter(|c| !is_quote(*c)).collect())
+    } else {
+        Cow::Borrowed(normalized)
+    }
 }
 
 fn is_choseong(c: char) -> bool {
@@ -348,7 +369,7 @@ fn tokens(normalized: &str) -> Vec<String> {
     let mut quoted = false;
     for c in normalized.chars() {
         match c {
-            '"' | '“' | '”' => quoted = !quoted,
+            c if is_quote(c) => quoted = !quoted,
             c if c.is_whitespace() && !quoted => {
                 if !token.trim().is_empty() {
                     out.push(token.trim().to_string());
