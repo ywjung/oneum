@@ -4,7 +4,7 @@
 //! its length and what it is made of, to be listened to and to be linked. The same
 //! window on a desk and on a phone.
 use super::{Action, AppEvent, OneumApp, Toast, ToastAction, theme};
-use crate::i18n::format_time;
+use crate::i18n::{Strings, format_time};
 use crate::library::relink::{Candidate, Likeness, Relinked};
 use crate::model::{Track, TrackId};
 use eframe::egui::{self, RichText, Sense};
@@ -42,17 +42,81 @@ fn place(track: &Track) -> String {
     track.path.display().to_string()
 }
 
+/// The list of the missing songs in `area`, a row of `height` points for each. Only the
+/// rows in view are laid out: where a music folder was moved, tens of thousands of songs
+/// are missing. Where they were drawn is added to `shown`. Returns the song whose row was
+/// pressed.
+fn missing_rows(
+    ui: &mut egui::Ui,
+    area: egui::ScrollArea,
+    height: f32,
+    missing: &[Arc<Track>],
+    s: &Strings,
+    shown: &mut Vec<(String, egui::Rect)>,
+) -> Option<TrackId> {
+    let mut pressed = None;
+    area.show_rows(ui, height, missing.len(), |ui, range| {
+        for track in &missing[range] {
+            let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+            // (Its id is the song's, not that of its place among the rows in view.)
+            let id = ui.scope_id().with(("missing-song", track.id));
+            let response = ui.interact(rect, id, Sense::click());
+            let name = format!("{} — {}", track.title, track.artist);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+            // Tab goes on through all the songs: the row it came to is brought into
+            // view with the ones beside it, which are there to go on to then.
+            if response.gained_focus() {
+                ui.scroll_to_rect(rect.expand2(egui::vec2(0.0, height)), None);
+            }
+            if response.hovered() || response.has_focus() {
+                ui.painter()
+                    .rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            let mut inner = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            inner.spacing_mut().item_spacing.y = 1.0;
+            inner.add(
+                egui::Label::new(RichText::new(&track.title).font(theme::semibold(14.0)))
+                    .truncate()
+                    .selectable(false),
+            );
+            let artist = if track.artist.is_empty() {
+                s.unknown_artist
+            } else {
+                track.artist.as_str()
+            };
+            inner.add(
+                egui::Label::new(
+                    RichText::new(format!("{artist} — {}", track.album))
+                        .small()
+                        .color(theme::dim(ui)),
+                )
+                .truncate()
+                .selectable(false),
+            );
+            if response.clicked() {
+                pressed = Some(track.id);
+            }
+            shown.push((format!("song-{}", track.id), rect));
+        }
+    });
+    pressed
+}
+
 impl OneumApp {
     /// The songs whose file is gone (see `Library::missing_tracks`), as of the
     /// library that shows.
-    pub(super) fn missing_songs(&mut self) -> &[Arc<Track>] {
+    pub(super) fn missing_songs(&mut self) -> Arc<[Arc<Track>]> {
         if self.missing.0 != Some(self.lib_generation) {
             self.missing = (
                 Some(self.lib_generation),
-                self.core.library.missing_tracks(),
+                self.core.library.missing_tracks().into(),
             );
         }
-        &self.missing.1
+        Arc::clone(&self.missing.1)
     }
 
     /// How many songs are missing (as of the library that shows), without listing
@@ -267,7 +331,7 @@ impl OneumApp {
         if self.relink.is_none() {
             return;
         }
-        let missing: Vec<Arc<Track>> = self.missing_songs().to_vec();
+        let missing = self.missing_songs();
         let Some(mut window) = self.relink.take() else {
             return;
         };
@@ -382,56 +446,7 @@ impl OneumApp {
                     if from_top {
                         area = area.vertical_scroll_offset(0.0);
                     }
-                    area.show(ui, |ui| {
-                        for track in &missing {
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), row),
-                                Sense::click(),
-                            );
-                            let name = format!("{} — {}", track.title, track.artist);
-                            response.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::Button, true, &name)
-                            });
-                            if response.hovered() || response.has_focus() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    6.0,
-                                    ui.visuals().widgets.hovered.weak_bg_fill,
-                                );
-                            }
-                            let mut inner = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
-                                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                            );
-                            inner.spacing_mut().item_spacing.y = 1.0;
-                            inner.add(
-                                egui::Label::new(
-                                    RichText::new(&track.title).font(theme::semibold(14.0)),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                            let artist = if track.artist.is_empty() {
-                                s.unknown_artist
-                            } else {
-                                track.artist.as_str()
-                            };
-                            inner.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{artist} — {}", track.album))
-                                        .small()
-                                        .color(dim(ui)),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                            if response.clicked() {
-                                choose = Some(track.id);
-                            }
-                            window.shown.push((format!("song-{}", track.id), rect));
-                        }
-                    });
+                    choose = missing_rows(ui, area, row, &missing, s, &mut window.shown);
                     ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(RichText::new(s.relink_note).small().color(dim(ui)))
@@ -564,5 +579,157 @@ impl OneumApp {
                 ))
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_rows;
+    use crate::model::{Track, TrackId, test_track};
+    use eframe::egui;
+    use std::sync::Arc;
+
+    const ROW: f32 = 46.0;
+
+    /// A list of `count` missing songs in an area 400 points high, and its frames.
+    struct List {
+        ctx: egui::Context,
+        missing: Vec<Arc<Track>>,
+        shown: Vec<(String, egui::Rect)>,
+        time: f64,
+    }
+
+    impl List {
+        fn new(count: TrackId) -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                missing: (1..=count).map(|id| Arc::new(test_track(id))).collect(),
+                shown: Vec::new(),
+                time: 0.0,
+            }
+        }
+
+        /// One frame, scrolled to `offset` where that is asked for: the song that was
+        /// pressed in it.
+        fn frame(&mut self, events: Vec<egui::Event>, offset: Option<f32>) -> Option<TrackId> {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(540.0, 600.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            self.shown.clear();
+            let (missing, shown) = (&self.missing, &mut self.shown);
+            let mut pressed = None;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                let mut area = egui::ScrollArea::vertical()
+                    .max_height(400.0)
+                    .auto_shrink([false, true]);
+                if let Some(offset) = offset {
+                    area = area.vertical_scroll_offset(offset);
+                }
+                pressed = missing_rows(ui, area, ROW, missing, &crate::i18n::EN, shown);
+            });
+            output.textures_delta.clear();
+            pressed
+        }
+
+        fn at(&self, id: TrackId) -> Option<egui::Rect> {
+            let name = format!("song-{id}");
+            let found = self.shown.iter().find(|(shown, _)| *shown == name);
+            found.map(|(_, rect)| *rect)
+        }
+    }
+
+    fn click(at: egui::Pos2) -> [Vec<egui::Event>; 2] {
+        [true, false].map(|pressed| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        })
+    }
+
+    /// Of tens of thousands of missing songs (a music folder that was moved) only the
+    /// rows in view are laid out, each as high as ever and where it would be with all of
+    /// them there; the last one is reached, and the row that is pressed is the song's.
+    #[test]
+    fn of_a_long_list_only_the_rows_in_view_are_laid_out() {
+        let mut list = List::new(50_000);
+        list.frame(Vec::new(), None);
+        assert!(list.shown.len() < 15, "{} rows", list.shown.len());
+        let (first, second) = (list.at(1).unwrap(), list.at(2).unwrap());
+        assert!((first.height() - ROW).abs() < 0.1 && (second.height() - ROW).abs() < 0.1);
+        let step = second.top() - first.top();
+        assert!(
+            (ROW..ROW + 12.0).contains(&step),
+            "a row every {step} points"
+        );
+        // The song in the middle, scrolled to where its row is.
+        list.frame(Vec::new(), Some(step * 24_999.0));
+        let row = list.at(25_000).expect("in view");
+        assert!((row.top() - first.top()).abs() < 1.0, "at the top: {row:?}");
+        let pressed: Vec<_> = click(row.center())
+            .into_iter()
+            .map(|events| list.frame(events, None))
+            .collect();
+        assert_eq!(pressed, [None, Some(25_000)]);
+        // As far down as it goes: the last one, whole.
+        list.frame(Vec::new(), Some(step * 50_000.0));
+        list.frame(Vec::new(), None);
+        let last = list.at(50_000).expect("the last one is in view");
+        assert!(last.bottom() <= first.top() + 401.0, "{last:?}");
+    }
+
+    /// Tab goes from song to song, also to those further down than what is in view, and
+    /// back up.
+    #[test]
+    fn the_keyboard_reaches_every_song() {
+        let mut list = List::new(40);
+        list.frame(Vec::new(), None);
+        let tab = |list: &mut List, modifiers: egui::Modifiers| {
+            let key = |pressed| egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            list.frame(vec![key(true), key(false)], None);
+            // (The list moves on to the row.)
+            for _ in 0..8 {
+                list.frame(Vec::new(), None);
+            }
+        };
+        for _ in 0..30 {
+            tab(&mut list, egui::Modifiers::NONE);
+        }
+        let press = |list: &mut List| {
+            list.frame(
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                None,
+            )
+        };
+        assert_eq!(press(&mut list), Some(30));
+        assert!(list.at(30).is_some(), "it is in view");
+        for _ in 0..25 {
+            tab(&mut list, egui::Modifiers::SHIFT);
+        }
+        assert_eq!(press(&mut list), Some(5));
     }
 }

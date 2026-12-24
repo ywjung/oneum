@@ -837,7 +837,7 @@ pub struct OneumApp {
     /// The window that corrects songs' album details.
     correct: Option<correct::CorrectWindow>,
     /// The songs whose file is gone, and the library generation they are of.
-    missing: (Option<u64>, Vec<Arc<Track>>),
+    missing: (Option<u64>, Arc<[Arc<Track>]>),
     /// How many songs are missing, as of a library generation (see `missing_count`).
     missing_count: (Option<u64>, usize),
     /// The link the listener made last in this run, which can be taken back.
@@ -1057,7 +1057,7 @@ impl OneumApp {
             relink: None,
             duplicates: None,
             correct: None,
-            missing: (None, Vec::new()),
+            missing: (None, Arc::new([])),
             missing_count: (None, 0),
             last_relink: None,
             undoing_relink: None,
