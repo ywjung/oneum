@@ -4,11 +4,34 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
-| [0.4.0](#040--2026-12-06) | 2026-12-06 | iPhone and Mac: submitted to App Review (2026-12-06, build 470, released when approved; for the Mac in place of the waiting 0.3.1). Android: out on Google Play's internal and closed tests (2026-12-06). Mac and Windows: the builds to download are made, not published. |
+| [0.5.0](#050--2026-12-25) | 2026-12-25 | Not released anywhere yet (the source is on GitHub). The builds are prepared. |
+| [0.4.0](#040--2026-12-06) | 2026-12-06 | iPhone: out on the App Store (2026-12-07). Mac: submitted to App Review (2026-12-06, build 470, released when approved; in place of the waiting 0.3.1). Android: out on Google Play's internal and closed tests (2026-12-06). Mac and Windows: the builds to download are made, not published. |
 | [0.3.1](#031--2026-12-02) | 2026-12-02 | Android: out on Google Play's internal test, the closed test was sent for review (2026-12-02). iPhone and Mac: submitted to App Review (2026-12-03, build 298, released when approved; for the Mac in place of the waiting 0.3.0). Mac and Windows: the builds to download are made, not published. |
 | [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: out on the App Store (2026-12-03). Android: out on Google Play's internal and closed tests. Mac: submitted to review for the Mac App Store (2026-12-02, in place of the waiting 0.2.0), replaced by 0.3.1 the next day; the dmg to download is built only. Windows: built only. Not on the GitHub release yet. |
 | [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: submitted to the Mac App Store, and replaced by 0.3.0 before a result came (never in the store). Android: closed test on Google Play, and the APK of the GitHub release. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
+
+## 0.5.0 — 2026-12-25
+
+This version adds what was missing next to widely used music players, and fixes what another review of the whole program found.
+
+**The first scan after the update reads every music file once more.** Composers and several artists of one song were not read before. With many songs it takes a while; you can listen meanwhile, and play history, ratings and playlists stay as they are.
+
+### New
+- **Songs of several artists.** A song whose tag names several artists (several values, `;`, ` / `) is on the page of each. `A feat. B` is a song of A, and B's page shows it among the albums B appears on, after B's own.
+- **Composers.** The names of the composers with their songs, gathered as genres are. A composer in Song Info leads there. The search finds composers by name, and `composer:`, `conductor:` and `work:` say where to look.
+- **Correct Song Details.** The window that corrected album details now corrects artist, genre and year too, and for a single song its title and track number. What changes is shown first, it can be taken back, and music files are not changed.
+- **Play Songs Like This.** Plays the song you chose, then 24 songs from your library close to it in genre, artist and year. Nothing goes online.
+- **Duplicates and other editions** (File → Duplicates and Other Editions…, on phones Settings → Library). Copies of one file, the same recording in another format, and other editions such as live or remastered, side by side to listen to. A copy can be taken out of the library: the song that stays takes over its history and rating, it can be taken back, and the file is left alone.
+
+### Fixed
+- **History.** Songs heard while the disk is full count in the plays and the history too. A pinned album stays pinned when its name is corrected or its tags or folder change. When a music folder is taken out, corrected details go over to the same file in another folder.
+- **Search and lyrics.** Titles with double quotes in them, such as `12" Mix`, are found as they are typed. When the lyrics in the tag carry no times and the `.lrc` beside the song does, the ones that follow the song are used.
+- **Sound.** With crossfade, a next file that opens late no longer cuts off the end of the song. Volume turned down in a pause is there from the first moment, and there is no click when the system's default output changes. An output that stopped comes back with **Try Again**. While a headphone correction is edited, other sound settings no longer replace what is being heard.
+- **Network folders.** `.mka` and `.webm` are shown, a sleeping NAS is given a second chance, and a folder cut at 10,000 entries says so.
+- **Mac and Windows.** **Play Selection** for a song of the queue no longer replaces the queue. The equalizer and Correct Song Details fit a small window or one that is zoomed in. What the mini player cannot show opens in the full window. The media overlay of Windows shows the cover and a position that moves.
+- **iPhone and Android.** A chosen file that cannot be read is named. Songs being chosen stay chosen when the search changes. Files of one name brought in together are all kept. On Android the headphone button plays on after a long pause too, and lyrics and meters show in split screen.
+- Everything else that was fixed is in the 0.5.0 section of [CHANGELOG.md](CHANGELOG.md) (in Korean).
 
 ## 0.4.0 — 2026-12-06
 

@@ -124,14 +124,16 @@ OnEum(온음)은 가지고 있는 음악 파일을 듣는 오프라인 플레이
 
 <!-- field ko.whatsnew chars=500 -->
 ```text
-0.4.0: 프로그램 전체를 다시 검토해 고쳤습니다
-• 이어폰을 꽂거나 블루투스를 연결하면 "출력 장치 연결이 끊겨 일시정지"가 나오던 것
-• 다른 앱에 다녀온 뒤 화면을 처음 누르면 볼륨이 튀던 것
-• 뒤로 가기가 맨 위의 창을 지나쳐 뒤의 페이지를 닫던 것
-• 오래 일시정지한 뒤 알림의 버튼이 듣지 않던 것
-• 크기와 태그만 같은 다른 곡이 떠난 곡의 기록을 이어받던 것
-• 표지가 눌리거나 누워 보이던 것
-새로: 곡 정보가 재생 중인 곡을 따라갑니다
+0.5.0: 새 기능과, 전체 검토에서 나온 고침
+• 작곡가별로 보기, 여러 아티스트의 곡, 참여한 앨범
+• 곡 정보 고치기(보관함에서만, 파일은 그대로)
+• 이 곡과 비슷한 곡 재생
+• 중복과 다른 판을 나란히 보기
+• 오래 멈춘 뒤에도 이어폰 단추로 이어 재생
+• 화면을 나눠 써도 가사와 미터가 나옴
+• 읽을 수 없는 파일은 이름을 말해 줌
+• 망가진 보관함을 새로 만들어도 앱에 가져온 음악은 남음
+처음 한 번은 음악을 모두 다시 읽습니다. 기록과 별점은 그대로입니다
 ```
 
 ## English (en-US)
@@ -205,12 +207,14 @@ It is not a streaming service. You need music files of your own.
 
 <!-- field en.whatsnew chars=500 -->
 ```text
-0.4.0: fixes from a review of the whole program
-• Plugging in earphones or connecting Bluetooth said the output device was gone, and paused
-• After a visit to another app, the first touch made the volume jump
-• Back passed over the window on top and closed the page behind it
-• The notification's buttons did nothing after a long pause
-• Another song with the same size and tags took over a lost song's record
-• Covers squeezed or lying on their side
-New: Song Info follows the song that plays
+0.5.0: new features, and fixes from a review
+• Composers, songs of several artists, albums an artist appears on
+• Correct Song Details, in the library only
+• Play Songs Like This
+• Duplicates and other editions side by side
+• The headphone button plays on after a long pause
+• Lyrics and meters in split screen
+• A file that cannot be read is named
+• Music brought into the app stays when a damaged library is replaced
+Every song is read once more after the update. History and ratings stay
 ```

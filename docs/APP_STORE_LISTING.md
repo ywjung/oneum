@@ -185,6 +185,42 @@ It is not a streaming service. You need music files of your own.
 • Open-source software (0BSD)
 ```
 
+## 업데이트 0.5.0의 "이 버전의 새로운 기능" (초안, 2026-12-25: 아직 넣지도 내지도 않음)
+
+0.4.0 (빌드 470) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.5.0). 첫 스캔이 모든 파일을 다시 읽는다는 것을 앞에 적었습니다. Mac은 첫 버전이 아직 심사 중이면 이 칸이 없습니다. 그 앞 버전들에 넣은 글은 아래에 있습니다.
+
+<!-- field ko.whatsnew chars=4000 -->
+```text
+새 기능과, 프로그램 전체를 다시 검토해 나온 고침입니다. 업데이트한 뒤 처음 한 번은 음악 파일을 모두 다시 읽습니다(작곡가와 여러 아티스트를 새로 읽기 때문입니다). 그동안 들을 수 있고, 재생 기록과 별점은 그대로입니다.
+• 작곡가: 보관함에서 작곡가별로 모아 보고, 검색에서 작곡가 이름으로 찾습니다
+• 아티스트가 여럿인 곡은 각 아티스트의 화면에 나오고, 참여한 앨범은 따로 모입니다
+• 곡 정보 고치기: 아티스트, 앨범, 장르, 연도를 한 곡이든 여러 곡이든, 제목과 트랙 번호는 한 곡씩 보관함에서 고칩니다. 음악 파일은 바꾸지 않습니다
+• 이 곡과 비슷한 곡 재생: 고른 곡에 이어 보관함의 비슷한 곡 24곡을 놓습니다
+• 중복과 다른 판 보기: 같은 곡의 사본과 다른 판을 나란히 놓고 들어 본 뒤 보관함에서 뺍니다
+• 가사: 시간이 든 .lrc 파일이 있으면 시간 없는 태그의 가사보다 먼저 씁니다
+• 읽을 수 없는 파일을 고르면 어느 파일인지 말해 주고, 이름이 같은 파일을 한꺼번에 가져와도 모두 남습니다
+• 곡을 고르는 중에 다른 말로 검색해도 고른 곡이 그대로입니다
+• 크로스페이드를 켰을 때 다음 파일이 늦게 열려도 지금 곡의 끝이 끊기지 않습니다
+• 고정한 앨범은 이름이나 태그가 바뀌어도 고정된 채로 있습니다
+• 네트워크 폴더: 잠든 NAS를 한 번 더 기다리고, .mka와 .webm도 나옵니다
+```
+
+<!-- field en.whatsnew chars=4000 -->
+```text
+New features, and fixes from another review of the whole program. After this update every music file is read once more (composers and several artists of one song are read now). You can listen meanwhile, and your history and ratings stay.
+• Composers: your library by composer, and a search that finds them by name
+• A song of several artists is on the page of each, and albums an artist appears on have a place of their own
+• Correct Song Details: artist, album, genre and year of one song or of many, title and track number of a single song, in the library only. Music files are not changed
+• Play Songs Like This: the song you chose, then 24 songs from your library that are close to it
+• Duplicates and other editions: copies and editions of a song side by side, to listen to and to take out of the library
+• Lyrics: an .lrc file with times is used before lyrics without times in the tag
+• A chosen file that cannot be read is named, and files of one name brought in together are all kept
+• Songs being chosen stay chosen when the search changes
+• With crossfade, a next file that opens late no longer cuts off the end of the song
+• A pinned album stays pinned when its name or tags change
+• Network folders: a sleeping NAS is given a second chance, and .mka and .webm are shown
+```
+
 ## 업데이트 0.4.0의 "이 버전의 새로운 기능" (2026-12-06에 넣어 0.4.0 (470)과 함께 심사에 냄)
 
 0.3.1 (빌드 298) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.4.0; 출력 장치마다 다른 소리 설정은 Mac · Windows의 기능이라 여기에 없습니다). **2026-12-06에 iPhone 버전 0.4.0의 한국어(601자) · 영어(미국, 1,220자) 칸에 이 글 그대로 넣었습니다**(빌드 470, [APP_STORE.md](APP_STORE.md) 18절). Mac은 첫 버전이라 이 칸이 없습니다. 0.3.1과 0.3.0 때 넣은 글은 아래에 있습니다.
