@@ -8,7 +8,7 @@ mod support;
 use oneum::app::settings::{Pin, Settings};
 use oneum::library::correct::{Change, FieldChange};
 use oneum::library::duplicates::Kinship;
-use oneum::library::{Library, LibraryError, LibraryPaths};
+use oneum::library::{Library, LibraryError};
 use oneum::model::{Correction, Track};
 use std::fs;
 use std::sync::Arc;
@@ -556,10 +556,13 @@ fn what_was_measured_of_a_copy_comes_back_with_it() {
 /// An album the listener corrected the title of, whose songs name no album artist, is
 /// told apart by its folder. When that folder gets another path (an iPhone app that is
 /// updated), what was kept under the album's key is told which key it has now.
+/// (As the other tests of a library that moves with its folder, in `library_scan.rs`:
+/// only an iPhone's does, and its paths are told apart by "/".)
+#[cfg(unix)]
 #[test]
 fn a_corrected_album_is_followed_when_the_container_moves() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = |home: &std::path::Path| LibraryPaths {
+    let paths = |home: &std::path::Path| oneum::library::LibraryPaths {
         data_dir: home.join("Library/data"),
         cache_dir: home.join("Library/cache"),
     };

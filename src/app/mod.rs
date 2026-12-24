@@ -335,15 +335,16 @@ pub fn log_dir_hint() -> String {
 /// them in): the songs they were made for have left the library, and nothing else
 /// would ever remove them. No file anywhere else is touched, whatever is passed in.
 pub fn delete_own_copies(copies: &std::path::Path, files: &[std::path::PathBuf]) {
-    // Compared as the system names the folders: a phone's app folder is reached
-    // through a link, and the library keeps the files under the name behind it.
-    let Ok(copies) = std::fs::canonicalize(copies) else {
+    // Compared as the library names the folders: a phone's app folder is reached
+    // through a link, and the library keeps the files under the name behind it (and in
+    // the plain form of the path, where the system has another one for the same file).
+    let Ok(copies) = crate::library::resolved(copies) else {
         return;
     };
     for file in files {
         let own = file
             .parent()
-            .and_then(|folder| std::fs::canonicalize(folder).ok())
+            .and_then(|folder| crate::library::resolved(folder).ok())
             .is_some_and(|folder| folder == copies);
         if !own {
             continue;
@@ -378,7 +379,7 @@ fn sweep_own_copies(
     keep: impl Fn(&std::path::Path) -> bool,
     spare: std::time::Duration,
 ) {
-    let Ok(copies) = std::fs::canonicalize(copies) else {
+    let Ok(copies) = crate::library::resolved(copies) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&copies) else {
@@ -412,7 +413,7 @@ fn sweep_own_copies(
 /// reach the folder.
 fn look_through_copies(library: &Library, copies: &std::path::Path, spare: std::time::Duration) {
     // (By the folder's real name, as the library names the files in it.)
-    let Ok(copies) = std::fs::canonicalize(copies) else {
+    let Ok(copies) = crate::library::resolved(copies) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&copies) else {
@@ -825,7 +826,7 @@ mod tests {
         let in_folder = copies.join("folder").join("deep.flac");
         std::fs::write(&in_folder, b"x").unwrap();
 
-        let real = std::fs::canonicalize(&copies).unwrap();
+        let real = crate::library::resolved(&copies).unwrap();
         let in_library = |file: &std::path::Path| file == real.join("song.flac");
         sweep_own_copies(&copies, in_library, Duration::from_secs(3600));
         assert!(song.exists(), "a song stands for it");
@@ -874,7 +875,7 @@ mod tests {
     fn with_copies(dir: &Path) -> (LibraryPaths, PathBuf, [PathBuf; 2]) {
         let copies = dir.join("Imported");
         std::fs::create_dir_all(&copies).unwrap();
-        let copies = std::fs::canonicalize(copies).unwrap();
+        let copies = crate::library::resolved(&copies).unwrap();
         let songs = [copies.join("one.wav"), copies.join("two.wav")];
         for song in &songs {
             write_wav(song);
