@@ -2948,6 +2948,7 @@ fn relink_moved(
             }
         }
     }
+    let mut albums = HashSet::new();
     for chunk in absorbed.chunks(SMALL_CHUNK) {
         let mut db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {
@@ -2959,7 +2960,7 @@ fn relink_moved(
                     super::note_merged(inner, gone, keep);
                     let mut state = lock(&inner.state);
                     state.remove(gone);
-                    state.insert_stored(row);
+                    super::loudness::insert_merged(&mut state, row, &mut albums);
                     relinked.done.insert(gone);
                 }
                 Ok(None) => {}
@@ -2967,6 +2968,7 @@ fn relink_moved(
             }
         }
     }
+    inner.forget_albums(&albums);
     if !cancel.load(Ordering::Relaxed) {
         sounds.keep_made(&moved);
     }
@@ -3519,6 +3521,7 @@ fn hand_loose_to_copies(
         file_is_gone(&there.path) || sounds.differ(left, there)
     });
     sounds.keep_made(&[]);
+    let mut albums = HashSet::new();
     for (left, keep) in pairs {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -3529,13 +3532,14 @@ fn hand_loose_to_copies(
                 super::note_merged(inner, left, keep);
                 let mut state = lock(&inner.state);
                 state.remove(left);
-                state.insert_stored(row);
+                super::loudness::insert_merged(&mut state, row, &mut albums);
                 handed.insert(left);
             }
             Ok(None) => {}
             Err(err) => tracing::warn!(%err, "could not hand an opened file over to its copy"),
         }
     }
+    inner.forget_albums(&albums);
     gone.into_iter()
         .filter(|(id, _)| !handed.contains(id))
         .collect()

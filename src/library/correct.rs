@@ -3,8 +3,9 @@
 //! of one song or of many at once, with what each song had before kept to take it back.
 //! The corrections are kept in the app's database and laid over what the files' tags
 //! say (`model::Correction`): no music file is ever written to.
-use super::{Library, LibraryError, lock};
+use super::{Library, LibraryError, State, lock, loudness};
 use crate::model::{Correction, FileText, TrackId};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// What becomes of one field of the songs that are corrected.
@@ -74,6 +75,37 @@ pub struct Corrected {
     /// The album the first of the songs is on now (its album key), so that a page
     /// of the album they were on can follow them.
     pub album_key: Option<u64>,
+    /// The albums that are gone by it, each with the one its songs are on now (their
+    /// keys, old and new): what is kept elsewhere under an album's key (a pin) follows
+    /// by this, as by `library::OpenReport::album_keys_changed`.
+    pub album_keys_changed: Vec<(u64, u64)>,
+}
+
+/// Which albums are gone after songs went to others (`moved`: the album of each song
+/// before and after), each with the one that most of its songs went to.
+fn albums_followed(state: &State, mut moved: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    if moved.is_empty() {
+        return moved;
+    }
+    moved.sort_unstable();
+    let mut followed: Vec<((u64, u64), usize)> = Vec::new();
+    for songs in moved.chunk_by(|a, b| a == b) {
+        let (went, count) = (songs[0], songs.len());
+        match followed.last_mut() {
+            Some((other, most)) if other.0 == went.0 => {
+                if count > *most {
+                    (*other, *most) = (went, count);
+                }
+            }
+            _ => followed.push((went, count)),
+        }
+    }
+    let there: HashSet<u64> = state.tracks.values().map(|e| e.track.album_key).collect();
+    followed
+        .into_iter()
+        .map(|(went, _)| went)
+        .filter(|(before, _)| !there.contains(before))
+        .collect()
 }
 
 impl Library {
@@ -119,13 +151,14 @@ impl Library {
             return Ok(Corrected {
                 before: Vec::new(),
                 album_key: album_key(self),
+                album_keys_changed: Vec::new(),
             });
         }
         let rows: Vec<(TrackId, Correction)> = wanted
             .iter()
             .map(|(id, _, after)| (*id, after.clone()))
             .collect();
-        self.write_corrections(&rows)?;
+        let album_keys_changed = self.write_corrections(&rows)?;
         tracing::info!(songs = rows.len(), "details corrected in the library");
         Ok(Corrected {
             before: wanted
@@ -133,28 +166,48 @@ impl Library {
                 .map(|(id, before, _)| (id, before))
                 .collect(),
             album_key: album_key(self),
+            album_keys_changed,
         })
     }
 
     /// Takes corrections back: each song has the correction it had before
-    /// (`Corrected::before`). Blocking.
-    pub fn restore_corrections(&self, corrected: &Corrected) -> Result<(), LibraryError> {
+    /// (`Corrected::before`). Tells which albums are gone by that, as
+    /// `Corrected::album_keys_changed`. Blocking.
+    pub fn restore_corrections(
+        &self,
+        corrected: &Corrected,
+    ) -> Result<Vec<(u64, u64)>, LibraryError> {
         self.write_corrections(&corrected.before)
     }
 
-    /// Writes corrections to the database, and lays them over the songs in memory.
-    fn write_corrections(&self, rows: &[(TrackId, Correction)]) -> Result<(), LibraryError> {
-        let flags = lock(&self.inner.db).set_corrections(rows)?;
-        {
+    /// Writes corrections to the database, and lays them over the songs in memory. The
+    /// albums that songs came to or left by it are to be measured again (see
+    /// `loudness::forget_albums`). Tells which albums are gone.
+    fn write_corrections(
+        &self,
+        rows: &[(TrackId, Correction)],
+    ) -> Result<Vec<(u64, u64)>, LibraryError> {
+        let changed = {
+            let mut db = lock(&self.inner.db);
+            let flags = db.set_corrections(rows)?;
             let mut state = lock(&self.inner.state);
+            let mut moved: Vec<(u64, u64)> = Vec::new();
             for ((id, correction), flag) in rows.iter().zip(flags) {
-                if flag.is_some() {
-                    state.set_correction(*id, Some(correction.clone()), flag);
+                let before = state.tracks.get(id).map(|entry| entry.track.album_key);
+                if flag.is_some()
+                    && let Some(before) = before
+                    && let Some(now) = state.set_correction(*id, Some(correction.clone()), flag)
+                    && before != now.album_key
+                {
+                    moved.push((before, now.album_key));
                 }
             }
-        }
+            let albums: HashSet<u64> = moved.iter().flat_map(|(a, b)| [*a, *b]).collect();
+            loudness::forget_albums(&mut db, &mut state, &albums);
+            albums_followed(&state, moved)
+        };
         self.inner.publish();
-        Ok(())
+        Ok(changed)
     }
 }
 

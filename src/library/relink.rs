@@ -9,7 +9,7 @@
 //! moved (the same sound at the start is not enough to be sure), one that was encoded
 //! anew, a song bought again in another format. Nothing is linked without the
 //! listener.
-use super::{Library, LibraryError, lock, note_merged, scan};
+use super::{Library, LibraryError, lock, loudness, note_merged, scan};
 use crate::model::{Track, TrackId};
 use crate::storage::db::AbsorbUndo;
 use std::collections::HashSet;
@@ -273,7 +273,9 @@ impl Library {
             note_merged(&self.inner, gone, to);
             let mut state = lock(&self.inner.state);
             state.remove(gone);
-            state.insert_stored(row);
+            let mut albums = HashSet::new();
+            loudness::insert_merged(&mut state, row, &mut albums);
+            loudness::forget_albums(&mut db, &mut state, &albums);
             undo
         };
         self.inner.reload_playlists();
@@ -323,8 +325,10 @@ impl Library {
                 note_merged(&self.inner, relinked.gone, back.track.id);
             }
             let mut state = lock(&self.inner.state);
-            state.insert_stored(back);
-            state.insert_stored(kept);
+            let mut albums = HashSet::new();
+            loudness::insert_merged(&mut state, back, &mut albums);
+            loudness::insert_merged(&mut state, kept, &mut albums);
+            loudness::forget_albums(&mut db, &mut state, &albums);
         }
         self.inner.reload_playlists();
         self.inner.publish();

@@ -6,6 +6,7 @@
 //! What was changed can be taken back from the notice that says it. The same window
 //! on a desk and on a phone.
 use super::{AppEvent, Nav, OneumApp, Toast, ToastAction, theme};
+use crate::app::settings::{Pin, Settings};
 use crate::i18n::Strings;
 use crate::library::correct::{Change, Corrected, FieldChange};
 use crate::model::{FileText, Track, TrackId};
@@ -128,6 +129,40 @@ struct Line {
     title: String,
     /// What changes: the field's name, what it says now, what it will say.
     changes: Vec<(&'static str, String, String)>,
+}
+
+/// A correction that was made, for the notice that takes it back.
+pub(super) struct Done {
+    corrected: Corrected,
+    /// The pins as they were and as they became, where a pinned album is another one
+    /// by the correction.
+    pins: Option<(Vec<Pin>, Vec<Pin>)>,
+}
+
+impl Done {
+    /// A pinned album that is gone by the correction is pinned as the one its songs
+    /// are on now.
+    fn new(corrected: Corrected, settings: &mut Settings) -> Self {
+        let before = settings.pinned.clone();
+        let pins = settings
+            .follow_album_keys(&corrected.album_keys_changed)
+            .then(|| (before, settings.pinned.clone()));
+        Self { corrected, pins }
+    }
+
+    /// The correction was taken back, and the albums `changed` are gone by that. The
+    /// pins are what they were before the correction, if they were left alone since
+    /// (two that had become one album are two again); else each follows its album.
+    fn pins_undone(&self, changed: &[(u64, u64)], settings: &mut Settings) {
+        match &self.pins {
+            Some((before, after)) if settings.pinned == *after => {
+                settings.pinned.clone_from(before);
+            }
+            _ => {
+                settings.follow_album_keys(changed);
+            }
+        }
+    }
 }
 
 /// The window while it is open.
@@ -319,9 +354,10 @@ impl OneumApp {
         {
             self.go(Nav::Album(now));
         }
-        let done = Arc::new(done);
+        let songs = done.before.len();
+        let done = Arc::new(Done::new(done, &mut self.settings));
         self.toast = Some(Toast {
-            text: self.lang.corrected(done.before.len()),
+            text: self.lang.corrected(songs),
             warning: false,
             action: Some((
                 self.s().undo.into(),
@@ -341,9 +377,9 @@ impl OneumApp {
     }
 
     /// Takes a correction back: the button of [`Self::corrected`]'s notice.
-    pub(super) fn undo_correction(&mut self, done: Arc<Corrected>) {
+    pub(super) fn undo_correction(&mut self, done: Arc<Done>) {
         self.edit(move |library| {
-            let result = library.restore_corrections(&done);
+            let result = library.restore_corrections(&done.corrected);
             Some(AppEvent::CorrectionUndone(done, result))
         });
     }
@@ -351,11 +387,14 @@ impl OneumApp {
     /// A correction was taken back, or could not be (it is offered again).
     pub(super) fn correction_undone(
         &mut self,
-        done: Arc<Corrected>,
-        result: Result<(), crate::library::LibraryError>,
+        done: Arc<Done>,
+        result: Result<Vec<(u64, u64)>, crate::library::LibraryError>,
     ) {
         match result {
-            Ok(()) => self.info_toast(self.s().correct_undone),
+            Ok(changed) => {
+                done.pins_undone(&changed, &mut self.settings);
+                self.info_toast(self.s().correct_undone);
+            }
             Err(error) => {
                 tracing::warn!("a correction could not be taken back: {error}");
                 self.toast = Some(Toast {
@@ -689,6 +728,38 @@ mod tests {
             from_album: None,
             shown: Vec::new(),
         }
+    }
+
+    /// The pins follow the albums on a correction and on its way back, also where two
+    /// pinned albums become one by it.
+    #[test]
+    fn pins_follow_a_correction_and_its_undo() {
+        let corrected = || Corrected {
+            before: Vec::new(),
+            album_key: Some(9),
+            album_keys_changed: vec![(1, 9), (2, 9)],
+        };
+        let pins = vec![Pin::Album(1), Pin::Artist("Band".into()), Pin::Album(2)];
+        let mut settings = Settings {
+            pinned: pins.clone(),
+            ..Settings::default()
+        };
+        let done = Done::new(corrected(), &mut settings);
+        assert_eq!(settings.pinned[0], Pin::Album(9));
+        assert_eq!(settings.pinned[2], Pin::Album(9));
+        done.pins_undone(&[(9, 1)], &mut settings);
+        assert_eq!(settings.pinned, pins);
+        // Pinned otherwise meanwhile, that stays: the album is followed by its key.
+        let done = Done::new(corrected(), &mut settings);
+        settings.pinned = vec![Pin::Album(9), Pin::Album(5)];
+        done.pins_undone(&[(9, 1)], &mut settings);
+        assert_eq!(settings.pinned, [Pin::Album(1), Pin::Album(5)]);
+        // A correction that takes no pinned album along leaves the pins alone.
+        settings.pinned = vec![Pin::Album(5)];
+        let done = Done::new(corrected(), &mut settings);
+        assert!(done.pins.is_none());
+        done.pins_undone(&[(9, 1)], &mut settings);
+        assert_eq!(settings.pinned, [Pin::Album(5)]);
     }
 
     #[test]

@@ -1624,12 +1624,9 @@ impl OneumApp {
         let library = self.core.library.clone();
         let status = library.loudness_status();
         let [waiting, measured, _] = self.counted("loudness", |snapshot| {
-            let (mut waiting, mut measured) = (0usize, 0usize);
-            for track in &snapshot.tracks {
-                measured += usize::from(track.measured.is_some());
-                waiting += usize::from(track.available && track.wants_measuring());
-            }
-            [waiting, measured, 0]
+            let measured = snapshot.tracks.iter().filter(|t| t.measured.is_some());
+            let waiting = crate::library::songs_to_measure(&snapshot.tracks);
+            [waiting, measured.count(), 0]
         });
         let text = if status.running {
             self.lang

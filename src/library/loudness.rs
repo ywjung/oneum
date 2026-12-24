@@ -7,11 +7,12 @@
 //! album mode keeps the level differences between its tracks; its results are stored
 //! together or not at all. Tracks of albums that are partly tagged, and of "albums"
 //! too large to be one (a folder of loose files), are measured one by one.
-use super::{Inner, lock};
+use super::{Inner, State, lock};
 use crate::audio::loudness::{Measurement, gain_db, integrated, measure_file};
 use crate::audio::{PlaybackError, PlaybackErrorKind};
-use crate::model::{ReplayGainTags, TrackId};
-use std::collections::HashMap;
+use crate::model::{ReplayGainTags, Track, TrackId};
+use crate::storage::db::{Db, StoredTrack};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,6 +84,8 @@ struct Job {
 struct Group {
     /// The jobs are all the tracks of an album: it gets album values too.
     album: bool,
+    /// The album the jobs' tracks were on when the run was planned.
+    album_key: u64,
     jobs: Vec<Job>,
 }
 
@@ -117,8 +120,8 @@ fn plan(tracks: impl Iterator<Item = Candidate>) -> Vec<Group> {
         let Some(tracks) = albums.remove(&key) else {
             continue;
         };
-        // The songs `Track::wants_measuring` counts as waiting, and no others: what
-        // the settings say is waiting is what a run measures.
+        // The songs `songs_to_measure` counts as waiting, and no others: what the
+        // settings say is waiting is what a run measures.
         let wanting = |t: &Candidate| t.available && !t.tagged && !t.measured;
         if !tracks.iter().any(wanting) {
             continue;
@@ -134,21 +137,126 @@ fn plan(tracks: impl Iterator<Item = Candidate>) -> Vec<Group> {
                 .map(|t| t.job)
                 .collect();
             if whole {
-                groups.push(Group { album: true, jobs });
+                groups.push(Group {
+                    album: true,
+                    album_key: key,
+                    jobs,
+                });
             } else {
                 groups.extend(jobs.into_iter().map(|job| Group {
                     album: false,
+                    album_key: key,
                     jobs: vec![job],
                 }));
             }
         } else {
             groups.extend(tracks.into_iter().filter(wanting).map(|t| Group {
                 album: false,
+                album_key: key,
                 jobs: vec![t.job],
             }));
         }
     }
     groups
+}
+
+/// The albums that have something measured but no one value for the album as a whole
+/// (a correction put a song on another album: see [`forget_albums`]), and that can be
+/// measured as one: by key, with how many of their songs were measured. An album that
+/// cannot have a value (a file that cannot be read, tags that give some of the gains) is
+/// not among them, or every run would measure it again.
+fn albums_to_measure_again(tracks: &[Arc<Track>]) -> HashMap<u64, usize> {
+    let mut gains: HashMap<u64, Option<f32>> = HashMap::new();
+    let mut again: HashMap<u64, (usize, usize)> = HashMap::new();
+    for track in tracks {
+        if let Some(measured) = track.measured {
+            let gain = measured.album_gain_db;
+            let first = *gains.entry(track.album_key).or_insert(gain);
+            if gain.is_none() || gain != first {
+                again.insert(track.album_key, (0, 0));
+            }
+        }
+    }
+    if again.is_empty() {
+        return HashMap::new();
+    }
+    for track in tracks {
+        let Some((songs, measured)) = again.get_mut(&track.album_key) else {
+            continue;
+        };
+        let tags = &track.replaygain;
+        if !track.available
+            || track.unmeasurable
+            || tags.track_gain_db.is_some()
+            || tags.album_gain_db.is_some()
+        {
+            again.remove(&track.album_key);
+            continue;
+        }
+        *songs += 1;
+        *measured += usize::from(track.measured.is_some());
+    }
+    again
+        .into_iter()
+        .filter(|(_, (songs, _))| *songs <= ALBUM_TRACK_LIMIT)
+        .map(|(key, (_, measured))| (key, measured))
+        .collect()
+}
+
+/// How many of these songs (the library's) a measuring run would find to measure: those
+/// that were not measured yet, and those of albums that are to be measured again.
+pub fn songs_to_measure(tracks: &[Arc<Track>]) -> usize {
+    let new = tracks
+        .iter()
+        .filter(|track| track.available && track.wants_measuring())
+        .count();
+    new + albums_to_measure_again(tracks).values().sum::<usize>()
+}
+
+/// Lets go of what the albums `keys` were measured to be as a whole: other songs are on
+/// them than were (a correction put a song on another album), and their songs would play
+/// at the levels of two albums. What was measured of each song stays. The next run
+/// measures these albums again (see [`albums_to_measure_again`]).
+pub(super) fn forget_albums(db: &mut Db, state: &mut State, keys: &HashSet<u64>) {
+    if keys.is_empty() {
+        return;
+    }
+    let ids: Vec<TrackId> = state
+        .tracks
+        .values()
+        .map(|entry| &entry.track)
+        .filter(|track| {
+            keys.contains(&track.album_key)
+                && track.measured.is_some_and(|m| m.album_gain_db.is_some())
+        })
+        .map(|track| track.id)
+        .collect();
+    if let Err(err) = db.forget_album_loudness(&ids) {
+        tracing::warn!(%err, "could not let go of the measured loudness of changed albums");
+        return;
+    }
+    for id in ids {
+        state.update(id, |track| {
+            if let Some(measured) = track.measured.as_mut() {
+                (measured.album_gain_db, measured.album_peak) = (None, None);
+            }
+        });
+    }
+}
+
+/// Puts a row in the library's memory that another one was taken into, or that was given
+/// back what it had before that. What was corrected of the other song may have come or
+/// gone with it, and put the song on another album: both albums are added to `albums`,
+/// for [`forget_albums`] once all such rows are in.
+pub(super) fn insert_merged(state: &mut State, row: StoredTrack, albums: &mut HashSet<u64>) {
+    let id = row.track.id;
+    let before = state.tracks.get(&id).map(|entry| entry.track.album_key);
+    let now = state.insert_stored(row).album_key;
+    if let Some(before) = before
+        && before != now
+    {
+        albums.extend([before, now]);
+    }
 }
 
 /// The values to store for a group from what was measured (`None` = could not be).
@@ -179,19 +287,38 @@ fn values_of(album: bool, measured: &[Option<Measurement>]) -> Vec<Option<Replay
 }
 
 impl Inner {
+    /// [`forget_albums`], for a caller that holds neither lock.
+    pub(super) fn forget_albums(&self, keys: &HashSet<u64>) {
+        if !keys.is_empty() {
+            let mut db = lock(&self.db);
+            forget_albums(&mut db, &mut lock(&self.state), keys);
+        }
+    }
+
     /// Stores the results of a group and shows them. A track whose file changed since
-    /// the run was planned (or that is gone) is left out.
-    fn commit_loudness(&self, jobs: &[Job], values: Vec<Option<ReplayGainTags>>) {
+    /// the run was planned (or that is gone) is left out. Where one is on another album
+    /// by now (it was corrected meanwhile), what was measured of the album as a whole is
+    /// of none that there is: the songs get their own values only.
+    fn commit_loudness(&self, group: &Group, values: Vec<Option<ReplayGainTags>>) {
+        let jobs = &group.jobs;
         let stored: Vec<TrackId> = {
             let mut db = lock(&self.db);
             let rows: Vec<(TrackId, i64, u64, ReplayGainTags)> = {
                 let state = lock(&self.state);
+                let regrouped = jobs.iter().any(|job| {
+                    let now = state.tracks.get(&job.id).map(|entry| entry.track.album_key);
+                    now.is_some_and(|key| key != group.album_key)
+                });
                 jobs.iter()
                     .zip(values)
                     .filter_map(|(job, values)| {
                         let current = &state.tracks.get(&job.id)?.track;
+                        let mut values = values?;
+                        if regrouped {
+                            (values.album_gain_db, values.album_peak) = (None, None);
+                        }
                         (current.mtime_ns == job.mtime_ns && current.file_size == job.file_size)
-                            .then_some((job.id, job.mtime_ns, job.file_size, values?))
+                            .then_some((job.id, job.mtime_ns, job.file_size, values))
                     })
                     .collect()
             };
@@ -239,6 +366,7 @@ impl Inner {
     pub(crate) fn run_loudness(&self) {
         let groups = {
             let snapshot = self.snapshot();
+            let again = albums_to_measure_again(&snapshot.tracks);
             plan(snapshot.tracks.iter().map(|t| Candidate {
                 job: Job {
                     id: t.id,
@@ -255,7 +383,8 @@ impl Inner {
                 // One that could not be read (in this run of the app, as it is now) is
                 // left alone like one that was measured: trying again would read it,
                 // and its whole album with it, for nothing.
-                measured: t.measured.is_some() || t.unmeasurable,
+                measured: (t.measured.is_some() || t.unmeasurable)
+                    && !again.contains_key(&t.album_key),
             }))
         };
         let work: Vec<(usize, usize)> = groups
@@ -309,7 +438,7 @@ impl Inner {
                         job.done.fetch_add(1, Ordering::Relaxed);
                         match finished {
                             Some(all) => {
-                                self.commit_loudness(&group.jobs, values_of(group.album, &all));
+                                self.commit_loudness(group, values_of(group.album, &all));
                             }
                             None => self.notify(),
                         }
@@ -420,6 +549,120 @@ mod tests {
     fn untagged_albums_are_measured_as_a_whole() {
         let groups = plan([candidate(1, 10), candidate(2, 10), candidate(3, 20)].into_iter());
         assert_eq!(ids(&groups), [(true, vec![1, 2]), (true, vec![3])]);
+    }
+
+    /// A song is put on another album while the album it was on is being measured: what
+    /// comes of it is no album's that there is, and each song gets its own value only.
+    #[test]
+    fn an_album_that_changed_while_it_was_measured_gets_no_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library, _) = super::super::Library::open(super::super::LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .unwrap();
+        let inner = &library.inner;
+        let rows: Vec<StoredTrack> = [1, 2]
+            .map(|n| {
+                let mut track = crate::model::test_track(n);
+                track.root_id = None;
+                StoredTrack {
+                    track,
+                    compilation: false,
+                    art_from_folder: false,
+                    correction: None,
+                }
+            })
+            .into();
+        let ids = lock(&inner.db).upsert_tracks(&rows).unwrap();
+        for id in &ids {
+            let row = lock(&inner.db).get_track(*id).unwrap().unwrap();
+            lock(&inner.state).insert_stored(row);
+        }
+        let album_key = rows[0].track.album_key;
+        let group = Group {
+            album: true,
+            album_key,
+            jobs: ids
+                .iter()
+                .zip(&rows)
+                .map(|(id, row)| Job {
+                    id: *id,
+                    path: row.track.path.clone(),
+                    mtime_ns: row.track.mtime_ns,
+                    file_size: row.track.file_size,
+                })
+                .collect(),
+        };
+        let values = || {
+            let gains = ReplayGainTags {
+                track_gain_db: Some(-3.0),
+                track_peak: Some(0.5),
+                album_gain_db: Some(-4.0),
+                album_peak: Some(0.6),
+            };
+            vec![Some(gains); 2]
+        };
+        let album_gains = || {
+            ids.iter()
+                .map(|id| library.track(*id).unwrap().measured.unwrap())
+                .map(|measured| (measured.track_gain_db, measured.album_gain_db))
+                .collect::<Vec<_>>()
+        };
+        inner.commit_loudness(&group, values());
+        assert_eq!(album_gains(), [(Some(-3.0), Some(-4.0)); 2]);
+        lock(&inner.state).update(ids[1], |track| track.album_key = album_key + 1);
+        inner.commit_loudness(&group, values());
+        assert_eq!(album_gains(), [(Some(-3.0), None); 2]);
+    }
+
+    /// An album has one value for all its songs: where they have none or several (a
+    /// correction made one album of songs of two), it is measured again as a whole, and
+    /// only where that can give it one.
+    #[test]
+    fn an_album_without_one_value_of_its_own_is_measured_again() {
+        let song = |id: TrackId, album_key: u64, album_gain_db: Option<f32>| {
+            let mut track = crate::model::test_track(id);
+            track.album_key = album_key;
+            track.replaygain = ReplayGainTags::default();
+            track.measured = Some(ReplayGainTags {
+                track_gain_db: Some(-3.0),
+                album_gain_db,
+                ..ReplayGainTags::default()
+            });
+            track
+        };
+        let again = |tracks: &[Track]| {
+            let tracks: Vec<Arc<Track>> = tracks.iter().cloned().map(Arc::new).collect();
+            let mut found: Vec<(u64, usize)> =
+                albums_to_measure_again(&tracks).into_iter().collect();
+            found.sort_unstable();
+            (found, songs_to_measure(&tracks))
+        };
+        // Measured as the albums they are: nothing to do.
+        let whole = [song(1, 10, Some(-4.0)), song(2, 10, Some(-4.0))];
+        assert_eq!(again(&whole), (vec![], 0));
+        // Without a value, with one that not all of them have, with two.
+        let mut lacking = [
+            song(1, 10, None),
+            song(2, 20, Some(-4.0)),
+            song(3, 20, None),
+            song(4, 30, Some(-4.0)),
+            song(5, 30, Some(-5.0)),
+        ];
+        assert_eq!(again(&lacking), (vec![(10, 1), (20, 2), (30, 2)], 5));
+        // Where one of them cannot be measured, is not there or is tagged, the album as
+        // a whole gets no value: measuring it would never end.
+        lacking[0].unmeasurable = true;
+        lacking[1].available = false;
+        lacking[3].replaygain.album_gain_db = Some(-6.0);
+        assert_eq!(again(&lacking), (vec![], 0));
+        // Nor does a folder of more loose files than an album has.
+        let many: Vec<Track> = (0..=ALBUM_TRACK_LIMIT)
+            .map(|n| song(n as TrackId, 10, None))
+            .collect();
+        assert_eq!(again(&many), (vec![], 0));
+        assert_eq!(again(&many[1..]).1, ALBUM_TRACK_LIMIT);
     }
 
     #[test]

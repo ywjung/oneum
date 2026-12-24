@@ -485,7 +485,7 @@ enum ToastAction {
     /// Takes back a link the listener made between a missing song and a file.
     UndoRelink(std::sync::Arc<crate::library::relink::Relinked>),
     /// Takes back what was corrected of songs' album details.
-    UndoCorrection(std::sync::Arc<crate::library::correct::Corrected>),
+    UndoCorrection(std::sync::Arc<correct::Done>),
 }
 
 /// Results of background work started by the UI.
@@ -500,11 +500,9 @@ enum AppEvent {
     DuplicatesFound(Vec<crate::library::duplicates::Group>),
     /// Songs' album details were corrected (or could not be).
     Corrected(Result<Box<crate::library::correct::Corrected>, LibraryError>),
-    /// A correction was taken back (or could not be).
-    CorrectionUndone(
-        Arc<crate::library::correct::Corrected>,
-        Result<(), LibraryError>,
-    ),
+    /// A correction was taken back (with the albums that are gone by that: their keys,
+    /// and those of the albums their songs are on now), or could not be.
+    CorrectionUndone(Arc<correct::Done>, Result<Vec<(u64, u64)>, LibraryError>),
     /// A copy was taken out of the library (or could not be).
     Folded(Result<Box<crate::library::relink::Relinked>, LibraryError>),
     /// A link was taken back (or could not be).
@@ -4361,12 +4359,7 @@ impl OneumApp {
             "done": loudness.done,
             "failed": loudness.failed,
             "measured": self.snapshot.tracks.iter().filter(|t| t.measured.is_some()).count(),
-            "waiting": self
-                .snapshot
-                .tracks
-                .iter()
-                .filter(|t| t.available && t.wants_measuring())
-                .count(),
+            "waiting": crate::library::songs_to_measure(&self.snapshot.tracks),
         });
         let check = self.core.library.check_status();
         let checked: Vec<_> = self

@@ -39,12 +39,12 @@ mod watch;
 pub use art::ArtImage;
 pub use check::CheckStatus;
 pub use ident::{album_key, disc_of, fnv1a64};
-pub use loudness::LoudnessStatus;
+pub use loudness::{LoudnessStatus, songs_to_measure};
 pub use search::{PreparedQuery, has_hangul, normalize, typed_keys};
 pub use snapshot::{Album, Artist, LibrarySnapshot, SortKey};
 
 use crate::model::{Correction, FileText, Track, TrackId};
-use crate::storage::db::{DB_FILE_NAME, Db, DbError, StoredTrack};
+use crate::storage::db::{CorrectedAlbum, DB_FILE_NAME, Db, DbError, StoredTrack};
 use crate::storage::settings::write_chosen;
 use art::ArtCache;
 use scan::{Counters, FolderArt, ScanQueue, ScannedFile};
@@ -968,9 +968,25 @@ fn plain_text(verbatim: &str) -> Option<String> {
     (names.is_empty() || names.split('\\').all(means_the_same)).then_some(plain)
 }
 
+/// The keys of the albums that songs are shown on by a correction (see
+/// `model::Correction`), by song: they are made as the song comes into memory, and are
+/// not in the database.
+fn corrected_album_keys(db: &Db) -> rusqlite::Result<HashMap<TrackId, u64>> {
+    let tracks = db.tracks_on_corrected_albums()?;
+    let key = |(id, path, album, album_artist, compilation): &CorrectedAlbum| {
+        (*id, album_key(album, album_artist, *compilation, path))
+    };
+    Ok(tracks.iter().map(key).collect())
+}
+
 /// Gives every track that names no album artist the album key of the path it has now
-/// (see `ident::album_key`), and tells which keys became which.
-fn rekey_albums(db: &mut Db) -> rusqlite::Result<Vec<(u64, u64)>> {
+/// (see `ident::album_key`), and tells which keys became which. `corrected`: the
+/// [`corrected_album_keys`] from before the paths changed; those that are others now
+/// are told as well.
+fn rekey_albums(
+    db: &mut Db,
+    corrected: &HashMap<TrackId, u64>,
+) -> rusqlite::Result<Vec<(u64, u64)>> {
     let mut changed: Vec<(TrackId, u64)> = Vec::new();
     let mut keys: Vec<(u64, u64)> = Vec::new();
     for (id, path, album, compilation, before) in db.tracks_without_album_artist()? {
@@ -982,6 +998,15 @@ fn rekey_albums(db: &mut Db) -> rusqlite::Result<Vec<(u64, u64)>> {
     }
     if !changed.is_empty() {
         db.set_album_keys(&changed)?;
+    }
+    if !corrected.is_empty() {
+        for (id, now) in corrected_album_keys(db)? {
+            if let Some(&before) = corrected.get(&id)
+                && before != now
+            {
+                keys.push((before, now));
+            }
+        }
     }
     keys.sort_unstable();
     keys.dedup();
@@ -2049,6 +2074,16 @@ impl Library {
             Ok(false) => {}
             Err(err) => tracing::warn!(%err, "could not check the kind of the sound prints"),
         }
+        // (Asked before the paths are changed, where they may be: the keys of now cannot
+        // be made any more after that.)
+        let corrected_albums = if home.is_some() || !moved_folders.is_empty() {
+            corrected_album_keys(&db).unwrap_or_else(|error| {
+                tracing::warn!("the corrected albums' keys could not be read: {error}");
+                HashMap::new()
+            })
+        } else {
+            HashMap::new()
+        };
         let mut paths_moved = false;
         if let Some(home) = home {
             let moved = db.follow_home(home, SHEETS_READ_KEY)?;
@@ -2081,7 +2116,7 @@ impl Library {
         // or its tags changed) would have the key of the new path and stand apart
         // from the album it belongs to.
         let album_keys_changed = if paths_moved {
-            rekey_albums(&mut db).unwrap_or_else(|error| {
+            rekey_albums(&mut db, &corrected_albums).unwrap_or_else(|error| {
                 tracing::warn!("the albums' keys could not follow the moved paths: {error}");
                 Vec::new()
             })
@@ -2484,6 +2519,7 @@ impl Library {
             sounds.differ(gone, there)
         });
         sounds.keep_made(&[]);
+        let mut albums = HashSet::new();
         for (gone, keep) in pairs {
             if self.inner.shutdown.load(Ordering::Relaxed) {
                 break;
@@ -2494,13 +2530,14 @@ impl Library {
                     note_merged(&self.inner, gone, keep);
                     let mut state = lock(&self.inner.state);
                     state.remove(gone);
-                    state.insert_stored(row);
+                    loudness::insert_merged(&mut state, row, &mut albums);
                     handed += 1;
                 }
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "could not hand a song over to its copy"),
             }
         }
+        self.inner.forget_albums(&albums);
         if handed > 0 {
             tracing::info!(
                 handed,

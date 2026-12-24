@@ -5,9 +5,10 @@
 #[path = "library_support.rs"]
 mod support;
 
+use oneum::app::settings::{Pin, Settings};
 use oneum::library::correct::{Change, FieldChange};
 use oneum::library::duplicates::Kinship;
-use oneum::library::{Library, LibraryError};
+use oneum::library::{Library, LibraryError, LibraryPaths};
 use oneum::model::{Correction, Track};
 use std::fs;
 use std::sync::Arc;
@@ -37,6 +38,13 @@ fn set_album(album: &str) -> Change {
 fn measure(library: &Library) {
     assert!(library.measure_loudness(), "a run starts");
     assert!(library.wait_for_loudness(TIMEOUT), "the run ends in time");
+}
+
+/// What was measured of a song: its own gain, and its album's.
+fn gains(library: &Library, title: &str) -> (Option<f32>, Option<f32>) {
+    by_title(library, title)
+        .measured
+        .map_or((None, None), |m| (m.track_gain_db, m.album_gain_db))
 }
 
 /// What the files hold, byte for byte: nothing of the library's corrections may
@@ -443,6 +451,80 @@ fn a_copy_hands_its_corrections_over_only_where_the_files_agree() {
     assert_eq!(library.track(same.id).expect("stays").album, "Ablum");
 }
 
+/// Albums whose songs become others by a correction have no album gain any more until
+/// they are measured again; what was measured of each song stays, and so do the other
+/// albums. Taking the correction back does the same.
+#[test]
+fn albums_that_a_correction_changes_are_measured_again() {
+    let env = TestEnv::new();
+    let music = env.music();
+    for (file, period, title, album) in [
+        ("a/1.wav", 40, "One", "Greatest Hits"),
+        ("b/2.wav", 8, "Two", "Greatest Hitz"),
+        ("b/3.wav", 20, "Three", "Greatest Hitz"),
+        ("c/4.wav", 40, "Four", "Another"),
+    ] {
+        let info = [("INAM", title), ("IART", "Band"), ("IPRD", album)];
+        write_wav_of(&music.join(file), 3_000, period, &info);
+    }
+    let (library, _) = env.open_scanned();
+    measure(&library);
+    let titles = ["One", "Two", "Three", "Four"];
+    let before = titles.map(|title| gains(&library, title));
+    assert!(
+        before
+            .iter()
+            .all(|(song, album)| song.is_some() && album.is_some())
+    );
+    assert_ne!(before[0].1, before[1].1, "two albums, two gains");
+    assert_eq!(before[1].1, before[2].1);
+
+    // "Two" joins the album of "One": both albums are others than were measured.
+    let (one, two) = (by_title(&library, "One"), by_title(&library, "Two"));
+    let join = Change {
+        album: FieldChange::Set("Greatest Hits".into()),
+        album_artist: FieldChange::Set("Band".into()),
+        ..Change::default()
+    };
+    let done = library
+        .correct(&[one.id, two.id], &join)
+        .expect("corrected");
+    let not_measured = |library: &Library| {
+        for (title, (song, album)) in titles.into_iter().zip(before) {
+            let of_album = if title == "Four" { album } else { None };
+            assert_eq!(gains(library, title), (song, of_album), "{title}");
+        }
+    };
+    not_measured(&library);
+    // (Nor after the app is started again.)
+    library.shutdown();
+    drop(library);
+    let library = env.open();
+    not_measured(&library);
+
+    measure(&library);
+    assert_eq!(
+        library.loudness_status().total,
+        3,
+        "the two albums, no more"
+    );
+    let joined = gains(&library, "One").1;
+    assert!(joined.is_some());
+    assert_eq!(gains(&library, "Two").1, joined, "one album, one gain");
+    assert_eq!(
+        gains(&library, "Three").1,
+        before[2].0,
+        "alone on its album"
+    );
+    measure(&library);
+    assert_eq!(library.loudness_status().total, 0, "nothing is left to do");
+
+    library.restore_corrections(&done).expect("taken back");
+    not_measured(&library);
+    measure(&library);
+    assert_eq!(titles.map(|title| gains(&library, title)), before);
+}
+
 /// A copy that is taken out and put back has what was measured and checked of it.
 #[test]
 fn what_was_measured_of_a_copy_comes_back_with_it() {
@@ -469,4 +551,92 @@ fn what_was_measured_of_a_copy_comes_back_with_it() {
     let library = env.open();
     let back = library.track(copy.id).expect("there");
     assert_eq!((back.measured, back.check), (copy.measured, copy.check));
+}
+
+/// An album the listener corrected the title of, whose songs name no album artist, is
+/// told apart by its folder. When that folder gets another path (an iPhone app that is
+/// updated), what was kept under the album's key is told which key it has now.
+#[test]
+fn a_corrected_album_is_followed_when_the_container_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = |home: &std::path::Path| LibraryPaths {
+        data_dir: home.join("Library/data"),
+        cache_dir: home.join("Library/cache"),
+    };
+    let before = dir.path().join("Application/A");
+    let music = before.join("Documents");
+    write_tagged_wav(&music.join("Album/one.wav"), 1_000, "One", "Band", "Ablum");
+    let key_before = {
+        let (library, _) = Library::open_in_home(paths(&before), &before).unwrap();
+        library.add_folder(&music).unwrap();
+        wait_scan(&library);
+        let one = by_title(&library, "One");
+        library
+            .correct(&[one.id], &set_album("Album"))
+            .expect("corrected");
+        library.shutdown();
+        by_title(&library, "One").album_key
+    };
+    let after = dir.path().join("Application/B");
+    fs::rename(&before, &after).unwrap();
+    let (library, report) = Library::open_in_home(paths(&after), &after).unwrap();
+    let one = by_title(&library, "One");
+    assert_eq!(one.album, "Album");
+    assert_ne!(one.album_key, key_before, "the folder's path is in the key");
+    let changed = &report.album_keys_changed;
+    assert!(
+        changed.contains(&(key_before, one.album_key)),
+        "{changed:?}"
+    );
+}
+
+/// An album that a correction makes another one takes what is kept under its key (a pin)
+/// along, and so does the undo; an album that still has songs keeps it.
+#[test]
+fn a_corrected_album_takes_its_pin_along() {
+    let env = TestEnv::new();
+    let music = env.music();
+    for (file, title, album) in [
+        ("a/1.wav", "One", "Ablum"),
+        ("a/2.wav", "Two", "Ablum"),
+        ("a/3.wav", "Three", "Ablum"),
+        ("b/4.wav", "Four", "Album"),
+    ] {
+        write_tagged_wav(&music.join(file), 3_000, title, "Band", album);
+    }
+    let (library, _) = env.open_scanned();
+    let id = |title: &str| by_title(&library, title).id;
+    let key = |title: &str| by_title(&library, title).album_key;
+    let pinned = |key: u64| Settings {
+        pinned: vec![Pin::Album(key)],
+        ..Settings::default()
+    };
+    let old = key("One");
+
+    // One song of three goes: the album is there as before.
+    let done = library.correct(&[id("One")], &set_album("Else")).unwrap();
+    assert_eq!(done.album_keys_changed, []);
+    let changed = library.restore_corrections(&done).expect("taken back");
+    assert_eq!(key("One"), old);
+    // (The album the song had to itself is gone again.)
+    assert_eq!(changed, [(done.album_key.unwrap(), old)]);
+
+    // All of them go, two to one album and one to another: the pin goes with the two.
+    let done = library.correct(&[id("One")], &set_album("Else")).unwrap();
+    let rest = library
+        .correct(&[id("Two"), id("Three")], &set_album("Album"))
+        .unwrap();
+    assert_eq!(rest.album_keys_changed, [(old, key("Two"))]);
+    let mut settings = pinned(old);
+    assert!(settings.follow_album_keys(&rest.album_keys_changed));
+    assert_eq!(settings.pinned, [Pin::Album(key("Three"))]);
+    let changed = library.restore_corrections(&rest).expect("taken back");
+    assert_eq!(key("Two"), old);
+    library.restore_corrections(&done).expect("taken back");
+
+    // (Both albums lie in folders of their own and name no album artist: each has a key
+    // of its own, and the one that "Two" and "Three" made is gone.)
+    let mut settings = pinned(rest.album_key.unwrap());
+    assert!(settings.follow_album_keys(&changed));
+    assert_eq!(settings.pinned, [Pin::Album(old)]);
 }

@@ -608,6 +608,10 @@ type SqlResult<T> = rusqlite::Result<T>;
 /// whether it is of a compilation, and the key it has.
 pub type FolderKeyed = (TrackId, PathBuf, String, bool, u64);
 
+/// A track the listener put on another album: its id, its path, the album's title and
+/// artist as they are shown, and whether it is of a compilation.
+pub type CorrectedAlbum = (TrackId, PathBuf, String, String, bool);
+
 impl Db {
     /// Opens (creating or upgrading as needed) the database at `path`.
     pub fn open(path: &Path) -> Result<Opened, DbError> {
@@ -1697,6 +1701,25 @@ impl Db {
         self.conn.execute("DELETE FROM loudness", [])
     }
 
+    /// Forgets what was measured of the albums of these tracks as a whole; what was
+    /// measured of each track itself stays.
+    pub fn forget_album_loudness(&mut self, ids: &[TrackId]) -> SqlResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE loudness SET m_album_gain = NULL, m_album_peak = NULL \
+                 WHERE track_id = ?1",
+            )?;
+            for id in ids {
+                stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()
+    }
+
     /// Merges what another player knew about songs, in one transaction: the higher
     /// play count, the later last play, the earlier date added, loved songs become
     /// favourites, and a rating is taken for a song that has none here. Rows are
@@ -2122,6 +2145,27 @@ impl Db {
                 row.get(2)?,
                 row.get(3)?,
                 row.get::<_, i64>(4)?.cast_unsigned(),
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// The tracks of which the listener corrected the album or the album artist: the key
+    /// of the album they are shown on is made of what was corrected, and is not in the
+    /// database. With what it is made of.
+    pub fn tracks_on_corrected_albums(&self) -> SqlResult<Vec<CorrectedAlbum>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, COALESCE(fix_album, album), \
+                 COALESCE(fix_album_artist, album_artist), compilation FROM tracks \
+             WHERE fix_album IS NOT NULL OR fix_album_artist IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                blob_to_path(row.get(1)?),
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
             ))
         })?;
         rows.collect()

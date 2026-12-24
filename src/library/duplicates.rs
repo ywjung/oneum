@@ -4,9 +4,9 @@
 //! take a copy out of the library. Taking one out hands what was done with it to the
 //! one that stays, and can be taken back; no music file is touched.
 use super::relink::Relinked;
-use super::{Library, LibraryError, cue, lock, note_merged, scan};
+use super::{Library, LibraryError, cue, lock, loudness, note_merged, scan};
 use crate::model::{Track, TrackId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The most groups that are listed (the first ones, by artist and title).
@@ -275,7 +275,9 @@ impl Library {
             note_merged(&self.inner, gone, keep);
             let mut state = lock(&self.inner.state);
             state.remove(gone);
-            state.insert_stored(row);
+            let mut albums = HashSet::new();
+            loudness::insert_merged(&mut state, row, &mut albums);
+            loudness::forget_albums(&mut db, &mut state, &albums);
             lock(&self.inner.removed).insert(song.path.clone());
             undo
         };
