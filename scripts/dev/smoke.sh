@@ -335,8 +335,8 @@ PY
 echo "== type-ahead, remaining time, drag and drop"
 ui 'click 60 99' 'wait 400' 'click 400 93' 'wait 300' 'text here' 'wait 300' 'dump ta.json' 'wait 1200' \
    'click 810 743' 'wait 400' 'dump rt1.json' 'click 810 743' 'wait 400' 'dump rt2.json' \
-   'dump dd0.json' 'drag 400 125 100 399' 'wait 700' 'dump dd1.json' 'drag 400 157 1118 20' 'wait 600' 'dump dd2.json' \
-   'click 100 399' 'wait 500' 'dump dd3.json' 'drag 400 132 400 175' 'wait 700' 'dump dd4.json' \
+   'dump dd0.json' 'drag 400 125 100 429' 'wait 700' 'dump dd1.json' 'drag 400 157 1118 20' 'wait 600' 'dump dd2.json' \
+   'click 100 429' 'wait 500' 'dump dd3.json' 'drag 400 132 400 175' 'wait 700' 'dump dd4.json' \
    'menu playlist_rename' 'wait 600' 'key A cmd' 'text 드라이브' 'wait 200' 'key Enter' 'wait 600' 'dump pm1.json' \
    'menu playlist_delete' 'wait 500' 'dump pm2.json' 'key Escape' 'wait 400' 'dump pm3.json' 'click 60 99' 'wait 300'
 check ta.json 'd["selected_titles"] == ["Here Comes the Sun"]' "typing letters jumps to the song"
@@ -528,6 +528,11 @@ check he1.json 'd["correction_editing"][1] == 3 and d["correction"]["applied"] =
 check he2.json 'd["correction_editing"] is None and d["correction"]["profiles"][-1][1] == 3 and d["correction"]["selected"] == d["correction"]["profiles"][-1][0] == d["correction"]["applied"]' "saved, it is one of the user's own profiles, selected and applied"
 check he3.json 'd["correction_editing"][1] == 1 and len(d["correction"]["profiles"]) == 2' "another is begun…"
 check he4.json 'd["correction_editing"] is None and len(d["correction"]["profiles"]) == 2 and d["correction"]["profiles"][-1][1] == 3 and d["correction"]["selected"] == d["correction"]["profiles"][-1][0]' "…and given up: the saved one is as it was, and selected again"
+# Another sound setting that is changed meanwhile leaves what is edited to be heard.
+ui 'menu correction_edit_new' 'wait 300' 'menu correction_edit_band 105 -4.5 0.7' 'wait 300' 'menu crossfeed Medium' 'wait 400' 'dump hs1.json' \
+   'menu correction_edit_cancel' 'wait 300' 'menu crossfeed Off' 'wait 300' 'dump hs2.json'
+check hs1.json 'd["crossfeed"] == "Medium" and d["correction_editing"] is not None and d["correction"]["applied"] == d["correction_editing"][0]' "crossfeed changed while a correction is edited: the edited one is still heard"
+check hs2.json 'd["crossfeed"] == "Off" and d["correction"]["applied"] == d["correction"]["selected"]' "…and the saved one again once the edit is given up"
 # Settings does not close under an edit that is not saved (Escape, a click beside the
 # sheet): closing ends the edit, and a stray key must not cost the bands that were set.
 ui 'menu settings' 'wait 500' 'menu correction_edit_new' 'wait 300' 'key Escape' 'wait 300' 'click 100 600' 'wait 300' 'dump hx1.json' \
@@ -902,10 +907,30 @@ x, y, w, h = json.load(open(sys.argv[1]))["toast_button"]
 print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/co4.json")" 'wait 1500' 'click 200 20' 'wait 200' 'key a cmd' 'text album:"smoke hits"' 'wait 500' 'dump co5.json' \
    'click 200 20' 'wait 100' 'key Escape' 'wait 300'
 check co1.json 'len(d["correct"]["songs"]) == 4 and d["correct"]["album"]["text"] == "Greatest Hits" and d["correct"]["changed"] == 0' "Song ▸ Correct Album Details opens for the four chosen songs, nothing changed yet"
-check co2.json 'd["correct"]["changed"] == 4 and d["correct"]["lines"][0]["changes"] == [["Greatest Hits", "Smoke Hits"], ["—", "2"]]' "…every song is shown with what will change"
+check co2.json 'd["correct"]["changed"] == 4 and d["correct"]["lines"][0]["changes"] == [["Greatest Hits", "Smoke Hits"], ["", "2"]]' "…every song is shown with what will change"
 check co3.json 'd["correct"] is None and "4" in (d["toast"] or "")' "…applied, and the notice says how many"
 check co4.json 'd["rows"] == 4' "…the songs are found under the corrected album"
 check co5.json 'd["rows"] == 0' "the notice's Undo gives them what they had"
+# On the page of an album: renamed there, the page stays and is the renamed album's.
+ui 'menu go_first_album' 'wait 500' 'dump cp0.json' 'click 400 330' 'wait 200' 'key a cmd' 'wait 300' 'menu song_correct' 'wait 600' \
+   'menu correct set album Renamed Here' 'wait 500' 'dump cp1.json'
+press_in correct apply
+ui 'wait 1500' 'dump cp2.json'
+ui "$(python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))["toast_button"]
+print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/cp2.json")" 'wait 1500' 'dump cp3.json' 'menu go_songs' 'wait 300'
+check cp1.json 'd["correct"]["changed"] == len(d["correct"]["songs"]) == d["rows"]' "on an album's page the songs of the album are corrected…"
+if python3 - "$PROFILE/cp0.json" "$PROFILE/cp2.json" "$PROFILE/cp3.json" <<'PY'
+import json, sys
+before, renamed, undone = (json.load(open(path)) for path in sys.argv[1:4])
+assert before["nav"].startswith("Album("), before["nav"]
+assert renamed["nav"].startswith("Album(") and renamed["nav"] != before["nav"], renamed["nav"]
+assert renamed["first_rows"] == before["first_rows"], renamed["first_rows"]
+assert undone["nav"] == before["nav"] and undone["first_rows"] == before["first_rows"], undone["nav"]
+PY
+then echo "  ok   …the page stays open as the renamed album's, and Undo makes it the old one's again"
+else echo "  FAIL the album's page did not follow"; exit 1
+fi
 [ "$(files_sum)" = "$files_before" ] && echo "  ok   the files are as they were" || { echo "  FAIL a music file changed"; exit 1; }
 rm -rf "$DUP"
 ui 'quit'

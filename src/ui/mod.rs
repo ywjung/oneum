@@ -3826,7 +3826,12 @@ impl OneumApp {
                     ));
                 }
                 automation::AppStep::Dump(target) => {
-                    let _ = std::fs::write(&target, self.state_json(ctx).to_string());
+                    // (There whole or not at all, as a picture is: the script reads it as
+                    // soon as it is there.)
+                    let tmp = target.with_extension("part.json");
+                    if std::fs::write(&tmp, self.state_json(ctx).to_string()).is_ok() {
+                        let _ = std::fs::rename(&tmp, &target);
+                    }
                     self.perf.max_frame_ms = 0.0;
                     self.perf.max_rows_build_ms = 0.0;
                 }
@@ -4169,6 +4174,12 @@ impl OneumApp {
                         }
                         "stats_month" => {
                             self.stats_period = stats_view::Period::Month;
+                            continue;
+                        }
+                        "go_first_album" => {
+                            if let Some(album) = self.snapshot.albums().first() {
+                                self.go(Nav::Album(album.key));
+                            }
                             continue;
                         }
                         "pin_first_album" => {
