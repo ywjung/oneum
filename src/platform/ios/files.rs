@@ -287,6 +287,8 @@ fn bring(url: &NSURL, keep: Keep) -> Option<PathBuf> {
                         tracing::warn!("cannot make the folder for imported files: {error}")
                     })
                     .ok()?;
+                // (Until it has the name: another file may be brought in meanwhile.)
+                let _naming = crate::storage::files::naming();
                 let to =
                     crate::storage::files::free_name(&imported, path.file_name()?, Some(&path))
                         .inspect_err(|error| {

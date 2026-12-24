@@ -197,10 +197,12 @@ fn bring_in(
         if first_into {
             clear_leftovers(into);
         }
-        let to = free_name(into, name, Some(from))?;
-        if !to.exists() {
-            copy_whole(from, &to)?;
-        }
+        let there = free_name(into, name, Some(from))?;
+        let to = if there.exists() {
+            there
+        } else {
+            copy_beside(from, into, name)?
+        };
         told.files += 1;
         Ok(to)
     } else {
@@ -216,63 +218,86 @@ fn bring_in(
 /// stopped half-way left (it failed, or the app was ended while it copied) is not a
 /// song, and not a name taken either.
 pub fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
-    let part = unfinished(to);
-    let copying = Copying::begin(&part);
-    std::fs::copy(from, &part)
-        .and_then(|_| std::fs::rename(&part, to))
+    let copying = Copying::begin(&unfinished(to));
+    std::fs::copy(from, &copying.part)
+        .and_then(|_| std::fs::rename(&copying.part, to))
         .inspect_err(|_| copying.remove_what_it_wrote())
 }
 
+/// Copies the file `from` into `folder` as `name`, like [`copy_whole`], or under a
+/// name beside it ([`free_name`]) where another file has that one by the time the copy
+/// is whole: copying takes a while, and another file of the same name may have been
+/// brought in meanwhile. Where that was the same file, it is the one that is there.
+fn copy_beside(from: &Path, folder: &Path, name: &std::ffi::OsStr) -> io::Result<PathBuf> {
+    let copying = Copying::begin(&unfinished(&folder.join(name)));
+    std::fs::copy(from, &copying.part)
+        .and_then(|_| {
+            let _naming = naming();
+            let to = free_name(folder, name, Some(&copying.part))?;
+            if to.exists() {
+                copying.remove_what_it_wrote();
+            } else {
+                std::fs::rename(&copying.part, &to)?;
+            }
+            Ok(to)
+        })
+        .inspect_err(|_| copying.remove_what_it_wrote())
+}
+
+/// Held from looking for a free name ([`free_name`]) until the file has it: of two
+/// files brought in at the same time, only one is given a name.
+pub fn naming() -> std::sync::MutexGuard<'static, ()> {
+    static NAMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    NAMING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The hidden names (see [`unfinished`]) that copies of this process are being
-/// written under, each with how many copies: a file of such a name that none of them
-/// writes was left by a copy that was cut off. By the name alone, whatever the
-/// folder: one folder is reached by more than one spelling of its path, and a file
-/// that is being written must never be taken for a leftover. (So a leftover stays a
-/// little longer while a file of the same name is copied to another folder.)
-static COPYING: std::sync::Mutex<std::collections::BTreeMap<std::ffi::OsString, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// written under, each by one copy: a file of such a name that none of them writes was
+/// left by a copy that was cut off. By the name alone, whatever the folder: one folder
+/// is reached by more than one spelling of its path, and a file that is being written
+/// must never be taken for a leftover. (So a leftover stays a little longer while a
+/// file of the same name is copied to another folder.)
+static COPYING: std::sync::Mutex<std::collections::BTreeSet<std::ffi::OsString>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// A copy that is being written under a hidden name, for as long as this lives.
-struct Copying<'a> {
-    part: &'a Path,
+struct Copying {
+    /// Where it is written: a file of this copy alone.
+    part: PathBuf,
     name: std::ffi::OsString,
 }
 
-impl<'a> Copying<'a> {
-    /// Says that a copy is about to be written to `part`. What an earlier copy left
-    /// there goes first, unless another copy is being written under the name right
-    /// now: it may be a file that cannot be written (the copy of a read-only file is
-    /// read-only), and this copy would fail on it.
-    fn begin(part: &'a Path) -> Self {
-        let name = part.file_name().unwrap_or_default().to_os_string();
+impl Copying {
+    /// Says that a copy is about to be written to `part`, or, while another copy is
+    /// being written under that name, to another hidden name beside it. What an
+    /// earlier copy left there goes first: it may be a file that cannot be written
+    /// (the copy of a read-only file is read-only), and this copy would fail on it.
+    fn begin(part: &Path) -> Self {
+        let mut part = part.to_path_buf();
         let mut copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
-        let copies = copying.entry(name.clone()).or_default();
-        *copies += 1;
-        if *copies == 1 {
-            let _ = std::fs::remove_file(part);
-        }
+        let name = loop {
+            let name = part.file_name().unwrap_or_default().to_os_string();
+            if copying.insert(name.clone()) {
+                break name;
+            }
+            part = unfinished(&part);
+        };
+        let _ = std::fs::remove_file(&part);
         Self { part, name }
     }
 
-    /// After a copy that failed: nothing of it stays (unless another copy is being
-    /// written under the name, whose file it is as well).
+    /// After a copy that failed, or that is not needed: nothing of it stays.
     fn remove_what_it_wrote(&self) {
-        let copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
-        if copying.get(&self.name) == Some(&1) {
-            let _ = std::fs::remove_file(self.part);
-        }
+        let _ = std::fs::remove_file(&self.part);
     }
 }
 
-impl Drop for Copying<'_> {
+impl Drop for Copying {
     fn drop(&mut self) {
-        let mut copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(copies) = copying.get_mut(&self.name) {
-            *copies -= 1;
-            if *copies == 0 {
-                copying.remove(&self.name);
-            }
-        }
+        COPYING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.name);
     }
 }
 
@@ -303,7 +328,7 @@ fn clear_leftovers(folder: &Path) {
             continue;
         }
         let copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
-        if !copying.contains_key(&name) {
+        if !copying.contains(&name) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -666,9 +691,52 @@ mod tests {
             COPYING
                 .lock()
                 .unwrap()
-                .keys()
+                .iter()
                 .all(|name| Some(name.as_os_str()) != part.file_name())
         );
+    }
+
+    /// Different files of one name brought in at the same time ("Open in" for a second
+    /// one while the first is still being copied) are all there afterwards, whole and
+    /// under names of their own, and the same file twice is there once. (They were
+    /// written into one hidden file and given one name: a song was missing, and the
+    /// other could hold bytes of both.)
+    #[test]
+    fn files_of_one_name_brought_in_at_once_are_all_there() {
+        const AT_ONCE: usize = 4;
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..50 {
+            let inside = dir.path().join(format!("inside {round}"));
+            let ready = std::sync::Barrier::new(AT_ONCE);
+            let taken: Vec<(PathBuf, Vec<u8>)> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..AT_ONCE)
+                    .map(|n| {
+                        let from = dir.path().join(format!("from {round} {n}"));
+                        std::fs::create_dir_all(&from).unwrap();
+                        // (The last two bring in the same song, all of one length.)
+                        let song = vec![n.min(AT_ONCE - 2) as u8; 100_000];
+                        std::fs::write(from.join("01.mp3"), &song).unwrap();
+                        let (inside, ready) = (&inside, &ready);
+                        scope.spawn(move || {
+                            ready.wait();
+                            let to = take_in(&from.join("01.mp3"), inside).expect("brought in");
+                            (to, song)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for (to, song) in &taken {
+                assert!(std::fs::read(to).unwrap() == *song, "whole: {to:?}");
+            }
+            assert_eq!(taken[AT_ONCE - 2].0, taken[AT_ONCE - 1].0, "one song, once");
+            let mut names: Vec<String> = std::fs::read_dir(&inside)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["01 2.mp3", "01 3.mp3", "01.mp3"]);
+        }
     }
 
     /// A file that is copied whole has its name only when all of it is there, and a
