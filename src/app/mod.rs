@@ -54,6 +54,7 @@ pub struct Core {
     /// Settings the UI changed and has not handed to its writer yet (it waits a
     /// moment so that a slider on its way is not written at every step).
     unsaved_settings: Mutex<Option<Settings>>,
+    told_song: ToldSong,
 }
 
 impl Core {
@@ -97,11 +98,12 @@ impl Core {
     }
 
     /// What the system's Now Playing display should show.
-    pub fn now_playing_info(&self) -> Option<NowPlayingInfo> {
+    /// What the system's Now Playing display is to say, and of which song.
+    fn now_playing(&self) -> Option<(NowPlayingInfo, Arc<crate::model::Track>)> {
         let snap = self.player.snapshot();
         let current = snap.current?;
         let track = self.library.track(current.track_id)?;
-        Some(NowPlayingInfo {
+        let info = NowPlayingInfo {
             title: track.title.clone(),
             artist: track.artist.clone(),
             album: track.album.clone(),
@@ -117,7 +119,8 @@ impl Core {
                 .as_deref()
                 .map(|id| self.library.art_path(id))
                 .filter(|p| p.exists()),
-        })
+        };
+        Some((info, track))
     }
 
     /// Saves state and stops background work. Safe to call more than once.
@@ -184,6 +187,30 @@ fn update_media(info: Option<platform::nowplaying::NowPlayingInfo>) {
     }
 }
 
+/// The song as the system's Now Playing display was last told of it (none: it was told
+/// nothing, or that nothing plays).
+#[derive(Default)]
+struct ToldSong(Mutex<Option<Arc<crate::model::Track>>>);
+
+impl ToldSong {
+    fn song(&self) -> std::sync::MutexGuard<'_, Option<Arc<crate::model::Track>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The display is told of `song`.
+    fn tell(&self, song: Option<Arc<crate::model::Track>>) {
+        *self.song() = song;
+    }
+
+    /// Whether the display calls `song`, which plays, something else than it is called
+    /// now. (Not where it was told of another song: the player tells it of this one.)
+    fn is_out_of_date(&self, song: Option<&crate::model::Track>) -> bool {
+        is_called_otherwise(self.song().as_deref(), song)
+    }
+}
+
 /// Whether what the system's Now Playing display says of a song is out of date: `song` is
 /// the one that was there `before`, under another title, artist, album or cover.
 fn is_called_otherwise(
@@ -210,13 +237,14 @@ fn refresh_now_playing(core: &Arc<Core>) {
     // Now Playing slot: merely launching OnEum (with a restored, paused session) must not
     // take the media keys away from another app that is playing.
     static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let info = core.now_playing_info();
+    let (info, song) = core.now_playing().unzip();
     if info.as_ref().is_some_and(|i| i.playing) {
         ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if !ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    core.told_song.tell(song);
     // The home and lock screen widgets of an iPhone show the song too (Android's are
     // told by the Java side, where its media session is).
     #[cfg(target_os = "ios")]
@@ -516,7 +544,8 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .filter(|_| platform::CONTAINER_MOVES);
-    // Folders that were linked on a phone (used where they are): the right to read
+    // Folders that were linked (used where they are) on a phone, or by a Mac app in the
+    // sandbox: the right to read
     // them has to be there before the library looks into them, and one that was moved
     // since is followed to its new place.
     let linked = platform::files::restore_linked_folders(&paths.data_dir);
@@ -525,10 +554,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         .filter_map(|(was, now)| Some((was.clone(), now.clone()?)))
         .filter(|(was, now)| was != now)
         .collect();
-    let (library, open_report) = match &home {
-        Some(home) => Library::open_following(library_paths, home, &moved)?,
-        None => Library::open(library_paths)?,
-    };
+    let (library, open_report) = Library::open_following(library_paths, home.as_deref(), &moved)?;
 
     // Albums that are pinned by a key that has just become another (see the report).
     if settings.follow_album_keys(&open_report.album_keys_changed)
@@ -590,6 +616,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         player_thread: Mutex::new(Some(player_thread)),
         repaint: OnceLock::new(),
         unsaved_settings: Mutex::new(None),
+        told_song: ToldSong::default(),
     });
     let _ = core_slot.set(core.clone());
 
@@ -601,8 +628,9 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     let seen_removals = std::sync::atomic::AtomicU64::new(library.removals());
     // The system's Now Playing display is told by the player, when what it plays changes:
     // a song that is only called something else now (its details were corrected, its file
-    // read again) kept its old name there until the next one.
-    let shown = Mutex::new(None::<Arc<crate::model::Track>>);
+    // read again) kept its old name there until the next one. (Compared with what the
+    // display was told, whenever that was: a song that began does not notify the
+    // library, and was not known here when it was corrected.)
     library.set_notifier(Box::new(move || {
         notify_core.request_repaint();
         let removals = notify_core.library.removals();
@@ -612,11 +640,9 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         }
         let current = notify_core.player.snapshot().current;
         let song = current.and_then(|c| notify_core.library.snapshot().get(c.track_id).cloned());
-        let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
-        if is_called_otherwise(shown.as_deref(), song.as_deref()) {
+        if notify_core.told_song.is_out_of_date(song.as_deref()) {
             notify_core.player.send(Command::CurrentSongChanged);
         }
-        *shown = song;
     }));
     library.rescan();
     library.start_watching();
@@ -676,7 +702,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        delete_own_copies, is_called_otherwise, is_first_start, look_through_copies,
+        ToldSong, delete_own_copies, is_called_otherwise, is_first_start, look_through_copies,
         sweep_own_copies,
     };
     use crate::library::{Library, LibraryPaths};
@@ -706,6 +732,28 @@ mod tests {
         }));
         assert!(!is_called_otherwise(None, Some(&before)));
         assert!(!is_called_otherwise(Some(&before), None));
+    }
+
+    /// The song that plays is compared with what the display was told of it, and that is
+    /// told as the song begins. (It was compared with the song that played when the
+    /// library last changed: one that had begun since then, and was corrected while it
+    /// played, kept its old title on the lock screen.)
+    #[test]
+    fn a_song_that_began_after_the_library_changed_is_told_when_it_is_corrected() {
+        let (first, second) = (test_track(1), test_track(2));
+        let told = ToldSong::default();
+        assert!(!told.is_out_of_date(Some(&first)), "it was told nothing");
+        told.tell(Some(Arc::new(first)));
+        told.tell(Some(Arc::new(second.clone())));
+        assert!(!told.is_out_of_date(Some(&second)));
+        let mut corrected = second;
+        corrected.title = "Another".into();
+        assert!(told.is_out_of_date(Some(&corrected)));
+        // Told of it, there is nothing more to tell.
+        told.tell(Some(Arc::new(corrected.clone())));
+        assert!(!told.is_out_of_date(Some(&corrected)));
+        told.tell(None);
+        assert!(!told.is_out_of_date(Some(&corrected)));
     }
 
     /// What an earlier installation left for an iPhone's widgets is taken away when

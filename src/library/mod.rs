@@ -2092,10 +2092,10 @@ impl Library {
     /// known at its new place already) is left as it was.
     pub fn open_following(
         paths: LibraryPaths,
-        home: &Path,
+        home: Option<&Path>,
         moved: &[(PathBuf, PathBuf)],
     ) -> Result<(Arc<Library>, OpenReport), LibraryError> {
-        Self::open_with_home(paths, Some(home), moved)
+        Self::open_with_home(paths, home, moved)
     }
 
     fn open_with_home(

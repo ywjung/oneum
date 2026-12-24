@@ -490,10 +490,15 @@ struct Preload {
 enum OpenedAhead {
     /// The file, being read into memory.
     File(FileInMemory),
-    /// Without memory playback: the file as it is decoded, or why it could not be opened.
-    Decoder(Result<TrackDecoder, PlaybackError>),
-    /// Nothing: the file is not suited for memory playback or could not be opened, or
-    /// the thread that opened it ended without a word.
+    /// Without memory playback: the file as it is decoded.
+    Decoder(TrackDecoder),
+    /// A track of a media server that did not fit into memory beside the one that
+    /// plays: connected to. (In its turn it may fit.)
+    Remote(super::remote::RemoteFile),
+    /// It could not be opened, and why.
+    Failed(PlaybackError),
+    /// Nothing: the file opens and is not suited for memory playback (or not beside the
+    /// one that plays), or the thread that opened it ended without a word.
     Nothing,
 }
 
@@ -515,22 +520,28 @@ impl Preload {
                 }
                 // A failure is not reported from here: the track is opened again when
                 // its turn comes, and fails then if it is still unreadable.
-                let file = match crate::model::http_address(&target) {
+                let opened = match crate::model::http_address(&target) {
                     // A track of a media server: connected to, and loaded if it fits.
-                    Some(url) => super::remote::RemoteFile::open(url)
-                        .ok()
-                        .and_then(|file| file.into_memory(Budget::global()).ok()),
+                    Some(url) => super::remote::RemoteFile::open(url).map(|file| {
+                        file.into_memory(Budget::global())
+                            .map_or_else(OpenedAhead::Remote, OpenedAhead::File)
+                    }),
                     None if !memory => {
-                        let _ = tx.send(OpenedAhead::Decoder(TrackDecoder::open(&target)));
+                        let opened = TrackDecoder::open(&target);
+                        let _ = tx.send(match opened {
+                            Ok(decoder) => OpenedAhead::Decoder(decoder),
+                            Err(error) => OpenedAhead::Failed(error),
+                        });
                         return;
                     }
                     // A track of a CUE sheet loads the sheet's audio file.
                     None => {
                         let file = crate::library::cue::real_file(&target);
-                        FileInMemory::start(&file).ok().flatten()
+                        FileInMemory::start(&file)
+                            .map(|file| file.map_or(OpenedAhead::Nothing, OpenedAhead::File))
                     }
                 };
-                let _ = tx.send(file.map_or(OpenedAhead::Nothing, OpenedAhead::File));
+                let _ = tx.send(opened.unwrap_or_else(|e| OpenedAhead::Failed(map_file_error(&e))));
             })
             .ok()?;
         Some(Self {
@@ -552,18 +563,21 @@ impl Preload {
         self.come.is_some()
     }
 
-    /// Whether the file has been found not to open, by now.
-    fn has_failed(&mut self) -> bool {
-        self.has_come(Duration::ZERO) && matches!(self.come, Some(OpenedAhead::Decoder(Err(_))))
+    /// Whether it is known by now, and is not the file as it is going to be read: it
+    /// did not open, or it opened and was not kept open. What was so a whole track ago
+    /// says little of the time when it is needed.
+    fn is_to_be_tried_again(&mut self) -> bool {
+        self.has_come(Duration::ZERO)
+            && !matches!(
+                self.come,
+                Some(OpenedAhead::File(_) | OpenedAhead::Decoder(_))
+            )
     }
 
-    /// The file, if it has been opened by now and is suited for memory playback.
-    fn file(mut self) -> Option<FileInMemory> {
+    /// What came of it, if that is known by now.
+    fn by_now(mut self) -> Option<OpenedAhead> {
         self.has_come(Duration::ZERO);
-        match self.come {
-            Some(OpenedAhead::File(file)) => Some(file),
-            _ => None,
-        }
+        self.come
     }
 
     /// The decoder, or why there is none, as soon as that is known: a file that does
@@ -579,7 +593,8 @@ impl Preload {
             }
         }
         match self.come {
-            Some(OpenedAhead::Decoder(opened)) => Some(opened),
+            Some(OpenedAhead::Decoder(decoder)) => Some(Ok(decoder)),
+            Some(OpenedAhead::Failed(error)) => Some(Err(error)),
             _ => None,
         }
     }
@@ -599,12 +614,18 @@ impl Worker {
                 .preload
                 .take()
                 .filter(|p| p.path == req.path)
-                .and_then(Preload::file);
+                .and_then(Preload::by_now);
+            let (file, connected, failed) = match ahead {
+                Some(OpenedAhead::File(file)) => (Some(file), None, None),
+                Some(OpenedAhead::Remote(remote)) => (None, Some(remote), None),
+                Some(OpenedAhead::Failed(error)) => (None, None, Some(error)),
+                _ => (None, None, None),
+            };
             // What a feed before this one took into memory of this very track (it
             // was fed anew: a seek, the next round of a section, another setting)
             // is read on, and not asked of the server from its first byte again.
             let kept = || self.params.kept.get(&req.path);
-            return match ahead.or_else(kept) {
+            return match file.or_else(kept) {
                 Some(file) => {
                     self.current_load = Some(file.completion());
                     self.params.kept.set(self.params.epoch, &file);
@@ -613,8 +634,17 @@ impl Worker {
                 None => {
                     // (Another track: the room of the one before counts for it.)
                     self.params.kept.clear(self.params.epoch);
-                    let file =
-                        super::remote::RemoteFile::open(url).map_err(|e| map_file_error(&e))?;
+                    // (It was asked for just now and the server did not answer: it is
+                    // not asked again here, where the music would wait for that.)
+                    if let Some(error) = failed {
+                        return Err(error);
+                    }
+                    let file = match connected {
+                        Some(file) => file,
+                        None => {
+                            super::remote::RemoteFile::open(url).map_err(|e| map_file_error(&e))?
+                        }
+                    };
                     let (decoder, kept) =
                         TrackDecoder::open_remote_keeping(file, Budget::global())?;
                     self.current_load = kept.as_ref().map(FileInMemory::completion);
@@ -645,7 +675,12 @@ impl Worker {
             .preload
             .take()
             .filter(|p| p.path == req.path)
-            .and_then(Preload::file);
+            .and_then(Preload::by_now);
+        let (ahead, failed) = match ahead {
+            Some(OpenedAhead::File(file)) => (Some(file), None),
+            Some(OpenedAhead::Failed(error)) => (None, Some(error)),
+            _ => (None, None),
+        };
         // The same file as the track before (a CUE sheet's), or the one a feed
         // before this one has in memory of this very track (see above).
         let same_file = self
@@ -661,6 +696,9 @@ impl Worker {
                 // so that its room counts for this one.
                 self.current_file = None;
                 self.params.kept.clear(self.params.epoch);
+                if let Some(error) = failed {
+                    return Err(error);
+                }
                 FileInMemory::start(&real).map_err(|e| map_file_error(&e))?
             }
         };
@@ -835,8 +873,9 @@ impl Worker {
             match self.params.next.take() {
                 NextTrack::Track(req) => {
                     // What did not open ahead is tried once more now that its turn has
-                    // come: a share may have come back since.
-                    if self.preload.as_mut().is_some_and(Preload::has_failed) {
+                    // come: a share may have come back since. And a server that was
+                    // only connected to then may be gone now.
+                    if (self.preload.as_mut()).is_some_and(Preload::is_to_be_tried_again) {
                         self.preload = None;
                     }
                     return Some(req);
@@ -1307,8 +1346,13 @@ impl Worker {
                     Ok(false) if dec.holds_tail() => {
                         // DSD: the last frames depend on what follows. When that is
                         // DSD of the same kind, the two convert as one stream.
+                        // (Not when that is mixed with the end of this one: nothing
+                        // follows these frames then, and the file is waited for only
+                        // as `opens_in_time` says.)
                         let next = self.wait_next();
-                        let mut early = next.as_ref().map(|n| self.open_decoder(n));
+                        let mut early = (next.as_ref())
+                            .filter(|next| next.crossfade_ms == 0)
+                            .map(|next| self.open_decoder(next));
                         let following = match early.as_mut() {
                             Some(Ok(d)) => Some(d),
                             _ => None,
@@ -1866,21 +1910,7 @@ mod tests {
         // Three seconds of audio, so that the look-ahead certainly starts mid-track.
         let long = dir.path().join("long.wav");
         let frames: u32 = 44_100 * 3;
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&44_100u32.to_le_bytes());
-        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
-        wav.extend_from_slice(&4u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&(frames * 4).to_le_bytes());
-        wav.resize(wav.len() + frames as usize * 4, 0);
-        std::fs::write(&long, wav).expect("write");
+        write_long(&long, frames);
         let stuck = dir.path().join("stuck.wav");
         let made = std::process::Command::new("mkfifo")
             .arg(&stuck)
@@ -1940,12 +1970,47 @@ mod tests {
         );
     }
 
+    /// A song of `frames` frames, no two in a row alike.
+    fn write_long(to: &std::path::Path, frames: u32) {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 4).to_le_bytes());
+        for frame in 0..frames {
+            let sample = (frame % 16_000) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+            wav.extend_from_slice(&(-sample).to_le_bytes());
+        }
+        std::fs::write(to, wav).expect("write");
+    }
+
     /// The first song of these tests, mixed for 300 ms with the one at `next`, read as
     /// fast as it is decoded until the feed has ended or `frames` have come. Returns
     /// the samples and where each song began.
     fn mixed_with(next: PathBuf, frames: usize) -> (Vec<f32>, Vec<(u64, u64)>) {
+        mixed(fixture("gap_a.wav"), next, frames, usize::MAX)
+    }
+
+    /// [`mixed_with`] for the song at `first`, of which `at_once` samples are read every
+    /// millisecond.
+    fn mixed(
+        first: PathBuf,
+        next: PathBuf,
+        frames: usize,
+        at_once: usize,
+    ) -> (Vec<f32>, Vec<(u64, u64)>) {
         let (tx, rx) = channel();
         let mut p = params(1, tx);
+        p.first.path = first;
         p.next = NextSlot::new();
         assert!(p.next.set_after_and_then(
             1,
@@ -1963,7 +2028,7 @@ mod tests {
         let mut pcm = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while pcm.len() < frames * 2 {
-            let available = consumer.slots();
+            let available = consumer.slots().min(at_once);
             if available > 0 {
                 let chunk = consumer.read_chunk(available).expect("chunk");
                 let (a, b) = chunk.as_slices();
@@ -1993,12 +2058,61 @@ mod tests {
     }
 
     fn samples_of(name: &str) -> Vec<f32> {
-        let mut dec = TrackDecoder::open(&fixture(name)).expect("fixture opens");
+        samples_at(&fixture(name))
+    }
+
+    fn samples_at(path: &std::path::Path) -> Vec<f32> {
+        let mut dec = TrackDecoder::open(path).expect("fixture opens");
         let (mut all, mut buf) = (Vec::new(), Vec::new());
         while dec.next(&mut buf).expect("fixture decodes") {
             all.extend_from_slice(&buf);
         }
         all
+    }
+
+    /// The same where the next song is one of a media server that did not answer when it
+    /// was opened ahead, and takes the connection and says nothing when its turn comes.
+    /// (Only a file's failure was told apart from a song that is open: the song of a
+    /// server was asked for on the decode thread, with the end of this one in its
+    /// hands.)
+    #[test]
+    fn the_end_of_a_song_is_heard_while_the_server_of_the_next_one_does_not_answer() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = server.local_addr().expect("its address");
+        let (tx, asked) = channel();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for (number, stream) in server.incoming().enumerate() {
+                let Ok(stream) = stream else { return };
+                // (What is refused is closed without an answer.)
+                if number > 0 {
+                    held.push(stream);
+                }
+                if tx.send(number).is_err() {
+                    return;
+                }
+            }
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long = dir.path().join("long.wav");
+        write_long(&long, 44_100 * 3);
+        let song = samples_at(&long);
+        let mut limiter = PeakLimiter::new(44_100);
+        limiter.process(&[0.0; 8_820], &mut Vec::new());
+        let heard = song.len() - 2 * limiter.held_frames() as usize;
+        let since = Instant::now();
+        // (At about four times real time: the server is asked ahead, in the middle of
+        // the song.)
+        let next = format!("http://{address}/next.wav").into();
+        let (pcm, started) = mixed(long, next, heard / 2, 2 * 176);
+        assert!(pcm[..heard] == song[..heard], "the whole song as it is");
+        assert_eq!(started, vec![(1, 0)]);
+        // (A server that says nothing is given up after ten seconds.)
+        assert!(
+            since.elapsed() < Duration::from_secs(8),
+            "it was waited for"
+        );
+        assert_eq!(asked.try_iter().take(2).count(), 2, "asked ahead and again");
     }
 
     /// The end of a song that is held to be mixed with the next one is let go when the

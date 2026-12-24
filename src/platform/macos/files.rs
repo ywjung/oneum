@@ -406,10 +406,30 @@ fn reach_options() -> NSURLBookmarkResolutionOptions {
         | NSURLBookmarkResolutionOptions::WithoutMounting
 }
 
-/// Asks the system for the right to read a link again. Says where it is now and, if
-/// its bookmark has aged, a fresh one; `None` while it cannot be reached (a drive that
-/// is not plugged in, a share that is not mounted, a folder that was deleted).
-fn reach(link: &Link) -> Option<(PathBuf, Option<String>)> {
+/// What the system said of a link that it found (see [`reach`]).
+struct Answer {
+    /// Where what it leads to is now.
+    now: PathBuf,
+    /// A fresh bookmark, if the one the link has has aged.
+    fresh: Option<String>,
+    /// Whether it may be read there.
+    given: bool,
+}
+
+impl Answer {
+    /// Where what the link of `was` leads to is to be taken to be: at another place
+    /// only with the right to read it there. (Without it the library cannot follow the
+    /// folder. Kept under its new place all the same, the link would not tell of the
+    /// move again once the right is given, and the folder stayed out of reach.)
+    fn place(&self, was: &Path) -> Option<PathBuf> {
+        (self.given || self.now == was).then(|| self.now.clone())
+    }
+}
+
+/// Asks the system for the right to read a link again. `None` while it cannot be
+/// reached (a drive that is not plugged in, a share that is not mounted, a folder that
+/// was deleted).
+fn reach(link: &Link) -> Option<Answer> {
     let bytes = from_hex(&link.bookmark)?;
     let data = NSData::with_bytes(&bytes);
     let mut stale = objc2::runtime::Bool::NO;
@@ -449,7 +469,7 @@ fn reach(link: &Link) -> Option<(PathBuf, Option<String>)> {
     // (What stood for this link without the right, from a try before this one, goes.)
     reached.retain(|(path, url)| url.is_some() || *path != link.path);
     reached.push((link.path.clone(), given.then_some(url)));
-    Some((now, fresh))
+    Some(Answer { now, fresh, given })
 }
 
 /// Brings back the right to read what was handed to the app on earlier runs. Called
@@ -486,15 +506,15 @@ fn reach_and_keep(links: Vec<Link>) -> Vec<(PathBuf, Option<PathBuf>)> {
     let mut found = Vec::new();
     for (link, answer) in answers {
         let was = PathBuf::from(&link.path);
-        let now = answer.map(|(now, fresh)| {
+        let now = answer.and_then(|answer| {
+            let now = answer.place(&was);
             // What was moved is kept under its new place (the library follows a
             // folder).
-            let spelled = if now == was {
-                link.path.clone()
-            } else {
-                now.to_string_lossy().into_owned()
+            let spelled = match &now {
+                Some(now) if *now != was => now.to_string_lossy().into_owned(),
+                _ => link.path.clone(),
             };
-            changed |= note_place(&mut links, &link, &spelled, fresh);
+            changed |= note_place(&mut links, &link, &spelled, answer.fresh);
             for reached in lock(&REACHED).iter_mut() {
                 if reached.0 == link.path {
                     reached.0.clone_from(&spelled);
@@ -958,8 +978,26 @@ mod tests {
             }
             !goes
         });
-        let (now, _) = reached.expect("a folder of this Mac is reached");
-        assert_eq!(resolved(&now), resolved(dir.path()));
+        let answer = reached.expect("a folder of this Mac is reached");
+        assert_eq!(resolved(&answer.now), resolved(dir.path()));
+    }
+
+    /// A folder that was moved is told of only with the right to read it at its new
+    /// place: without it the library could not follow, and the move would be told of
+    /// once and no more.
+    #[test]
+    fn a_folder_that_may_not_be_read_is_not_told_as_moved() {
+        let was = Path::new("/Volumes/x/music");
+        let answer = |now: &str, given| Answer {
+            now: now.into(),
+            fresh: None,
+            given,
+        };
+        let (here, there) = ("/Volumes/x/music", "/Volumes/x/songs");
+        assert_eq!(answer(there, true).place(was), Some(there.into()));
+        assert_eq!(answer(there, false).place(was), None);
+        assert_eq!(answer(here, true).place(was), Some(here.into()));
+        assert_eq!(answer(here, false).place(was), Some(here.into()));
     }
 
     #[test]
