@@ -1731,6 +1731,40 @@ fn a_sheets_folder_renamed_only_in_its_letters_case_does_not_double_its_tracks()
     );
 }
 
+/// A file whose name changed only in the case of its letters and that got a CUE sheet,
+/// both between two scans: the sheet's tracks take its place as they do for a file that
+/// kept its name, and take over what was done with it. (On a disk that does not tell
+/// the names apart the old one still answered: the song stayed in the library beside
+/// its own tracks, for good.)
+#[test]
+fn a_file_renamed_in_its_letters_case_gives_way_to_its_new_sheet() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("live/image.wav"), 6000, "Whole", "IU", "Live");
+    write_tagged_wav(&music.join("other.wav"), 300, "Other", "Someone", "Else");
+    let (library, _) = env.open_scanned();
+    let whole = by_title(&library, "Whole");
+    library.set_favorite(&[whole.id], true).unwrap();
+
+    fs::rename(music.join("live/image.wav"), music.join("live/Image.wav")).unwrap();
+    if !music.join("live/image.wav").exists() {
+        // (Another file's name on this disk: a song that went, and one that came.)
+        return;
+    }
+    fs::write(
+        music.join("live/Image.cue"),
+        "PERFORMER \"IU\"\nTITLE \"Live\"\nFILE \"Image.wav\" WAVE\n\
+         \x20 TRACK 01 AUDIO\n    TITLE \"First\"\n    INDEX 01 00:00:00\n\
+         \x20 TRACK 02 AUDIO\n    TITLE \"Second\"\n    INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["First", "Other", "Second"]);
+    assert!(by_title(&library, "First").favorite && by_title(&library, "Second").favorite);
+    rescan(&library);
+    assert_eq!(titles(&library), ["First", "Other", "Second"]);
+}
+
 /// The same rename seen by the watcher while the app runs: it asks for the folder
 /// under both spellings (on a disk that does not tell them apart both are there).
 /// Scanned in part like that, the songs are still each one song.

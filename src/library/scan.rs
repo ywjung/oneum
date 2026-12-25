@@ -3012,6 +3012,37 @@ fn other_tracks_exist(
         .any(|path| super::cue::backing_file(path).is_file())
 }
 
+/// The known files that a sheet covers now, and that the library has under another
+/// spelling than the disk (letters in the other case, a composed letter in its other
+/// form: the file was renamed and got its sheet since the last scan), each with the
+/// tracks of the sheet. The old name still answers on such a disk: the file would be
+/// taken for one that is there and was not looked at, and stay beside the sheet's
+/// tracks for good.
+fn covered_under_another_spelling<'a>(
+    known: &'a HashMap<PathBuf, Known>,
+    walk: &'a WalkResult,
+) -> Vec<(&'a PathBuf, &'a Vec<PathBuf>)> {
+    let not_met: Vec<&PathBuf> = known
+        .keys()
+        .filter(|path| {
+            !walk.encountered.contains(*path)
+                && !walk.superseded.contains_key(*path)
+                && !walk.is_closed(path)
+        })
+        .collect();
+    if not_met.is_empty() || walk.covered.is_empty() {
+        return Vec::new();
+    }
+    let covered = Spellings::of(walk.covered.keys().map(PathBuf::as_path));
+    not_met
+        .into_iter()
+        .filter_map(|path| {
+            let now = covered.others_of(path).find(|now| same_file(path, now))?;
+            Some((path, walk.covered.get(now)?))
+        })
+        .collect()
+}
+
 /// Handles tracks whose files were not found, and records the scan. Only called
 /// after a walk that saw the whole scanned area.
 ///
@@ -3074,9 +3105,10 @@ fn finish_scan(
     // of it within the file, the file is there alone).
     let mut handovers: Vec<(TrackId, Vec<TrackId>)> = Vec::new();
     let mut outdone: HashSet<TrackId> = HashSet::new();
+    let respelled = covered_under_another_spelling(known, walk);
     {
         let state = lock(&inner.state);
-        for (path, replacements) in &walk.superseded {
+        for (path, replacements) in walk.superseded.iter().chain(respelled) {
             let Some(old) = known.get(path) else {
                 continue;
             };
