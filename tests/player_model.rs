@@ -1025,3 +1025,333 @@ fn an_output_that_ends_right_after_a_song_began_ends_in_that_song() {
     rig.send(Command::Play);
     check_the_next_song_goes_on(&rig);
 }
+
+// ----- nothing that is set while songs play moves them --------------------------------------
+
+/// A queue of coded songs, each of them once, as one line of frames: where each song
+/// begins on it when they are played one after the other by themselves.
+struct Line {
+    songs: Vec<(Coded, usize)>,
+    total: usize,
+}
+
+impl Line {
+    fn new(queue: &[TrackId], crossfade_secs: u8) -> Line {
+        let world = World::get();
+        let host = world.host();
+        let mut songs: Vec<(Coded, usize)> = Vec::new();
+        let mut total = 0;
+        for (n, id) in queue.iter().enumerate() {
+            let song = world.coded(*id).expect("a coded song");
+            if n > 0 {
+                let (one, other) = (&host.tracks[&queue[n - 1]], &host.tracks[id]);
+                let fade = (u64::from(crossfade_secs) * 1000)
+                    .min(one.duration_ms / 2)
+                    .min(other.duration_ms / 2);
+                if fade >= 500 && one.album_key != other.album_key {
+                    total -= fade as usize * RATE as usize / 1000;
+                }
+            }
+            songs.push((song, total));
+            total += song.len();
+        }
+        Line { songs, total }
+    }
+
+    /// Where on the line the frame `at` of the song `code` is, and in which song.
+    fn place(&self, code: u16, at: usize) -> Option<(usize, usize)> {
+        self.songs
+            .iter()
+            .position(|(song, _)| song.code == code && (song.from..song.to).contains(&at))
+            .map(|n| (n, self.songs[n].1 + at - self.songs[n].0.from))
+    }
+
+    /// The song that is on at the place `at` of the line (where two are mixed: the one
+    /// that begins).
+    fn song_at(&self, at: i64) -> usize {
+        let begun = |(_, from): &&(Coded, usize)| *from as i64 <= at;
+        self.songs.iter().take_while(begun).count().max(1) - 1
+    }
+}
+
+/// What was heard of a [`Line`], one feed after the other: how many frames there were
+/// of each, and the place on the line its first one is of, if anything of it can be
+/// told. Within a feed the line is gone along frame by frame, whatever was done to the
+/// sound meanwhile: that is checked here.
+fn feeds_on(line: &Line, rig: &Rig, story: &dyn Fn() -> String) -> Vec<(u16, usize, Option<i64>)> {
+    let audio = rig.audio.lock().expect("lock").clone();
+    audio
+        .iter()
+        .map(|(epoch, pcm)| {
+            let runs = runs_of(pcm);
+            let mut starts = runs.iter().map(|run| {
+                let (_, place) = line
+                    .place(run.code, run.from)
+                    .unwrap_or_else(|| panic!("{run:?} is not in the queue\n  {}", story()));
+                place as i64 - run.at as i64
+            });
+            let first = starts.next();
+            assert!(
+                starts.all(|start| Some(start) == first),
+                "feed {epoch} leaves the line: {runs:?}\n  {}",
+                story()
+            );
+            // (Of a feed that begins and ends within one block the rig cannot tell where
+            // in the block it was.)
+            let frames = pcm.len() / 2;
+            (*epoch, frames, first.filter(|_| frames > 600))
+        })
+        .collect()
+}
+
+/// Everything that may be set, switched on and off again, or edited in the queue behind
+/// the song that plays, at random moments of a few songs played one after the other:
+/// all of it is heard, once and in order, with the joints (gapless or crossfaded) where
+/// they belong. Where the feed has to be started over (another way of using the output),
+/// it goes on at the place the song was at when it was told.
+#[test]
+fn what_is_set_while_songs_play_moves_nothing() {
+    for_each_seed(16, nothing_moves);
+}
+
+fn nothing_moves(seed: u64) {
+    let world = World::get();
+    let mut rng = fastrand::Rng::with_seed(seed.wrapping_mul(0x9E37_79B9) ^ 0x5a5a);
+    let mut queue: Vec<TrackId> = (3..=10).chain(21..=24).collect();
+    rng.shuffle(&mut queue);
+    if rng.bool() {
+        // (The songs of an album, and the parts of a file, in their order.)
+        queue.retain(|id| ![5, 6, 21, 22, 23, 24].contains(id));
+        queue.truncate(2);
+        let at = rng.usize(..=2);
+        let album: &[TrackId] = if rng.bool() {
+            &[5, 6]
+        } else {
+            &[21, 22, 23, 24]
+        };
+        queue.splice(at..at, album.iter().copied());
+    }
+    queue.truncate(5);
+    let spare: TrackId = (3..=10).find(|id| !queue.contains(id)).expect("a song");
+    let crossfade = [0, 0, 1, 2, 4][rng.usize(..5)];
+    let line = Line::new(&queue, crossfade);
+    let config = PlayerConfig {
+        default_volume: 1.0,
+        crossfade_secs: crossfade,
+        ..Default::default()
+    };
+    let rig = Rig::start_from(world.host(), config, |_| {});
+    let mut said: Vec<String> = vec![format!("{queue:?}, crossfade {crossfade}")];
+    rig.send(play(&queue, 0));
+    /// What was told, and what the output was at (`(feed, frames)`) before and after.
+    struct Told {
+        before: (u16, u64),
+        after: (u16, u64),
+        there_and_back: bool,
+        /// The feed is started over for it, whatever else is the case.
+        starts_over: bool,
+    }
+    let mut told: Vec<Told> = Vec::new();
+    let (mut settings, mut mark, mut paused) = (OutputSettings::default(), 0f32, false);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        std::thread::sleep(Duration::from_millis(rng.u64(..60)));
+        let s = rig.player.snapshot();
+        if s.state == PlayState::Ended {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "it does not end: {s:?}\n  {}",
+            said.join("\n  ")
+        );
+        let before = rig.output.position();
+        let items = || s.queue.iter().map(|i| i.id).collect::<Vec<_>>();
+        let mut there_and_back = false;
+        let kind = rng.usize(..16);
+        let starts_over = kind <= 3;
+        let commands = match kind {
+            0 | 1 => {
+                settings.exclusive = !settings.exclusive;
+                vec![Command::SetOutput(settings)]
+            }
+            2 => vec![Command::SetOutputDevice(rng.bool().then(|| "dac".into()))],
+            3 => {
+                rig.signals.signal_invalidated();
+                Vec::new()
+            }
+            4 => {
+                there_and_back = true;
+                let mode = [RepeatMode::One, RepeatMode::All][rng.usize(..2)];
+                vec![
+                    Command::SetRepeat(mode),
+                    Command::SetRepeat(RepeatMode::Off),
+                ]
+            }
+            5 => {
+                there_and_back = true;
+                vec![
+                    Command::SetStopAfterCurrent(true),
+                    Command::SetStopAfterCurrent(false),
+                ]
+            }
+            6 => {
+                there_and_back = true;
+                let next_id = items().into_iter().max().unwrap_or(0) + 1;
+                vec![
+                    Command::PlayNext(vec![spare]),
+                    Command::RemoveItems((next_id..next_id + 200).collect()),
+                ]
+            }
+            7 => {
+                there_and_back = true;
+                vec![Command::SetShuffle(true), Command::SetShuffle(false)]
+            }
+            // (For a moment: while the sound is another one nothing can be told of it.)
+            8 => vec![Command::SetEq(some_eq(&mut rng))],
+            9 => vec![Command::SetCrossfeed(Crossfeed::Light)],
+            10 => vec![Command::SetCorrection(Some(builtin_profiles()[0].clone()))],
+            11 | 12 => vec![Command::SetVolume(rng.f32())],
+            13 => vec![
+                Command::SetResumeLongTracks(rng.bool()),
+                Command::CurrentSongChanged,
+            ],
+            // (Not in the last song: it may be over by now, and Play would start the
+            // queue that ended again.)
+            14 if s.queue_index.is_some_and(|at| at + 1 < queue.len()) => {
+                paused = true;
+                vec![Command::Pause]
+            }
+            _ => vec![Command::LibraryChanged, Command::SaveSession],
+        };
+        said.push(
+            format!(
+                "at {before:?} {:?} {:?}: {commands:?}",
+                s.state, s.queue_index
+            )
+            .chars()
+            .take(200)
+            .collect(),
+        );
+        for command in commands {
+            rig.send(command);
+        }
+        if paused && rng.u8(..3) > 0 {
+            paused = false;
+            rig.send(Command::Play);
+        }
+        std::thread::sleep(Duration::from_millis(rng.u64(..8)));
+        for command in [
+            Command::SetEq(EqSettings::default()),
+            Command::SetCrossfeed(Crossfeed::Off),
+            Command::SetCorrection(None),
+            Command::SetVolume(1.0),
+        ] {
+            rig.send(command);
+        }
+        // (Heard, once this is: it changes nothing while no gain is applied.)
+        mark += 0.001;
+        rig.send(Command::SetReplayGain(ReplayGainSettings {
+            preamp_db: mark,
+            ..Default::default()
+        }));
+        let heard = wait_for(&rig, Duration::from_secs(10), |s| {
+            s.replaygain.preamp_db == mark
+        });
+        assert!(heard.is_ok(), "no answer\n  {}", said.join("\n  "));
+        let after = rig.output.position();
+        told.push(Told {
+            before,
+            after,
+            there_and_back,
+            starts_over,
+        });
+    }
+    let story = || said.join("\n  ");
+    let feeds = feeds_on(&line, &rig, &story);
+    // Where on the line a frame of a feed was, as far as that is known: exactly, or not
+    // further on than this (a feed is not started over ahead of where the last one was).
+    let place = |(epoch, frames): (u16, u64)| {
+        let (_, _, start) = feeds.iter().find(|(of, ..)| *of == epoch)?;
+        start.map(|start| start + frames as i64)
+    };
+    let at_most = |(epoch, frames): (u16, u64)| {
+        let mut at = 0;
+        for (of, len, start) in &feeds {
+            at = start.unwrap_or(at);
+            if *of == epoch {
+                break;
+            }
+            at += *len as i64;
+        }
+        at + frames as i64
+    };
+    // A song that ended between "repeat this" and "do not" was repeated, rightly: such a
+    // run says nothing.
+    let in_between = told.iter().filter(|t| t.there_and_back).any(|t| {
+        // (A block may be under way, and what is told is told a moment later. And what
+        // is behind an unknown beginning may be some way less far on.)
+        let slack = if place(t.before).is_some() {
+            600
+        } else {
+            12_000
+        };
+        line.song_at(at_most(t.before) - slack) != line.song_at(at_most(t.after) + 1_200)
+    });
+    if in_between {
+        return;
+    }
+    assert_eq!(rig.host.plays(), queue, "each a play, once\n  {}", story());
+    let ran_dry = rig.ran_dry();
+    // (Of the block in which the output goes over to a new feed the rig does not keep
+    // what was still of the old one; and places are told in milliseconds.)
+    const LOST: i64 = 512;
+    const MS: i64 = 45;
+    // (An output that ends goes on for its fade behind the place that was taken then,
+    // and for the block that is under way.)
+    const FADE: i64 = 265 + 512;
+    let mut known: Option<(i64, usize, i64)> = None;
+    for (n, (epoch, frames, start)) in feeds.iter().enumerate() {
+        let Some(start) = *start else {
+            if let Some((_, since, joints)) = &mut known {
+                *since += frames;
+                *joints += 1;
+            }
+            continue;
+        };
+        if n == 0 {
+            assert_eq!(start, 0, "the first song begins later\n  {}", story());
+        }
+        if let Some((from, len, joints)) = known {
+            let end = from + len as i64;
+            assert!(
+                start <= end + (LOST + MS) * joints,
+                "feed {epoch} leaves out {} frames ({feeds:?})\n  {}",
+                start - end,
+                story()
+            );
+        }
+        // Where the feed before it was when this one was asked for.
+        let asked = told
+            .iter()
+            .filter(|t| n > 0 && t.starts_over && t.before.0 == feeds[n - 1].0)
+            .filter_map(|t| place(t.before))
+            .max();
+        if let Some(asked) = asked {
+            assert!(
+                start >= asked - MS - FADE,
+                "feed {epoch} goes back to {start}, it was at {asked} when it was told \
+                 ({feeds:?})\n  {}",
+                story()
+            );
+        }
+        known = Some((start, *frames, 1));
+    }
+    // (Where the output ran dry, the few frames it was faded with count twice.)
+    if let Some((_, frames, Some(start))) = feeds.last()
+        && ran_dry == 0
+    {
+        let end = start + *frames as i64;
+        assert_eq!(end, line.total as i64, "the end ({feeds:?})\n  {}", story());
+    }
+}
