@@ -104,8 +104,11 @@ const SHEETS_READ_KEY: &str = "cue_sheets_read";
 /// What is recorded of a CUE sheet whose tracks were read (see `Inner::sheets_read`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SheetRecord {
-    /// The sheet's modification time when it was read.
+    /// The sheet's modification time and size when it was read. (An earlier version
+    /// recorded no size: then the time alone tells.)
     mtime: i64,
+    #[serde(default)]
+    size: Option<u64>,
     /// The numbers of the tracks reading it gave: not every track of a sheet is one
     /// (those that start beyond the end of the audio are not). None: the file was taken
     /// in alone.
@@ -116,11 +119,23 @@ pub(crate) struct SheetRecord {
 }
 
 impl SheetRecord {
+    /// The record of a sheet and its audio file in these states, which gave `tracks`.
+    fn new(sheet: scan::Stamp, audio: scan::Stamp, tracks: Vec<u32>) -> Self {
+        SheetRecord {
+            mtime: sheet.mtime_ns,
+            size: Some(sheet.size),
+            tracks,
+            audio_mtime: audio.mtime_ns,
+            audio_size: audio.size,
+        }
+    }
+
     /// Whether the record was made of the sheet and its audio file as they are now.
-    fn is_of(&self, sheet_mtime: i64, audio_mtime: i64, audio_size: u64) -> bool {
-        self.mtime == sheet_mtime
-            && self.audio_mtime == audio_mtime
-            && self.audio_size == audio_size
+    fn is_of(&self, sheet: scan::Stamp, audio: scan::Stamp) -> bool {
+        self.mtime == sheet.mtime_ns
+            && self.size.is_none_or(|size| size == sheet.size)
+            && self.audio_mtime == audio.mtime_ns
+            && self.audio_size == audio.size
     }
 }
 
@@ -3203,12 +3218,8 @@ impl Library {
             // Individually registered: the check of such files goes by this record
             // (see `scan::check_loose_sheet`).
             if root_id.is_none() {
-                let record = SheetRecord {
-                    mtime: scan::mtime_ns(&sheet_meta),
-                    tracks: given,
-                    audio_mtime,
-                    audio_size: size,
-                };
+                let (sheet, audio) = (scan::Stamp::of(&sheet_meta), scan::Stamp::of(&audio_meta));
+                let record = SheetRecord::new(sheet, audio, given);
                 scan::record_sheets_read(
                     inner,
                     vec![(scan::sheet_key(&sheet_path), record, states)],

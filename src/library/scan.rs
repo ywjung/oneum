@@ -547,8 +547,8 @@ struct Work {
 /// A CUE sheet to read (see [`Work`]); `mtime_ns` of its `Work` is the audio file's.
 struct SheetWork {
     audio: PathBuf,
-    /// The sheet's own modification time, recorded once its tracks are in.
-    sheet_mtime: i64,
+    /// The state of the sheet itself, recorded once its tracks are in.
+    stamp: Stamp,
 }
 
 /// The key a sheet is recorded under (see `Inner::sheets_read`).
@@ -640,9 +640,9 @@ struct WalkResult {
     /// by its size.
     new_sizes: HashSet<u64>,
     /// The sheets whose audio file the walk examined (by `sheet_key`), as they were
-    /// then: (the sheet's modification time, its file's, that file's size). A record
-    /// that is of this state says which tracks the sheet has (see `finish_scan`).
-    sheet_states: HashMap<String, (i64, i64, u64)>,
+    /// then: the state of the sheet and that of its file. A record that is of this
+    /// state says which tracks the sheet has (see `finish_scan`).
+    sheet_states: HashMap<String, (Stamp, Stamp)>,
     /// The audio files of sheets that cannot be read just now, as (folder, size) keys
     /// (see `hold_sheet`): such a file is not taken in alone meanwhile.
     held: HashSet<u64>,
@@ -784,6 +784,22 @@ impl Skipped {
 
 /// Per-scan memo of the cover image found in each folder.
 pub(crate) type FolderArt = Mutex<HashMap<PathBuf, Option<String>>>;
+
+/// What tells whether a file is as it was: its modification time and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub(crate) mtime_ns: i64,
+    pub(crate) size: u64,
+}
+
+impl Stamp {
+    pub(crate) fn of(meta: &fs::Metadata) -> Self {
+        Stamp {
+            mtime_ns: mtime_ns(meta),
+            size: meta.len(),
+        }
+    }
+}
 
 pub(crate) fn mtime_ns(meta: &fs::Metadata) -> i64 {
     meta.modified()
@@ -1307,14 +1323,14 @@ fn walk_sheet(
         return true;
     }
     let audio_mtime = mtime_ns(&audio_meta);
-    let sheet_mtime = mtime_ns(&sheet_meta);
+    let (sheet_now, audio_now) = (Stamp::of(&sheet_meta), Stamp::of(&audio_meta));
     // Not every track of a sheet is one in the library: those that start beyond the end
     // of the audio are not. The record says how many reading it gave.
     result
         .sheet_states
-        .insert(key.clone(), (sheet_mtime, audio_mtime, size));
+        .insert(key.clone(), (sheet_now, audio_now));
     let record = lock(&inner.sheets_read).get(&key).cloned();
-    let as_read = record.filter(|r| r.is_of(sheet_mtime, audio_mtime, size));
+    let as_read = record.filter(|r| r.is_of(sheet_now, audio_now));
     // No track of it lies within its file (a sheet for a longer rip, or for another
     // disc): the file is taken in alone, as it was when the sheet was read.
     result.claimed.insert(audio.clone(), paths.clone());
@@ -1390,7 +1406,10 @@ fn walk_sheet(
         path: sheet_path.to_path_buf(),
         size,
         mtime_ns: audio_mtime,
-        sheet: Some(SheetWork { audio, sheet_mtime }),
+        sheet: Some(SheetWork {
+            audio,
+            stamp: sheet_now,
+        }),
     };
     work_tx.send(work).is_ok()
 }
@@ -2261,12 +2280,14 @@ fn read_worker(
                         .collect();
                     let done = Outcome::SheetRead {
                         key: sheet_key(&work.path),
-                        record: super::SheetRecord {
-                            mtime: sheet.sheet_mtime,
-                            tracks: taken,
-                            audio_mtime: work.mtime_ns,
-                            audio_size: work.size,
-                        },
+                        record: super::SheetRecord::new(
+                            sheet.stamp,
+                            Stamp {
+                                mtime_ns: work.mtime_ns,
+                                size: work.size,
+                            },
+                            taken,
+                        ),
                         tracks: states,
                     };
                     if out_tx.send(done).is_err() {
@@ -3184,10 +3205,10 @@ fn finish_scan(
         let records = lock(&inner.sheets_read);
         walk.sheet_states
             .iter()
-            .filter_map(|(key, &(sheet_mtime, audio_mtime, size))| {
+            .filter_map(|(key, &(sheet, audio))| {
                 let record = records.get(key)?;
                 record
-                    .is_of(sheet_mtime, audio_mtime, size)
+                    .is_of(sheet, audio)
                     .then(|| (key.clone(), record.tracks.clone()))
             })
             .collect()
@@ -3740,15 +3761,12 @@ fn check_loose_sheet(
     counters
         .files_done
         .fetch_add(tracks.len() as u64, Ordering::Relaxed);
-    let (size, audio_mtime, sheet_mtime) = (
-        audio_meta.len(),
-        mtime_ns(&audio_meta),
-        mtime_ns(&sheet_meta),
-    );
+    let (sheet_now, audio_now) = (Stamp::of(&sheet_meta), Stamp::of(&audio_meta));
+    let (size, audio_mtime) = (audio_now.size, audio_now.mtime_ns);
     let key = sheet_key(sheet_path);
     let record = lock(&inner.sheets_read)
         .get(&key)
-        .filter(|record| record.is_of(sheet_mtime, audio_mtime, size))
+        .filter(|record| record.is_of(sheet_now, audio_now))
         .cloned();
     // Read as it is, a sheet is read again only for the text of a track that the
     // reading gives (one it does not give would be no different for it), and not
@@ -3784,15 +3802,11 @@ fn check_loose_sheet(
             return;
         }
     };
-    let record = super::SheetRecord {
-        mtime: sheet_mtime,
-        tracks: read
-            .iter()
-            .filter_map(|file| super::cue::track_number(&file.path))
-            .collect(),
-        audio_mtime,
-        audio_size: size,
-    };
+    let given = read
+        .iter()
+        .filter_map(|file| super::cue::track_number(&file.path))
+        .collect();
+    let record = super::SheetRecord::new(sheet_now, audio_now, given);
     let mut read = read;
     let mut states = Vec::new();
     for track in tracks {

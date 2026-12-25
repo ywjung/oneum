@@ -6154,6 +6154,8 @@ fn sheet_model_run(seed: u64, steps: usize) {
         };
         2
     ];
+    // The times that a sheet took over from the one before it.
+    let mut kept_times = std::collections::HashSet::new();
     let mut locked = false;
     // Albums whose first sheet cannot be read for now: nothing of them changes then.
     let mut unreadable: [Option<Unreadable>; 2] = [None, None];
@@ -6223,12 +6225,19 @@ fn sheet_model_run(seed: u64, steps: usize) {
                         ModelSheet::Tracks(['T', 'Z'][which], tracks)
                     }
                 };
-                write_model_sheet(&sheet_paths[which], a, &sheet, roll(6) as usize);
-                if sheet != ModelSheet::None {
-                    // (Each with a time of its own: a sheet is known by it, and the clock
-                    // of a Windows disk stands still for as long as a scan or two take.)
-                    let at = Duration::from_secs(1_700_000_000 + step as u64);
-                    set_modified(&sheet_paths[which], std::time::SystemTime::UNIX_EPOCH + at);
+                let path = &sheet_paths[which];
+                let state = |meta: fs::Metadata| (meta.modified().unwrap(), meta.len());
+                let before = fs::metadata(path).ok().map(state);
+                write_model_sheet(path, a, &sheet, roll(6) as usize);
+                if let Some((_, size)) = fs::metadata(path).ok().map(state) {
+                    // Each with a time of its own (a sheet is known by it, and the clock of
+                    // a Windows disk stands still for as long as a scan or two take), or
+                    // with the time of the one before, once, where its size is another.
+                    let own = Duration::from_secs(1_700_000_000 + step as u64);
+                    let time = before
+                        .filter(|(time, was)| *was != size && kept_times.insert(*time))
+                        .map_or(std::time::UNIX_EPOCH + own, |(time, _)| time);
+                    set_modified(path, time);
                 }
                 log.push(format!("{step}: A{a} sheet {which} {sheet:?}"));
                 albums[a].sheets[which] = sheet;
@@ -6863,6 +6872,77 @@ fn a_sheets_folder_cover_is_regenerated() {
         assert!(library.load_art_rgba(&art_id, 96).is_none());
         wait_until("artwork regeneration", TIMEOUT, || path.is_file());
     }
+}
+
+/// A sheet that was edited by a program that keeps the file's time is read again where
+/// its size tells of the edit, as an audio file is: one in a music folder, and one of
+/// none (its track came in with a playlist). (Only the time was looked at: the old names
+/// stayed for good.)
+/// What an earlier version recorded of a sheet, without the size, still counts.
+#[test]
+fn a_sheet_edited_with_its_time_kept_is_read_again() {
+    let env = TestEnv::new();
+    let kept = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let write = |dir: &Path, title: &str| {
+        let sheet = dir.join("image.cue");
+        let text = format!(
+            "FILE \"image.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"{title}\"\n    INDEX 01 00:00:00\n"
+        );
+        fs::write(&sheet, text).unwrap();
+        set_modified(&sheet, kept);
+    };
+    let (inside, outside) = (env.music().join("Live"), env.dir.path().join("Loose"));
+    for (dir, title, ms) in [(&inside, "In", 1000), (&outside, "Out", 1200)] {
+        write_tagged_wav(&dir.join("image.wav"), ms, "Whole", "Band", "Live");
+        write(dir, title);
+    }
+    let (library, _) = env.open_scanned();
+    assert_eq!(
+        library.import_files(&[outside.join("image.cue/01")]).len(),
+        1
+    );
+    rescan(&library);
+    assert_eq!(titles(&library), ["In", "Out"]);
+    let ids = ["In", "Out"].map(|title| by_title(&library, title).id);
+
+    write(&inside, "Inside");
+    write(&outside, "Outside");
+    rescan(&library);
+    assert_eq!(titles(&library), ["Inside", "Outside"]);
+    assert_eq!(
+        ["Inside", "Outside"].map(|title| by_title(&library, title).id),
+        ids
+    );
+    let reads = library.debug_tag_reads();
+    rescan(&library);
+    assert_eq!(library.debug_tag_reads(), reads, "read once");
+    drop(library);
+
+    let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    let key = "cue_sheets_read";
+    let records: String = database
+        .query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mut records: Vec<(String, serde_json::Value)> = serde_json::from_str(&records).unwrap();
+    assert_eq!(records.len(), 2);
+    for (_, record) in &mut records {
+        let size = record.as_object_mut().unwrap().remove("size");
+        assert!(size.is_some_and(|size| size.is_u64()));
+    }
+    let records = serde_json::to_string(&records).unwrap();
+    database
+        .execute(
+            "UPDATE kv SET value = ?1 WHERE key = ?2",
+            [records.as_str(), key],
+        )
+        .unwrap();
+    drop(database);
+    let library = env.open();
+    rescan(&library);
+    assert_eq!(titles(&library), ["Inside", "Outside"]);
+    assert_eq!(library.debug_tag_reads(), 0, "read already");
 }
 
 /// What was found out about a sheet's tracks (the file check here; the loudness
