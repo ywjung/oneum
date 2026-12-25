@@ -69,6 +69,13 @@ pub enum Reply {
         rest: Vec<u8>,
         open: Arc<AtomicBool>,
     },
+    /// These bytes in pieces of the given lengths (over and over again), each in a
+    /// packet of its own, with a pause between them; then the connection is closed.
+    Pieces {
+        bytes: Vec<u8>,
+        lengths: Vec<usize>,
+        pause: Duration,
+    },
     /// Nothing at all, on a connection that stays open the same way.
     Stall,
 }
@@ -211,6 +218,25 @@ fn serve(mut stream: TcpStream, server: SocketAddr, handler: &Handler, stop: &At
             }
             if !send(&mut stream, &rest, stop) {
                 return;
+            }
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+        Reply::Pieces {
+            bytes,
+            lengths,
+            pause,
+        } => {
+            let mut rest = &bytes[..];
+            for length in lengths.iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (piece, after) = rest.split_at((*length).clamp(1, rest.len()));
+                if !send(&mut stream, piece, stop) {
+                    return;
+                }
+                rest = after;
+                std::thread::sleep(pause);
             }
             let _ = stream.shutdown(Shutdown::Write);
         }

@@ -156,6 +156,16 @@ impl HttpOrigin {
                 "the server gives the file only from its start",
             ));
         }
+        // The file is another one than was begun with (tagged anew or replaced while
+        // it plays): what stands at this place now is not what comes next in the
+        // song that plays. Told by the length alone. A file whose length stayed has
+        // its sound where it was in all but the oddest cases (tags written into the
+        // room that was left for them), and plays on.
+        if let (Some(now), Some(before)) = (stream.named_len(), self.len)
+            && now != before
+        {
+            return Err(io::Error::other("the file was changed on the server"));
+        }
         Ok(Cursor { at: offset, stream })
     }
 }

@@ -509,7 +509,7 @@ fn open_at(url: Url, from: u64, limits: &Limits, access: &Access<'_>) -> Result<
     // From here on only the read timeout counts: a music file is read for as long as
     // it plays.
     body.reader.get_mut().deadline = None;
-    let (ranged, total_len) = match head.status {
+    let (ranged, total_len, named) = match head.status {
         206 => {
             let range = head
                 .content_range
@@ -525,14 +525,15 @@ fn open_at(url: Url, from: u64, limits: &Limits, access: &Access<'_>) -> Result<
             let total = range
                 .total
                 .or_else(|| head.length().and_then(|rest| from.checked_add(rest)));
-            (true, total)
+            (true, total, range.total.is_some())
         }
-        200..=299 => (false, head.length()),
+        200..=299 => (false, head.length(), head.length().is_some()),
         status => return Err(NetError::Status(status)),
     };
     Ok(Stream {
         body,
         total_len,
+        named,
         ranged,
         content_type: head.content_type,
     })
@@ -542,6 +543,8 @@ fn open_at(url: Url, from: u64, limits: &Limits, access: &Access<'_>) -> Result<
 pub struct Stream {
     body: Body<Socket>,
     total_len: Option<u64>,
+    /// Whether the server named that length itself (see [`Stream::named_len`]).
+    named: bool,
     ranged: bool,
     content_type: Option<String>,
 }
@@ -557,6 +560,13 @@ impl Stream {
     /// total, or Content-Length of a 200).
     pub fn total_len(&self) -> Option<u64> {
         self.total_len
+    }
+
+    /// [`Stream::total_len`], where it is the server's own word for the whole
+    /// resource, and not made out from how long a part of it is (a part whose range
+    /// leaves the total open).
+    pub fn named_len(&self) -> Option<u64> {
+        self.total_len.filter(|_| self.named)
     }
 
     /// Whether the server honoured the range (206). False with from > 0 means it sent

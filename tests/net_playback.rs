@@ -4,7 +4,7 @@
 //! gives parts of a file, and whatever the network does once the file has arrived.
 mod net_support;
 
-use net_support::{FakeServer, Track};
+use net_support::{FakeServer, HttpServer, Reply, Track, response};
 use oneum::audio::decoder::TrackDecoder;
 use oneum::audio::remote::RemoteFile;
 use oneum::audio::source::Budget;
@@ -791,4 +791,70 @@ fn a_place_asked_of_a_server_that_was_asleep_is_asked_for_again() {
         .expect("the place it is at now");
     assert_eq!(piece[..], body[1_500_000..1_500_100]);
     assert_eq!(asked.load(Ordering::Acquire), 2);
+}
+
+/// A file that is replaced on the server while it plays (its tags written anew, which
+/// moves the sound in it): what is at the same place in the new one is not what comes
+/// next in the song. It is heard up to there, and then it is an error; not the new
+/// file's bytes taken for the old one's. A part whose length the server leaves open
+/// (`*`) says nothing of another file.
+#[test]
+fn a_file_replaced_on_the_server_is_not_played_on_with() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PART: usize = 60_000;
+    let old = std::fs::read(fixture("gap_a.wav")).expect("fixture");
+    // The same song with a chunk of tags in front of its sound.
+    let mut new = old[..12].to_vec();
+    new.extend_from_slice(b"LIST\x0a\x00\x00\x00INFOabcdef");
+    new.extend_from_slice(&old[12..]);
+    for (replaced, starred) in [(true, false), (false, true)] {
+        for in_memory in [true, false] {
+            let (old, new) = (old.clone(), new.clone());
+            let answers = AtomicUsize::new(0);
+            let server = HttpServer::start(move |request| {
+                let from: usize = request
+                    .header("range")
+                    .and_then(|range| range.strip_prefix("bytes="))
+                    .and_then(|range| range.trim_end_matches('-').parse().ok())
+                    .expect("a part is asked for");
+                let first = answers.fetch_add(1, Ordering::SeqCst) == 0;
+                let file = if replaced && !first { &new } else { &old };
+                let end = (from + PART).min(file.len());
+                let length = match starred && !first {
+                    true => "*".to_string(),
+                    false => file.len().to_string(),
+                };
+                let range = format!("bytes {from}-{}/{length}", end - 1);
+                Reply::Bytes(response(
+                    206,
+                    "Partial Content",
+                    &[("Content-Range", &range)],
+                    &file[from..end],
+                ))
+            });
+            let file = RemoteFile::open(&server.url("/song.wav")).expect("the server answers");
+            // (Where the file is told to be another one right as it is opened, it is
+            // not opened.)
+            let decoder = TrackDecoder::open_remote_within(file, &budget(in_memory));
+            let (mut heard, mut block) = (Vec::new(), Vec::new());
+            let ended = decoder.map_err(|_| ()).and_then(|(mut decoder, _)| {
+                loop {
+                    match decoder.next(&mut block) {
+                        Ok(true) => heard.extend_from_slice(&block),
+                        Ok(false) => break Ok(()),
+                        Err(_) => break Err(()),
+                    }
+                }
+            });
+            let whole = from_file("gap_a.wav", None);
+            assert!(
+                whole.starts_with(&heard),
+                "other sound than the song's, in memory: {in_memory}"
+            );
+            match replaced {
+                true => assert_eq!(ended, Err(()), "in memory: {in_memory}"),
+                false => assert!(ended.is_ok() && heard.len() == whole.len()),
+            }
+        }
+    }
 }
