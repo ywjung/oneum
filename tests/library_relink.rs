@@ -852,3 +852,34 @@ fn a_copy_that_cannot_be_put_back_stays_out() {
     rescan(&library);
     assert_eq!(library.snapshot().len(), 1, "only the other song");
 }
+
+/// The same title and artist in another Unicode form (a tag written on a Mac may have
+/// its Hangul decomposed) are the same title and artist.
+#[test]
+fn a_missing_song_is_offered_the_same_title_in_another_unicode_form() {
+    use unicode_normalization::UnicodeNormalization;
+    let decomposed = |text: &str| -> String { text.nfd().collect() };
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("old.wav"), 1000, "밤편지", "아이유", "Palette");
+    write_tagged_wav(
+        &music.join("new.wav"),
+        1300,
+        &decomposed("밤편지"),
+        &decomposed("아이유"),
+        "Best",
+    );
+    write_tagged_wav(&music.join("stays.wav"), 1100, "Other", "Band", "Album");
+    let (library, _) = env.open_scanned();
+    let song = by_title(&library, "밤편지");
+    library.set_favorite(&[song.id], true).unwrap();
+    fs::remove_file(music.join("old.wav")).unwrap();
+    rescan(&library);
+    assert_eq!(library.missing_tracks().len(), 1);
+    let offered: Vec<Likeness> = library
+        .relink_candidates(song.id)
+        .iter()
+        .map(|candidate| candidate.likeness)
+        .collect();
+    assert_eq!(offered, [Likeness::SameTitle]);
+}

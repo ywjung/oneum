@@ -9,6 +9,7 @@
 //! moved (the same sound at the start is not enough to be sure), one that was encoded
 //! anew, a song bought again in another format. Nothing is linked without the
 //! listener.
+use super::duplicates::folded;
 use super::{Library, LibraryError, lock, loudness, note_merged, scan};
 use crate::model::{Track, TrackId};
 use crate::storage::db::AbsorbUndo;
@@ -82,10 +83,6 @@ impl Relinked {
     pub fn is_copy(&self) -> bool {
         self.removed.is_some()
     }
-}
-
-fn folded(text: &str) -> String {
-    text.trim().to_lowercase()
 }
 
 /// The music folders that are away (a drive that is unplugged).

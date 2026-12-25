@@ -4,7 +4,7 @@
 //! take a copy out of the library. Taking one out hands what was done with it to the
 //! one that stays, and can be taken back; no music file is touched.
 use super::relink::Relinked;
-use super::{Library, LibraryError, cue, lock, loudness, note_merged, scan};
+use super::{Library, LibraryError, cue, lock, loudness, normalize, note_merged, scan};
 use crate::model::{Track, TrackId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -77,8 +77,11 @@ const EDITION_WORDS: &[&str] = &[
 /// What a group goes by: the artist and the title without the edition (folded).
 type SongKey = (String, String);
 
-fn folded(text: &str) -> String {
-    text.trim().to_lowercase()
+/// A name as it is compared: as a search and the artist view compare it, so that a name
+/// is one whichever case, width or Unicode form its files write it in (a tag written on
+/// a Mac may have its Hangul and accents decomposed).
+pub(super) fn folded(text: &str) -> String {
+    normalize(text.trim())
 }
 
 /// Whether a part of a title (in brackets, or after a dash) names an edition.
@@ -96,7 +99,8 @@ fn names_edition(part: &str) -> bool {
 /// A title without the parts that name an edition at its end: "Song (Live)",
 /// "Song [2011 Remaster]" and "Song - Remastered 2009" are all "song".
 pub fn title_core(title: &str) -> String {
-    let mut rest = title.trim();
+    let title = folded(title);
+    let mut rest = title.as_str();
     loop {
         let trimmed = rest.trim_end();
         let cut = if let Some(open) = trimmed
@@ -113,7 +117,7 @@ pub fn title_core(title: &str) -> String {
         };
         match cut {
             Some(at) if at > 0 => rest = &trimmed[..at],
-            _ => return folded(trimmed),
+            _ => return trimmed.to_string(),
         }
     }
 }
@@ -323,6 +327,7 @@ impl Library {
 mod tests {
     use super::*;
     use crate::model::test_track;
+    use unicode_normalization::UnicodeNormalization;
 
     fn song(id: TrackId, title: &str, codec: &str, length_ms: u64, size: u64) -> Arc<Track> {
         let mut track = test_track(id);
@@ -351,6 +356,43 @@ mod tests {
             "love me do - from the film"
         );
         assert_eq!(title_core("(Live)"), "(live)");
+    }
+
+    /// The files of one song need not write its name alike: letters in another case,
+    /// Hangul and accents composed or not, full-width letters and brackets.
+    #[test]
+    fn a_name_in_another_unicode_form_is_the_same_name() {
+        let by = |id: TrackId, artist: &str, title: &str| {
+            let mut track = (*song(id, title, "FLAC", 200_000, 30_000_000)).clone();
+            track.artist = artist.into();
+            track.duration_ms += 60_000 * u64::from(title.contains('（'));
+            Arc::new(track)
+        };
+        let decomposed = |text: &str| -> String { text.nfd().collect() };
+        let tracks = vec![
+            by(1, "아이유", "밤편지"),
+            by(2, &decomposed("아이유"), &decomposed("밤편지")),
+            by(3, "아이유", "밤편지（Live）"),
+            by(4, "Beyoncé", "Halo"),
+            by(5, &decomposed("BEYONCÉ"), "ＨＡＬＯ"),
+        ];
+        let found = groups(&tracks, |_| None);
+        let ids: Vec<Vec<(TrackId, Kinship)>> = found
+            .iter()
+            .map(|group| group.songs.iter().map(|(t, kin)| (t.id, *kin)).collect())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                vec![(4, Kinship::First), (5, Kinship::Copy)],
+                vec![
+                    (1, Kinship::First),
+                    (2, Kinship::Copy),
+                    (3, Kinship::OtherEdition)
+                ],
+            ]
+        );
+        assert_eq!(found[1].title, "밤편지");
     }
 
     #[test]
