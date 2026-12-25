@@ -100,14 +100,15 @@ struct Control {
 /// Each with the name of its thread.
 static PANICS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-/// What panicked since this was asked last, but for the thread of another test in this
-/// file: that one has failed by it already, and failed every test after it as well when
-/// it was told to them.
+/// What panicked since this was asked last, but for the thread of another test: that one
+/// has failed by it already, and failed every test after it as well when it was told to
+/// them. (A test's thread has the test's name, `library::tests::…`; none of the app's is
+/// named so.)
 fn panicked() -> Vec<(String, String)> {
     let thread = std::thread::current();
     let own = thread.name().unwrap_or("?");
     let mut panics = std::mem::take(&mut *PANICS.lock().unwrap_or_else(|e| e.into_inner()));
-    panics.retain(|(name, _)| name == own || !name.starts_with("ui::monkey::"));
+    panics.retain(|(name, _)| name == own || !name.contains("::"));
     panics
 }
 

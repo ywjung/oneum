@@ -2320,6 +2320,12 @@ impl Library {
             .filter(|root| !root.online)
             .map(|root| root.id)
             .collect();
+        let verbatim: HashSet<i64> = state
+            .roots
+            .iter()
+            .filter(|root| plain_path(&root.path).is_some())
+            .map(|root| root.id)
+            .collect();
         let mut stale_offline: HashSet<i64> = HashSet::new();
         let mut made_plain = 0;
         for stored in db.load_tracks()? {
@@ -2330,8 +2336,12 @@ impl Library {
             // second path for its file: opened again, or met by the scan of a folder
             // added since, the file would be a new song next to the old one. The row
             // gets the plain path (unless another row has it), and with it the album
-            // that goes by its folder.
-            if let Some(plain) = plain_path(&track.path) {
+            // that goes by its folder. (Not a song of a folder that is itself kept in
+            // the verbatim form: the scan names its files by the folder's path, and
+            // the file of such a song would be the new one.)
+            if track.root_id.is_none_or(|root| !verbatim.contains(&root))
+                && let Some(plain) = plain_path(&track.path)
+            {
                 let key = album_key(
                     &track.album,
                     &track.album_artist,
@@ -2553,6 +2563,8 @@ impl Library {
     /// Adds a music folder and starts scanning it in the background.
     pub fn add_folder(&self, path: &Path) -> Result<i64, LibraryError> {
         let path = m3u::lexical_normalize(&std::path::absolute(path)?);
+        // (In the plain form, as every path: see `resolved`.)
+        let path = plain_path(&path).unwrap_or(path);
         if !path.is_dir() {
             return Err(LibraryError::NotADirectory);
         }
@@ -5079,6 +5091,95 @@ mod tests {
             );
             assert_eq!(library.snapshot().len(), 3);
             // (Opened once more: the paths were written, not only shown.)
+            library.shutdown();
+        }
+    }
+
+    /// The songs of a music folder that is kept in the verbatim form stay in it, too:
+    /// the scan names its files by the folder's path, and would take every song that
+    /// was given the plain one alone for gone, and its file for a new song.
+    #[test]
+    fn the_songs_of_a_folder_kept_under_a_verbatim_path_stay_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("song.wav");
+        write_wav(&file);
+        let paths = || LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        };
+        let (library, _) = Library::open(paths()).unwrap();
+        let folder = lock(&library.inner.db)
+            .insert_root(Path::new(r"\\?\C:\Music"))
+            .unwrap();
+        library.shutdown();
+        drop(library);
+        let (library, _) = Library::open(paths()).unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let folder_art: FolderArt = Mutex::new(HashMap::new());
+        let mut read = scan::read_file(
+            &library.inner,
+            &file,
+            meta.len(),
+            scan::mtime_ns(&meta),
+            &folder_art,
+        )
+        .unwrap();
+        read.path = PathBuf::from(r"\\?\C:\Music\song.wav");
+        read.root_id = Some(folder);
+        let song = library.inner.commit_scanned(vec![read], &[], None, None)[0].0;
+        library.shutdown();
+        drop(library);
+
+        let (library, report) = Library::open(paths()).unwrap();
+        assert_eq!(library.roots()[0].path, Path::new(r"\\?\C:\Music"));
+        assert_eq!(library.track(song).unwrap().root_id, Some(folder));
+        assert_eq!(
+            library.track(song).unwrap().path,
+            Path::new(r"\\?\C:\Music\song.wav")
+        );
+        assert_eq!(report.album_keys_changed, []);
+        library.shutdown();
+    }
+
+    /// A music folder that is handed over in the verbatim form, as Windows resolves a
+    /// path, is kept in the plain one; and its songs are the ones they were when the
+    /// library is opened again.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_added_by_its_verbatim_path_is_kept_under_the_plain_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        fs::create_dir_all(&music).unwrap();
+        write_wav(&music.join("song.wav"));
+        let verbatim = fs::canonicalize(&music).unwrap();
+        assert!(verbatim.to_str().unwrap().starts_with(r"\\?\"));
+        let plain = resolved(&music).unwrap();
+        let paths = || LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        };
+        let mut songs = Vec::new();
+        for _ in 0..2 {
+            let (library, report) = Library::open(paths()).unwrap();
+            assert_eq!(report.album_keys_changed, []);
+            match library.add_folder(&verbatim) {
+                Ok(_) => assert!(songs.is_empty()),
+                Err(error) => assert!(matches!(error, LibraryError::AlreadyAdded)),
+            }
+            library.rescan();
+            assert!(library.wait_for_scan(Duration::from_secs(30)));
+            assert_eq!(library.roots()[0].path, plain);
+            let snapshot = library.snapshot();
+            let now: Vec<_> = (snapshot.tracks.iter())
+                .map(|track| (track.id, track.path.clone(), track.available))
+                .collect();
+            assert_eq!(now.len(), 1);
+            assert_eq!(now[0].1, plain.join("song.wav"));
+            assert!(now[0].2);
+            if !songs.is_empty() {
+                assert_eq!(now, songs);
+            }
+            songs = now;
             library.shutdown();
         }
     }
