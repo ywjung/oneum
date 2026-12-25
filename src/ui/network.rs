@@ -1165,7 +1165,9 @@ impl OneumApp {
             });
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        // (In lines where they are too wide for one: beside a panel in a small window.)
+        ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.add_space(4.0);
             let any = !playable.is_empty();
             let button = |label: &str| {

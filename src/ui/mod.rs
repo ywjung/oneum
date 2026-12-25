@@ -84,6 +84,11 @@ const PLAYLIST_EXTENSIONS: &[&str] = &["m3u8", "m3u"];
 const VOLUME_STEP: f32 = 0.05;
 /// How wide the mini player is (its height is the player bar's).
 const MINI_WIDTH: f32 = 640.0;
+/// The smallest the window can be made, in points: what its parts need beside one
+/// another.
+pub const LEAST_WINDOW: [f32; 2] = [760.0, 480.0];
+/// The narrowest screen a phone's pages are laid out for, in points.
+const NARROWEST_PHONE: f32 = 320.0;
 /// How far the "skip ahead/back" commands move within a song.
 const SEEK_STEP_MS: i64 = 5_000;
 /// After a failed attempt to save the settings, how long until the next one.
@@ -868,6 +873,12 @@ pub struct OneumApp {
     /// The mini player is shown (the window is as small as the player bar and stays
     /// above other windows): the size the full window had, to go back to.
     mini: Option<egui::Vec2>,
+    /// The zoom of the last pass, and the one the window's size was last fitted to
+    /// (see `window_follows_zoom`; 0: none yet).
+    zoom_seen: f32,
+    /// The screen of the last pass.
+    screen_seen: egui::Rect,
+    zoom_fitted: f32,
     /// The mini player was asked for, or the full window again (done in the next
     /// frame, where the window can be told).
     mini_toggle: bool,
@@ -1107,6 +1118,9 @@ impl OneumApp {
             peq_edit: None,
             correction_values_open: false,
             mini: None,
+            zoom_seen: 0.0,
+            screen_seen: egui::Rect::ZERO,
+            zoom_fitted: 0.0,
             mini_toggle: false,
             eq_name: String::new(),
             toast: None,
@@ -2985,9 +2999,70 @@ impl OneumApp {
             }
             Some(full) => {
                 ctx.send_viewport_cmd(Tell::WindowLevel(egui::WindowLevel::Normal));
-                ctx.send_viewport_cmd(Tell::MinInnerSize(egui::vec2(760.0, 480.0)));
-                ctx.send_viewport_cmd(Tell::InnerSize(full));
+                let least = egui::Vec2::from(LEAST_WINDOW);
+                ctx.send_viewport_cmd(Tell::MinInnerSize(least));
+                ctx.send_viewport_cmd(Tell::InnerSize(full.max(least)));
             }
+        }
+    }
+
+    /// Everything on the window is larger with a zoom (⌘ +) and needs more room: the
+    /// window cannot be made smaller than that, and grows where it is. (Left at its
+    /// size, its buttons lay on one another and ended beyond its edge.)
+    fn window_follows_zoom(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand as Tell;
+        // (A window in the middle of the screen is put there by the size it had in the
+        // pass before: on another screen it is in its place only with the next one.)
+        let screen = ctx.viewport_rect();
+        if std::mem::replace(&mut self.screen_seen, screen) != screen {
+            ctx.request_repaint();
+        }
+        let zoom = ctx.zoom_factor();
+        if self.phone_mode {
+            // A screen does not grow: it is not zoomed in further than its pages can
+            // be laid out (with the keys of a keyboard, the one way to zoom there).
+            let widest = screen.width() * zoom / NARROWEST_PHONE;
+            if zoom > widest.max(1.0) {
+                ctx.set_zoom_factor(widest.max(1.0));
+            }
+            return;
+        }
+        if self.zoom_fitted == zoom {
+            return;
+        }
+        // (What the window reports is in points of the zoom of the pass before.)
+        if self.zoom_seen != zoom {
+            self.zoom_seen = zoom;
+            ctx.request_repaint();
+            return;
+        }
+        let before = std::mem::replace(&mut self.zoom_fitted, zoom);
+        let (size, screen, fills_it) = ctx.input(|i| {
+            let window = i.viewport();
+            (
+                window.inner_rect.map(|rect| rect.size()),
+                window.monitor_size,
+                window.fullscreen == Some(true) || window.maximized == Some(true),
+            )
+        });
+        let least = match &mut self.mini {
+            Some(full) => {
+                *full *= before / zoom;
+                egui::vec2(MINI_WIDTH, theme::PLAYER_BAR_HEIGHT)
+            }
+            None => LEAST_WINDOW.into(),
+        };
+        let least = screen.map_or(least, |screen| least.min(screen));
+        ctx.send_viewport_cmd(Tell::MinInnerSize(least));
+        let Some(size) = size.filter(|_| !fills_it) else {
+            return;
+        };
+        let wanted = match self.mini {
+            Some(_) => least,
+            None => size.max(least),
+        };
+        if wanted != size {
+            ctx.send_viewport_cmd(Tell::InnerSize(wanted));
         }
     }
 
@@ -5397,6 +5472,7 @@ impl eframe::App for OneumApp {
                 expires.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
             );
         }
+        self.window_follows_zoom(&ctx);
         self.track_window_size(&ctx);
         let frame_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
         self.perf.last_frame_ms = frame_ms;

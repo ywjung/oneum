@@ -380,6 +380,22 @@ fn setting_row_touch(
     }
 }
 
+/// The line each of these widths is on when a line has room for `room`: one after
+/// another, a new line where the next does not fit.
+fn in_lines(widths: &[f32], room: f32) -> Vec<usize> {
+    let (mut line, mut used) = (0, 0.0);
+    widths
+        .iter()
+        .map(|width| {
+            if used > 0.0 && used + width > room {
+                (line, used) = (line + 1, 0.0);
+            }
+            used += width;
+            line
+        })
+        .collect()
+}
+
 /// A row of mutually exclusive choices drawn as one control (like a macOS segmented
 /// control). Returns true when the choice changed. Each segment is a radio button for
 /// assistive technology and can be reached with Tab.
@@ -403,16 +419,28 @@ pub fn segmented<T: PartialEq + Copy>(
         .collect();
     let mut total: f32 = widths.iter().sum::<f32>() + 4.0;
     // On a narrow screen the segments give up padding, all by the same share, rather
-    // than run off the side.
+    // than run off the side. On a desk they go on in the next line: beside a panel in a
+    // small window there can be room for half of them, and those that ended out of sight
+    // could not be chosen.
     let room = ui.available_width();
+    let mut lines = vec![0; widths.len()];
     if touch && total > room && room > 0.0 {
         let scale = (room - 4.0) / (total - 4.0);
         for width in &mut widths {
             *width *= scale;
         }
         total = room;
+    } else if total > room && room > 0.0 {
+        lines = in_lines(&widths, room - 4.0);
+        let line = |n| (lines.iter().zip(&widths)).filter(move |(at, _)| **at == n);
+        total = (0..=lines.last().copied().unwrap_or(0))
+            .map(|n| line(n).map(|(_, width)| width).sum::<f32>())
+            .fold(0.0, f32::max)
+            + 4.0;
     }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, height), Sense::hover());
+    let line_count = lines.last().map_or(1, |last| last + 1);
+    let whole = egui::vec2(total, (height - 4.0) * line_count as f32 + 4.0);
+    let (rect, _) = ui.allocate_exact_size(whole, Sense::hover());
     let visuals = ui.visuals().clone();
     let dark = visuals.dark_mode;
     let track = if dark {
@@ -422,10 +450,13 @@ pub fn segmented<T: PartialEq + Copy>(
     };
     ui.painter().rect_filled(rect, 8.0, track);
     let mut changed = false;
-    let mut x = rect.left() + 2.0;
+    let (mut x, mut line) = (rect.left() + 2.0, 0);
     for (index, ((value, label), width)) in options.iter().zip(&widths).enumerate() {
+        if lines[index] != line {
+            (x, line) = (rect.left() + 2.0, lines[index]);
+        }
         let seg = egui::Rect::from_min_size(
-            egui::pos2(x, rect.top() + 2.0),
+            egui::pos2(x, rect.top() + 2.0 + (height - 4.0) * line as f32),
             egui::vec2(*width, height - 4.0),
         );
         x += width;
@@ -784,6 +815,17 @@ pub fn stars(ui: &mut Ui, rating: u8, size: f32, label: Option<&str>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Choices that do not fit beside one another go on in the next line, each of them
+    /// somewhere; one that is wider than the line has a line of its own.
+    #[test]
+    fn choices_go_on_in_the_next_line_where_there_is_no_room() {
+        assert_eq!(in_lines(&[50.0, 50.0, 50.0], 150.0), [0, 0, 0]);
+        assert_eq!(in_lines(&[50.0, 50.0, 50.0], 149.0), [0, 0, 1]);
+        assert_eq!(in_lines(&[50.0, 200.0, 50.0, 40.0], 100.0), [0, 1, 2, 2]);
+        assert_eq!(in_lines(&[200.0], 100.0), [0]);
+        assert!(in_lines(&[], 100.0).is_empty());
+    }
 
     fn key(key: egui::Key) -> egui::Event {
         egui::Event::Key {

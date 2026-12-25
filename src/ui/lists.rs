@@ -2181,6 +2181,30 @@ impl OneumApp {
         };
         let dim = theme::dim(ui);
         ui.add_space(6.0);
+        let buttons = |ui: &mut Ui, actions: &mut Vec<Action>| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            let tracks = || {
+                album
+                    .tracks
+                    .iter()
+                    .map(|&i| snap.tracks[i as usize].id)
+                    .collect::<Vec<_>>()
+            };
+            if ui.button(format!("▶  {}", s.play_album)).clicked() {
+                actions.push(Action::PlayTracks(tracks(), 0));
+            }
+            if ui.button(s.shuffle_album).clicked() {
+                let mut shuffled = tracks();
+                fastrand::shuffle(&mut shuffled);
+                actions.push(Action::PlayTracks(shuffled, 0));
+            }
+            if ui.button(s.menu_correct).clicked() {
+                actions.push(Action::CorrectSongs(tracks()));
+            }
+        };
+        // (Beside a panel in a small window there is no room for them next to the
+        // cover: the last of them ended out of sight. Under it they are then.)
+        let below = ui.available_width() < 520.0;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(132.0), Sense::hover());
             let texture = self.art.get(album.art_id.as_deref(), true);
@@ -2215,28 +2239,15 @@ impl OneumApp {
                 meta.push(self.lang.total_time(album.duration_ms));
                 ui.label(RichText::new(meta.join(" · ")).color(dim));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let tracks = || {
-                        album
-                            .tracks
-                            .iter()
-                            .map(|&i| snap.tracks[i as usize].id)
-                            .collect::<Vec<_>>()
-                    };
-                    if ui.button(format!("▶  {}", s.play_album)).clicked() {
-                        actions.push(Action::PlayTracks(tracks(), 0));
-                    }
-                    if ui.button(s.shuffle_album).clicked() {
-                        let mut shuffled = tracks();
-                        fastrand::shuffle(&mut shuffled);
-                        actions.push(Action::PlayTracks(shuffled, 0));
-                    }
-                    if ui.button(s.menu_correct).clicked() {
-                        actions.push(Action::CorrectSongs(tracks()));
-                    }
-                });
+                if !below {
+                    ui.horizontal(|ui| buttons(ui, actions));
+                }
             });
         });
+        if below {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| buttons(ui, actions));
+        }
         ui.add_space(8.0);
         let options = TableOptions {
             track_no: true,

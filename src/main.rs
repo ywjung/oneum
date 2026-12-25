@@ -32,7 +32,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title("OnEum")
             .with_inner_size(size)
-            .with_min_inner_size([760.0, 480.0])
+            .with_min_inner_size(oneum::ui::LEAST_WINDOW)
             .with_drag_and_drop(true)
             .with_icon(window_icon()),
         #[cfg(target_os = "macos")]

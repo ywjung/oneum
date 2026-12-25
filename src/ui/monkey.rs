@@ -178,8 +178,12 @@ struct Monkey {
     slowest: Duration,
     passes: u64,
     mood: Mood,
+    /// The smallest the window may be made, as the app has said.
+    least: Vec2,
     /// How many steps it lasts.
     mood_left: usize,
+    /// What is written on the screen, and where: a row of a list is no control.
+    written: Vec<(Pos2, String)>,
     /// A server that plays and one that keeps files, both of the test.
     media: net_support::FakeServer,
     files: net_support::HttpServer,
@@ -223,6 +227,8 @@ impl Monkey {
             passes: 0,
             mood: Mood::Anything,
             mood_left: 0,
+            least: vec2(760.0, 480.0),
+            written: Vec::new(),
             media: media_server(),
             files: file_server(),
         };
@@ -333,8 +339,9 @@ impl Monkey {
             commands = std::mem::take(&mut root.commands);
             let update = output.platform_output.accesskit_update.take();
             self.look(update);
+            self.written.clear();
             for shape in &output.shapes {
-                self.read(&shape.shape);
+                self.read(&shape.shape, shape.clip_rect.intersect(self.screen()));
             }
         } else {
             let mut output = ctx.run_logic(&raw, |ctx| app.logic(ctx, frame));
@@ -342,6 +349,9 @@ impl Monkey {
                 .viewport_commands
                 .remove(&egui::ViewportId::ROOT)
                 .unwrap_or_default();
+        }
+        if visible {
+            self.look_at_places();
         }
         let took = began.elapsed();
         self.slowest = self.slowest.max(took);
@@ -354,6 +364,9 @@ impl Monkey {
             match command {
                 egui::ViewportCommand::InnerSize(size) => {
                     self.size = size * self.ctx.zoom_factor();
+                }
+                egui::ViewportCommand::MinInnerSize(size) => {
+                    self.least = size * self.ctx.zoom_factor();
                 }
                 egui::ViewportCommand::Fullscreen(on) => self.fullscreen = on,
                 _ => {}
@@ -444,12 +457,81 @@ impl Monkey {
         self.controls = controls;
     }
 
+    /// Looks at where the controls are, on a screen at rest: none lies on another, and
+    /// none is cut off at a side.
+    fn look_at_places(&self) {
+        if self.repaint < Duration::from_millis(400) {
+            return;
+        }
+        // (A window smaller than the app lets it be made: only not to panic. And a
+        // player that is being pulled down lies over the page it uncovers.)
+        let small = self.size.x < self.least.x - 1.0 || self.size.y < self.least.y - 1.0;
+        if (!self.phone && small) || self.ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let mini = self.app.as_ref().is_some_and(|app| app.mini.is_some());
+        // (What a finger can press reaches a little beyond what is drawn of it.)
+        let overlap = if self.phone { 11.0 } else { 3.0 };
+        let placed: Vec<(Control, egui::LayerId, Rect, Rect)> = self.ctx.viewport(|v| {
+            self.controls
+                .iter()
+                .filter(|c| !matches!(c.role, Role::Image | Role::Link))
+                .filter_map(|c| {
+                    let id = v
+                        .prev_pass
+                        .widgets
+                        .layers()
+                        .flat_map(|(layer, rects)| rects.iter().map(move |w| (layer, w)))
+                        .find(|(_, w)| w.id.value() == c.id)?;
+                    Some((c.clone(), *id.0, id.1.rect, id.1.interact_rect))
+                })
+                .collect()
+        });
+        for (n, (a, layer, whole, seen)) in placed.iter().enumerate() {
+            if whole.left() < seen.left() - 3.0 || whole.right() > seen.right() + 3.0 {
+                let what = format!(
+                    "CUT {:?} {:?} {whole:?} seen {seen:?} in {:?} zoom {} mini {mini}",
+                    a.role,
+                    a.label,
+                    self.size,
+                    self.ctx.zoom_factor()
+                );
+                self.fail(&what);
+            }
+            for (b, other, _, at) in &placed[n + 1..] {
+                let both = seen.intersect(*at);
+                if layer == other
+                    && both.width() > overlap
+                    && both.height() > overlap
+                    && !seen.expand(1.0).contains_rect(*at)
+                    && !at.expand(1.0).contains_rect(*seen)
+                {
+                    let what = format!(
+                        "OVERLAP {:?} {:?} {seen:?} and {:?} {:?} {at:?} in {:?} zoom {} mini {mini}",
+                        a.role,
+                        a.label,
+                        b.role,
+                        b.label,
+                        self.size,
+                        self.ctx.zoom_factor()
+                    );
+                    self.fail(&what);
+                }
+            }
+        }
+    }
+
     /// Reads what is written on the screen.
-    fn read(&self, shape: &egui::Shape) {
+    fn read(&mut self, shape: &egui::Shape, seen: Rect) {
         match shape {
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| self.read(shape)),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| self.read(shape, seen)),
             egui::Shape::Text(text) => {
                 let written = text.galley.text();
+                let at = text.visual_bounding_rect().intersect(seen);
+                if at.width() > 3.0 && at.height() > 3.0 {
+                    let start: String = written.chars().take(24).collect();
+                    self.written.push((at.center(), start));
+                }
                 for nonsense in [
                     "use of widget ID",
                     "use of Rect ID",
@@ -467,7 +549,7 @@ impl Monkey {
                             || written.contains("First use of ")
                             || written.contains("Second use of ")
                             || written.contains("Double use of "))
-                        && !self.typed_or_told(written, nonsense)
+                        && !self.typed_or_told(written, at.center(), nonsense)
                     {
                         let near = Rect::from_center_size(text.pos, vec2(500.0, 90.0));
                         let near: Vec<String> = self
@@ -488,8 +570,13 @@ impl Monkey {
     }
 
     /// Whether these words are rightly there: a guide, a licence, or what was typed.
-    fn typed_or_told(&self, written: &str, nonsense: &str) -> bool {
-        written.len() > 400 || WORDS.iter().any(|word| word.contains(nonsense))
+    fn typed_or_told(&self, written: &str, at: Pos2, nonsense: &str) -> bool {
+        let typed = |c: &Control| {
+            matches!(c.role, Role::TextInput | Role::SearchInput) && c.at.contains(at)
+        };
+        written.len() > 400
+            || self.controls.iter().any(typed)
+            || WORDS.iter().any(|word| word.contains(nonsense))
     }
 
     // ----- what the hand does -----------------------------------------------------
@@ -760,6 +847,39 @@ impl Monkey {
             self.finger(from, to, held, taken);
             return;
         }
+        if self.noise.below(6) == 0 && !self.written.is_empty() {
+            let (at, words) = self.written[self.noise.below(self.written.len())].clone();
+            match self.noise.below(6) {
+                0 | 1 if self.phone => {
+                    self.say(format!("finger held on the words {words:?} at {at:?}"));
+                    self.finger(at, at, 10, false);
+                }
+                0 | 1 => {
+                    self.say(format!("menu of the words {words:?} at {at:?}"));
+                    self.click(at, PointerButton::Secondary, Modifiers::default(), 1);
+                }
+                2 => {
+                    let far = self.noise.below(self.written.len());
+                    let to = self.written[far].0;
+                    self.say(format!("drag of the words {words:?} {at:?} → {to:?}"));
+                    self.drag(at, to, 6, true);
+                }
+                n => {
+                    let modifiers = match self.noise.below(5) {
+                        0 => Modifiers::COMMAND,
+                        1 => Modifiers::SHIFT,
+                        _ => Modifiers::default(),
+                    };
+                    let times = if n == 3 { 2 } else { 1 };
+                    self.say(format!(
+                        "click ×{times} {modifiers:?} on the words {words:?} at {at:?}"
+                    ));
+                    self.click(at, PointerButton::Primary, modifiers, times);
+                }
+            }
+            self.passes(1);
+            return;
+        }
         match what {
             0..=39 => {
                 let Some(control) = self.target() else { return };
@@ -926,10 +1046,13 @@ impl Monkey {
                 self.passes(2);
             }
             88..=89 if !self.phone => {
-                self.size = vec2(
-                    (320 + self.noise.below(1500)) as f32,
-                    (240 + self.noise.below(900)) as f32,
-                );
+                // (Now and then smaller than the app lets a window be made.)
+                let least = match self.noise.below(3) {
+                    0 => vec2(320.0, 240.0),
+                    _ => self.least.ceil(),
+                };
+                self.size =
+                    least + vec2(self.noise.below(900) as f32, self.noise.below(600) as f32);
                 self.say(format!("window {:?}", self.size));
                 self.passes(2);
             }
@@ -1086,11 +1209,18 @@ impl Monkey {
         }
         // Left alone, it is drawn a few times more (an animation, a cover that
         // arrives), and then only when there is something to show.
-        let until = Instant::now() + Duration::from_secs(12);
+        let (began, mut paused) = (Instant::now(), false);
+        let until = began + Duration::from_secs(12);
         let mut quiet = 0;
         while quiet < 5 {
+            // (A folder of a server that was to be played may have been read only now.)
+            if !paused && began.elapsed() > Duration::from_secs(3) {
+                self.app().core.player.send(Command::Pause);
+                paused = true;
+            }
             self.pass(Vec::new());
-            if self.repaint > Duration::from_millis(100) {
+            // (An open menu is looked at ten times a second: `MENU_LOOK_AGAIN`.)
+            if self.repaint >= MENU_LOOK_AGAIN {
                 quiet += 1;
             } else {
                 quiet = 0;
@@ -1486,6 +1616,61 @@ fn a_slow_answer_about_the_outputs_holds_nothing_up() {
     }
     assert_eq!(monkey.app().devices.as_ref().unwrap()[0].name, "It");
     assert!(!monkey.app().devices_asked);
+}
+
+/// The larger everything is made with ⌘ +, the more room it needs: the window grows with
+/// it where it has to, and cannot be made smaller than that. (Left as it was, its buttons
+/// lay on one another and ended beyond its edge.)
+#[test]
+fn the_window_has_room_for_what_is_zoomed_in() {
+    let (_dir, mut monkey) = at_rest(false);
+    monkey.size = vec2(1180.0, 760.0);
+    monkey.passes(2);
+    monkey.ctx.set_zoom_factor(1.2);
+    monkey.passes(4);
+    assert_eq!(monkey.size, vec2(1180.0, 760.0), "there is room enough");
+    assert_eq!(monkey.least, vec2(760.0, 480.0) * 1.2);
+    monkey.ctx.set_zoom_factor(1.75);
+    monkey.passes(4);
+    assert_eq!(monkey.size, vec2(1330.0, 840.0));
+    // The mini player has a size of its own, zoomed as well; and back.
+    monkey.app().mini_toggle = true;
+    monkey.passes(3);
+    let mini = vec2(MINI_WIDTH, theme::PLAYER_BAR_HEIGHT);
+    assert_eq!(monkey.size, mini * 1.75);
+    monkey.ctx.set_zoom_factor(2.0);
+    monkey.passes(4);
+    assert_eq!(monkey.size, mini * 2.0);
+    monkey.ctx.set_zoom_factor(1.0);
+    monkey.passes(4);
+    assert_eq!((monkey.least, monkey.size), (mini, mini));
+    monkey.app().mini_toggle = true;
+    monkey.passes(4);
+    assert_eq!(monkey.size, vec2(1330.0, 840.0), "as large as it was");
+    assert_eq!(monkey.least, vec2(760.0, 480.0));
+}
+
+/// A window that is open when the screen becomes another one (a phone that is turned, an
+/// app beside it) is put in the middle of it by the size it had: it is drawn once more
+/// at once, and does not stay beyond the edge until something happens.
+#[test]
+fn an_open_window_is_in_place_when_the_screen_has_changed() {
+    let (_dir, mut monkey) = at_rest(true);
+    monkey.size = vec2(690.0, 830.0);
+    monkey.app().phone_request(UiRequest::NewSmartPlaylist);
+    monkey.settle();
+    monkey.size = vec2(320.0, 568.0);
+    // (Each pass that is not followed by another at once is looked at.)
+    for _ in 0..4 {
+        monkey.pass(Vec::new());
+        monkey.look_at_places();
+        if monkey.repaint > Duration::from_millis(400) {
+            break;
+        }
+    }
+    let field = |c: &&Control| c.role == Role::TextInput;
+    let field = monkey.controls.iter().find(field).expect("its fields").at;
+    assert!((field.center().x - 160.0).abs() < 60.0, "{field:?}");
 }
 
 /// The search opened while a page slides in on its tab, and a playlist deleted while its
