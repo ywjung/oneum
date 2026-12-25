@@ -15,6 +15,7 @@ use objc2_foundation::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use crate::platform::dialogs::{
     add_sample_music, ask_all_files_access, ask_storage_access, hand_out, has_all_files_access,
@@ -60,6 +61,10 @@ static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// What was handed over in this run and could not be kept for later runs.
 static NOT_KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// How many single files were let go for newer ones since this was last asked (see
+/// [`MOST_FILES`]): from the next start on they cannot be read.
+static LET_GO: AtomicUsize = AtomicUsize::new(0);
 
 /// The links reached in this run: as they are spelled in the links file, and the URL
 /// whose right to read is given back when the link is forgotten.
@@ -218,7 +223,7 @@ fn put_link(links: &mut Vec<Link>, path: &Path) -> bool {
         file: !path.is_dir(),
     };
     note_made(&link.path);
-    place_link(links, link, &resolved(path));
+    LET_GO.fetch_add(place_link(links, link, &resolved(path)), Ordering::Relaxed);
     true
 }
 
@@ -233,18 +238,20 @@ fn note_made(path: &str) {
 /// The list's part of [`put_link`]: `link`, whose place resolves to `at`, goes into
 /// `links` in the place of an earlier link to the same place. The links to what lies
 /// in a folder stay as they are: whether the folder's own link stays is not known yet
-/// (see [`drop_links_inside`]).
-fn place_link(links: &mut Vec<Link>, link: Link, at: &Path) {
+/// (see [`drop_links_inside`]). Says how many single files were let go for it.
+fn place_link(links: &mut Vec<Link>, link: Link, at: &Path) -> usize {
     let path = PathBuf::from(&link.path);
     links.retain(|earlier| !is_at(earlier, &path, at));
     links.push(link);
     let files = links.iter().filter(|link| link.file).count();
-    let mut over = files.saturating_sub(MOST_FILES);
+    let let_go = files.saturating_sub(MOST_FILES);
+    let mut over = let_go;
     links.retain(|link| {
         let goes = link.file && over > 0;
         over -= usize::from(goes);
         !goes
     });
+    let_go
 }
 
 /// The list's part of [`forget_linked_folder`]: the links to `folder`, which resolves
@@ -385,6 +392,13 @@ pub fn links_not_kept() -> usize {
     lock(&NOT_KEPT).len()
 }
 
+/// How many single files can be read until the app is closed and not after that, since
+/// newer ones took their places (see [`MOST_FILES`]). Asked once: the count starts
+/// again.
+pub fn files_let_go() -> usize {
+    LET_GO.swap(0, Ordering::Relaxed)
+}
+
 /// Tries again to keep what is read in this run only. Says whether all of it is kept
 /// now.
 pub fn keep_links_again() -> bool {
@@ -428,7 +442,7 @@ impl Answer {
 
 /// Asks the system for the right to read a link again. `None` while it cannot be
 /// reached (a drive that is not plugged in, a share that is not mounted, a folder that
-/// was deleted).
+/// was deleted or put into the trash).
 fn reach(link: &Link) -> Option<Answer> {
     let bytes = from_hex(&link.bookmark)?;
     let data = NSData::with_bytes(&bytes);
@@ -453,6 +467,14 @@ fn reach(link: &Link) -> Option<Answer> {
         }
     };
     let now = PathBuf::from(url.path()?.to_string());
+    if crate::platform::moved_to_trash(Path::new(&link.path), &now) {
+        // Not there any more, as after a deletion; put back, it is reached again.
+        tracing::info!(
+            "{} is in the trash",
+            crate::storage::files::for_log(Path::new(&link.path))
+        );
+        return None;
+    }
     // SAFETY: a plain call; the right is kept until the link is forgotten or the app
     // quits (and given back only where it was given: stopping what was not started
     // is not allowed).
@@ -728,10 +750,12 @@ mod tests {
     #[test]
     fn of_single_files_only_the_newest_are_kept() {
         let mut links = vec![link_to("/Volumes/x", false)];
+        let mut let_go = 0;
         for n in 0..MOST_FILES + 2 {
             let path = format!("/Volumes/y/{n}.flac");
-            place_link(&mut links, link_to(&path, true), Path::new(&path));
+            let_go += place_link(&mut links, link_to(&path, true), Path::new(&path));
         }
+        assert_eq!(let_go, 2, "and it is told how many had to go");
         assert_eq!(links.len(), 1 + MOST_FILES);
         assert_eq!(links[0].path, "/Volumes/x", "a folder is never let go");
         assert_eq!(links[1].path, "/Volumes/y/2.flac", "the oldest went");

@@ -3249,6 +3249,9 @@ impl OneumApp {
         {
             files::keep_access(&paths);
             self.tell_links_not_kept();
+            if files::files_let_go() > 0 {
+                self.warn_toast(self.s().notice_files_let_go);
+            }
         }
         let mut files = Vec::new();
         for path in paths {

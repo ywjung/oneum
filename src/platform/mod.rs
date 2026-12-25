@@ -279,6 +279,20 @@ pub fn path_to_bytes(path: &std::path::Path) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
+/// Whether what was at `was` lies in the trash now, at `now`. A bookmark follows a
+/// folder wherever it is moved to, and putting it into the trash is a move: followed
+/// there, the music that was thrown away stayed in the library under a path of the
+/// trash, and was not found again where it had been. (The trash of a Mac's home and of
+/// its iCloud Drive, of an iPhone's folders and of another volume.)
+#[cfg(any(target_vendor = "apple", test))]
+pub(crate) fn moved_to_trash(was: &std::path::Path, now: &std::path::Path) -> bool {
+    let in_trash = |path: &std::path::Path| {
+        path.components()
+            .any(|part| part.as_os_str() == ".Trash" || part.as_os_str() == ".Trashes")
+    };
+    in_trash(now) && !in_trash(was)
+}
+
 /// The reverse of [`path_to_bytes`].
 pub fn path_from_bytes(bytes: Vec<u8>) -> std::path::PathBuf {
     #[cfg(unix)]
@@ -360,7 +374,26 @@ pub fn pc_key_names(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_web_address, open_web_page, pc_key_names, position_as_told};
+    use super::{is_web_address, moved_to_trash, open_web_page, pc_key_names, position_as_told};
+    use std::path::Path;
+
+    #[test]
+    fn a_folder_in_the_trash_was_thrown_away_not_moved() {
+        let moved = |was: &str, now: &str| moved_to_trash(Path::new(was), Path::new(now));
+        assert!(moved("/Users/me/Music/Jazz", "/Users/me/.Trash/Jazz"));
+        assert!(moved("/Volumes/x/Jazz", "/Volumes/x/.Trashes/501/Jazz"));
+        assert!(moved(
+            "/private/var/mobile/Containers/Shared/AppGroup/1/File Provider Storage/Jazz",
+            "/private/var/mobile/Containers/Shared/AppGroup/1/File Provider Storage/.Trash/Jazz"
+        ));
+        // Renamed, moved, or called something like it.
+        assert!(!moved("/Users/me/Music/Jazz", "/Users/me/Music/Old Jazz"));
+        assert!(!moved("/Users/me/Music/Jazz", "/Users/me/Trash/Jazz"));
+        // Still there, taken out again, or linked in the trash.
+        assert!(!moved("/Users/me/Music/Jazz", "/Users/me/Music/Jazz"));
+        assert!(!moved("/Users/me/.Trash/Jazz", "/Users/me/Music/Jazz"));
+        assert!(!moved("/Users/me/.Trash/Jazz", "/Users/me/.Trash/Jazz 2"));
+    }
 
     #[test]
     fn only_web_addresses_are_handed_to_the_browser() {

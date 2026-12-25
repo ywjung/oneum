@@ -958,6 +958,7 @@ strings! {
     phone_link_failed: "폴더를 연결하지 못했습니다.", "Could not link the folder.";
     phone_link_not_kept: "폴더는 연결했지만 연결 정보를 저장하지 못했습니다. 이번 실행에서만 읽을 수 있고, 앱을 다시 열면 다시 연결해야 합니다.", "The folder is linked, but its link could not be kept: it can be read until the app is closed, and has to be linked again after that.";
     phone_link_keep_again: "다시 시도", "Try Again";
+    notice_files_let_go: "낱개로 연 파일은 최근 1,000개까지만 앱을 다시 연 뒤에도 읽을 수 있습니다. 더 오래된 파일은 음악 폴더를 추가하면 계속 읽을 수 있습니다.", "Of songs opened one by one, the latest 1,000 can still be read after the app is opened again. To keep reading older ones, add their folder to the library.";
     phone_link_kept: "폴더 연결을 저장했습니다.", "The folder's link is kept.";
     phone_unlink: "연결 해제", "Unlink";
     phone_linked_hint: "연결한 폴더는 그 자리에 있는 동안 읽습니다. 저장 장치를 뺐다가 다시 꽂았으면 다시 스캔을 누르세요. iCloud Drive의 곡은 iPhone에 내려받은 것만 읽습니다. 연결을 해제해도 파일은 그대로입니다.", "A linked folder is read while it is where it was. After plugging a drive in again, press Rescan. Of the songs in iCloud Drive only those downloaded to the iPhone are read. Unlinking leaves the files as they are.";

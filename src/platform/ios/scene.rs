@@ -68,6 +68,11 @@ define_class!(
             open(contexts);
         }
 
+        #[unsafe(method(sceneDidDisconnect:))]
+        fn did_disconnect(&self, scene: &UIScene) {
+            leave_scene(scene);
+        }
+
         #[unsafe(method(sceneDidEnterBackground:))]
         fn did_enter_background(&self, _scene: &UIScene) {
             lifecycle::entered_background();
@@ -316,13 +321,45 @@ fn attach_window() {
                 tracing::warn!("the app's view is in no window: nothing can be shown");
                 return;
             };
-            if window.windowScene().is_none() {
+            // (Also from a scene that was there before: the system lets the scene of an
+            // app that plays in the background go, and makes another when the app is
+            // opened again. A window left in the old one is not shown.)
+            let there = window.windowScene();
+            if there.is_none_or(|there| !is_same_scene(&there, scene)) {
                 window.setWindowScene(Some(scene));
             }
             window.makeKeyAndVisible();
         });
     });
     apply_appearance();
+}
+
+/// The system let `scene` go (its memory is wanted while the app plays in the
+/// background, or its window was closed on an iPad): winit's window leaves it, and
+/// waits for the next one (see [`attach_window`]).
+fn leave_scene(scene: &UIScene) {
+    let was_ours = SCENE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let ours = slot.as_ref().is_some_and(|ours| is_same_scene(ours, scene));
+        if ours {
+            *slot = None;
+        }
+        ours
+    });
+    if !was_ours {
+        return;
+    }
+    tracing::info!("the app's scene was let go");
+    VIEW.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref().and_then(|view| view.window()) {
+            window.setWindowScene(None);
+        }
+    });
+}
+
+/// Whether the two are one scene.
+fn is_same_scene(one: &UIScene, other: &UIScene) -> bool {
+    std::ptr::eq(one, other)
 }
 
 /// Files handed over by the system: copied into the app's folder if they lie outside it

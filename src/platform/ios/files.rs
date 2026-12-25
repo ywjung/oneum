@@ -637,7 +637,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Asks the system for the right to read a linked folder again. Says where the folder
 /// is now and, if its bookmark has aged, a fresh one; `None` while it cannot be reached
-/// (a drive that is not plugged in, a folder that was deleted).
+/// (a drive that is not plugged in, a folder that was deleted or put into the trash).
 fn reach(link: &LinkedFolder) -> Option<(PathBuf, Option<String>)> {
     let bytes = from_hex(&link.bookmark)?;
     let data = NSData::with_bytes(&bytes);
@@ -658,6 +658,13 @@ fn reach(link: &LinkedFolder) -> Option<(PathBuf, Option<String>)> {
             return None;
         }
     };
+    if url.path().is_some_and(|now| {
+        crate::platform::moved_to_trash(Path::new(&link.path), Path::new(&now.to_string()))
+    }) {
+        // Not there any more, as after a deletion; put back, it is reached again.
+        tracing::info!("a linked folder is in the trash");
+        return None;
+    }
     // SAFETY: a plain call; the right is kept until the link is forgotten.
     let scoped = unsafe { url.startAccessingSecurityScopedResource() };
     if !scoped {
