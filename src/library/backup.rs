@@ -8,7 +8,7 @@
 //! on the device it was written on. Taking a file in merges, as the Apple Music import
 //! does: the higher count, the later play, the earlier date added, a rating where the
 //! song has none here; twice changes nothing more. Music files are neither read nor changed by any of this.
-use super::{Library, LibraryError, apple, lock};
+use super::{Library, LibraryError, ListIn, Place, apple, lock};
 use crate::model::TrackId;
 use crate::storage::db::MAX_LISTENED_MS;
 use serde::{Deserialize, Serialize};
@@ -711,22 +711,39 @@ impl Library {
                 ))
             })
             .collect();
-        let playlists: Vec<super::ListIn> = data
+        // The songs here that go by a name in doubt: a list with such a song is known
+        // by any of them (see `ListIn::is`).
+        let mut of_name: HashMap<&str, HashSet<TrackId>> = doubtful
+            .iter()
+            .map(|&at| (keys[at as usize].as_str(), HashSet::new()))
+            .collect();
+        if !of_name.is_empty() {
+            for song in &ours {
+                if let Some(songs) = of_name.get_mut(composed(&song.key).as_str()) {
+                    songs.insert(song.id);
+                }
+            }
+        }
+        let place = |song: &u32| match found.get(song) {
+            Some(id) => Some(Place::Song(*id)),
+            None if doubtful.contains(song) => {
+                let songs = of_name.get(keys[*song as usize].as_str())?;
+                Some(Place::OneOf(songs))
+            }
+            None => None,
+        };
+        let playlists: Vec<ListIn> = data
             .playlists
             .iter()
-            .map(|playlist| super::ListIn {
+            .map(|playlist| ListIn {
                 name: playlist.name.clone(),
-                tracks: playlist
-                    .songs
-                    .iter()
-                    .filter_map(|song| found.get(song).copied())
-                    .collect(),
+                places: playlist.songs.iter().filter_map(place).collect(),
                 empty_there: playlist.songs.is_empty(),
             })
             .collect();
         let playlists_without_songs = playlists
             .iter()
-            .filter(|list| !list.empty_there && list.tracks.is_empty())
+            .filter(|list| !list.empty_there && list.tracks().is_empty())
             .count();
         // The plays themselves, for the statistics and for what was heard last.
         let plays: Vec<crate::model::Play> = data

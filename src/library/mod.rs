@@ -271,12 +271,48 @@ pub struct PlaylistItem {
 }
 
 /// A playlist of another record (see `Library::take_over`), as it is to be made here.
-struct ListIn {
+struct ListIn<'a> {
     name: String,
-    /// Its songs that are in the library, in its order.
-    tracks: Vec<TrackId>,
+    /// Its songs that are in the library or may be, in its order.
+    places: Vec<Place<'a>>,
     /// It had no songs in the record either: it is made all the same, empty.
     empty_there: bool,
+}
+
+/// A song of such a playlist.
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    Song(TrackId),
+    /// One of these, and which cannot be told: the list is made without it, and is
+    /// known by it.
+    OneOf(&'a HashSet<TrackId>),
+}
+
+impl ListIn<'_> {
+    /// The songs the list is made with.
+    fn tracks(&self) -> Vec<TrackId> {
+        self.places
+            .iter()
+            .filter_map(|place| match place {
+                Place::Song(id) => Some(*id),
+                Place::OneOf(_) => None,
+            })
+            .collect()
+    }
+
+    /// Whether a list of `items` is this one: the same songs in the same order, each
+    /// that cannot be told from others there as one of them, or not there at all (as
+    /// when this list came in before).
+    fn is(&self, items: &[TrackId]) -> bool {
+        let mut items = items.iter().peekable();
+        self.places.iter().all(|place| match place {
+            Place::Song(id) => items.next() == Some(id),
+            Place::OneOf(songs) => {
+                items.next_if(|item| songs.contains(item));
+                true
+            }
+        }) && items.next().is_none()
+    }
 }
 
 /// What an Apple Music library import did.
@@ -3850,10 +3886,10 @@ impl Library {
             .iter()
             .map(|playlist| ListIn {
                 name: playlist.name.clone(),
-                tracks: playlist
+                places: playlist
                     .items
                     .iter()
-                    .filter_map(|item| found.get(item).copied())
+                    .filter_map(|item| found.get(item).copied().map(Place::Song))
                     .collect(),
                 // (The export's lists without songs are left out when it is read.)
                 empty_there: false,
@@ -3875,15 +3911,15 @@ impl Library {
     /// none of it is in, and what the app shows is as it was. The listening rows are
     /// merged, not added up (see `Db::merge_listening`). The playlists are made, each
     /// with its songs: one that is here already (same name, same songs: an earlier
-    /// import) is not made again, one without a song that is here is left out unless
-    /// it was empty in the record too, and a name taken by another list gets `mark`
-    /// behind it. Which lists are here is asked of the database inside that
+    /// import; see `ListIn::is`) is not made again, one without a song that is here is
+    /// left out unless it was empty in the record too, and a name taken by another list
+    /// gets `mark` behind it. Which lists are here is asked of the database inside that
     /// transaction, not of what the app remembers. `plays` are the plays the record
     /// remembers one by one (`Db::merge_plays`). Returns how many playlists were made.
     fn take_over(
         &self,
         rows: &[crate::storage::db::ListeningRow],
-        playlists: &[ListIn],
+        playlists: &[ListIn<'_>],
         mark: &str,
         plays: &[crate::model::Play],
     ) -> Result<usize, LibraryError> {
@@ -3897,13 +3933,9 @@ impl Library {
             let mut taken: HashSet<String> =
                 existing.iter().map(|(name, _)| name.clone()).collect();
             let mut marks_tried: HashMap<&str, u32> = HashMap::new();
-            for ListIn {
-                name,
-                tracks,
-                empty_there,
-            } in playlists
-            {
-                if tracks.is_empty() && !empty_there {
+            for list in playlists {
+                let (name, tracks) = (&list.name, list.tracks());
+                if tracks.is_empty() && !list.empty_there {
                     continue;
                 }
                 // The list is here already, under its name or one marked as below:
@@ -3911,7 +3943,7 @@ impl Library {
                 // is another list, whatever its songs.)
                 if existing
                     .iter()
-                    .any(|(known, items)| items == tracks && is_marked_name(known, name, mark))
+                    .any(|(known, items)| is_marked_name(known, name, mark) && list.is(items))
                 {
                     continue;
                 }
@@ -3945,7 +3977,7 @@ impl Library {
                     marked
                 };
                 taken.insert(name.clone());
-                existing.push((name, tracks.clone()));
+                existing.push((name, tracks));
             }
             existing.split_off(known)
         };

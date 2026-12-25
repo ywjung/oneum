@@ -1191,6 +1191,90 @@ fn library_data_does_not_take_one_song_for_another() {
     assert_eq!(library.track(id("First")).unwrap().rating, 0);
 }
 
+/// A list with a song in it that cannot be told from another of its name (two files of
+/// no music folder, `02.wav` both) is known for the one that is here all the same: with
+/// that song in its place, or without it, as it came in before. It is not made again
+/// without the song. A list that holds quite another song there is another list.
+#[test]
+fn library_data_does_not_make_a_list_again_for_a_song_in_doubt() {
+    let device = || {
+        let env = TestEnv::new();
+        let song = |path: &str, ms: u32, title: &str| {
+            let path = env.dir.path().join(path);
+            write_tagged_wav(&path, ms, title, "X", "Album");
+            path
+        };
+        song("Music/Album/known.wav", 300, "Known");
+        song("Music/Album/other.wav", 350, "Other");
+        let loose = [
+            song("a/02.wav", 400, "First"),
+            song("b/02.wav", 500, "Second"),
+        ];
+        let library = env.open();
+        library.add_folder(&env.dir.path().join("Music")).unwrap();
+        wait_scan(&library);
+        assert_eq!(library.import_files(&loose).len(), 2);
+        let ids = ["First", "Second", "Known", "Other"].map(|title| {
+            let snapshot = library.snapshot();
+            snapshot
+                .tracks
+                .iter()
+                .find(|t| t.title == title)
+                .unwrap()
+                .id
+        });
+        (env, library, ids)
+    };
+    let lists = |library: &Library| -> Vec<(String, Vec<TrackId>)> {
+        let mut lists: Vec<_> = library
+            .playlists()
+            .into_iter()
+            .map(|list| (list.name.clone(), track_ids(library, list.id)))
+            .collect();
+        lists.sort();
+        lists
+    };
+    let (env, library, [first, second, known, _]) = device();
+    let mix = library.create_playlist("Mix").unwrap();
+    library
+        .add_to_playlist(mix, &[first, known, second, first])
+        .unwrap();
+    let file = env.dir.path().join("data.json");
+    library.export_data(&file, &[]).expect("writes");
+
+    // The library takes in its own data: every list is here.
+    let before = lists(&library);
+    let result = library.import_data(&file).expect("takes in");
+    assert_eq!((result.matched, result.ambiguous), (2, 2));
+    assert_eq!(lists(&library), before);
+    assert_eq!(result.playlists, 0);
+
+    // Another library: the list comes in without the songs in doubt, and once.
+    let (_there, other, [_, second, known, _]) = device();
+    assert_eq!(other.import_data(&file).expect("takes in").playlists, 1);
+    assert_eq!(lists(&other), [("Mix".to_string(), vec![known])]);
+    assert_eq!(other.import_data(&file).expect("takes in").playlists, 0);
+    // The listener puts one of them back.
+    let mix = other.playlists()[0].id;
+    other.add_to_playlist(mix, &[second]).unwrap();
+    assert_eq!(other.import_data(&file).expect("takes in").playlists, 0);
+    assert_eq!(lists(&other), [("Mix".to_string(), vec![known, second])]);
+    // Other lists of that name: one with a song of another name, one with a song too many.
+    for places in [&[2, 3][..], &[2, 0, 1, 0]] {
+        let (_there, other, ids) = device();
+        let songs: Vec<TrackId> = places.iter().map(|&at| ids[at]).collect();
+        let own = other.create_playlist("Mix").unwrap();
+        other.add_to_playlist(own, &songs).unwrap();
+        assert_eq!(other.import_data(&file).expect("takes in").playlists, 1);
+        let expected = [
+            ("Mix".to_string(), songs),
+            ("Mix (2)".to_string(), vec![ids[2]]),
+        ];
+        assert_eq!(lists(&other), expected);
+        assert_eq!(other.import_data(&file).expect("takes in").playlists, 0);
+    }
+}
+
 /// A list the listener named with brackets of their own ("Drive (Live)") is not taken
 /// for one the app marked where a name was taken ("Drive (2)"): a list of the same
 /// songs that comes in by the bare name is made beside it, and only once.
