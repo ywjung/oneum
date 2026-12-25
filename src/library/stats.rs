@@ -110,7 +110,8 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
     let mut songs: HashMap<TrackId, usize> = HashMap::new();
     let mut albums: HashMap<u64, usize> = HashMap::new();
     let mut genres: HashMap<String, usize> = HashMap::new();
-    // Different spellings of a genre count as one: the first one met names it.
+    // Different spellings of a genre count as one, as in the genre view: the first one
+    // met names it.
     let mut genre_names: HashMap<String, String> = HashMap::new();
     for &(id, _, listened_ms) in plays {
         let Some(track) = snapshot.get(id) else {
@@ -130,7 +131,7 @@ pub fn listening(snapshot: &LibrarySnapshot, plays: &[crate::model::Play]) -> Li
         // it in the genre view.)
         let mut counted: Vec<String> = Vec::new();
         for genre in genre_names_in(&track.genre) {
-            let key = genre.to_lowercase();
+            let key = super::search::normalize(genre);
             if counted.contains(&key) {
                 continue;
             }
@@ -383,6 +384,33 @@ mod tests {
         assert_eq!(
             stats.top_genres,
             [("Pop".to_string(), 2), ("Rock".to_string(), 2)]
+        );
+    }
+
+    /// One genre in two spellings (case, width, Hangul and accents composed or not) is one
+    /// genre, as it is one row of the genre view.
+    #[test]
+    fn a_genre_spelled_two_ways_is_counted_once() {
+        let tracks = [
+            (1, "발라드"),
+            // The same word as a Mac may write it.
+            (
+                2,
+                "\u{1107}\u{1161}\u{11AF}\u{1105}\u{1161}\u{1103}\u{1173}",
+            ),
+            (3, "ＲＯＣＫ"),
+            (4, "Rock"),
+        ]
+        .map(|(id, genre)| {
+            let mut track = test_track(id);
+            track.genre = genre.into();
+            track
+        });
+        let snap = LibrarySnapshot::from_tracks(tracks.to_vec());
+        let stats = listening(&snap, &[1, 2, 3, 4, 4].map(|id| (id, 0, None)));
+        assert_eq!(
+            stats.top_genres,
+            [("ＲＯＣＫ".to_string(), 3), ("발라드".to_string(), 2)]
         );
     }
 

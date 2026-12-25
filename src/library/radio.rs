@@ -15,7 +15,7 @@ const PER_ARTIST: usize = 2;
 fn genres(value: &str) -> Vec<String> {
     value
         .split([';', ',', '/', '|'])
-        .map(|g| g.trim().to_lowercase())
+        .map(|g| normalize(g.trim()))
         .filter(|g| !g.is_empty())
         .collect()
 }
@@ -204,6 +204,22 @@ mod tests {
             let mut chosen = picks(&tracks, &tracks[0], &HashSet::new(), 2, NOW, dice);
             chosen.sort_unstable();
             assert_eq!(chosen, [2, 3]);
+        }
+    }
+
+    /// A genre written in another Unicode form (a tag written on a Mac may have its
+    /// Hangul decomposed) is the same genre.
+    #[test]
+    fn a_genre_in_another_unicode_form_goes_with_its_songs() {
+        let decomposed = "\u{1107}\u{1161}\u{11AF}\u{1105}\u{1161}\u{1103}\u{1173}";
+        let tracks = vec![
+            song(1, "아이유", "발라드", 2017),
+            song(2, "Miles Davis", "Jazz", 2017),
+            song(3, "이소라", decomposed, 1990),
+        ];
+        for dice in 1..10 {
+            let chosen = picks(&tracks, &tracks[0], &HashSet::new(), 1, NOW, dice);
+            assert_eq!(chosen, [3]);
         }
     }
 
