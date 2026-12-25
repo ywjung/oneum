@@ -5238,12 +5238,7 @@ impl eframe::App for OneumApp {
         self.touch_taken = said.taken;
         // What waits comes in the next pass (when the window shows something: while it
         // shows nothing, it would only be held again, pass after pass).
-        let shown = raw
-            .viewports
-            .get(&raw.viewport_id)
-            .and_then(|viewport| viewport.visible())
-            .unwrap_or(true);
-        if said.held && shown {
+        if said.held && automation::shows_something(raw) {
             ctx.request_repaint();
         }
         // What the screen keeps for itself (status bar, home indicator), where the

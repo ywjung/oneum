@@ -142,6 +142,15 @@ fn touch(pos: Pos2, phase: egui::TouchPhase) -> Vec<Event> {
     }
 }
 
+/// Whether the window whose input this is shows what a pass draws (not hidden, not
+/// covered whole).
+pub(super) fn shows_something(raw: &egui::RawInput) -> bool {
+    raw.viewports
+        .get(&raw.viewport_id)
+        .and_then(egui::ViewportInfo::visible)
+        .unwrap_or(true)
+}
+
 /// What a mouse, a trackpad or a finger sends. The script's own events of these kinds
 /// are added after the real ones have been looked at.
 fn of_a_real_pointer(event: &Event) -> bool {
@@ -443,6 +452,16 @@ impl Automation {
             }
             self.wait_until = None;
         }
+        // What is pressed in a window that shows nothing (hidden, or the lock screen came
+        // over it) falls on what was drawn last, not on what the script has opened since:
+        // the script waits for the window.
+        let presses = matches!(
+            self.steps.front(),
+            Some(Step::Input(..) | Step::Gesture(..))
+        );
+        if presses && !shows_something(raw) {
+            return;
+        }
         match self.steps.pop_front() {
             Some(Step::Input(events, modifiers)) => {
                 self.gesture_time = None;
@@ -556,6 +575,56 @@ mod tests {
         let mut raw = frame(vec![Event::PointerMoved(elsewhere)]);
         channel.step(&mut raw, 0);
         assert_eq!(moves(&raw), [elsewhere]);
+    }
+
+    /// Nothing is pressed in a window that shows nothing (hidden, or the lock screen came
+    /// over it): what is pressed there was not drawn yet. The script waits for the window;
+    /// what is not the pointer's or the keyboard's goes on (it may be what brings the
+    /// window back).
+    #[test]
+    fn nothing_is_pressed_in_a_window_that_shows_nothing() {
+        let at = pos2(10.0, 10.0);
+        let none = Modifiers::NONE;
+        let shown = |shown: bool, events: Vec<Event>| {
+            let mut raw = frame(events);
+            let window = egui::ViewportInfo {
+                occluded: Some(!shown),
+                ..Default::default()
+            };
+            raw.viewports.insert(raw.viewport_id, window);
+            raw
+        };
+        let press = |pressed| button(at, PointerButton::Primary, pressed, none);
+        let mut channel = channel(vec![
+            Step::App(AppStep::Front),
+            Step::Input(vec![Event::PointerMoved(at)], none),
+            Step::Gesture(vec![press(true)], none),
+            Step::Gesture(vec![press(false)], none),
+        ]);
+
+        for _ in 0..3 {
+            let mut raw = shown(false, Vec::new());
+            channel.step(&mut raw, 0);
+            assert!(raw.events.is_empty(), "nothing is there: {:?}", raw.events);
+        }
+        assert_eq!(
+            channel.app_steps.len(),
+            1,
+            "the window was asked to the front"
+        );
+        // Back, and covered again between the press and its release.
+        let mut raw = shown(true, Vec::new());
+        channel.step(&mut raw, 0);
+        assert_eq!(moves(&raw), [at]);
+        let mut raw = shown(true, Vec::new());
+        channel.step(&mut raw, 0);
+        assert!(raw.events.contains(&press(true)));
+        let mut raw = shown(false, vec![Event::PointerGone]);
+        channel.step(&mut raw, 0);
+        assert!(raw.events.is_empty(), "neither here: {:?}", raw.events);
+        let mut raw = shown(true, Vec::new());
+        channel.step(&mut raw, 0);
+        assert!(raw.events.contains(&press(false)));
     }
 
     /// The input of a pass that showed nothing comes again in front of the next pass's
