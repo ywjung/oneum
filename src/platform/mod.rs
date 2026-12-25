@@ -207,7 +207,8 @@ pub fn is_web_address(text: &str) -> bool {
 /// Opens a web page in the user's browser. Anything that is not a web address (see
 /// [`is_web_address`]) is not passed on to the system. Returns false if nothing was opened.
 pub fn open_web_page(address: &str) -> bool {
-    is_web_address(address) && open_in_browser(address)
+    // (A test that follows a link opens nothing on the screen of whoever runs it.)
+    is_web_address(address) && (cfg!(test) || open_in_browser(address))
 }
 
 #[cfg(target_os = "android")]

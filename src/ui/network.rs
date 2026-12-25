@@ -27,6 +27,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 /// How long the network is listened to for servers' answers.
+#[cfg(not(test))]
 const SEARCH_WAIT: Duration = Duration::from_secs(3);
 /// How long the devices that answered are given to describe themselves, all at once.
 const DESCRIBE_WAIT: Duration = Duration::from_secs(6);
@@ -440,7 +441,12 @@ impl Browser {
             // time: one that is slow, or cannot be reached from here, does not hold
             // up the others, and the search as a whole ends when its time is over.
             let (done, described) = channel();
-            for found in ssdp::search(SEARCH_WAIT) {
+            // (A test asks nobody's network.)
+            #[cfg(test)]
+            let answers = super::monkey::servers();
+            #[cfg(not(test))]
+            let answers = ssdp::search(SEARCH_WAIT);
+            for found in answers {
                 let done = done.clone();
                 let asked = std::thread::Builder::new()
                     .name("oneum-net-describe".into())

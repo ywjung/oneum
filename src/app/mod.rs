@@ -1,4 +1,6 @@
 //! Application start-up, wiring and shutdown.
+#[cfg(test)]
+pub(crate) mod headless;
 pub mod host;
 #[cfg(test)]
 mod hostile;
@@ -259,7 +261,8 @@ fn refresh_now_playing(core: &Arc<Core>) {
 /// Registers media keys / Control Center commands. Main thread, after launch.
 pub fn install_media_session(core: &Arc<Core>) {
     // Verification runs can opt out so they never take over the user's media keys.
-    if std::env::var_os("ONEUM_NO_MEDIA_SESSION").is_some() {
+    // (The tests that drive the whole app always do.)
+    if cfg!(test) || std::env::var_os("ONEUM_NO_MEDIA_SESSION").is_some() {
         return;
     }
     let player = core.player.clone();
@@ -497,6 +500,34 @@ fn is_first_start(data_dir: &std::path::Path) -> bool {
     )
 }
 
+/// Library changes: repaint, and let the player drop tracks that no longer exist.
+/// Only when tracks did leave the library: most notifications are progress (a scan,
+/// loudness measuring) or edits, many a second during a long run, and each
+/// `LibraryChanged` has the player look up every track in its queue.
+fn tell_of_changes(core: &Arc<Core>) {
+    let library = &core.library;
+    let notify_core = core.clone();
+    let seen_removals = std::sync::atomic::AtomicU64::new(library.removals());
+    // The system's Now Playing display is told by the player, when what it plays changes:
+    // a song that is only called something else now (its details were corrected, its file
+    // read again) kept its old name there until the next one. (Compared with what the
+    // display was told, whenever that was: a song that began does not notify the
+    // library, and was not known here when it was corrected.)
+    library.set_notifier(Box::new(move || {
+        notify_core.request_repaint();
+        let removals = notify_core.library.removals();
+        // `fetch_max`: of notifications racing on two threads, only one sends.
+        if seen_removals.fetch_max(removals, std::sync::atomic::Ordering::AcqRel) < removals {
+            notify_core.player.send(Command::LibraryChanged);
+        }
+        let current = notify_core.player.snapshot().current;
+        let song = current.and_then(|c| notify_core.library.snapshot().get(c.track_id).cloned());
+        if notify_core.told_song.is_out_of_date(song.as_deref()) {
+            notify_core.player.send(Command::CurrentSongChanged);
+        }
+    }));
+}
+
 /// Opens the library, starts the player and the file watcher.
 pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     let _ = PROCESS_START.set(std::time::Instant::now());
@@ -621,30 +652,7 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     });
     let _ = core_slot.set(core.clone());
 
-    // Library changes: repaint, and let the player drop tracks that no longer exist.
-    // Only when tracks did leave the library: most notifications are progress (a scan,
-    // loudness measuring) or edits, many a second during a long run, and each
-    // `LibraryChanged` has the player look up every track in its queue.
-    let notify_core = core.clone();
-    let seen_removals = std::sync::atomic::AtomicU64::new(library.removals());
-    // The system's Now Playing display is told by the player, when what it plays changes:
-    // a song that is only called something else now (its details were corrected, its file
-    // read again) kept its old name there until the next one. (Compared with what the
-    // display was told, whenever that was: a song that began does not notify the
-    // library, and was not known here when it was corrected.)
-    library.set_notifier(Box::new(move || {
-        notify_core.request_repaint();
-        let removals = notify_core.library.removals();
-        // `fetch_max`: of notifications racing on two threads, only one sends.
-        if seen_removals.fetch_max(removals, std::sync::atomic::Ordering::AcqRel) < removals {
-            notify_core.player.send(Command::LibraryChanged);
-        }
-        let current = notify_core.player.snapshot().current;
-        let song = current.and_then(|c| notify_core.library.snapshot().get(c.track_id).cloned());
-        if notify_core.told_song.is_out_of_date(song.as_deref()) {
-            notify_core.player.send(Command::CurrentSongChanged);
-        }
-    }));
+    tell_of_changes(&core);
     library.rescan();
     library.start_watching();
     // Where the app keeps copies of its own (Android): those of earlier runs that the

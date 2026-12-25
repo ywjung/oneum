@@ -23,6 +23,8 @@ mod markdown;
 mod memory;
 mod menubar;
 mod meter;
+#[cfg(test)]
+mod monkey;
 mod network;
 mod network_folders;
 mod panels;
@@ -561,6 +563,8 @@ enum AppEvent {
     PlaylistExported(Option<usize>),
     /// The log could not be written to the file the user is to keep.
     LogNotSaved,
+    /// The outputs the system names.
+    Devices(Vec<OutputDeviceInfo>),
     /// The user chose these in a file dialog that was shown for this.
     Picked(PickFor, Vec<PathBuf>),
 }
@@ -906,7 +910,10 @@ pub struct OneumApp {
     guide_open: bool,
     /// Section of the guide to scroll to in the next frame (0 = the top).
     guide_jump: Option<usize>,
-    devices: Vec<OutputDeviceInfo>,
+    /// The outputs the system named last; `None` until it has answered once.
+    devices: Option<Vec<OutputDeviceInfo>>,
+    /// The system is being asked for them (see `refresh_devices`).
+    devices_asked: bool,
     devices_checked: Option<Instant>,
     /// The device the sound settings in force are for: the one the player said the
     /// sound goes to when it was last looked (see `follow_sound_device`).
@@ -1025,7 +1032,7 @@ impl OneumApp {
         let player = core.player.snapshot();
         // (A verification run knows no lyrics service until its script names one:
         // nothing of such a run is asked of the real one.)
-        let lyrics_service = if std::env::var_os("ONEUM_SCRIPT").is_some() {
+        let lyrics_service = if cfg!(test) || std::env::var_os("ONEUM_SCRIPT").is_some() {
             crate::net::lyrics::NOWHERE
         } else {
             crate::net::lyrics::SERVICE
@@ -1121,7 +1128,8 @@ impl OneumApp {
             guide_open: false,
             guide_jump: None,
             settings_tab: settings_window::Tab::General,
-            devices: Vec::new(),
+            devices: None,
+            devices_asked: false,
             devices_checked: None,
             sound_device: None,
             sent_sounds,
@@ -1328,7 +1336,11 @@ impl OneumApp {
             ctx.request_repaint();
         });
         self.menu_dispatch = Some(dispatch.clone());
-        self.menu = AppMenu::install(self.s(), app::VERSION, move |action| dispatch(action));
+        // (The tests that drive the app are on no main thread, where menus are made: they
+        // call `menu_dispatch`.)
+        if !cfg!(test) {
+            self.menu = AppMenu::install(self.s(), app::VERSION, move |action| dispatch(action));
+        }
     }
 
     // ----- state synchronisation ------------------------------------------------------
@@ -1607,6 +1619,11 @@ impl OneumApp {
                     self.settings_written(generation, result);
                 }
                 AppEvent::StatsReady(data) => self.stats_ready(data),
+                AppEvent::Devices(devices) => {
+                    self.devices = Some(devices);
+                    self.devices_asked = false;
+                    self.devices_checked = Some(Instant::now());
+                }
                 AppEvent::AppleImported(Ok(result)) => {
                     self.info_toast(self.lang.apple_import_result(
                         result.matched,
@@ -2361,6 +2378,12 @@ impl OneumApp {
     /// once where the dialog blocks, later on an iPhone); nothing arrives if they cancel.
     fn pick(&self, purpose: PickFor, request: PickRequest) {
         let (events, core) = (self.events_tx.clone(), self.core.clone());
+        // Nobody is there to answer the system's dialog in a test.
+        #[cfg(test)]
+        if let Some(paths) = monkey::pick(&request) {
+            let _ = events.send(AppEvent::Picked(purpose, paths));
+            return;
+        }
         files::pick(request, move |paths| {
             let _ = events.send(AppEvent::Picked(purpose, paths));
             core.request_repaint();
@@ -3640,14 +3663,35 @@ impl OneumApp {
         }
     }
 
+    /// Has the list of outputs brought up to date, now and then while it is looked at.
     fn refresh_devices(&mut self) {
-        if self
-            .devices_checked
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
-        {
-            self.devices = crate::audio::output::list_output_devices();
-            self.devices_checked = Some(Instant::now());
+        self.refresh_devices_from(crate::audio::output::list_output_devices);
+    }
+
+    /// The system is asked on a thread of its own: its sound service answers at once
+    /// as a rule, and takes seconds when it is busy or has just started, for which the
+    /// window must not stand still.
+    fn refresh_devices_from(
+        &mut self,
+        ask: impl FnOnce() -> Vec<OutputDeviceInfo> + Send + 'static,
+    ) {
+        let lately = |at: Instant| at.elapsed() <= Duration::from_secs(2);
+        if self.devices_asked || self.devices_checked.is_some_and(lately) {
+            return;
         }
+        let (events, core) = (self.events_tx.clone(), self.core.clone());
+        let asked = std::thread::Builder::new()
+            .name("oneum-outputs".into())
+            .spawn(move || {
+                // (An answer comes whatever happens: without one it is never asked
+                // again.)
+                let devices = app::panics::catch(ask).unwrap_or_default();
+                let _ = events.send(AppEvent::Devices(devices));
+                core.request_repaint();
+            });
+        self.devices_asked = asked.is_ok();
+        // (No thread to be had: tried again later, not with every pass.)
+        self.devices_checked = Some(Instant::now());
     }
 
     // ----- keyboard -------------------------------------------------------------------

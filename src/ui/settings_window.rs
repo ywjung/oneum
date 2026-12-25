@@ -712,9 +712,15 @@ impl OneumApp {
         let before = self.settings.output_device.clone();
         let selected_text = match &before {
             None => s.output_system_default.to_string(),
-            Some(id) => match self.devices.iter().find(|d| &d.id == id) {
-                Some(device) => device.name.clone(),
-                None => format!("{id} {}", s.output_missing),
+            Some(id) => match self
+                .devices
+                .as_ref()
+                .map(|all| all.iter().find(|d| &d.id == id))
+            {
+                Some(Some(device)) => device.name.clone(),
+                Some(None) => format!("{id} {}", s.output_missing),
+                // The system has not said yet what is connected.
+                None => "…".to_string(),
             },
         };
         let now_playing_on = match &self.player.output_device {
@@ -732,7 +738,7 @@ impl OneumApp {
                             None,
                             s.output_system_default,
                         );
-                        for device in &self.devices {
+                        for device in self.devices.iter().flatten() {
                             ui.selectable_value(
                                 &mut self.settings.output_device,
                                 Some(device.id.clone()),
@@ -803,8 +809,11 @@ impl OneumApp {
                     if index > 0 {
                         widgets::row_divider(ui);
                     }
-                    let connected = self.devices.iter().any(|device| &device.id == id);
-                    let state = (!connected).then_some(s.output_missing);
+                    let missing = self
+                        .devices
+                        .as_ref()
+                        .is_some_and(|all| !all.iter().any(|device| &device.id == id));
+                    let state = missing.then_some(s.output_missing);
                     widgets::setting_row(ui, name, state, true, |ui| {
                         let button = ui.button(s.device_sound_forget).on_hover_text(name);
                         if button.clicked() {

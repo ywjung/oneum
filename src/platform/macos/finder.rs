@@ -9,6 +9,10 @@ pub fn reveal(path: &Path) -> bool {
     let Some(path) = path.to_str() else {
         return false;
     };
+    // (A test that presses the button opens nothing on the screen of whoever runs it.)
+    if cfg!(test) {
+        return true;
+    }
     let url = NSURL::fileURLWithPath(&NSString::from_str(path));
     NSWorkspace::sharedWorkspace()
         .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));

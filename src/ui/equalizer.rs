@@ -692,6 +692,10 @@ impl OneumApp {
                 .char_limit(MAX_NAME_CHARS)
                 .desired_width(field_width);
             let typed = ui.add(field);
+            // (What the field is for is said to a screen reader: the hint is only drawn.)
+            typed.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, s.eq_name_hint)
+            });
             let named = !clean_name(&self.eq_name).is_empty();
             if typed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && named {
                 save = true;

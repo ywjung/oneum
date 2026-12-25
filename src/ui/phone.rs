@@ -939,8 +939,16 @@ impl Phone {
     /// Takes away the pages of lists that are no more (`there` says no to them), and
     /// with them what they were in the middle of.
     fn keep_lists(&mut self, there: impl Fn(&Nav) -> bool) {
+        let gone = |page: &Page| matches!(page, Page::List(nav) if !there(nav));
+        // (What slides stops with the page that goes: under it is the very page it
+        // slides over, which would be drawn beside itself.)
+        if self.page().is_some_and(gone) {
+            self.transition = None;
+        }
+        self.transition
+            .take_if(|transition| transition.other.as_ref().is_some_and(gone));
         for stack in &mut self.stacks {
-            stack.retain(|page| !matches!(page, Page::List(nav) if !there(nav)));
+            stack.retain(|page| !gone(page));
         }
         self.selecting.take_if(|nav| !there(nav));
         self.searching.take_if(|nav| !there(nav));
@@ -1065,6 +1073,13 @@ impl Phone {
         }
         self.show_tab(self.tab);
         true
+    }
+
+    /// Shows the first page of `tab`, whichever tab is open, and whatever page of it
+    /// was. (Not for a page that is not to be left: see [`Phone::go_first`].)
+    fn show_first(&mut self, tab: Tab) {
+        self.show_tab(tab);
+        self.stack().clear();
     }
 
     /// Shows another tab (or the first page of the one that is open).
@@ -1732,10 +1747,7 @@ impl OneumApp {
             UiRequest::Find if self.phone_shown().covered() => {}
             UiRequest::Find => {
                 self.phone.player_open = false;
-                if self.phone.tab != Tab::Search {
-                    self.phone.show_tab(Tab::Search);
-                }
-                self.phone.stack().clear();
+                self.phone.show_first(Tab::Search);
                 self.phone.focus_search = true;
             }
             UiRequest::NewPlaylist => {
@@ -1910,8 +1922,7 @@ impl OneumApp {
     /// Shows the songs that `query` finds, in the search tab.
     fn phone_show_search(&mut self, query: &str) {
         self.phone.player_open = false;
-        self.phone.show_tab(Tab::Search);
-        self.phone.stack().clear();
+        self.phone.show_first(Tab::Search);
         self.phone.query = query.to_string();
         self.phone.search_kind = SearchKind::Songs;
     }
@@ -5405,10 +5416,10 @@ impl OneumApp {
                     // (As a tap on the tab does: what the tab that is left was in the
                     // middle of, choosing songs or moving one, ends.)
                     self.phone_end_selection();
-                    self.phone.show_tab(Tab::Settings);
-                    let stack = self.phone.stack();
-                    stack.clear();
-                    stack.push(Page::Settings(SettingsPage::Playback));
+                    self.phone.show_first(Tab::Settings);
+                    self.phone
+                        .stack()
+                        .push(Page::Settings(SettingsPage::Playback));
                 }
                 ToastAction::RestorePlaylist(id, tracks) => self.restore_playlist(id, tracks),
                 ToastAction::KeepLinks => {
