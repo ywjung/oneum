@@ -244,6 +244,9 @@ impl Place {
     /// A song of its own sound and length, in a folder of its own with a cover of its
     /// own colour. It is there whole or not at all.
     fn new_file(&self, name: &str) {
+        if self.music().join(name).exists() {
+            return;
+        }
         let made = self.0.join("made").join(name);
         let n: u32 = name.parse().unwrap();
         write_wav_of(
@@ -811,76 +814,170 @@ fn allow_writes(db: &rusqlite::Connection) {
 /// next start.
 #[test]
 fn what_the_database_refuses_is_told_and_changes_nothing() {
-    let (mut told, mut done) = (0, 0);
     for seed in seeds(1) {
-        let mut dice = Dice::new(seed);
-        let dir = tempfile::tempdir().unwrap();
-        let place = Place(dir.path().join("one"));
-        let copy = Place(dir.path().join("two"));
-        for folder in ["music", "data", "cache", "out"] {
-            std::fs::create_dir_all(place.0.join(folder)).unwrap();
-            std::fs::create_dir_all(copy.0.join(folder)).unwrap();
-        }
-        let mut have = Have::default();
-        for name in 0..4 {
-            place.new_file(&name.to_string());
-            have.songs.insert(name.to_string(), Song::default());
-        }
-        let (library, _) = place.open();
-        library.add_folder(&place.music()).unwrap();
-        assert!(library.wait_for_scan(TIMEOUT));
-        let db = rusqlite::Connection::open(place.0.join("data/library.db")).unwrap();
-        db.busy_timeout(TIMEOUT).unwrap();
-        let mut files = 4;
-        let mut last_play = None;
-        for step in 0..40 {
-            let deed = next_deed(&mut dice, &have, files, last_play.as_ref());
-            let refused = match dice.below(3) {
-                0 => Vec::new(),
-                _ => refuse_writes(&mut dice, &db),
-            };
-            let result = carry_out(&deed, &place, &library, &have);
-            allow_writes(&db);
-            let at = || format!("seed {seed}, step {step}: {deed:?}, {refused:?}: {result:?}");
-            assert!(result.is_ok() || !refused.is_empty(), "{}", at());
-            if matches!(deed, Deed::NewFile(_) | Deed::RestoreRemoved | Deed::Rescan) {
-                // (Nobody is told of these: the next scan does what this one could not.)
-                library.rescan();
-                assert!(library.wait_for_scan(TIMEOUT));
-            }
-            if result.is_ok() {
-                match &deed {
-                    Deed::NewFile(_) => files += 1,
-                    Deed::Play(name, _) => last_play = Some(name.clone()),
-                    Deed::Remove(_) => last_play = None,
-                    _ => {}
-                }
-                have = have.after(&deed);
-                done += 1;
-            } else {
-                if matches!(deed, Deed::Play(..)) {
-                    last_play = None;
-                }
-                told += 1;
-            }
-            let shown = difference(&found(&place, &library, &have.removed), &sorted(&have));
-            assert!(shown.is_empty(), "{}: shown {shown}", at());
-            // The next start.
-            let next = copy.0.join("data/library.db");
-            for file in files_below(&copy.0.join("data")) {
-                std::fs::remove_file(file).unwrap();
-            }
-            if have.settings > 0 {
-                std::fs::copy(place.settings(), copy.settings()).unwrap();
-            }
-            db.execute("VACUUM INTO ?1", [next.to_str().unwrap()])
-                .unwrap();
-            let (again, _) = copy.open();
-            let kept = difference(&found(&copy, &again, &have.removed), &sorted(&have));
-            assert!(kept.is_empty(), "{}: kept {kept}", at());
-        }
+        let (told, done) = work_with_refusals(seed, Refusal::ByTrigger);
+        eprintln!("{told} refused and told, {done} done");
     }
+}
+
+/// The same with a disk that is full: no file grows beyond where it is, or a little
+/// more, so that writes break off anywhere, in the database, the settings, the covers
+/// and what the listener asked to be written. (In a process of its own, as the limit
+/// is the whole process's.)
+#[test]
+#[cfg(unix)]
+fn what_a_full_disk_refuses_is_told_and_changes_nothing() {
+    for seed in seeds(1) {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "worker_on_a_full_disk", "--nocapture"])
+            .env(FULL_DISK, seed.to_string())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{said}");
+        eprint!("{said}");
+    }
+}
+
+/// The seed of the run on a full disk; without it that worker does nothing.
+#[cfg(unix)]
+const FULL_DISK: &str = "ONEUM_FULL_DISK_SEED";
+
+#[test]
+#[cfg(unix)]
+fn worker_on_a_full_disk() {
+    let Ok(seed) = std::env::var(FULL_DISK) else {
+        return;
+    };
+    // SAFETY: the signal is only ignored: the write that goes too far then fails, as
+    // one on a full disk does.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let (told, done) = work_with_refusals(seed.parse().unwrap(), Refusal::ByTheDisk);
     eprintln!("{told} refused and told, {done} done");
+}
+
+enum Refusal {
+    /// The database refuses some of its writes.
+    ByTrigger,
+    /// No file may grow beyond a size.
+    #[cfg(unix)]
+    ByTheDisk,
+}
+
+/// Lets no file of this process grow beyond `size` (`None`: as large as it likes).
+#[cfg(unix)]
+fn limit_files(size: Option<u64>) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the structure is this function's own, and it is there for both calls.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+        limit.rlim_cur = size.map_or(limit.rlim_max, |size| size as libc::rlim_t);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+    }
+}
+
+/// Does all kinds of things while writes are refused now and then, and compares what
+/// is shown and what the next start would find with the model after each. Returns how
+/// many things were told to have failed and how many were done.
+fn work_with_refusals(seed: u64, refusal: Refusal) -> (usize, usize) {
+    let (mut told, mut done) = (0, 0);
+    let mut dice = Dice::new(seed);
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place(dir.path().join("one"));
+    let copy = Place(dir.path().join("two"));
+    for folder in ["music", "data", "cache", "out"] {
+        std::fs::create_dir_all(place.0.join(folder)).unwrap();
+        std::fs::create_dir_all(copy.0.join(folder)).unwrap();
+    }
+    let mut have = Have::default();
+    for name in 0..4 {
+        place.new_file(&name.to_string());
+        have.songs.insert(name.to_string(), Song::default());
+    }
+    let (library, _) = place.open();
+    library.add_folder(&place.music()).unwrap();
+    assert!(library.wait_for_scan(TIMEOUT));
+    let db = rusqlite::Connection::open(place.0.join("data/library.db")).unwrap();
+    db.busy_timeout(TIMEOUT).unwrap();
+    let mut files = 4;
+    let mut last_play = None;
+    for step in 0..40 {
+        let deed = next_deed(&mut dice, &have, files, last_play.as_ref());
+        if let Deed::NewFile(name) = &deed {
+            place.new_file(name);
+        }
+        let refused = match (dice.below(3), &refusal) {
+            (0, _) => Vec::new(),
+            (_, Refusal::ByTrigger) => refuse_writes(&mut dice, &db),
+            #[cfg(unix)]
+            (_, Refusal::ByTheDisk) => {
+                // Where one of the files that are written ends, or a little further.
+                let log = std::fs::metadata(place.0.join("data/library.db-wal"));
+                let ends = [0, 1_000, 30_000, log.map_or(0, |log| log.len())];
+                let size = ends[dice.below(ends.len())] + dice.next() % 20_000;
+                limit_files(Some(size));
+                vec![format!("nothing beyond {size} bytes")]
+            }
+        };
+        let result = carry_out(&deed, &place, &library, &have);
+        match refusal {
+            Refusal::ByTrigger => allow_writes(&db),
+            #[cfg(unix)]
+            Refusal::ByTheDisk => limit_files(None),
+        }
+        let at = || format!("seed {seed}, step {step}: {deed:?}, {refused:?}: {result:?}");
+        assert!(result.is_ok() || !refused.is_empty(), "{}", at());
+        if matches!(deed, Deed::NewFile(_) | Deed::RestoreRemoved | Deed::Rescan) {
+            // (Nobody is told of these: the next scan does what this one could not.)
+            library.rescan();
+            assert!(library.wait_for_scan(TIMEOUT));
+        }
+        if result.is_ok() {
+            match &deed {
+                Deed::NewFile(_) => files += 1,
+                Deed::Play(name, _) => last_play = Some(name.clone()),
+                Deed::Remove(_) => last_play = None,
+                _ => {}
+            }
+            have = have.after(&deed);
+            done += 1;
+        } else {
+            if matches!(deed, Deed::Play(..)) {
+                last_play = None;
+            }
+            told += 1;
+        }
+        let shown = difference(&found(&place, &library, &have.removed), &sorted(&have));
+        assert!(shown.is_empty(), "{}: shown {shown}", at());
+        // (Covers are made in the background: one may be on its way.)
+        let mut halves = half_made(&place);
+        halves.retain(|file| !file.starts_with(place.0.join("cache")));
+        assert!(halves.is_empty(), "{}: left {halves:?}", at());
+        // The next start.
+        let next = copy.0.join("data/library.db");
+        for file in files_below(&copy.0.join("data")) {
+            std::fs::remove_file(file).unwrap();
+        }
+        if have.settings > 0 {
+            std::fs::copy(place.settings(), copy.settings()).unwrap();
+        }
+        db.execute("VACUUM INTO ?1", [next.to_str().unwrap()])
+            .unwrap();
+        let (again, _) = copy.open();
+        let kept = difference(&found(&copy, &again, &have.removed), &sorted(&have));
+        assert!(kept.is_empty(), "{}: kept {kept}", at());
+    }
+    // Once there is room again, every song has its cover.
+    library.rescan();
+    assert!(library.wait_for_scan(TIMEOUT));
+    for track in &library.snapshot().tracks {
+        cover(&library, track.art_id.as_ref().expect("a cover"));
+    }
+    (told, done)
 }
 
 /// What the listener and the library know of the songs, by their paths: the row
