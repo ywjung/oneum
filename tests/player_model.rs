@@ -1,0 +1,1025 @@
+//! The player driven through random sequences of everything it can be told, and what
+//! is heard and said of it held against what must be true whatever the order.
+//!
+//! The songs of these tests are "coded": every sample frame says which song it is of
+//! and which frame of it, so that the sound itself tells what was played, from where to
+//! where, and whether anything was left out or came twice (see [`Coded`]).
+//!
+//! More seeds for a longer search: `ONEUM_MODEL_SEEDS=500 cargo test --test
+//! player_model`; a single one again with `ONEUM_MODEL_SEED=17`.
+mod net_support;
+mod player_support;
+
+use oneum::audio::dsp::ReplayGainMode;
+use oneum::audio::output::OutputSettings;
+use oneum::audio::peq::builtin_profiles;
+use oneum::audio::room::Impulse;
+use oneum::audio::upsample::Filter;
+use oneum::audio::{Crossfeed, EqSettings, ReplayGainSettings};
+use oneum::model::{ReplayGainTags, TrackId};
+use oneum::playback::{
+    Command, PlayState, PlayableTrack, PlayerConfig, PlayerSnapshot, RepeatMode, Sound, Sounds,
+};
+use player_support::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+// ----- songs that say what they are --------------------------------------------------------
+
+const RATE: u32 = 44_100;
+
+/// The samples of frame `at` of the song `code` (below 64), as 16-bit numbers. Quiet, so
+/// that two songs mixed stay far from full scale and nothing is limited.
+fn code_of(code: u16, at: usize) -> [i16; 2] {
+    debug_assert!(code < 64 && at < 64 * 4096);
+    [
+        (at % 4096) as i16 - 2048,
+        ((at / 4096) * 64) as i16 + code as i16 - 2048,
+    ]
+}
+
+/// The song and the frame a stereo frame that was heard is of, if it is one of a coded
+/// song as it is.
+fn frame_of(heard: &[f32]) -> Option<(u16, usize)> {
+    let whole = |s: f32| {
+        let n = s * 32_768.0;
+        let near = n.round();
+        ((n - near).abs() < 1e-3 && (-2048.0..2048.0).contains(&near))
+            .then_some((near as i32 + 2048) as usize)
+    };
+    let (low, high) = (whole(heard[0])?, whole(heard[1])?);
+    Some(((high % 64) as u16, high / 64 * 4096 + low))
+}
+
+/// A stretch of a coded song in what was heard: from frame `at` on, `len` frames of the
+/// song `code` from its frame `from` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    at: usize,
+    code: u16,
+    from: usize,
+    len: usize,
+}
+
+/// Finds the stretches of coded songs in `pcm` (stereo). What lies between them is not
+/// a song as it is: faded, or two songs mixed.
+fn runs_of(pcm: &[f32]) -> Vec<Run> {
+    /// (Shorter ones may be chance.)
+    const LEAST: usize = 24;
+    let mut runs: Vec<Run> = Vec::new();
+    let mut now: Option<Run> = None;
+    for (at, heard) in pcm.as_chunks::<2>().0.iter().enumerate() {
+        let found = frame_of(heard);
+        match (&mut now, found) {
+            (Some(run), Some((code, frame))) if run.code == code && run.from + run.len == frame => {
+                run.len += 1;
+            }
+            _ => {
+                runs.extend(now.take().filter(|run| run.len >= LEAST));
+                now = found.map(|(code, from)| Run {
+                    at,
+                    code,
+                    from,
+                    len: 1,
+                });
+            }
+        }
+    }
+    runs.extend(now.take().filter(|run| run.len >= LEAST));
+    runs
+}
+
+/// A 16-bit WAV file of `frames` (interleaved, `channels` each) at `rate`.
+fn write_wav(path: &Path, rate: u32, channels: u16, samples: &[i16]) {
+    let data = samples.len() as u32 * 2;
+    let mut bytes = Vec::with_capacity(44 + data as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+    bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data.to_le_bytes());
+    bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, bytes).expect("write a song");
+}
+
+fn write_coded(path: &Path, code: u16, frames: usize) {
+    let samples: Vec<i16> = (0..frames).flat_map(|at| code_of(code, at)).collect();
+    write_wav(path, RATE, 2, &samples);
+}
+
+/// What a track of the tests is, in coded sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Coded {
+    code: u16,
+    /// Its stretch of the song of that code (all of it, but for the parts of a CUE
+    /// sheet).
+    from: usize,
+    to: usize,
+}
+
+impl Coded {
+    fn len(&self) -> usize {
+        self.to - self.from
+    }
+}
+
+/// The coded songs, by their track ids: 1 to 10, and 21 to 24 (the parts of one file).
+struct World {
+    _dir: tempfile::TempDir,
+    songs: Vec<(TrackId, Coded, PathBuf)>,
+    /// Everything else that can be in a library, as tracks: `(id, path, length in ms)`.
+    others: Vec<(TrackId, PathBuf, u64)>,
+}
+
+const MISSING: TrackId = 200;
+const UNREACHABLE: TrackId = 201;
+
+impl World {
+    fn get() -> &'static World {
+        static WORLD: OnceLock<World> = OnceLock::new();
+        WORLD.get_or_init(World::new)
+    }
+
+    fn new() -> World {
+        let dir = tempfile::tempdir().expect("a folder for the songs");
+        let mut songs = Vec::new();
+        let lengths = [
+            4_410, 15_435, 22_050, 35_280, 44_100, 44_100, 66_150, 88_200, 132_300, 176_400,
+        ];
+        for (n, frames) in lengths.into_iter().enumerate() {
+            let code = n as u16 + 1;
+            let path = dir.path().join(format!("song{code:02}.wav"));
+            write_coded(&path, code, frames);
+            let whole = Coded {
+                code,
+                from: 0,
+                to: frames,
+            };
+            songs.push((TrackId::from(code), whole, path));
+        }
+        // One file of three seconds with four tracks in it (a CUE sheet's; its times are
+        // in 75ths of a second, 588 frames each).
+        write_coded(&dir.path().join("image.wav"), 20, 132_300);
+        let sheet = dir.path().join("image.cue");
+        std::fs::write(
+            &sheet,
+            "FILE \"image.wav\" WAVE\n\
+             TRACK 01 AUDIO\n INDEX 01 00:00:00\n\
+             TRACK 02 AUDIO\n INDEX 01 00:00:45\n\
+             TRACK 03 AUDIO\n INDEX 01 00:00:60\n\
+             TRACK 04 AUDIO\n INDEX 01 00:02:00\n",
+        )
+        .expect("write the sheet");
+        let marks = [0, 45 * 588, 60 * 588, 150 * 588, 132_300];
+        for part in 0..4 {
+            let stretch = Coded {
+                code: 20,
+                from: marks[part],
+                to: marks[part + 1],
+            };
+            let path = oneum::library::cue::track_path(&sheet, part as u32 + 1);
+            songs.push((21 + part as TrackId, stretch, path));
+        }
+        World {
+            others: others(dir.path()),
+            _dir: dir,
+            songs,
+        }
+    }
+
+    fn coded(&self, id: TrackId) -> Option<Coded> {
+        self.songs
+            .iter()
+            .find(|(of, ..)| *of == id)
+            .map(|(_, coded, _)| *coded)
+    }
+
+    /// A library that holds all of it. The songs 5 and 6 are one album, and so are the
+    /// parts of the file; every other song is an album of its own.
+    fn host(&self) -> TestHost {
+        let mut host = TestHost {
+            radio_pool: (1..=10).chain(21..=24).collect(),
+            ..Default::default()
+        };
+        let mut add = |id: TrackId, path: &Path, duration_ms: u64| {
+            let album_key = match id {
+                5 | 6 => 5,
+                21..=24 => 21,
+                other => other as u64,
+            };
+            host.tracks.insert(
+                id,
+                PlayableTrack {
+                    path: path.to_path_buf(),
+                    replaygain: ReplayGainTags::default(),
+                    duration_ms,
+                    available: id != UNREACHABLE,
+                    sample_rate: 0,
+                    bit_depth: None,
+                    album_key,
+                },
+            );
+        };
+        for (id, coded, path) in &self.songs {
+            add(*id, path, ms_of(coded.len()));
+        }
+        for (id, path, duration_ms) in &self.others {
+            add(*id, path, *duration_ms);
+        }
+        host
+    }
+}
+
+fn ms_of(frames: usize) -> u64 {
+    frames as u64 * 1000 / u64::from(RATE)
+}
+
+/// Songs of other formats, rates and numbers of channels, and files that cannot be
+/// played (or not to their end).
+fn others(dir: &Path) -> Vec<(TrackId, PathBuf, u64)> {
+    let mut tracks = Vec::new();
+    let mut add = |id: TrackId, path: PathBuf| {
+        let length = oneum::audio::decoder::TrackDecoder::open(&path)
+            .ok()
+            .and_then(|d| {
+                let info = d.info();
+                Some(info.total_frames? * 1000 / u64::from(info.sample_rate))
+            })
+            .unwrap_or(1000);
+        tracks.push((id, path, length));
+    };
+    let playable = [
+        "gap_a.mp3",
+        "gap_b.mp3",
+        "gap_a.flac",
+        "gap_b.flac",
+        "gap_a.ogg",
+        "gap_a.opus",
+        "gap_b.opus",
+        "gap_a.aac.m4a",
+        "gap_a.alac.m4a",
+        "gap_a.aiff",
+        "gap_a.wv",
+        "gap_a.mp2",
+        "tone_48k.wav",
+        "tone_96k_24bit.flac",
+        "tone_mono.wav",
+        "tone_big_blocks.flac",
+        "clusters_48k.mka",
+        "silence.ape",
+        "truncated.mp3",
+        "damaged_middle.flac",
+    ];
+    for (n, name) in playable.into_iter().enumerate() {
+        add(100 + n as TrackId, fixture(name));
+    }
+    let tone = |frames: usize, channels: usize, rate: f64| -> Vec<i16> {
+        (0..frames * channels)
+            .map(|n| {
+                let turn = (n / channels) as f64 * 440.0 * std::f64::consts::TAU / rate;
+                (turn.sin() * 6000.0) as i16
+            })
+            .collect()
+    };
+    for (id, rate, channels, frames) in [
+        (130, 48_000, 6u16, 33_600usize),
+        (131, 8_000, 1, 16_000),
+        (132, 192_000, 2, 96_000),
+        (133, 22_050, 2, 2_205),
+        (134, 44_100, 2, 44_100 * 12),
+    ] {
+        let path = dir.join(format!("tone{id}.wav"));
+        let samples = tone(frames, usize::from(channels), f64::from(rate));
+        write_wav(&path, rate, channels, &samples);
+        add(id, path);
+    }
+    // A song of which everything behind its first third is noise: it breaks off there.
+    let mut bytes = std::fs::read(fixture("gap_a.flac")).expect("fixture");
+    let third = bytes.len() / 3;
+    let mut rng = fastrand::Rng::with_seed(3);
+    bytes[third..].fill_with(|| rng.u8(..));
+    let broken = dir.join("broken.flac");
+    std::fs::write(&broken, bytes).expect("write");
+    add(140, broken);
+    add(141, fixture("garbage.mp3"));
+    add(142, fixture("empty.flac"));
+    add(MISSING, dir.join("not_there.flac"));
+    add(UNREACHABLE, fixture("gap_a.wav"));
+    tracks
+}
+
+// ----- seeds -------------------------------------------------------------------------------
+
+/// The seeds to run: `default` of them, or as many as `ONEUM_MODEL_SEEDS` says, or the
+/// one of `ONEUM_MODEL_SEED`.
+fn seeds(default: u64) -> Vec<u64> {
+    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    match number("ONEUM_MODEL_SEED") {
+        Some(one) => vec![one],
+        None => (1..=number("ONEUM_MODEL_SEEDS").unwrap_or(default)).collect(),
+    }
+}
+
+/// Runs `test` for each seed, several at a time (they mostly wait for the clock). Every
+/// seed is run, and all that failed are told.
+fn for_each_seed(default: u64, test: impl Fn(u64) + Sync) {
+    let at_once = std::env::var("ONEUM_MODEL_THREADS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(4);
+    let left = Mutex::new(seeds(default));
+    let failed = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..at_once {
+            scope.spawn(|| {
+                loop {
+                    let next = left.lock().expect("lock").pop();
+                    let Some(seed) = next else { break };
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        test(seed);
+                    }));
+                    if let Err(why) = ran {
+                        let why = why
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| why.downcast_ref::<&str>().map(ToString::to_string))
+                            .unwrap_or_default();
+                        eprintln!("seed {seed}: {why}\n");
+                        failed.lock().expect("lock").push(seed);
+                    }
+                }
+            });
+        }
+    });
+    let mut failed = failed.into_inner().expect("lock");
+    failed.sort_unstable();
+    assert!(failed.is_empty(), "failed for the seeds {failed:?}");
+}
+
+// ----- everything at once ------------------------------------------------------------------
+
+/// The devices the "system" can send the sound to, as the player is told of them.
+fn devices() -> [(String, String); 2] {
+    [
+        ("speakers".into(), "Speakers".into()),
+        ("dac".into(), "DAC".into()),
+    ]
+}
+
+fn impulse(late: bool) -> Arc<Impulse> {
+    // A tap and some ringing behind it; `late`: a response whose peak lies a third of a
+    // second in, as one of linear phase has it.
+    let before = if late { RATE as usize / 3 } else { 0 };
+    let mut frames = vec![0f32; before * 2];
+    for n in 0..2_000 {
+        let level = 0.5 * (-(n as f32) / 300.0).exp() * if n % 2 == 0 { 1.0 } else { -0.4 };
+        frames.extend([level, level * 0.9]);
+    }
+    Arc::new(Impulse::from_frames("room", RATE, &frames).expect("a response"))
+}
+
+fn some_eq(rng: &mut fastrand::Rng) -> EqSettings {
+    let mut eq = EqSettings {
+        enabled: rng.bool(),
+        preamp_db: rng.f32() * 24.0 - 12.0,
+        ..Default::default()
+    };
+    eq.gains_db.fill_with(|| rng.f32() * 24.0 - 12.0);
+    eq
+}
+
+fn some_output(rng: &mut fastrand::Rng) -> OutputSettings {
+    OutputSettings {
+        match_sample_rate: rng.bool(),
+        exclusive: rng.bool(),
+        memory_playback: rng.bool(),
+        upsample: rng.bool(),
+        filter: [Filter::Sharp, Filter::Slow, Filter::Minimum][rng.usize(..3)],
+    }
+}
+
+fn some_sound(rng: &mut fastrand::Rng) -> Sound {
+    Sound {
+        eq: some_eq(rng),
+        correction: rng.bool().then(|| builtin_profiles()[0].clone()),
+        crossfeed: [Crossfeed::Off, Crossfeed::Light][rng.usize(..2)],
+        spatial: rng.bool(),
+        output: some_output(rng),
+        room: rng.bool().then(|| impulse(false)),
+    }
+}
+
+/// Everything a player can be told, one at random. `ids`: the queue as it was seen last.
+fn some_command(rng: &mut fastrand::Rng, snap: &PlayerSnapshot, pool: &[TrackId]) -> Command {
+    let some_tracks = |rng: &mut fastrand::Rng| {
+        (0..rng.usize(1..6))
+            .map(|_| pool[rng.usize(..pool.len())])
+            .collect::<Vec<_>>()
+    };
+    let some_items = |rng: &mut fastrand::Rng| {
+        snap.queue
+            .iter()
+            .filter(|_| rng.u8(..3) == 0)
+            .take(4)
+            .map(|i| i.id)
+            .collect::<Vec<_>>()
+    };
+    let length = snap.current.map_or(1000, |c| c.duration_ms.max(1));
+    match rng.usize(..56) {
+        0..=5 => {
+            let tracks = some_tracks(rng);
+            let start_index = rng.usize(..tracks.len() + 1);
+            Command::PlayTracks {
+                tracks,
+                start_index,
+            }
+        }
+        6 | 7 => Command::PlayNext(some_tracks(rng)),
+        8 | 9 => Command::Enqueue(some_tracks(rng)),
+        10 | 11 => match snap.queue.len() {
+            0 => Command::JumpTo(rng.u64(..9)),
+            n => Command::JumpTo(snap.queue[rng.usize(..n)].id),
+        },
+        12 => Command::RemoveItems(some_items(rng)),
+        13 => Command::MoveItems {
+            ids: some_items(rng),
+            to_index: rng.usize(..9),
+        },
+        14 if rng.bool() => Command::ClearQueue,
+        15 | 16 => Command::Play,
+        17 => Command::Pause,
+        18 => Command::TogglePlayPause,
+        19 => Command::Stop,
+        20 | 21 => Command::Next,
+        22 | 23 => Command::Previous,
+        24 => Command::SeekTo(rng.u64(..length + 500)),
+        // (Right before the end, and at it.)
+        25 => Command::SeekTo(length.saturating_sub(rng.u64(..40))),
+        26 => Command::SeekRelative(rng.i64(-4_000..4_000)),
+        27 => Command::SetVolume([rng.f32(), 1.0, 0.0, f32::NAN][rng.usize(..4)]),
+        28 | 29 => Command::SetShuffle(rng.bool()),
+        30 => Command::SetShuffleByAlbum(rng.bool()),
+        31 => Command::SetShuffleByRating(rng.bool()),
+        32 | 33 => {
+            Command::SetRepeat([RepeatMode::Off, RepeatMode::All, RepeatMode::One][rng.usize(..3)])
+        }
+        34 => Command::SetReplayGain(ReplayGainSettings {
+            mode: [
+                ReplayGainMode::Off,
+                ReplayGainMode::Track,
+                ReplayGainMode::Album,
+            ][rng.usize(..3)],
+            preamp_db: rng.f32() * 12.0 - 6.0,
+            prevent_clipping: rng.bool(),
+        }),
+        35 => Command::SetEq(some_eq(rng)),
+        36 => Command::SetCrossfeed([Crossfeed::Off, Crossfeed::Light][rng.usize(..2)]),
+        37 => Command::SetCorrection(rng.bool().then(|| builtin_profiles()[0].clone())),
+        38 => Command::SetRoom(rng.bool().then(|| impulse(rng.bool()))),
+        39 => Command::SetSpatial(rng.bool()),
+        40 => Command::SetRadio(rng.bool()),
+        41 => Command::SetResumeLongTracks(rng.bool()),
+        42 | 43 => Command::SetStopAfterCurrent(rng.u8(..3) > 0),
+        44 | 45 => Command::MarkSection,
+        46 => Command::ClearSection,
+        47 | 48 => Command::SetCrossfade([0, 1, 2, 4, 12][rng.usize(..5)]),
+        49 => Command::SetSpeed([50, 75, 100, 125, 200, 999][rng.usize(..6)]),
+        50 => Command::SetSleepTimer(match rng.u8(..3) {
+            0 => None,
+            _ => Some(Duration::from_millis(rng.u64(..5_500))),
+        }),
+        51 => Command::SetOutput(some_output(rng)),
+        52 => Command::SetOutputDevice(rng.bool().then(|| "dac".to_string())),
+        53 => Command::SetSounds(Arc::new(Sounds {
+            shared: some_sound(rng),
+            own: match rng.bool() {
+                true => vec![("dac".to_string(), some_sound(rng))],
+                false => Vec::new(),
+            },
+        })),
+        54 => [
+            Command::RetryOutput,
+            Command::SystemWillSleep,
+            Command::SaveSession,
+            Command::CurrentSongChanged,
+        ][rng.usize(..4)]
+        .clone(),
+        _ => Command::LibraryChanged,
+    }
+}
+
+/// What must hold of anything the player says of itself.
+fn check_snapshot(s: &PlayerSnapshot) -> Result<(), String> {
+    match (s.queue_index, s.current) {
+        (Some(i), Some(c))
+            if s.queue.get(i).map(|q| (q.id, q.track)) != Some((c.item_id, c.track_id)) =>
+        {
+            return Err(format!(
+                "the current song is not the queue's: {i} {c:?} {:?}",
+                s.queue
+            ));
+        }
+        (Some(_), Some(_)) | (None, None) => {}
+        other => return Err(format!("a current song without a place: {other:?}")),
+    }
+    let mut ids: Vec<u64> = s.queue.iter().map(|i| i.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() != s.queue.len() {
+        return Err(format!("an item twice in the queue: {:?}", s.queue));
+    }
+    // (The last song taken out while it is on leaves the ones before it, and none is on.)
+    if s.queue_index.is_none() != (s.state == PlayState::Idle) {
+        return Err(format!(
+            "{:?} at {:?} of {}",
+            s.state,
+            s.queue_index,
+            s.queue.len()
+        ));
+    }
+    if !(0.0..=1.0).contains(&s.volume) {
+        return Err(format!("volume {}", s.volume));
+    }
+    if let Some(section) = s.section {
+        let to = section.to_ms.unwrap_or(u64::MAX);
+        if s.current.is_none() || section.from_ms + 500 > to {
+            return Err(format!("the section {section:?} of {:?}", s.current));
+        }
+    }
+    Ok(())
+}
+
+/// A song is never said to be at a place behind its end; but for the moment in which the
+/// output is in the next one already and the player has not looked yet. (The rig plays
+/// some six times as fast as a clock, and a library that takes long makes it long.)
+fn comes_to_a_place_in_the_song(rig: &Rig) -> Result<(), String> {
+    let beyond = |s: &PlayerSnapshot| {
+        s.current
+            .is_some_and(|c| c.duration_ms > 0 && s.position_ms > c.duration_ms + 50)
+    };
+    wait_for(rig, Duration::from_secs(3), |s| !beyond(s))
+        .map(drop)
+        .map_err(|s| format!("at {} of {:?} ({:?})", s.position_ms, s.current, s.state))
+}
+
+/// What the player says once it has heard everything it was told so far: it is told
+/// a volume nobody else sets, and says so when it has come to that.
+fn heard_out(rig: &Rig, mark: &mut u32) -> PlayerSnapshot {
+    *mark += 1;
+    let volume = 0.5 + (*mark % 4_000) as f32 / 10_000.0;
+    rig.send(Command::SetVolume(volume));
+    match wait_for(rig, Duration::from_secs(10), |s| s.volume == volume) {
+        Ok(s) => s,
+        Err(s) => panic!("the player does not answer: {s:?}"),
+    }
+}
+
+/// Whether the player means to be silent.
+fn is_quiet(state: PlayState) -> bool {
+    matches!(
+        state,
+        PlayState::Idle | PlayState::Paused | PlayState::Ended | PlayState::Error
+    )
+}
+
+/// How many threads this process has (0: not known here).
+fn threads() -> usize {
+    if cfg!(target_os = "macos") {
+        let ps = std::process::Command::new("ps")
+            .args(["-M", "-p", &std::process::id().to_string()])
+            .output();
+        ps.map_or(0, |o| o.stdout.iter().filter(|b| **b == b'\n').count())
+    } else {
+        std::fs::read_dir("/proc/self/task").map_or(0, Iterator::count)
+    }
+}
+
+/// Everything the player can be told, in random order and at random moments, over songs
+/// of every kind and files that are no songs. While it goes on, what the player says of
+/// itself is consistent, nothing sounds that should not, and it goes on answering. And
+/// afterwards, with everything switched off again, a queue of good songs plays through
+/// to its end: every sample of it, once, in order, and each song counted as one play.
+#[test]
+fn a_storm_of_everything_leaves_a_player_that_plays() {
+    let threads_before = threads();
+    for_each_seed(8, storm);
+    if threads_before > 0 {
+        // (The decode threads are not waited for by the player: they end on their own.)
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while threads() > threads_before {
+            assert!(
+                Instant::now() < deadline,
+                "threads left behind: {} and {threads_before} before",
+                threads()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn storm(seed: u64) {
+    let world = World::get();
+    let mut rng = fastrand::Rng::with_seed(seed.wrapping_mul(0x9E37_79B9));
+    let mut host = world.host();
+    for id in 1..=10 {
+        host.stars.insert(id, (id % 6) as u8);
+    }
+    for (id, track) in &mut host.tracks {
+        if rng.u8(..3) == 0 {
+            track.replaygain = ReplayGainTags {
+                track_gain_db: Some(rng.f32() * 24.0 - 14.0),
+                track_peak: rng.bool().then(|| rng.f32()),
+                album_gain_db: rng.bool().then(|| rng.f32() * 12.0 - 9.0),
+                album_peak: rng.bool().then(|| rng.f32()),
+            };
+        }
+        if *id < 100 && rng.bool() {
+            track.sample_rate = RATE;
+        }
+    }
+    let coded: Vec<TrackId> = world.songs.iter().map(|(id, ..)| *id).collect();
+    let all: Vec<TrackId> = coded
+        .iter()
+        .copied()
+        .chain(world.others.iter().map(|(id, ..)| *id))
+        .collect();
+    // (Some storms are over good songs alone: they get further into them.)
+    let pool = if rng.u8(..3) == 0 { &coded } else { &all };
+    let device = Arc::new(Mutex::new(devices()[0].clone()));
+    let config = PlayerConfig {
+        default_volume: 1.0,
+        crossfade_secs: [0, 0, 3][rng.usize(..3)],
+        speed_percent: [100, 100, 150][rng.usize(..3)],
+        spatial: rng.u8(..4) == 0,
+        radio: rng.u8(..4) == 0,
+        reroute_settle: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let (given, routed) = (device.clone(), rng.bool());
+    let rig = Rig::start_from(host, config, move |engine| {
+        engine.set_offline_device(given);
+        engine.set_offline_rates(&[44_100, 48_000, 88_200, 96_000, 192_000]);
+        engine.set_offline_routed(routed.then_some(true));
+    });
+    rig.keep_audio.store(false, Ordering::Relaxed);
+    let mut said: Vec<String> = Vec::new();
+    let (mut on_the_phone, mut busy_since) = (false, None::<Instant>);
+    let mut mark = 0;
+    let steps = rng.usize(30..160);
+    for step in 0..steps {
+        let snap = rig.player.snapshot();
+        let what = match rng.usize(..64) {
+            0 => {
+                rig.signals.signal_lost();
+                "the device is lost".to_string()
+            }
+            1 => {
+                rig.signals.signal_invalidated();
+                "the stream is invalid".to_string()
+            }
+            2 => {
+                *device.lock().expect("lock") = devices()[rng.usize(..2)].clone();
+                "another device".to_string()
+            }
+            3 | 4 if !on_the_phone => {
+                on_the_phone = true;
+                rig.host.silenced.store(true, Ordering::Relaxed);
+                rig.send(Command::Interrupted);
+                "a call".to_string()
+            }
+            3..=5 if on_the_phone => {
+                on_the_phone = false;
+                rig.host.silenced.store(false, Ordering::Relaxed);
+                rig.send(Command::InterruptionOver { resume: rng.bool() });
+                "the call is over".to_string()
+            }
+            6 => {
+                // A song is gone, or was taken into another; or they are all back.
+                let mut gone = rig.host.gone.lock().expect("lock");
+                match rng.u8(..3) {
+                    0 => gone.clear(),
+                    1 => drop(gone.insert(pool[rng.usize(..pool.len())], None)),
+                    _ => {
+                        let into = pool[rng.usize(..pool.len())];
+                        gone.insert(pool[rng.usize(..pool.len())], Some(into));
+                    }
+                }
+                let what = format!("the library: {gone:?}");
+                drop(gone);
+                rig.send(Command::LibraryChanged);
+                what
+            }
+            7 => {
+                let mut away = rig.host.away.lock().expect("lock");
+                if away.is_empty() {
+                    away.extend(pool.iter().filter(|_| rng.bool()));
+                } else {
+                    away.clear();
+                }
+                format!("away: {away:?}")
+            }
+            8 => {
+                let ms = rng.u64(..30);
+                *rig.host.on_lookup.lock().expect("lock") = (ms > 5).then(|| -> LookupHook {
+                    Box::new(move |_| std::thread::sleep(Duration::from_millis(ms / 5)))
+                });
+                format!("the library takes {ms}")
+            }
+            9 => {
+                let fails = rng.bool();
+                rig.host.fail_saves.store(fails, Ordering::Relaxed);
+                format!("saving fails: {fails}")
+            }
+            _ => {
+                let command = some_command(&mut rng, &snap, pool);
+                let mut what = format!("{command:?}");
+                what.truncate(200);
+                rig.send(command);
+                what
+            }
+        };
+        said.push(format!("{step}: {what}"));
+        let wait = [0, 0, 1, 5, 20, 60, 200][rng.usize(..7)];
+        std::thread::sleep(Duration::from_millis(rng.u64(..=wait)));
+
+        let story = || said[said.len().saturating_sub(25)..].join("\n  ");
+        let s = rig.player.snapshot();
+        let slow = rig.host.on_lookup.lock().expect("lock").is_some();
+        let placed = |()| match slow {
+            // (The rig outruns such a library, and the player follows it at a distance.)
+            true => Ok(()),
+            false => comes_to_a_place_in_the_song(&rig),
+        };
+        if let Err(why) = check_snapshot(&s).and_then(placed) {
+            panic!("{why}\n  {}", story());
+        }
+        assert_eq!(
+            rig.blocks.bad.load(Ordering::Relaxed),
+            0,
+            "no samples\n  {}",
+            story()
+        );
+        // What is paused, over or not allowed is silent: from the second block on that
+        // is asked for after it was said (the first may hold the fade).
+        if is_quiet(s.state) && rng.bool() {
+            let s = heard_out(&rig, &mut mark);
+            let from = rig.blocks.count.load(Ordering::Acquire);
+            std::thread::sleep(Duration::from_millis(12));
+            let last = rig.blocks.last_sound.load(Ordering::Relaxed);
+            assert!(
+                !is_quiet(s.state) || last <= from + 2,
+                "{:?}, and there is sound {} blocks later ({} now)\n  {}",
+                s.state,
+                last.saturating_sub(from),
+                rig.blocks.count.load(Ordering::Relaxed) - from,
+                story()
+            );
+            assert!(
+                !on_the_phone || is_quiet(s.state),
+                "{:?} during a call\n  {}",
+                s.state,
+                story()
+            );
+        }
+        // Nothing takes long here: a song that is asked for comes.
+        match s.state {
+            PlayState::Loading | PlayState::Seeking => {
+                let since = *busy_since.get_or_insert_with(Instant::now);
+                assert!(
+                    since.elapsed() < Duration::from_secs(10),
+                    "nothing comes of it: {s:?}\n  {}",
+                    story()
+                );
+            }
+            _ => busy_since = None,
+        }
+    }
+
+    // Everything as it is when the app is new, and an empty queue.
+    *rig.host.on_lookup.lock().expect("lock") = None;
+    rig.host.silenced.store(false, Ordering::Relaxed);
+    rig.host.fail_saves.store(false, Ordering::Relaxed);
+    rig.host.gone.lock().expect("lock").clear();
+    rig.host.away.lock().expect("lock").clear();
+    *device.lock().expect("lock") = devices()[0].clone();
+    for command in [
+        Command::InterruptionOver { resume: false },
+        Command::ClearQueue,
+        Command::SetSounds(Arc::new(Sounds::default())),
+        Command::SetShuffle(false),
+        Command::SetShuffleByAlbum(false),
+        Command::SetShuffleByRating(false),
+        Command::SetRepeat(RepeatMode::Off),
+        Command::SetRadio(false),
+        Command::SetCrossfade(0),
+        Command::SetSpeed(100),
+        Command::SetSleepTimer(None),
+        Command::SetReplayGain(ReplayGainSettings::default()),
+        Command::SetResumeLongTracks(false),
+        Command::SetOutputDevice(None),
+        // (With it goes what is still to be told of the songs heard so far.)
+        Command::SaveSession,
+    ] {
+        rig.send(command);
+    }
+    let story = || said.join("\n  ");
+    let s = heard_out(&rig, &mut mark);
+    assert_eq!(
+        s.state,
+        PlayState::Idle,
+        "with an empty queue\n  {}",
+        story()
+    );
+    rig.send(Command::SetVolume(1.0));
+    // (The fade of what sounded last, and the volume on its way.)
+    std::thread::sleep(Duration::from_millis(60));
+    rig.host.plays.lock().expect("lock").clear();
+    rig.host.listened.lock().expect("lock").clear();
+    rig.audio.lock().expect("lock").clear();
+    rig.keep_audio.store(true, Ordering::Relaxed);
+    let queue: Vec<TrackId> = (0..rng.usize(2..7))
+        .map(|_| coded[rng.usize(..coded.len())])
+        .collect();
+    rig.send(play(&queue, 0));
+    if let Err(s) = wait_for(&rig, Duration::from_secs(60), |s| {
+        s.state == PlayState::Ended
+    }) {
+        panic!("{queue:?} does not play to its end: {s:?}\n  {}", story());
+    }
+    assert_eq!(rig.host.plays(), queue, "each a play, once\n  {}", story());
+    let audio = rig.audio.lock().expect("lock").clone();
+    let heard: Vec<Run> = audio.iter().flat_map(|(_, pcm)| runs_of(pcm)).collect();
+    let told = rig.host.listened();
+    let lengths: Vec<(TrackId, u64)> = queue
+        .iter()
+        .map(|id| (*id, ms_of(world.coded(*id).expect("coded").len())))
+        .collect();
+    assert!(
+        all_heard_whole(&lengths, &told),
+        "played: {lengths:?}, listened to: {told:?}\n  {}",
+        story()
+    );
+    if rig.ran_dry() == 0 {
+        let expected: Vec<(u16, usize, usize)> = joined(world, &queue);
+        let got: Vec<_> = heard.iter().map(|r| (r.code, r.from, r.len)).collect();
+        assert_eq!(got, expected, "what is heard of {queue:?}\n  {}", story());
+    }
+    // And it goes when it is told to.
+    let asked = Instant::now();
+    drop(rig);
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "it took {:?} to end\n  {}",
+        asked.elapsed(),
+        said.join("\n  ")
+    );
+}
+
+/// The stretches of coded songs a gapless queue of them is heard as. (Parts of a file
+/// that follow each other in it are one stretch.)
+fn joined(world: &World, queue: &[TrackId]) -> Vec<(u16, usize, usize)> {
+    let mut runs: Vec<(u16, usize, usize)> = Vec::new();
+    for id in queue {
+        let song = world.coded(*id).expect("a coded song");
+        match runs.last_mut() {
+            Some((code, from, len)) if *code == song.code && *from + *len == song.from => {
+                *len += song.len();
+            }
+            _ => runs.push((song.code, song.from, song.len())),
+        }
+    }
+    runs
+}
+
+/// Whether what the host was `told` of how long each play was listened to says that
+/// these songs (`(id, length in ms)`) were heard whole, one after the other. (It is
+/// told more than once of one play, each time with all of it so far.)
+fn all_heard_whole(songs: &[(TrackId, u64)], told: &[(TrackId, u64)]) -> bool {
+    let mut told = told.iter();
+    let whole = songs.iter().all(|(id, length)| {
+        told.by_ref()
+            .take_while(|(of, ms)| of == id && *ms <= length + 1)
+            .any(|(_, ms)| ms + 1 >= *length)
+    });
+    whole && told.next().is_none()
+}
+
+/// Waits until the player says so; what it says instead when it does not in time.
+fn wait_for(
+    rig: &Rig,
+    up_to: Duration,
+    cond: impl Fn(&PlayerSnapshot) -> bool,
+) -> Result<PlayerSnapshot, Box<PlayerSnapshot>> {
+    let deadline = Instant::now() + up_to;
+    loop {
+        let snap = rig.player.snapshot();
+        if cond(&snap) {
+            return Ok(snap);
+        }
+        if Instant::now() >= deadline {
+            return Err(Box::new(snap));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+// ----- the player thread is late -----------------------------------------------------------
+
+/// Waits until the output has taken `frames` of the feed that plays.
+fn wait_for_frames(rig: &Rig, frames: u64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rig.output.position().1 < frames {
+        assert!(Instant::now() < deadline, "it does not play to {frames}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// What was heard so far, as stretches of coded songs.
+fn heard_by(rig: &Rig) -> Vec<Run> {
+    let audio = rig.audio.lock().expect("lock").clone();
+    audio.iter().flat_map(|(_, pcm)| runs_of(pcm)).collect()
+}
+
+/// A player whose thread is held up (by a library that takes its time, on a machine that
+/// is busy) while the song 7 goes over into the song 10, until half a second of that was
+/// played. `then`: what it finds when it goes on.
+fn held_up_at_the_joint(then: impl FnOnce(&Rig)) -> Rig {
+    let rig = Rig::start(World::get().host());
+    rig.send(play(&[7, 10], 0));
+    // (Past here the next song is in the feed, and the player knows.)
+    wait_for_frames(&rig, 48_000);
+    let (output, held) = (rig.output.clone(), Arc::new(AtomicBool::new(false)));
+    let is_held = held.clone();
+    *rig.host.on_lookup.lock().expect("lock") = Some(Box::new(move |_| {
+        held.store(true, Ordering::Release);
+        while output.position().1 < 66_150 + 22_050 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }));
+    // (A song added at the end is looked up: there it is held up.)
+    rig.send(Command::Enqueue(vec![1]));
+    while !is_held.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    then(&rig);
+    rig.wait("the next song", |s| Rig::track(s) == Some(10));
+    *rig.host.on_lookup.lock().expect("lock") = None;
+    rig
+}
+
+/// After [`held_up_at_the_joint`]: the first song was heard once and whole, and the next
+/// one from its beginning and then on from where it was, not from its beginning again.
+fn check_the_next_song_goes_on(rig: &Rig) {
+    rig.wait("the end", |s| s.state == PlayState::Ended);
+    assert_eq!(rig.host.plays(), [7, 10, 1]);
+    let heard = heard_by(rig);
+    let [first, before, after, last] = heard[..] else {
+        panic!("one song, the next in two parts, the last: {heard:?}");
+    };
+    assert_eq!((first.code, first.from, first.len), (7, 0, 66_150));
+    assert_eq!((before.code, before.from), (10, 0));
+    // (What the output went on with while the new feed was made ready comes again.)
+    assert_eq!((after.code, after.from + after.len), (10, 176_400));
+    assert!(after.from >= 22_050, "started over at {}", after.from);
+    assert_eq!((last.code, last.from, last.len), (1, 0, 4_410));
+}
+
+/// What the player is told while it is late starts the feed over at the place the song
+/// is at. That is the song that plays, not the one that has ended meanwhile: the player
+/// looks at where the output has got to before it does as it is told. It did not: the
+/// ended song was "started over" behind its end, and with it the next one from its
+/// beginning, which was heard twice.
+#[test]
+fn what_is_told_right_after_a_song_began_is_for_that_song() {
+    let rig = held_up_at_the_joint(|rig| {
+        rig.send(Command::SetOutput(OutputSettings {
+            exclusive: true,
+            ..Default::default()
+        }));
+    });
+    check_the_next_song_goes_on(&rig);
+}
+
+/// The same with an output that has to be opened anew (its format was changed), and
+/// with one that is gone: then "play" goes on with the song that was heard last.
+#[test]
+fn an_output_that_ends_right_after_a_song_began_ends_in_that_song() {
+    let rig = held_up_at_the_joint(|rig| rig.signals.signal_invalidated());
+    check_the_next_song_goes_on(&rig);
+
+    let rig = held_up_at_the_joint(|rig| rig.signals.signal_lost());
+    let lost = rig.wait("the notice", |s| s.device_lost);
+    assert_eq!(Rig::track(&lost), Some(10), "{lost:?}");
+    assert!((500..4_000).contains(&lost.position_ms), "{lost:?}");
+    rig.send(Command::Play);
+    check_the_next_song_goes_on(&rig);
+}

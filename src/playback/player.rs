@@ -1027,21 +1027,21 @@ impl<H: PlayerHost> Player<H> {
                 .recv_timeout(if busy { TICK_ACTIVE } else { TICK_IDLE })
             {
                 Ok(command) => {
+                    // What is told now is meant for what plays now, which may be the
+                    // next song already: this thread may be late (a library that takes
+                    // its time), and may have been held up by the command before.
+                    self.catch_up(&mut events);
                     self.handle(command);
                     // Drain a burst (e.g. slider drags) before doing any work for it.
                     while let Ok(command) = self.rx.try_recv() {
+                        self.catch_up(&mut events);
                         self.handle(command);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => self.running = false,
             }
-            events.clear();
-            self.engine.poll(&mut events);
-            for event in events.drain(..) {
-                self.on_engine_event(event);
-            }
-            self.follow_playback();
+            self.catch_up(&mut events);
             // "Stop after this song" belongs to one song: another one being current
             // (next, previous, a double-click, the song removed) ends it.
             if self.stop_after.is_some() && self.stop_after != self.queue.current().map(|i| i.id) {
@@ -1076,6 +1076,15 @@ impl<H: PlayerHost> Player<H> {
     }
 
     // ----- helpers ---------------------------------------------------------------------
+
+    /// Takes in what the engine has to tell and how far the output has got.
+    fn catch_up(&mut self, events: &mut Vec<EngineEvent>) {
+        self.engine.poll(events);
+        for event in events.drain(..) {
+            self.on_engine_event(event);
+        }
+        self.follow_playback();
+    }
 
     fn mark_queue_changed(&mut self) {
         self.sync_queue_copy();
@@ -2423,7 +2432,7 @@ impl<H: PlayerHost> Player<H> {
                 }
             }
             EngineEvent::DeviceLost => {
-                let position = self.position_ms();
+                let position = self.last_heard_ms();
                 self.chain = None;
                 self.want_playing = false;
                 self.rerouted_at = None;
@@ -2441,14 +2450,14 @@ impl<H: PlayerHost> Player<H> {
                 self.save_session(false);
             }
             EngineEvent::OutputChanged => {
-                let position = self.position_ms();
+                let position = self.last_heard_ms();
                 self.chain = None;
                 if self.holds_a_song() {
                     self.start_current(position, true);
                 }
             }
             EngineEvent::OutputRerouted => {
-                let position = self.position_ms();
+                let position = self.last_heard_ms();
                 self.chain = None;
                 if !self.holds_a_song() {
                     return;
@@ -2463,6 +2472,13 @@ impl<H: PlayerHost> Player<H> {
                 self.start_current(position, true);
             }
         }
+    }
+
+    /// The place of the song that was heard when the output ended: the next song may
+    /// have begun since the player looked last, and is the current one then.
+    fn last_heard_ms(&mut self) -> u64 {
+        self.follow_playback();
+        self.position_ms()
     }
 
     /// After the system moved the sound to another output: when the time a pause may
