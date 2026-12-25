@@ -684,6 +684,14 @@ impl Blocks for Ape {
         while self.frame < self.decoder.total_frames() {
             let frame = self.frame;
             self.frame += 1;
+            // The decoder takes the places of the frames in the file's table from each
+            // other, and counts on them to go up.
+            let table = self.decoder.file_info();
+            let (first, place) = (table.seek_byte(0), table.seek_byte(frame));
+            let last = self.frame >= self.decoder.total_frames();
+            if place < first || (!last && table.seek_byte(self.frame) < place) {
+                return Err(corrupt("Monkey's Audio: a frame out of its place"));
+            }
             let samples = self.decoder.info().frame_samples(frame) as usize;
             let skip = std::mem::take(&mut self.skip).min(samples);
             let align = self.bytes_per_sample * self.info.channels;
@@ -960,6 +968,29 @@ mod tests {
         let n = out.len().min(round.len() - at);
         assert!(n > 0);
         assert_eq!(out[..n], round[at..at + n]);
+    }
+
+    /// A Monkey's Audio file whose table of frames is damaged plays up to the first
+    /// frame that is not where it should be.
+    #[test]
+    fn monkeys_audio_ends_where_its_table_of_frames_goes_back() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/silence.ape");
+        let good = std::fs::read(path).expect("fixture");
+        // Three places of four bytes, after the two parts of the head.
+        let place = |n: usize| 76 + 4 * n..80 + 4 * n;
+        let mut turned = good.clone();
+        turned[place(1)].copy_from_slice(&good[place(2)]);
+        turned[place(2)].copy_from_slice(&good[place(1)]);
+        let mut before = good.clone();
+        before[place(2)].copy_from_slice(&[0; 4]);
+        for (what, file) in [("turned", turned), ("before the first", before)] {
+            let mut ape = Ape::new(Box::new(std::io::Cursor::new(file)), true).expect("opens");
+            let mut out = Vec::new();
+            assert!(ape.next(&mut out).expect("the first frame"), "{what}");
+            assert_eq!(out.len() / 2, 73_728, "{what}");
+            let error = ape.next(&mut out).expect_err(what);
+            assert_eq!(error.kind, PlaybackErrorKind::Corrupt, "{what}");
+        }
     }
 
     /// A file that arrives in pieces (from a server, or while it is loaded into
