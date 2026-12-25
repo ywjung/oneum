@@ -717,12 +717,13 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-/// The whole address `text` stands for in a document at `base`.
+/// The whole address `text` stands for in a document at `base`. A space that was left
+/// as it is gets its escape: some servers write the names of their files into it.
 fn http_url(base: &Url, text: &str) -> Option<String> {
     if text.is_empty() {
         return None; // would stand for the document itself
     }
-    let url = base.join(text).ok()?;
+    let url = base.join(&text.replace(' ', "%20")).ok()?;
     may_lead_to(&url, base).then(|| url.to_string())
 }
 

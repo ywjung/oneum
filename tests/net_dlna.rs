@@ -2213,6 +2213,37 @@ fn a_song_is_read_with_all_it_says() {
     );
 }
 
+/// A server that writes the names of its files into its addresses as they are leaves
+/// their spaces in them: the song and its cover are found there all the same. (They had
+/// no address then, and the song stood in the folder and could not be played.)
+#[test]
+fn a_space_left_in_an_address_does_not_cost_the_song() {
+    let entries = upnp::parse_didl(
+        &didl(
+            "<item id=\"1\"><dc:title>One</dc:title>\
+             <upnp:class>object.item.audioItem.musicTrack</upnp:class>\
+             <upnp:albumArtURI>/art/My Album.jpg</upnp:albumArtURI>\
+             <res protocolInfo=\"http-get:*:audio/flac:*\">\
+             http://10.0.0.2:8200/My Album/01 One.flac</res></item>",
+        ),
+        &base(),
+    );
+    let [upnp::Entry::Item(song)] = entries.as_slice() else {
+        panic!("{entries:?}");
+    };
+    assert_eq!(
+        upnp::best_resource(song).map(|file| file.url.as_str()),
+        Some("http://10.0.0.2:8200/My%20Album/01%20One.flac")
+    );
+    assert!(
+        song.art_url
+            .as_deref()
+            .is_some_and(|url| url.ends_with("/art/My%20Album.jpg")),
+        "{:?}",
+        song.art_url
+    );
+}
+
 #[test]
 fn raw_samples_and_conversions_are_never_the_resource_to_play() {
     let with = |resources: &str| {

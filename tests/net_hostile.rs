@@ -11,7 +11,7 @@ use oneum::audio::decoder::TrackDecoder;
 use oneum::audio::remote::RemoteFile;
 use oneum::audio::source::Budget;
 use oneum::net::http::{self, Access, Limits};
-use oneum::net::{NetError, dav};
+use oneum::net::{NetError, dav, upnp};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -590,7 +590,7 @@ fn a_name(dice: &mut Dice) -> String {
 }
 
 /// How one server writes the addresses in its listings.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Hand {
     /// What it escapes: everything it may, or what it must.
     all: bool,
@@ -738,6 +738,54 @@ impl Hand {
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<{p}multistatus {namespace}>{}</{p}multistatus>\n",
             all.concat()
         )
+    }
+}
+
+impl Hand {
+    /// A list of a media server. The lines a server puts in between, the prefixes and
+    /// the spelling of what must be escaped are the hand's.
+    fn didl(&self, kept: &[Kept], base: &str, nameless: bool) -> String {
+        let gap = if self.line_breaks { "\n  " } else { "" };
+        let quoted = |text: &str| {
+            let text = text.replace('&', "&amp;").replace('<', "&lt;");
+            match self.raw_letters {
+                true => format!("\"{}\"", text.replace('"', "&quot;")),
+                false => format!("'{}'", text.replace('\'', "&#39;")),
+            }
+        };
+        let one = |kept: &Kept| {
+            let id = quoted(&kept.id);
+            let title = format!("<dc:title>{}</dc:title>", self.text(&kept.title));
+            let Some(song) = &kept.song else {
+                return format!(
+                    "{gap}<container id={id} parentID=\"0\">{gap}{title}\
+                     <upnp:class>object.container</upnp:class></container>"
+                );
+            };
+            let field = |name: &str, text: Option<String>| {
+                text.map_or(String::new(), |text| {
+                    format!("{gap}<upnp:{name}>{}</upnp:{name}>", self.text(&text))
+                })
+            };
+            let steps: Vec<String> = song.path.split('/').map(|step| self.step(step)).collect();
+            let place: u64 = kept.id.rsplit('/').next().unwrap().parse().unwrap();
+            format!(
+                "{gap}<item id={id} restricted=\"1\">{title}{}{}{}\
+                 <upnp:class>object.item.audioItem.musicTrack</upnp:class>\
+                 <!-- {gap} --><res protocolInfo=\"http-get:*:audio/flac:*\" size=\"{place}\" \
+                 duration=\"0:01:01.500\">{gap}{}{gap}</res></item>",
+                field("artist", song.artist.clone()),
+                field("album", song.album.clone()),
+                field("originalTrackNumber", song.number.map(|n| n.to_string())),
+                self.text(&format!("{base}{}", steps.join("/")))
+            )
+        };
+        let list: String = kept.iter().map(one).collect();
+        let names = match nameless {
+            true => "",
+            false => " xmlns:dc=\"http://purl.org/dc/elements/1.1/\"",
+        };
+        format!("<DIDL-Lite{names}>{list}{gap}</DIDL-Lite>")
     }
 }
 
@@ -1083,6 +1131,161 @@ fn a_password_opens_its_door_and_is_shown_to_no_other() {
             for fresh in [true, false, false, false] {
                 let (_, answer) = ask(&changed_word, fresh, 4, &mut dice);
                 assert!(answer.is_ok(), "{answer:?}: {}", what());
+            }
+        }
+    }
+}
+
+/// What a media server has: a folder's name, or a song with what is told of it.
+#[derive(Debug, Clone, PartialEq)]
+struct Kept {
+    id: String,
+    title: String,
+    /// `None`: a folder.
+    song: Option<Told>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Told {
+    artist: Option<String>,
+    album: Option<String>,
+    number: Option<u32>,
+    /// Where the file is on the server, as it is called there.
+    path: String,
+}
+
+/// However a media server writes a folder, in pages of whatever size, and whatever it
+/// says of how many there are: every entry is there once, in the server's order, with
+/// its own words and address.
+#[test]
+fn a_media_servers_folder_is_read_whole_however_it_is_written() {
+    for seed in seeds(200) {
+        let mut dice = Dice::new(seed);
+        let hand = Hand::random(&mut dice);
+        let count = [0, 1, dice.below(9), dice.below(700)][dice.below(4)];
+        let words = |dice: &mut Dice| a_name(dice).trim().to_string();
+        let kept: Vec<Kept> = (0..count)
+            .map(|n| Kept {
+                // (Told apart by the number; a server may use any text.)
+                id: format!("{}/{n}", words(&mut dice)),
+                title: words(&mut dice),
+                song: (!dice.one_in(4)).then(|| {
+                    let mut maybe = || Some(words(&mut dice)).filter(|text| !text.is_empty());
+                    let (artist, album) = (maybe(), maybe().filter(|_| n % 3 > 0));
+                    let number = (n % 4 > 0).then_some(n as u32 + 1);
+                    Told {
+                        artist,
+                        album,
+                        number,
+                        path: format!("/media/{n}/{}", a_name(&mut dice)),
+                    }
+                }),
+            })
+            .collect();
+        let at_once = [1 + dice.below(5), 1 + dice.below(300), 1000][dice.below(3)];
+        let at_once = at_once.max(count / 20);
+        // How many it says there are, and how many it says it sent.
+        let total = [Some(count), Some(count), Some(0), None, Some(count + 7)][dice.below(5)];
+        let sent_right = dice.below(3);
+        let relative = dice.one_in(2);
+        let nameless = dice.one_in(4);
+        let as_cdata = dice.one_in(3);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let port = Arc::new(Mutex::new(String::new()));
+        let server = {
+            let (kept, hand) = (kept.clone(), hand.clone());
+            let (asked, port) = (asked.clone(), port.clone());
+            HttpServer::start(move |request| {
+                if request.method == "GET" {
+                    asked.lock().unwrap().push(request.path.clone());
+                    return Reply::Bytes(response(200, "OK", &[], b"x"));
+                }
+                let body = String::from_utf8(request.body.clone()).unwrap();
+                let number = |name: &str| -> usize {
+                    let (_, rest) = body.split_once(&format!("<{name}>")).unwrap();
+                    rest.split_once('<').unwrap().0.parse().unwrap()
+                };
+                let from = number("StartingIndex").min(kept.len());
+                let to = (from + number("RequestedCount").min(at_once)).min(kept.len());
+                let base = match relative {
+                    true => String::new(),
+                    false => port.lock().unwrap().clone(),
+                };
+                let didl = hand.didl(&kept[from..to], &base, nameless);
+                let result = match as_cdata {
+                    true => format!("<![CDATA[{}]]>", didl.replace("]]>", "]]]]><![CDATA[>")),
+                    false => didl.replace('&', "&amp;").replace('<', "&lt;"),
+                };
+                let sent = match sent_right {
+                    0 => String::new(),
+                    1 => format!("<NumberReturned>{}</NumberReturned>", to - from),
+                    _ => format!("<NumberReturned>{}</NumberReturned>", to - from + 3),
+                };
+                let total = total.map_or(String::new(), |total| {
+                    format!("<TotalMatches>{total}</TotalMatches>")
+                });
+                let answer = format!(
+                    "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"x\"><s:Body>\
+                     <u:BrowseResponse xmlns:u=\"y\"><Result>{result}</Result>{sent}{total}\
+                     <UpdateID>1</UpdateID></u:BrowseResponse></s:Body></s:Envelope>"
+                );
+                Reply::Bytes(response(200, "OK", &[], answer.as_bytes()))
+            })
+        };
+        *port.lock().unwrap() = server.url("");
+        let media = upnp::Server {
+            udn: "uuid:x".into(),
+            name: "x".into(),
+            location: server.url("/desc.xml"),
+            control_url: server.url("/ctl/ContentDir"),
+        };
+        let what = format!("seed {seed}: {hand:?}, {at_once} at once, {total:?} of {count}");
+        let mut got = Vec::new();
+        let mut last = None;
+        upnp::browse_all(&media, "0", 100_000, |page, rest| {
+            let page = page.unwrap_or_else(|error| panic!("{error}: {what}"));
+            assert!(!page.unread, "{what}");
+            got.extend(page.entries);
+            last = Some(rest);
+            true
+        });
+        assert_eq!(last, Some(upnp::Rest::Nothing), "{what}");
+        assert_eq!(got.len(), kept.len(), "{what}");
+        for (n, (entry, kept)) in got.iter().zip(&kept).enumerate() {
+            let song = match entry {
+                upnp::Entry::Folder(folder) => {
+                    let read = (&folder.id, &folder.title, None::<()>);
+                    assert_eq!(read, (&kept.id, &kept.title, None), "{what}");
+                    assert!(kept.song.is_none(), "{what}");
+                    continue;
+                }
+                upnp::Entry::Item(item) => item,
+            };
+            let told = kept.song.as_ref().expect("a song");
+            assert_eq!((&song.id, &song.title), (&kept.id, &kept.title), "{what}");
+            assert_eq!(
+                (&song.artist, &song.album),
+                (&told.artist, &told.album),
+                "{what}"
+            );
+            assert_eq!(song.track_number, told.number, "{what}");
+            assert!(song.audio, "{what}");
+            let file = upnp::best_resource(song).unwrap_or_else(|| panic!("{song:?}: {what}"));
+            assert_eq!(
+                (file.size, file.duration_ms),
+                (Some(n as u64), Some(61_500))
+            );
+            if n % 40 == 0 {
+                asked.lock().unwrap().clear();
+                http::get_web(&file.url, &Limits::new(10), &Access::default())
+                    .unwrap_or_else(|error| panic!("{}: {error}: {what}", file.url));
+                let asked = asked.lock().unwrap();
+                assert_eq!(
+                    unescaped(&asked[0]),
+                    told.path.as_bytes(),
+                    "{}: {what}",
+                    file.url
+                );
             }
         }
     }
