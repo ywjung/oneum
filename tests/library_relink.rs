@@ -771,3 +771,57 @@ fn a_song_whose_folder_cannot_be_opened_can_still_be_linked() {
     linked.expect("linked though its folder could not be opened");
     assert_eq!(library.track(new.id).unwrap().rating, 4);
 }
+
+/// The songs played last are told from memory: a song that was taken into another one
+/// is among them as that one, where its last play puts it, and as itself again when
+/// that is taken back; what the database says at the next start is no news.
+#[test]
+fn what_was_played_last_follows_a_song_that_was_taken_into_another() {
+    let env = TestEnv::new();
+    let music = env.music();
+    for (name, title) in [
+        ("a/song.wav", "Song"),
+        ("b/song.wav", "Song"),
+        ("o.wav", "Other"),
+    ] {
+        write_tagged_wav(&music.join(name), 1000, title, "Band", "Album");
+    }
+    let (library, _) = env.open_scanned();
+    let at = |name: &str| {
+        let path = music.join(name);
+        let snapshot = library.snapshot();
+        let track = snapshot.tracks.iter().find(|t| t.path.ends_with(&path));
+        track.unwrap_or_else(|| panic!("no {name}")).id
+    };
+    let (keep, copy, other) = (at("a/song.wav"), at("b/song.wav"), at("o.wav"));
+    library.try_record_play(keep, 1_700_000_000).unwrap();
+    library.try_record_play(other, 1_700_000_100).unwrap();
+    library.try_record_play(copy, 1_700_000_200).unwrap();
+    assert_eq!(library.recent_plays(10), [copy, other, keep]);
+
+    let folded = library.fold_copy(copy, keep).unwrap();
+    assert_eq!(library.recent_plays(10), [keep, other]);
+    library.unlink(&folded).unwrap();
+    assert_eq!(library.recent_plays(10), [copy, other, keep]);
+
+    // The other way round: the copy that stays was played last already.
+    let folded = library.fold_copy(keep, copy).unwrap();
+    assert_eq!(library.recent_plays(10), [copy, other]);
+    library.unlink(&folded).unwrap();
+
+    // A file that was played and was moved to a place where it is met as a new one.
+    library
+        .add_to_playlist(library.create_playlist("Mix").unwrap(), &[other])
+        .unwrap();
+    fs::remove_file(music.join("o.wav")).unwrap();
+    rescan(&library);
+    library.debug_forget_recently_added();
+    write_tagged_wav(&music.join("c/o.wav"), 1000, "Other", "Band", "Album");
+    rescan(&library);
+    assert_eq!(library.recent_plays(10), [copy, at("c/o.wav"), keep]);
+
+    let before = library.recent_plays(10);
+    library.shutdown();
+    drop(library);
+    assert_eq!(env.open().recent_plays(10), before);
+}

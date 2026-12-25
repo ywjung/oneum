@@ -78,8 +78,24 @@ const COUNTED_PLAYS_KEPT: usize = 256;
 /// player's host for the places left off, which it read at the start; a play that is
 /// counted at the end of a long song). Forgotten at some number, the songs that went
 /// first were no longer found, and left the queue.
+///
+/// Its plays are those of `to` now, so that is where it stands among the songs played
+/// last, too: the later of the two places, as the history has it.
 fn note_merged(inner: &Inner, from: TrackId, to: TrackId) {
     lock(&inner.merged).insert(from, to);
+    let mut recent = lock(&inner.recent_plays);
+    if let Some(at) = recent.iter().position(|id| *id == from) {
+        match recent.iter().position(|id| *id == to) {
+            Some(earlier) if earlier < at => {
+                recent.remove(at);
+            }
+            Some(later) => {
+                recent.remove(later);
+                recent[at] = to;
+            }
+            None => recent[at] = to,
+        }
+    }
 }
 
 /// The `kv` key of the record of read CUE sheets (see `Inner::sheets_read`).
@@ -799,7 +815,8 @@ pub(crate) struct Inner {
     /// The tracks played last, most recent first, each once (at most
     /// `RECENT_PLAYS_KEPT`): the window asks for them in a frame, which must not wait
     /// for the database. Read from the history when the library is opened and kept up
-    /// by `record_play`; a track that has left the library since is passed over.
+    /// by `record_play` and by `note_merged`; a track that has left the library since is
+    /// passed over.
     recent_plays: Mutex<Vec<TrackId>>,
     /// The history row of the play counted last for a track in this run, where how
     /// long it was listened to is written ([`Library::record_listened`]).
@@ -1651,6 +1668,16 @@ impl Inner {
             }
         }
         done
+    }
+
+    /// Reads again which tracks were played last, after a change to the history that is
+    /// not a play. (It is made by then: a list that could not be read is read at the
+    /// next start.)
+    fn reload_recent_plays(&self, db: &Db) {
+        match db.recent_plays(RECENT_PLAYS_KEPT) {
+            Ok(recent) => *lock(&self.recent_plays) = recent,
+            Err(err) => tracing::warn!(%err, "could not read what was played last"),
+        }
     }
 
     /// Applies the missing-file policy to tracks whose files are gone. Each candidate
@@ -3825,12 +3852,7 @@ impl Library {
             }
             drop(state);
             if plays_added > 0 {
-                // (What was taken in stays in: a list that could not be read again is
-                // read at the next start.)
-                match db.recent_plays(RECENT_PLAYS_KEPT) {
-                    Ok(recent) => *lock(&self.inner.recent_plays) = recent,
-                    Err(err) => tracing::warn!(%err, "could not read what was played last"),
-                }
+                self.inner.reload_recent_plays(&db);
             }
             (made, rows.iter().map(|r| r.0).collect())
         };

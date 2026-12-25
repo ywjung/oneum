@@ -331,6 +331,8 @@ impl Library {
             loudness::insert_merged(&mut state, kept, &mut albums);
             drop(state);
             loudness::forget_albums(&mut db, &self.inner.state, &albums);
+            // (The song's plays are its own again.)
+            self.inner.reload_recent_plays(&db);
         }
         self.inner.reload_playlists();
         self.inner.publish();
