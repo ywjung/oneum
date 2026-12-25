@@ -1458,6 +1458,18 @@ impl Worker {
                 let mut rest = std::mem::take(&mut carry);
                 tail_out!(&mut rest);
             }
+            // A track that opened and gave nothing from its beginning to its end (its
+            // audio file was cut off before it, or nothing in it can be read) cannot
+            // be played, and is told as such. Passed over without a word it would be
+            // opened again and again where it follows itself (repeated), without a
+            // frame that could fill the ring and hold this thread up.
+            if taken == 0 && start_ms == 0 {
+                self.send(fail(PlaybackError {
+                    kind: PlaybackErrorKind::Corrupt,
+                    detail: "no audio in it".into(),
+                }));
+                break 'tracks;
+            }
             let next = match followed.take() {
                 Some(next) => next,
                 None => self.wait_next(),

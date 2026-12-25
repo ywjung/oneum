@@ -1071,6 +1071,63 @@ fn an_invalidated_stream_or_a_device_change_continues_at_the_same_position() {
     assert_eq!(changed.notice, None);
 }
 
+/// A track that opens and gives no sound at all: the last one of a CUE sheet whose audio
+/// file was cut off before it. It is skipped with a word like any other that cannot be
+/// played. Repeated (alone, or as "this one"), it was opened again and again by the
+/// decode thread, without a frame and without an end: "loading" for as long as a stall
+/// takes to be noticed, and then the file was said to be unreadable.
+#[test]
+fn a_track_without_any_sound_is_skipped_also_when_it_is_repeated() {
+    const EMPTY: TrackId = 60;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::copy(fixture("gap_a.wav"), dir.path().join("image.wav")).expect("copy");
+    let sheet = dir.path().join("image.cue");
+    std::fs::write(
+        &sheet,
+        "FILE \"image.wav\" WAVE\n\
+         TRACK 01 AUDIO\n INDEX 01 00:00:00\n\
+         TRACK 02 AUDIO\n INDEX 01 00:10:00\n",
+    )
+    .expect("write");
+    let rig = || {
+        let mut host = TestHost::new();
+        let mut track = host.tracks[&A].clone();
+        track.path = oneum::library::cue::track_path(&sheet, 2);
+        host.tracks.insert(EMPTY, track);
+        Rig::start(host)
+    };
+    let within = |rig: &Rig, state: PlayState, track: TrackId| {
+        let started = Instant::now();
+        let s = rig.wait("what comes of it", |s| {
+            s.state == state && Rig::track(s) == Some(track)
+        });
+        assert!(started.elapsed() < Duration::from_secs(5), "{s:?}");
+        s
+    };
+    for repeat in [RepeatMode::Off, RepeatMode::One, RepeatMode::All] {
+        let rig = rig();
+        rig.send(Command::SetRepeat(repeat));
+        rig.send(play(&[EMPTY, A], 0));
+        let s = within(&rig, PlayState::Playing, A);
+        assert!(
+            matches!(
+                s.notice,
+                Some(Notice::TrackSkipped {
+                    track_id: EMPTY,
+                    ..
+                })
+            ),
+            "{repeat:?}: {:?}",
+            s.notice
+        );
+    }
+    let rig = rig();
+    rig.send(Command::SetRepeat(RepeatMode::All));
+    rig.send(play(&[EMPTY], 0));
+    let s = within(&rig, PlayState::Error, EMPTY);
+    assert_eq!(s.notice, Some(Notice::TooManyFailures));
+}
+
 /// Windows ends the stream of a device whose default format was changed in the same
 /// words as that of a device that was unplugged. While the device is still listed the
 /// song goes on through a new stream, from where it was, without a notice; it was once
