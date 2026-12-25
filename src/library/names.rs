@@ -52,9 +52,12 @@ fn parted(text: &str) -> Option<(&str, &str)> {
 /// The names in an artist tag: `text` as the library shows it, `values` the names it
 /// held as several values (empty: it held one). First the artists, then the guests.
 fn split(text: &str, values: &[String]) -> (Vec<String>, Vec<String>) {
-    // Most tags: one name, which is taken as it is.
+    // Most tags: one name, which is taken as it is. (Not with blanks in a row, which
+    // are one blank in a name that is told from others: "The  Band" is to be the same
+    // artist alone and in "The  Band feat. Another".)
     if values.is_empty()
         && !text.contains([';', '\0'])
+        && !text.contains("  ")
         && !text.contains(" / ")
         && parted(text).is_none()
     {
@@ -163,6 +166,13 @@ mod tests {
             ("Six Ft Hick", vec!["Six Ft Hick"], vec!["Six Ft Hick"]),
             ("IU (ft SUGA)", vec!["IU"], vec!["IU", "SUGA"]),
             ("feat. Nobody", vec!["feat. Nobody"], vec!["feat. Nobody"]),
+            // One artist, alone and with a guest, however many blanks the tags have.
+            ("The  Band", vec!["The Band"], vec!["The Band"]),
+            (
+                "The  Band feat. IU",
+                vec!["The Band"],
+                vec!["The Band", "IU"],
+            ),
         ] {
             let track = song(tag, "");
             assert_eq!(filed_under(&track), filed, "{tag}");
