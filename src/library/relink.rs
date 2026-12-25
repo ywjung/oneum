@@ -262,8 +262,13 @@ impl Library {
             self.rescan();
             return Err(LibraryError::NotFound);
         }
+        self.inner.step_in("a song to be linked");
         let undo = {
             let mut db = lock(&self.inner.db);
+            // (Asked again now that no scan can write: one may just have found it.)
+            if self.missing_track(gone).is_none() {
+                return Err(LibraryError::NotFound);
+            }
             let Some((row, undo)) = db.absorb_track_undoable(to, gone)? else {
                 return Err(LibraryError::NotFound);
             };

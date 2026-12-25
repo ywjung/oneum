@@ -278,7 +278,7 @@ impl Library {
         if gone == keep || Library::is_remote(gone) || Library::is_remote(keep) {
             return Err(LibraryError::NotFound);
         }
-        let (Some(song), Some(stays)) = (self.track(gone), self.track(keep)) else {
+        let Some(stays) = self.track(keep) else {
             return Err(LibraryError::NotFound);
         };
         if !stays.available {
@@ -290,8 +290,14 @@ impl Library {
             self.rescan();
             return Err(LibraryError::NotFound);
         }
-        let undo = {
+        self.inner.step_in("a copy to be taken out");
+        let (song, undo) = {
             let mut db = lock(&self.inner.db);
+            // (Looked at now that no scan can write: one may just have found its file
+            // under another name, and that is the file to be passed over.)
+            let Some(song) = self.track(gone) else {
+                return Err(LibraryError::NotFound);
+            };
             let Some((row, undo)) = db.fold_track_undoable(keep, gone)? else {
                 return Err(LibraryError::NotFound);
             };
@@ -312,7 +318,7 @@ impl Library {
             drop(state);
             loudness::forget_albums(&mut db, &self.inner.state, &albums);
             lock(&self.inner.removed).insert(song.path.clone());
-            undo
+            (song, undo)
         };
         self.inner.reload_playlists();
         self.inner.publish();

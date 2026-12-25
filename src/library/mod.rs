@@ -4552,6 +4552,89 @@ mod tests {
         }
     }
 
+    /// A copy whose file a scan finds under another name while it is being taken out of
+    /// the library: it is that file the scans pass over from then on. (The old name was
+    /// remembered, and the copy was back with the next scan.)
+    #[test]
+    fn a_copy_renamed_while_it_is_taken_out_stays_out() {
+        let (_dir, music, library) = two_songs();
+        let (keep, copy) = (id_of(&library, "keep.wav"), id_of(&library, "copy.wav"));
+        lock(&library.inner.steps_in).insert("a copy to be taken out", {
+            let library = Arc::downgrade(&library);
+            let music = music.clone();
+            Box::new(move || {
+                let library = library.upgrade().unwrap();
+                fs::rename(music.join("copy.wav"), music.join("moved.wav")).unwrap();
+                library.rescan();
+                assert!(library.wait_for_scan(Duration::from_secs(30)));
+                assert_eq!(id_of(&library, "moved.wav"), copy);
+            })
+        });
+        let folded = library.fold_copy(copy, keep).unwrap();
+        library.rescan();
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        assert_eq!(library.snapshot().len(), 1);
+
+        library.unlink(&folded).unwrap();
+        assert_eq!(id_of(&library, "moved.wav"), copy);
+        assert_eq!(library.removed_count(), 0);
+    }
+
+    /// A missing song whose file a scan finds back while it is being linked to another
+    /// is missing no longer: it stays the song it is.
+    #[test]
+    fn a_song_that_is_back_while_it_is_linked_stays_itself() {
+        let (dir, music, library) = two_songs();
+        let (keep, song) = (id_of(&library, "keep.wav"), id_of(&library, "copy.wav"));
+        library.set_favorite(&[song], true).unwrap();
+        let away = dir.path().join("away.wav");
+        fs::rename(music.join("copy.wav"), &away).unwrap();
+        library.rescan();
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        assert_eq!(library.missing_tracks().len(), 1);
+        lock(&library.inner.steps_in).insert("a song to be linked", {
+            let library = Arc::downgrade(&library);
+            let music = music.clone();
+            Box::new(move || {
+                let library = library.upgrade().unwrap();
+                fs::rename(&away, music.join("copy.wav")).unwrap();
+                library.rescan();
+                assert!(library.wait_for_scan(Duration::from_secs(30)));
+            })
+        });
+        assert!(library.link_missing(song, keep).is_err());
+        let song = library.track(song).expect("the song is there");
+        assert!(song.available && song.favorite);
+        assert!(!library.track(keep).unwrap().favorite);
+    }
+
+    /// A library of a music folder with two songs, `keep.wav` and `copy.wav`.
+    fn two_songs() -> (tempfile::TempDir, PathBuf, Arc<Library>) {
+        let dir = tempfile::tempdir().unwrap();
+        let music = resolve_dir(dir.path()).join("music");
+        fs::create_dir_all(&music).unwrap();
+        write_wav(&music.join("keep.wav"));
+        write_wav(&music.join("copy.wav"));
+        let mut bytes = fs::read(music.join("copy.wav")).unwrap();
+        bytes.extend_from_slice(&[0u8; 2]);
+        fs::write(music.join("copy.wav"), bytes).unwrap();
+        let (library, _) = Library::open(LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        })
+        .unwrap();
+        library.add_folder(&music).unwrap();
+        assert!(library.wait_for_scan(Duration::from_secs(30)));
+        assert_eq!(library.snapshot().len(), 2);
+        (dir, music, library)
+    }
+
+    fn id_of(library: &Library, name: &str) -> TrackId {
+        let snapshot = library.snapshot();
+        let named = |t: &&Arc<Track>| t.path.file_name().is_some_and(|n| n == name);
+        snapshot.tracks.iter().find(named).expect(name).id
+    }
+
     /// A song whose album the listener corrected, and whose file is marked as one of a
     /// compilation (or no longer) since: the album it is on is the same right after
     /// the scan as after a restart. (The scan went by the mark the file had before.)
