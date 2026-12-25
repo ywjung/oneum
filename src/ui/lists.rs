@@ -2205,13 +2205,17 @@ impl OneumApp {
         // (Beside a panel in a small window there is no room for them next to the
         // cover: the last of them ended out of sight. Under it they are then.)
         let below = ui.available_width() < 520.0;
+        // (In a low window, above the meters, a cover of the usual size left no room for
+        // a single song.)
+        let low = ui.available_height() < 340.0;
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(132.0), Sense::hover());
+            let side = if low { 56.0 } else { 132.0 };
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
             let texture = self.art.get(album.art_id.as_deref(), true);
             widgets::art(ui, rect, texture, 8.0);
             ui.add_space(8.0);
             ui.vertical(|ui| {
-                ui.add_space(14.0);
+                ui.add_space(if low { 2.0 } else { 14.0 });
                 let title = album_title(album, &snap, s.unknown_album);
                 ui.add(egui::Label::new(RichText::new(title).heading().strong()).truncate());
                 let artist = if album.artist.is_empty() {
@@ -2221,24 +2225,41 @@ impl OneumApp {
                 };
                 // "Various Artists" and the like have no artist page to go to. (The
                 // page is the artist's the album's name for it is a spelling of.)
-                match snap.artist_named(&album.artist) {
-                    None => {
-                        ui.label(RichText::new(artist).size(15.0));
-                    }
-                    Some(page) => {
-                        if ui.link(RichText::new(artist).size(15.0)).clicked() {
-                            actions.push(Action::Go(Nav::Artist(page.name.clone())));
+                let artist = |ui: &mut Ui, actions: &mut Vec<Action>| {
+                    let artist = RichText::new(artist).size(15.0);
+                    match snap.artist_named(&album.artist) {
+                        None => {
+                            ui.add(egui::Label::new(artist).truncate());
+                        }
+                        Some(page) => {
+                            if ui.link(artist).clicked() {
+                                actions.push(Action::Go(Nav::Artist(page.name.clone())));
+                            }
                         }
                     }
-                }
+                };
                 let mut meta = Vec::new();
                 if let Some(year) = album.year {
                     meta.push(year.to_string());
                 }
                 meta.push(self.lang.song_count(album.tracks.len()));
                 meta.push(self.lang.total_time(album.duration_ms));
-                ui.label(RichText::new(meta.join(" · ")).color(dim));
-                ui.add_space(8.0);
+                let meta = RichText::new(meta.join(" · ")).color(dim);
+                if low {
+                    // (On one line: how long it is at its end, which has room always.)
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(meta);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                artist(ui, actions);
+                            });
+                        });
+                    });
+                } else {
+                    artist(ui, actions);
+                    ui.label(meta);
+                    ui.add_space(8.0);
+                }
                 if !below {
                     ui.horizontal(|ui| buttons(ui, actions));
                 }

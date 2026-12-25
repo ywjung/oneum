@@ -158,6 +158,9 @@ impl MeterState {
 /// Height of the meter deck when it is first shown, and how far it can be resized.
 pub const DECK_DEFAULT_HEIGHT: f32 = 172.0;
 pub const DECK_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 112.0..=300.0;
+/// What a low window keeps for the page above the deck, which gets no higher there:
+/// the head of an album and some of its songs.
+pub const DECK_LEAVES: f32 = 236.0;
 /// Space between a dial and the text beside it, and the least width worth writing in.
 pub const DECK_READOUT_GAP: f32 = 22.0;
 pub const DECK_READOUT_MIN_WIDTH: f32 = 150.0;
@@ -326,7 +329,8 @@ pub fn dial(
     );
 
     let font = FontId::proportional((h * 0.072).clamp(7.0, 16.0));
-    for (vu, major) in MARKS {
+    let mut numbers = [Rect::NOTHING; MARKS.len()];
+    for ((vu, major), number) in MARKS.into_iter().zip(&mut numbers) {
         let position = mark_position(vu);
         let color = if vu >= 0.0 { RED } else { INK };
         let tick = if major { 9.0 } else { 5.5 } * unit;
@@ -337,7 +341,7 @@ pub fn dial(
             ],
             Stroke::new(if major { 1.4 } else { 1.0 } * unit, color),
         );
-        painter.text(
+        *number = painter.text(
             at(position, scale_radius + 9.0 * unit + font.size * 0.9),
             Align2::CENTER_CENTER,
             format!("{}", vu.abs() as i32),
@@ -413,13 +417,15 @@ pub fn dial(
     }
     painter.circle_filled(lamp, 4.6 * unit, INK);
     painter.circle_filled(lamp, 3.5 * unit, if peak_lit { LAMP_ON } else { LAMP_OFF });
-    painter.text(
-        lamp + vec2(-8.5 * unit, 0.0),
-        Align2::RIGHT_CENTER,
-        "PEAK",
-        FontId::proportional((h * 0.05).clamp(6.5, 11.0)),
-        INK.gamma_multiply(0.75),
-    );
+    // What it is for, where that does not lie on the scale's numbers: letters do not get
+    // as small as a small dial.
+    let ink = INK.gamma_multiply(0.75);
+    let small = FontId::proportional((h * 0.05).clamp(6.5, 11.0));
+    let name = painter.layout_no_wrap("PEAK".to_string(), small, ink);
+    let place = Align2::RIGHT_CENTER.anchor_size(lamp + vec2(-8.5 * unit, 0.0), name.size());
+    if !numbers.iter().any(|number| number.intersects(place)) {
+        painter.galley(place.min, name, ink);
+    }
 
     // The needle: tapered, with a soft shadow, and the cover over its pivot.
     let position = position.clamp(0.0, PIN);
@@ -450,6 +456,43 @@ pub fn dial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No word on a dial lies on another, on the smallest phone as on a large window;
+    /// and what the lamp is for is written beside it where there is room.
+    #[test]
+    fn the_words_on_a_dial_of_any_size_lie_apart() {
+        let ctx = egui::Context::default();
+        for width in (90..=640).step_by(5) {
+            let rect = Rect::from_min_size(
+                pos2(10.0, 10.0),
+                vec2(width as f32, width as f32 / DIAL_ASPECT),
+            );
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                dial(ui.painter(), rect, 0.0, false, "R", true);
+            });
+            output.textures_delta.clear();
+            let mut words: Vec<(Rect, String)> = Vec::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    // (A line is higher than its letters.)
+                    let at = text.visual_bounding_rect();
+                    let at = at.shrink2(vec2(0.0, at.height() * 0.2));
+                    words.push((at, text.galley.text().to_string()));
+                }
+            }
+            for (n, (at, word)) in words.iter().enumerate() {
+                for (other, over) in &words[n + 1..] {
+                    let both = at.intersect(*other);
+                    assert!(
+                        both.width() <= 0.5 || both.height() <= 0.5,
+                        "{word} {at:?} and {over} {other:?}, {width} wide"
+                    );
+                }
+            }
+            let told = words.iter().any(|(_, word)| word == "PEAK");
+            assert!(told || width < 120, "{width} wide");
+        }
+    }
 
     /// Runs a needle from `from` towards `target` and returns its position after `at`
     /// seconds and the extreme it reached within one second.

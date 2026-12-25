@@ -1998,6 +1998,32 @@ fn an_open_window_is_in_place_when_the_screen_has_changed() {
     assert!((field.center().x - 160.0).abs() < 60.0, "{field:?}");
 }
 
+/// The page of an album shows songs of it in the smallest window too, with the meters
+/// on and as high as they can be made, and with a panel beside it.
+#[test]
+fn an_album_shows_its_songs_in_a_low_window() {
+    let (_dir, mut monkey) = at_rest(false);
+    monkey.size = LEAST_WINDOW.into();
+    monkey.app().settings.show_meter = true;
+    let snapshot = monkey.app().snapshot.clone();
+    let album = (snapshot.albums().iter())
+        .max_by_key(|album| album.tracks.len())
+        .expect("an album");
+    let titles: Vec<String> = (album.tracks.iter())
+        .map(|&at| snapshot.tracks[at as usize].title.to_string())
+        .collect();
+    assert!(titles.len() > 1, "{titles:?}");
+    // (Beside a panel the buttons take two lines.)
+    for (panel, least) in [(RightPanel::Hidden, 2), (RightPanel::Queue, 1)] {
+        monkey.app().settings.right_panel = panel;
+        monkey.app().go(Nav::Album(album.key));
+        monkey.settle();
+        let shown = |(_, words): &&(Pos2, String)| titles.contains(words);
+        let rows = monkey.written.iter().filter(shown).count();
+        assert!(rows >= least, "{rows} of {titles:?}");
+    }
+}
+
 /// The two buttons of a question are inside it on every phone, in either language.
 #[test]
 fn the_buttons_of_a_question_are_inside_it() {

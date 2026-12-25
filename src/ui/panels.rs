@@ -1890,11 +1890,13 @@ impl OneumApp {
         let frame = egui::Frame::new()
             .fill(meter::deck_fill(ui.visuals().dark_mode))
             .inner_margin(egui::Margin::symmetric(16, 12));
+        let (least, most) = meter::DECK_HEIGHT_RANGE.into_inner();
+        let most = (ui.available_height() - meter::DECK_LEAVES).clamp(least, most);
         egui::Panel::bottom("meter-deck")
             .frame(frame)
             .resizable(true)
             .default_size(meter::DECK_DEFAULT_HEIGHT)
-            .size_range(meter::DECK_HEIGHT_RANGE)
+            .size_range(least..=most)
             .show(ui, |ui| {
                 // The needles follow the music only while it is actually sounding; in
                 // every other state they fall back to rest.
