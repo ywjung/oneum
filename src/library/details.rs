@@ -96,9 +96,10 @@ pub(crate) fn names<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String
     for raw in values {
         for part in raw.split([';', '\0']).flat_map(|p| p.split(" / ")) {
             let Some(name) = value(part) else { continue };
-            let known = found
-                .iter()
-                .any(|n| n.to_lowercase() == name.to_lowercase());
+            // (Told from others as the artist view and the search do: a name in another
+            // case, width or Unicode form is the same one.)
+            let its = super::normalize(&name);
+            let known = found.iter().any(|n| super::normalize(n) == its);
             if !known && found.len() < MAX_NAMES {
                 found.push(name);
             }

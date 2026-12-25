@@ -1309,6 +1309,24 @@ mod tests {
         assert_eq!(snap.artist_named("Nobody Else"), None);
     }
 
+    /// A tag that names one artist twice in two spellings (another case, width or Unicode
+    /// form) names one: its song is one song on that artist's page.
+    #[test]
+    fn an_artist_named_twice_in_one_tag_has_the_song_once() {
+        for tag in [
+            "Café; Cafe\u{301}",
+            "ＩＵ; iu",
+            "아이유; \u{110B}\u{1161}이유",
+        ] {
+            let library = LibrarySnapshot::from_tracks(vec![track(1, "Song", tag, "Album")]);
+            let [artist] = library.artists() else {
+                panic!("{tag}: {:?}", library.artists());
+            };
+            assert_eq!(artist.track_count, 1, "{tag}");
+            assert_eq!(library.artist_tracks(artist), [0], "{tag}");
+        }
+    }
+
     /// The text joined from several values is what the screens show of the song and ask
     /// with ("Go to Artist", the album's heading, a pin), and it cannot be told from it
     /// where one name ends: it leads to the first artist all the same.
