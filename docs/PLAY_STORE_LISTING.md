@@ -124,15 +124,15 @@ OnEum(온음)은 가지고 있는 음악 파일을 듣는 오프라인 플레이
 
 <!-- field ko.whatsnew chars=500 -->
 ```text
-0.5.0: 새 기능과, 전체 검토에서 나온 고침
-• 작곡가별로 보기, 여러 아티스트의 곡, 참여한 앨범
-• 곡 정보 고치기(보관함에서만, 파일은 그대로)
-• 이 곡과 비슷한 곡 재생
-• 중복과 다른 판을 나란히 보기
-• 오래 멈춘 뒤에도 이어폰 단추로 이어 재생
-• 화면을 나눠 써도 가사와 미터가 나옴
-• 읽을 수 없는 파일은 이름을 말해 줌
-• 망가진 보관함을 새로 만들어도 앱에 가져온 음악은 남음
+0.5.1: 재생, 파일, 보관함의 고침
+• 파일을 고르는 동안 시스템이 앱을 끝내도 고른 것이 남음
+• 앱이 끝난 뒤에도 위젯이 "재생 중"이라고 하던 것
+• 오래 멈춘 뒤 위젯의 재생 버튼이 듣지 않던 것(Android 15)
+• 일부 가변 비트레이트 MP3가 중간에 끝나던 것
+• 길이가 적히지 않은 파일과 녹음하다 끊긴 WAV도 재생
+• 태그 하나를 읽지 못하면 제목과 커버까지 비던 것
+• 파일을 옮기거나 사본을 지워도 별점과 재생 횟수가 이어짐
+• 좁은 화면에서 밖으로 나가던 버튼
 처음 한 번은 음악을 모두 다시 읽습니다. 기록과 별점은 그대로입니다
 ```
 
@@ -207,14 +207,13 @@ It is not a streaming service. You need music files of your own.
 
 <!-- field en.whatsnew chars=500 -->
 ```text
-0.5.0: new features, and fixes from a review
-• Composers, songs of several artists, albums an artist appears on
-• Correct Song Details, in the library only
-• Play Songs Like This
-• Duplicates and other editions side by side
-• The headphone button plays on after a long pause
-• Lyrics and meters in split screen
-• A file that cannot be read is named
-• Music brought into the app stays when a damaged library is replaced
+0.5.1: fixes for playback, files and the library
+• Chosen files stay when the system ends the app meanwhile
+• Widget: no "playing" after the app has ended, and play works after a long pause (Android 15)
+• Some VBR MP3 files ended halfway
+• Files without a length and cut-off WAV recordings play
+• One unreadable tag no longer empties the title
+• Ratings and play counts follow a moved file
+• Buttons outside a narrow screen
 Every song is read once more after the update. History and ratings stay
 ```

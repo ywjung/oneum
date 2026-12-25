@@ -4,12 +4,31 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
-| [0.5.0](#050--2026-12-25) | 2026-12-25 | Not released anywhere yet (the source is on GitHub). The builds are prepared. |
+| [0.5.1](#051--2026-12-25) | 2026-12-25 | Not released anywhere yet. The builds are made. |
+| [0.5.0](#050--2026-12-25) | 2026-12-25 | [GitHub release v0.5.0](https://github.com/ywjung/oneum/releases/tag/v0.5.0) (a pre-release, 2026-12-25: macOS, Windows and Android). iPhone and Mac: submitted to App Review, Android: on Google Play's test tracks too (2026-12-25). |
 | [0.4.0](#040--2026-12-06) | 2026-12-06 | iPhone: out on the App Store (2026-12-07). Mac: submitted to App Review (2026-12-06, build 470, released when approved; in place of the waiting 0.3.1). Android: out on Google Play's internal and closed tests (2026-12-06). Mac and Windows: the builds to download are made, not published. |
 | [0.3.1](#031--2026-12-02) | 2026-12-02 | Android: out on Google Play's internal test, the closed test was sent for review (2026-12-02). iPhone and Mac: submitted to App Review (2026-12-03, build 298, released when approved; for the Mac in place of the waiting 0.3.0). Mac and Windows: the builds to download are made, not published. |
 | [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: out on the App Store (2026-12-03). Android: out on Google Play's internal and closed tests. Mac: submitted to review for the Mac App Store (2026-12-02, in place of the waiting 0.2.0), replaced by 0.3.1 the next day; the dmg to download is built only. Windows: built only. Not on the GitHub release yet. |
 | [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: submitted to the Mac App Store, and replaced by 0.3.0 before a result came (never in the store). Android: closed test on Google Play, and the APK of the GitHub release. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
+
+## 0.5.1 — 2026-12-25
+
+Nothing new in this version. It fixes what was found by tests, made for this, that move every part of the app in any order.
+
+**The first scan after the update reads every music file once more.** Tags are read in another way now, and songs whose length was wrong get the right one. With many songs it takes a while; you can listen meanwhile, and play history, ratings and playlists stay as they are.
+
+### Fixed
+- **Playback.** The beginning of a song could be heard twice when the speed or a sound setting was changed just as one song followed another. A song with no sound in it at all is passed over, and the app says so.
+- **File formats.** MP3 files of a variable bit rate with no length in their header no longer end halfway. FLAC, MKA, MP4, WAV and WavPack files without a length, WAV and AIFF files of a recorder that lost its power, 32-bit stereo FLAC, and the AIFF-C files macOS makes play as they should.
+- **Tags.** One value that cannot be read, such as an odd year, no longer takes the title, artist, album and cover with it. More tags in the old Korean encoding and in the way old versions of iTunes wrote them are read.
+- **Library.** Ratings and play counts stay when a drive goes away for a moment during a scan. When a copy is deleted or a file moved, the file that is left takes over the rating, the play count and the places in playlists. Korean names written in composed and decomposed form are one name. Taking in library data no longer makes a playlist a second time, and a CUE sheet that was edited with its time kept is read again where its size differs.
+- **Network.** When a file on the server changes while it plays, the app reports an error in place of noise. One folder without permission no longer has every song after it refused, and songs of media servers that write spaces in their addresses play.
+- **Windows and panels.** Zoomed in (⌘+) or in a small window, buttons no longer lie over each other or outside. The page of an album stays open after its details are corrected. The window no longer stands still while the output devices are asked for.
+- **Windows.** Playback goes on when a setting of the output device changes or the computer wakes from sleep. Songs of a music folder added by a path such as `\\?\C:\…` no longer come in twice. The scan of a folder with junctions that lead to each other comes to its end.
+- **iPhone.** Settings, presets and smart playlists are no longer lost when the app is started after a restart, before the phone is unlocked. No empty screen when you come back to the app after listening in the background.
+- **Android.** What you chose stays when the system ends the app while files are being chosen. The widget no longer says "playing" after the app has ended, and its play button works after a long pause (Android 15).
+- Everything else that was fixed is in the 0.5.1 section of [CHANGELOG.md](CHANGELOG.md) (in Korean). It has not been tried on a real iPhone, Android phone, Windows PC or NAS yet.
 
 ## 0.5.0 — 2026-12-25
 
