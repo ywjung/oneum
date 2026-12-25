@@ -301,11 +301,6 @@ impl Library {
     /// database turned it down in a way that would come again. Another error (the
     /// database was busy, say) leaves the link as it was, to be taken back again.
     pub fn unlink(&self, relinked: &Relinked) -> Result<(), LibraryError> {
-        // (A copy that was taken out of the library: its file is not passed by any
-        // more, so that the song stays when its folder is scanned.)
-        if let Some(file) = &relinked.removed {
-            self.inner.forget_removed(|path| path == file);
-        }
         {
             let mut db = lock(&self.inner.db);
             let undone = match db.undo_absorb(&relinked.undo) {
@@ -333,6 +328,12 @@ impl Library {
             loudness::forget_albums(&mut db, &self.inner.state, &albums);
             // (The song's plays are its own again.)
             self.inner.reload_recent_plays(&db);
+        }
+        // (A copy that was taken out of the library: its file is not passed by any more.
+        // Only now that it is back: where it cannot be, it stays out, and the next scan
+        // does not bring it back as a new song.)
+        if let Some(file) = &relinked.removed {
+            self.inner.forget_removed(|path| path == file);
         }
         self.inner.reload_playlists();
         self.inner.publish();

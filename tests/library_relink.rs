@@ -825,3 +825,30 @@ fn what_was_played_last_follows_a_song_that_was_taken_into_another() {
     drop(library);
     assert_eq!(env.open().recent_plays(10), before);
 }
+
+/// A copy that was taken out and cannot be put back (the song that took it over has
+/// left the library since) stays out: its file is still one a scan passes by. (The
+/// attempt alone made the next scan take the file in as a new song.)
+#[test]
+fn a_copy_that_cannot_be_put_back_stays_out() {
+    let env = TestEnv::new();
+    let music = env.music();
+    for name in ["a/song.wav", "b/song.wav"] {
+        write_tagged_wav(&music.join(name), 1000, "Song", "Band", "Album");
+    }
+    write_tagged_wav(&music.join("other.wav"), 1100, "Other", "Band", "Album");
+    let (library, _) = env.open_scanned();
+    let snapshot = library.snapshot();
+    let copies: Vec<i64> = snapshot
+        .tracks
+        .iter()
+        .filter(|t| t.title == "Song")
+        .map(|t| t.id)
+        .collect();
+    let folded = library.fold_copy(copies[0], copies[1]).unwrap();
+    library.remove_tracks(&[copies[1]]).unwrap();
+
+    assert!(library.unlink(&folded).is_err());
+    rescan(&library);
+    assert_eq!(library.snapshot().len(), 1, "only the other song");
+}
