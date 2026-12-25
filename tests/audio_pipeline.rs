@@ -3561,6 +3561,59 @@ fn the_tags_in_front_of_an_mp3_are_looked_past() {
     );
 }
 
+/// An MP3 in a variable bit rate that does not say how long it is (no Xing header: some
+/// encoders write none, and a file cut out of another or put together of several has
+/// lost it) plays to its end and is gone about in, whatever it begins with. (Its reader
+/// guesses the length from the size of the first frames. Where those are larger than
+/// the ones that follow, as in a song that begins loud, the guess is too short, and the
+/// song was cut off there: this one, of twelve seconds, after four.)
+#[test]
+fn an_mp3_that_does_not_say_how_long_it_is_plays_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::fs::read(fixture("gap_a.mp3")).unwrap();
+    // The frames of the tone, at 192 kbit/s, without the tag and the frame in front
+    // that says how many there are.
+    let (mut loud, mut frames, mut at) = (Vec::new(), 0u64, 44);
+    while fixture.len() >= at + 626 {
+        let frame = &fixture[at..at + 626 + usize::from(fixture[at + 2] >> 1 & 1)];
+        assert_eq!(frame[..2], [0xFF, 0xFB]);
+        if at > 44 {
+            loud.extend_from_slice(frame);
+            frames += 1;
+        }
+        at += frame.len();
+    }
+    assert_eq!(frames, 40);
+    // Silence at 32 kbit/s: nothing but heads.
+    let mut quiet = [0u8; 104];
+    quiet[..4].copy_from_slice(&[0xFF, 0xFB, 0x10, loud[3]]);
+    let silence = quiet.repeat(400);
+
+    let loud_first = [&loud[..], &silence, &loud].concat();
+    let quiet_first = [&silence[..], &loud, &loud].concat();
+    for (name, bytes) in [("loud.mp3", loud_first), ("quiet.mp3", quiet_first)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let total = 480 * 1_152;
+        let whole = decode_path(&path);
+        assert_eq!(whole.len() / 2, total, "{name}: plays whole");
+        let end = &whole[(total - 30 * 1_152) * 2..];
+        assert!(rms(end) > 0.1, "{name}: with the sound at its end");
+        let info = TrackDecoder::open(&path).expect("opens").info().clone();
+        assert_eq!(info.total_frames, Some(total as u64), "{name}: its length");
+        let last = total - 40_000;
+        for frame in [1_000, 100_000, 300_000, last, total - 1, total, total * 9] {
+            let rest = decode_from(&path, frame as u64).expect("seeks");
+            let frame = frame.min(total);
+            assert_eq!(rest.len() / 2, total - frame, "{name}: from {frame}");
+            assert!(
+                max_abs_diff(&rest, &whole[frame * 2..]) < 1e-4,
+                "{name}: from {frame}"
+            );
+        }
+    }
+}
+
 /// Large real files, made by hand (`ONEUM_LARGE_DIR=<folder>`, see docs/TESTING.md):
 /// they open, play, and a seek to near their end lands there, although the demuxer reads
 /// far more than 128 MB without audio while it seeks.

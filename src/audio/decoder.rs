@@ -10,14 +10,16 @@ use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::{FORMAT_ID_OGG, FORMAT_ID_WAVE};
+use symphonia::core::formats::well_known::{
+    FORMAT_ID_MP1, FORMAT_ID_MP2, FORMAT_ID_MP3, FORMAT_ID_OGG, FORMAT_ID_WAVE,
+};
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo, TrackType,
 };
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
-use symphonia::core::units::{TimeBase, Timestamp};
+use symphonia::core::units::{Duration, TimeBase, Timestamp};
 
 /// The codecs a file's audio may be in: those of the decoding library, and Opus from a
 /// crate of its own (the library reads Opus out of Ogg, Matroska and MP4 files but
@@ -265,6 +267,11 @@ struct MediaDecoder {
     /// How many of the track's units of time one of the units is that its reader goes
     /// to places in: one, but in an ADPCM WAV (see [`frames_sought_in`]).
     sought_in: i64,
+    /// For MPEG audio (MP3, MP2) of which nothing says where its music ends: where
+    /// its reader takes the end to be, in the track's units of time. The reader finds
+    /// no place after that, and marks what comes after it as padding, which it is not
+    /// (see [`count_mpeg`]).
+    guessed_end: Option<i64>,
     /// A chained Ogg file: the frames of music in its streams before the one that is
     /// being read (see [`MediaDecoder::next_stream`]). Zero in every other file.
     base: u64,
@@ -416,6 +423,109 @@ fn frames_sought_in(format: &dyn FormatReader, params: &AudioCodecParameters) ->
     let wave = format.format_info().format == FORMAT_ID_WAVE;
     let frames = params.frames_per_block.filter(|_| wave).unwrap_or(1);
     i64::try_from(frames).unwrap_or(1).max(1)
+}
+
+/// Whether the file is MPEG audio and nothing else: frame after frame, each with a
+/// head of its own (MP3, MP2, MP1).
+fn is_mpeg(format: &dyn FormatReader) -> bool {
+    matches!(
+        format.format_info().format,
+        FORMAT_ID_MP1 | FORMAT_ID_MP2 | FORMAT_ID_MP3
+    )
+}
+
+/// How many places of an MPEG file are looked at for frames of another size than its
+/// first (see [`count_mpeg`]).
+const MPEG_PLACES: u64 = 16;
+
+/// Four kilobytes of a file (or what there is) from `at` on: longer than a frame of
+/// MPEG audio, so that the head of one is in them.
+fn piece_at(source: &mut dyn MediaSource, at: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, SeekFrom};
+    let mut bytes = Vec::with_capacity(4_096);
+    source.seek(SeekFrom::Start(at)).ok()?;
+    source.take(4_096).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Whether an MPEG file that begins with `head` says how many frames it holds: in its
+/// first frame, in one of two forms. The first is taken for that only where it tells
+/// the number of bytes as well, without which the library that reads tags leaves it.
+fn states_its_length(head: &[u8]) -> bool {
+    let after = |name: &[u8; 4]| {
+        let at = head.array_windows::<4>().position(|at| at == name)?;
+        head.get(at + 4..)
+    };
+    let number = |bytes: &[u8], at: usize| {
+        let bytes = bytes.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    };
+    let xing = after(b"Xing")
+        .or_else(|| after(b"Info"))
+        .is_some_and(|told| {
+            number(told, 0).is_some_and(|what| what & 3 == 3)
+                && number(told, 4).is_some_and(|frames| frames > 0)
+                && number(told, 8).is_some_and(|bytes| bytes > 0)
+        });
+    xing || after(b"VBRI").is_some()
+}
+
+/// How much sound an MPEG file holds (see [`count_mpeg`]).
+pub(crate) struct MpegCount {
+    /// In frames of sound (a sample of every channel).
+    pub frames: u64,
+    /// The bytes it is in.
+    pub bytes: u64,
+}
+
+/// How much sound the MPEG file (MP3, MP2) `path` holds, counted one frame after the
+/// other, where nothing else tells: the file does not say how many it holds, and they
+/// are of different sizes (a variable bit rate). `None` for every other file.
+///
+/// The reader of such a file, and the library that reads its tags, take all of it to
+/// be like its beginning. For a constant bit rate that is right. For a variable one it
+/// can be wrong several times over in either direction, by what the song begins with.
+/// So a few places all through the file are looked at first, which costs next to
+/// nothing, and only where a frame there is of another bit rate than the first is the
+/// file read through. That takes some hundredths of a second, and longer from a slow
+/// drive; few files are like this, since what writes a variable bit rate nearly always
+/// writes the number of frames too.
+pub(crate) fn count_mpeg(path: &Path) -> Option<MpegCount> {
+    use std::io::Seek;
+    // (Not a file of a server: every place looked at there is asked for by itself.)
+    if crate::model::http_address(path).is_some() {
+        return None;
+    }
+    let mut source = after_leading_tags(Box::new(std::fs::File::open(path).ok()?));
+    if states_its_length(&piece_at(&mut *source, 0)?) {
+        return None;
+    }
+    source.rewind().ok()?;
+    let source = std::sync::Arc::new(std::sync::Mutex::new(source));
+    let mut decoder = MediaDecoder::over(path, source, None, false, false).ok()?;
+    if !decoder.may_guess_its_length() {
+        return None;
+    }
+    let first = decoder.format.next_packet().ok()??;
+    // (Of a file of a few frames the reader does not even guess the length.)
+    if decoder.guessed_end.is_some() && !decoder.has_other_mpeg_frames(&first.data)? {
+        return None;
+    }
+    let (mut end, mut bytes) = (first.pts, 0);
+    let mut next = Ok(Some(first.clone()));
+    // (Whatever is wrong at the end of the file, the music ends there.)
+    while let Ok(Some(packet)) = next {
+        end = packet.pts.checked_add(first.dur)?;
+        bytes += packet.data.len() as u64;
+        decoder
+            .since_audio
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        next = decoder.format.next_packet();
+    }
+    Some(MpegCount {
+        frames: u64::try_from(end.get()).ok()?,
+        bytes,
+    })
 }
 
 /// The most that is read through to come to a place the reader knows no way to
@@ -1238,6 +1348,13 @@ impl MediaDecoder {
             std::sync::Arc::new(std::sync::Mutex::new(after_leading_tags(source)));
         let mut decoder = Self::over(path, source, again, in_memory, verify)?;
         decoder.learn_whole_length(path)?;
+        if decoder.may_guess_its_length()
+            && decoder.seekable
+            && let Some(count) = count_mpeg(path)
+        {
+            decoder.info.total_frames = Some(count.frames);
+            decoder.stream_frames = Some(count.frames);
+        }
         Ok(decoder)
     }
 
@@ -1285,7 +1402,12 @@ impl MediaDecoder {
         // The track's length in the time it is counted in (the units of `time_base`).
         let stated_length = track.duration.map(|length| length.get());
         let stated_delay = track.delay;
-        let has_gapless_info = track.delay.is_some() || track.padding.is_some();
+        // (Of an MP3 that says how many frames it holds and nothing of a lead-in, its
+        // reader says that it has one of no length.)
+        let has_gapless_info = match is_mpeg(format.as_ref()) {
+            true => track.delay.is_some_and(|frames| frames > 0),
+            false => track.delay.is_some() || track.padding.is_some(),
+        };
         let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
             return Err(err(PlaybackErrorKind::Unsupported, "not an audio stream"));
         };
@@ -1320,6 +1442,9 @@ impl MediaDecoder {
         // can be another time than zero.
         let ogg = begins_anywhere(format.as_ref());
         let sought_in = frames_sought_in(format.as_ref(), &params);
+        let guessed_end = (is_mpeg(format.as_ref()) && !has_gapless_info)
+            .then(|| stated_frames.and_then(|frames| i64::try_from(frames).ok()))
+            .flatten();
         let ahead = ogg.then(|| next_of(format.as_mut(), track_id));
         let first_time = match &ahead {
             Some(Ok(Some(packet))) => Some(audio_time(packet)),
@@ -1401,6 +1526,7 @@ impl MediaDecoder {
             origin,
             first_time: first_time.unwrap_or(i64::MIN),
             sought_in,
+            guessed_end,
             base: 0,
             stream_frames: total_frames,
             followed: None,
@@ -1506,6 +1632,29 @@ impl MediaDecoder {
         if self.at_start && !self.ogg && in_stream < NEAR_THE_START {
             self.drop_until = Some(frame);
             return Ok(());
+        }
+        // After the end the reader has guessed it finds nothing: read on from there, to
+        // ten frames before the place (a frame may begin in the ones before it, and the
+        // smaller they are the more of them it reaches back over).
+        if let Some(end) = self.guessed_end.filter(|end| time > *end) {
+            let passed = match self.ask(end) {
+                Ok(_) => {
+                    self.decoder.reset();
+                    self.read_on(Some(time.saturating_sub(10 * 1_152).max(end)))
+                }
+                Err(error) => Passed::Failed(error),
+            };
+            return match passed {
+                Passed::Here => {
+                    self.drop_until = Some(frame);
+                    Ok(())
+                }
+                Passed::Next | Passed::End => {
+                    self.end();
+                    Ok(())
+                }
+                Passed::Failed(error) => self.could_not_seek(error),
+            };
         }
         let mut answer = self.ask(time);
         // A reader that went to the place, or before it, is done: the rest is read up
@@ -1831,6 +1980,41 @@ impl MediaDecoder {
         Ok(())
     }
 
+    /// Whether the length of the file may be a guess of its reader's: MPEG audio of
+    /// which nothing says where its music ends (see [`count_mpeg`]).
+    fn may_guess_its_length(&self) -> bool {
+        is_mpeg(self.format.as_ref()) && !self.info.has_gapless_info
+    }
+
+    /// Whether an MPEG file whose first frame is `first`, and which does not say how
+    /// many frames it holds, has frames of another bit rate (see [`count_mpeg`]).
+    /// Leaves the file as it was. `None` where it cannot be read.
+    fn has_other_mpeg_frames(&self, first: &[u8]) -> Option<bool> {
+        use std::io::{Seek, SeekFrom};
+        let first: [u8; 4] = first.get(..4)?.try_into().ok()?;
+        // The same kind of sound, and what else an encoder writes the same into every
+        // head: everything but the checksum bit, the bit rate, the padding, the
+        // private bit and how the two channels were joined.
+        let alike = |head: &[u8]| {
+            let differs = [0xFFu8, 0xFE, 0x0C, 0xCF];
+            (head.iter().zip(first).zip(differs)).all(|((a, b), mask)| (a ^ b) & mask == 0)
+        };
+        let rate_of = |head: &[u8]| head[2] >> 4;
+        let mut source = locked(&self.source);
+        let length = source.byte_len()?;
+        let back = source.stream_position().ok()?;
+        let varies = (0..MPEG_PLACES).any(|place| {
+            let piece = piece_at(&mut **source, length / MPEG_PLACES * place);
+            piece.is_some_and(|bytes| {
+                (bytes.array_windows::<4>())
+                    .filter(|head| alike(*head) && (1..15).contains(&rate_of(*head)))
+                    .any(|head| rate_of(head) != rate_of(&first))
+            })
+        });
+        source.seek(SeekFrom::Start(back)).ok()?;
+        Some(varies)
+    }
+
     /// The frames of music in the file from its beginning to the end of its last
     /// stream that is played (see `next_stream`), found without decoding, by a
     /// decoder that is made for nothing else. `None` where the file cannot be read
@@ -2065,7 +2249,12 @@ impl MediaDecoder {
             };
             self.at_start = false;
             let packet = match read {
-                Ok(Some(p)) => p,
+                Ok(Some(mut p)) => {
+                    if self.guessed_end.is_some() {
+                        p.trim_end = Duration::ZERO;
+                    }
+                    p
+                }
                 Ok(None) => return Ok(false),
                 Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     return Ok(false);

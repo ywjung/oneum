@@ -615,7 +615,7 @@ fn read_file(path: &Path, want_picture: bool, want_tags: bool) -> Result<FileTag
     if sample_rate == 0 || channels == 0 {
         return Err(ReadError::Failed("no audio stream found".into()));
     }
-    let audio = Audio {
+    let mut audio = Audio {
         sample_rate,
         channels,
         duration_ms: u64::try_from(properties.duration().as_millis()).unwrap_or(u64::MAX),
@@ -625,6 +625,17 @@ fn read_file(path: &Path, want_picture: bool, want_tags: bool) -> Result<FileTag
             .filter(|&kbps| kbps > 0)
             .or(properties.overall_bitrate().filter(|&kbps| kbps > 0)),
     };
+    // An MP3 in a variable bit rate that does not say how long it is: the tag library
+    // takes all of it to be like its first frame.
+    if file_type == FileType::Mpeg
+        && let Some(count) = crate::audio::decoder::count_mpeg(path)
+    {
+        audio.duration_ms = count.frames.saturating_mul(1_000) / u64::from(sample_rate);
+        audio.bitrate_kbps = (count.bytes.saturating_mul(8))
+            .checked_div(audio.duration_ms)
+            .and_then(|kbps| u32::try_from(kbps).ok())
+            .filter(|kbps| *kbps > 0);
+    }
 
     let tags = in_order(&tagged);
     let mut read = file_tags(path, &tags, audio, codec, container, want_picture);
@@ -1276,6 +1287,39 @@ mod tests {
         let real = dir.path().join("real.flac");
         std::fs::write(&real, &flac).unwrap();
         assert_eq!(read_tags(&real, true).unwrap().codec, "FLAC");
+    }
+
+    /// An MP3 in a variable bit rate that does not say how long it is is as long as it
+    /// plays. (It was taken to be in the bit rate of its first frame all through: a
+    /// song of a minute that begins loud was shown with twelve seconds.)
+    #[test]
+    fn an_mp3_that_does_not_say_how_long_it_is_is_counted() {
+        // Frames of silence at 44.1 kHz: a head and nothing after it.
+        let frame = |rate: u8, length: usize| {
+            let mut frame = vec![0u8; length];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, rate << 4, 0x04]);
+            frame
+        };
+        let (large, small) = (frame(14, 1_044), frame(1, 104));
+        let varied = [large.repeat(100), small.repeat(900)].concat();
+        let even = large.repeat(1_000);
+        let mut told = frame(14, 1_044);
+        told[36..40].copy_from_slice(b"Xing");
+        told[43] = 1;
+        told[44..48].copy_from_slice(&1_000u32.to_be_bytes());
+        let told = [told, varied.clone()].concat();
+        let dir = tempfile::tempdir().unwrap();
+        for (what, bytes) in [("varied", varied), ("even", even), ("told", told)] {
+            let path = dir.path().join(format!("{what}.mp3"));
+            std::fs::write(&path, bytes).unwrap();
+            let read = read_tags(&path, false).expect("a song");
+            let off = read.duration_ms.abs_diff(1_000 * 1_152 * 1_000 / 44_100);
+            // (Without the padding real files have, the even one adds up to less.)
+            assert!(off < 30, "{what}: {} ms", read.duration_ms);
+            if what == "varied" {
+                assert_eq!(read.bitrate_kbps, Some(60), "of all its frames");
+            }
+        }
     }
 
     /// The budget: what a music file needs passes, endless small steps do not.
