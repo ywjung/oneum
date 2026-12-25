@@ -248,8 +248,15 @@ pub fn check_file(path: &Path, cancel: &AtomicBool) -> Result<Option<FileCheck>,
         peak.push(&packet);
     }
     let checksum = decoder.checksum_matches();
+    // A Matroska file names the time its last packet ends, and what writes it takes a
+    // packet of a few samples (too short for its milliseconds) to be as long as the
+    // others: about a tenth of a second too much.
+    let allowed = match decoder.states_its_frames() {
+        true => rate / 100,
+        false => rate / 5,
+    };
     let short =
-        exact_length(&codec) && total.is_some_and(|total| frames + u64::from(rate / 100) < total);
+        exact_length(&codec) && total.is_some_and(|total| frames + u64::from(allowed) < total);
     let verdict = if decoder.skipped_packets() > 0 || checksum == Some(false) || short {
         CheckVerdict::Damaged
     } else if checksum == Some(true) {
@@ -385,6 +392,32 @@ mod tests {
         }
         // Gone: not a verdict on the content.
         assert!(check("not_there.flac").is_err());
+    }
+
+    /// A Matroska file (FLAC, 4 s) whose last packet was taken to be longer than it is,
+    /// which happens to one of 0.4 ms or less, is whole. One without its end is not.
+    #[test]
+    fn a_matroska_file_may_say_a_packet_too_much() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("long.mka");
+        let whole = std::fs::read(fixture("clusters_48k.mka")).expect("fixture");
+        let at = (whole.windows(3))
+            .position(|bytes| bytes == [0x44, 0x89, 0x88])
+            .expect("a length")
+            + 3;
+        let said = f64::from_be_bytes(*whole[at..].first_chunk().expect("a number"));
+        for (more, verdict) in [
+            (0.0, CheckVerdict::Verified),
+            (128.0, CheckVerdict::Verified),
+            (400.0, CheckVerdict::Damaged),
+        ] {
+            let mut bytes = whole.clone();
+            bytes[at..at + 8].copy_from_slice(&(said + more).to_be_bytes());
+            std::fs::write(&path, bytes).expect("written");
+            let result = check_file(&path, &AtomicBool::new(false));
+            let result = result.expect("checks").expect("result");
+            assert_eq!(result.verdict, verdict, "{more} ms more");
+        }
     }
 
     /// A FLAC whose audio differs from what its MD5 says: one byte of a frame's

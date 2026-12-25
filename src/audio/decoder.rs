@@ -289,6 +289,8 @@ struct MediaDecoder {
     /// How far the music has been decoded: the frame after the last one that came
     /// of a packet, counted through the file.
     reached: u64,
+    /// See [`TrackDecoder::states_its_frames`].
+    states_its_frames: bool,
     /// The stream's first packet (or what came of asking for it), where it was read
     /// ahead to learn `origin`: `next` gives it before it asks the reader again.
     ahead: Option<symphonia::core::errors::Result<Option<Packet>>>,
@@ -1304,6 +1306,15 @@ impl TrackDecoder {
         Ok(!out.is_empty())
     }
 
+    /// Whether the file states its length in frames. A Matroska file does not: it names
+    /// a time, up to which its last packet may not reach.
+    pub(crate) fn states_its_frames(&self) -> bool {
+        match &self.inner {
+            Inner::Media(m) => m.states_its_frames,
+            Inner::Dsd(..) | Inner::Blocks(_) => true,
+        }
+    }
+
     /// Corrupt packets skipped so far (reported for diagnostics).
     pub fn skipped_packets(&self) -> u32 {
         match &self.inner {
@@ -1548,6 +1559,7 @@ impl MediaDecoder {
             base: 0,
             stream_frames: total_frames,
             followed: None,
+            states_its_frames: stated_frames.is_some(),
             reached: 0,
             ahead,
             at_start: true,
