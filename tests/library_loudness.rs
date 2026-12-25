@@ -379,6 +379,36 @@ fn songs_of_a_drive_that_went_away_are_still_to_be_measured() {
     assert_eq!(one.album_gain_db, two.album_gain_db);
 }
 
+/// A file that is changed and put back as it was (from a copy, with its time) is the
+/// file that was measured: that is known at once, as it was after the next start.
+#[test]
+fn a_file_put_back_as_it_was_has_what_was_measured_of_it() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let (song, copy) = (music.join("one.wav"), music.with_file_name("copy.wav"));
+    write_tone(&song, 1.0, -12.0, "One", "Album");
+    let (library, _) = env.open_scanned();
+    measure(&library);
+    let first = library.snapshot().tracks[0].clone();
+    assert!(first.measured.is_some());
+
+    let written = std::fs::metadata(&song).unwrap().modified().unwrap();
+    std::fs::rename(&song, &copy).unwrap();
+    write_tone(&song, 2.0, -20.0, "One", "Album");
+    rescan(&library);
+    assert_eq!(library.track(first.id).unwrap().measured, None);
+
+    std::fs::rename(&copy, &song).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&song)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+    rescan(&library);
+    assert_eq!(library.track(first.id).unwrap().measured, first.measured);
+}
+
 /// A file that was not there when it was to be measured is remembered as one that
 /// could not be read. Once the library has seen it gone and seen it come back, that
 /// no longer holds: the file is measured like any other.

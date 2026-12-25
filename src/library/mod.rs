@@ -1613,6 +1613,25 @@ impl Inner {
             }
         };
 
+        // A file that is another now may be one that was here before (put back from a
+        // copy, a sheet's cuts as they were): the database still has what was measured
+        // and checked of it then. (Asked before the songs are locked.)
+        let same_file =
+            |a: &Track, b: &Track| a.mtime_ns == b.mtime_ns && a.file_size == b.file_size;
+        let others: Vec<TrackId> = {
+            let state = lock(&self.state);
+            (rows.iter().zip(&ids))
+                .filter(|(row, id)| {
+                    let old = state.tracks.get(id);
+                    old.is_some_and(|old| !same_file(&old.track, &row.track))
+                })
+                .map(|(_, &id)| id)
+                .collect()
+        };
+        let known: HashMap<TrackId, Track> = (others.into_iter())
+            .filter_map(|id| Some((id, db.get_track(id).ok()??.track)))
+            .collect();
+
         let mut state = lock(&self.state);
         let mut committed = Vec::with_capacity(ids.len());
         let mut came = Vec::new();
@@ -1628,14 +1647,14 @@ impl Inner {
                     track.added_at = old.track.added_at;
                     // What was measured and checked stays valid as long as the file is
                     // the same (read again for its names: new tags, a sheet's titles).
-                    if old.track.mtime_ns == track.mtime_ns
-                        && old.track.file_size == track.file_size
-                    {
+                    if same_file(&old.track, track) {
                         track.measured = old.track.measured;
                         // (That it could not be read is no longer known of a file
                         // that was away and is back.)
                         track.unmeasurable = old.track.unmeasurable && old.track.available;
                         track.check = old.track.check;
+                    } else if let Some(known) = known.get(&id) {
+                        (track.measured, track.check) = (known.measured, known.check);
                     }
                     false
                 }
