@@ -393,3 +393,15 @@ Mac은 같은 아침 0.4.0을 꺼내고 0.5.0으로 바꿔 냈습니다([MAC_APP
 페이지에 떠 있던 안내(이번 제출을 막지는 않음): 연휴에는 심사가 더 걸릴 수 있다는 것, 연령 등급의 새 질문(위치 공유 · 데이팅), 중국 본토 배포에 필요한 서류(이 앱은 중국 본토에 내지 않습니다).
 
 확인하지 못한 것: 심사 결과. 0.5.0을 실제 iPhone에서 돌려 본 사람은 없습니다(시뮬레이터 스모크 155항목). 자동 출시라 승인되는 대로 나갑니다.
+
+## 20. 0.5.1 (610)을 올려 둠, 심사에는 내지 않음 (2026-12-25)
+
+사용자의 말("Upload only")로, 같은 날 저녁 서명해 둔 빌드(docs/TESTING.md "서명 빌드 (610)")를 iPhone과 Mac 모두 App Store Connect에 올리기만 했습니다. 버전 0.5.1을 만들지 않았고, 심사 중인 0.5.0은 건드리지 않았습니다.
+
+- iPhone: `ONEUM_IOS_TEAM=<팀 ID> scripts/ios-archive.sh --upload target/xcode/OnEum.xcarchive` → "Upload succeeded"(21:33, 102초).
+- Mac: `ONEUM_MAC_TEAM=<팀 ID> scripts/mac-app-store.sh dist/mas/OnEum.app --upload` → "Uploaded OnEum"(119초). 만들어 둔 앱을 다시 빌드하지 않고 서명만 새로 해 보냅니다. dSYM이 없다는 경고는 전과 같습니다.
+- 둘을 동시에 돌렸습니다.
+
+**확인하지 못한 것**: Apple의 처리 결과(TestFlight의 "제출 준비 완료"). App Store Connect의 로그인이 풀려 있었습니다.
+
+**제출할 때 남은 일**: 버전 0.5.1 만들기, "새로운 기능" 글([APP_STORE_LISTING.md](APP_STORE_LISTING.md)의 0.5.1 글) 넣기, 빌드 610 고르기, 심사에 내기. 0.5.0이 나오기 전에 바꿔 낸다면 그 글 앞에 0.5.0의 새 기능을 넣습니다.

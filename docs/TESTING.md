@@ -1747,7 +1747,7 @@ wgpu는 프레임을 보낼 때마다 `vkGetSemaphoreCounterValue`로 장치가 
 - 스모크(같은 코드의 검증용 빌드, 임시 기기를 만들어 돌리고 지움): iPhone 시뮬레이터(iPhone 18 Pro, iOS 27.3) 155항목, Android 에뮬레이터(Android 16) 147항목 통과.
 - **하지 않은 것**: Mac 스모크(마지막은 580e7dc의 271항목. 그 뒤에 바뀐 앱 코드는 Windows 폴더 경로, 가져온 목록의 비교, CUE 시트의 크기). 실제 iPhone · Android 폰 · Windows PC에서 켜 보는 것. Mac의 Developer ID 서명과 공증(내려받는 dmg).
 
-**서명 빌드 (610)**: 같은 날 저녁, 사용자가 Mac 앞에 있고 화면이 풀려 있는 것을 보고 "Make signed builds"라는 말로 만들었다. `9a93e34`(커밋 610개)에서이고, 609의 `102ad3b`와는 문서만 다르다. **Apple에 올리지 않았다.**
+**서명 빌드 (610)**: 같은 날 저녁, 사용자가 Mac 앞에 있고 화면이 풀려 있는 것을 보고 "Make signed builds"라는 말로 만들었다. `9a93e34`(커밋 610개)에서이고, 609의 `102ad3b`와는 문서만 다르다. 같은 날 21:33 "Upload only"로 둘 다 App Store Connect에 올렸고, 심사에는 내지 않았다(docs/APP_STORE.md 20절).
 - iPhone: `dist/ios/OnEum-0.5.1-610.ipa`(15,124,821바이트). Apple 배포 인증서, 스크립트의 검사 통과, `codesign --verify --deep --strict` 통과, 디버그 불가, 이 컴퓨터의 경로 없음. 95초. 올릴 때 쓸 아카이브는 `target/xcode/OnEum.xcarchive`.
 - Mac App Store: `dist/mas/OnEum-0.5.1-610.pkg`(13,802,349바이트). 스크립트의 검사 12항목 통과. 129초, 도중에 보안 창이 한 번 떴다. 앱의 복사본을 시험용 식별자로 샌드박스에서 켜 보았다: 창이 그려지고 기록에 오류 없음.
 
