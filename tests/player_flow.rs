@@ -2606,10 +2606,24 @@ fn sleep_timer_pauses_and_leaves_the_volume_alone() {
     rig.wait("playing", |s| {
         s.state == PlayState::Playing && s.position_ms >= 800
     });
-    rig.send(Command::SetSleepTimer(Some(Duration::from_millis(1500))));
-    let set = rig.wait("the timer is set", |s| s.sleep_at.is_some());
-    assert_eq!(set.state, PlayState::Playing);
-    let asleep = rig.wait("paused by the timer", |s| s.state == PlayState::Paused);
+    // (The fade goes by the clock, and what is looked at below is the last tenth of a
+    // second that was played. On a machine so busy that the rig played less than that
+    // before the timer was up, nothing was faded that could be looked at: once more.)
+    let mut tries = 0;
+    let asleep = loop {
+        rig.send(Command::SetSleepTimer(Some(Duration::from_millis(1500))));
+        let set = rig.wait("the timer is set", |s| s.sleep_at.is_some());
+        assert_eq!(set.state, PlayState::Playing);
+        let heard = rig.output.position().1;
+        let asleep = rig.wait("paused by the timer", |s| s.state == PlayState::Paused);
+        if rig.output.position().1 >= heard + 8_820 {
+            break asleep;
+        }
+        tries += 1;
+        assert!(tries < 10, "the rig does not play");
+        rig.send(Command::Play);
+        rig.wait("playing on", |s| s.state == PlayState::Playing);
+    };
     assert_eq!(asleep.sleep_at, None, "the timer is over");
     assert_eq!(asleep.volume, 1.0, "the volume setting was not changed");
     assert_eq!(Rig::track(&asleep), Some(LONG));
