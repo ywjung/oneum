@@ -179,6 +179,8 @@ struct Monkey {
     focused: u64,
     /// When the app wants to be drawn again if nothing happens.
     repaint: Duration,
+    /// How many passes it has asked for none at once.
+    rested: usize,
     log: Arc<Mutex<VecDeque<String>>>,
     watchdog: Watchdog,
     slowest: Duration,
@@ -226,6 +228,7 @@ impl Monkey {
             fresh: Vec::new(),
             focused: 0,
             repaint: Duration::ZERO,
+            rested: 0,
             watchdog: Watchdog::start(log.clone()),
             log,
             noise,
@@ -252,6 +255,9 @@ impl Monkey {
         let (startup, device) = crate::app::headless::start(&self.root.join("profile"), lang);
         self.ctx = egui::Context::default();
         self.ctx.enable_accesskit();
+        // (A hint beside the pointer lies over whatever is there.)
+        self.ctx
+            .all_styles_mut(|style| style.interaction.tooltip_delay = f32::INFINITY);
         let cc = eframe::CreationContext::_new_kittest(self.ctx.clone());
         let mut app = OneumApp::new(&cc, startup);
         if self.phone {
@@ -346,8 +352,19 @@ impl Monkey {
             let update = output.platform_output.accesskit_update.take();
             self.look(update);
             self.written.clear();
+            let mut lines: Vec<Line> = Vec::new();
             for shape in &output.shapes {
-                self.read(&shape.shape, shape.clip_rect.intersect(self.screen()));
+                let seen = shape.clip_rect.intersect(self.screen());
+                self.read(&shape.shape, seen);
+                lay_out(&mut lines, &shape.shape, seen);
+            }
+            // (What moves, a page that slides in, passes over other things.)
+            match self.repaint > Duration::ZERO {
+                true => self.rested += 1,
+                false => self.rested = 0,
+            }
+            if self.rested > 2 {
+                self.look_at_lines(&lines);
             }
         } else {
             let mut output = ctx.run_logic(&raw, |ctx| app.logic(ctx, frame));
@@ -522,6 +539,36 @@ impl Monkey {
                         self.ctx.zoom_factor()
                     );
                     self.fail(&what);
+                }
+            }
+        }
+    }
+
+    /// No words are written over other words.
+    fn look_at_lines(&mut self, lines: &[Line]) {
+        let small = self.size.x < self.least.x - 1.0 || self.size.y < self.least.y - 1.0;
+        if (!self.phone && small) || self.ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        // (A small menu, a notice, what is dragged: they lie over what is below them.)
+        let over_all = egui::Popup::is_any_open(&self.ctx) || self.app().toast.is_some();
+        for (n, line) in lines.iter().enumerate() {
+            let Line { at, words, under } = line;
+            if let Some(under) = under.filter(|_| !over_all) {
+                self.fail(&format!(
+                    "UNDER {words:?} {at:?} under {under:?} in {:?} zoom {}",
+                    self.size,
+                    self.ctx.zoom_factor()
+                ));
+            }
+            for Line { at: other, words: over, .. } in &lines[n + 1..] {
+                let both = at.intersect(*other);
+                if both.width() > 3.0 && both.height() > 3.0 {
+                    self.fail(&format!(
+                        "WORDS {words:?} {at:?} under {over:?} {other:?} in {:?} zoom {}",
+                        self.size,
+                        self.ctx.zoom_factor()
+                    ));
                 }
             }
         }
@@ -1452,6 +1499,66 @@ fn told(action: &Action) -> String {
     format!("{name} {about}")
 }
 
+/// A line of text on the screen.
+struct Line {
+    /// Where its letters are, as far as they are seen.
+    at: Rect,
+    words: String,
+    /// Something as low as a button that covers a part of it.
+    under: Option<Rect>,
+}
+
+/// The lines of text a shape draws on those that are there: what it covers is gone.
+fn lay_out(lines: &mut Vec<Line>, shape: &egui::Shape, seen: Rect) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| lay_out(lines, s, seen)),
+        egui::Shape::Rect(rect) if rect.fill.a() == 255 => {
+            let over = rect.rect.intersect(seen);
+            lines.retain_mut(|Line { at, under, .. }| {
+                if !over.y_range().contains(at.center().y) || !over.intersects(*at) {
+                    return true;
+                }
+                // (Of a line that is covered in part, the longer end that is left.)
+                let (left, right) = (over.left() - at.left(), at.right() - over.right());
+                if left >= right {
+                    at.max.x = at.max.x.min(over.left());
+                } else {
+                    at.min.x = at.min.x.max(over.right());
+                }
+                if rect.rect.height() < 50.0 {
+                    *under = Some(over);
+                }
+                at.width() > 3.0
+            });
+        }
+        egui::Shape::Text(text) => {
+            for row in &text.galley.rows {
+                // (Where its letters are: a line that goes on after something else
+                // begins with the room of that.)
+                let mut letters = row.glyphs.iter().filter(|g| !g.chr.is_whitespace());
+                let Some(first) = letters.next() else {
+                    continue;
+                };
+                let last = letters.next_back().unwrap_or(first);
+                let from = text.pos + row.pos.to_vec2();
+                let across = (from.x + first.pos.x)..=(from.x + last.max_x());
+                let down = row.rect().translate(text.pos.to_vec2()).y_range();
+                let at = Rect::from_x_y_ranges(across, down);
+                // (A line is higher than its letters.)
+                let at = at.shrink2(vec2(0.0, at.height() * 0.25)).intersect(seen);
+                if at.width() > 3.0 && at.height() > 3.0 {
+                    lines.push(Line {
+                        at,
+                        words: row.text().trim().to_string(),
+                        under: None,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What the library holds, line by line.
 fn summary(library: &Library) -> Vec<String> {
     let snapshot = library.snapshot();
@@ -1884,6 +1991,36 @@ fn an_open_window_is_in_place_when_the_screen_has_changed() {
     let field = |c: &&Control| c.role == Role::TextInput;
     let field = monkey.controls.iter().find(field).expect("its fields").at;
     assert!((field.center().x - 160.0).abs() < 60.0, "{field:?}");
+}
+
+/// The words at the top of the queue have room beside its buttons in either language,
+/// however many songs there are and however narrow the panel is made.
+#[test]
+fn the_queue_says_how_many_songs_there_are_beside_its_buttons() {
+    for (lang, times) in [(Lang::En, 1), (Lang::En, 700), (Lang::Ko, 700)] {
+        let (_dir, mut monkey) = at_rest(false);
+        monkey.app().settings.right_panel = RightPanel::Queue;
+        monkey.app().lang = lang;
+        let song = monkey.app().snapshot.tracks[0].id;
+        monkey.app().core.player.send(Command::PlayTracks {
+            tracks: vec![song; times],
+            start_index: 0,
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while monkey.app().player.queue.len() != times {
+            assert!(Instant::now() < until, "the queue is there");
+            monkey.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        monkey.settle();
+        let edge = pos2(monkey.size.x - 300.0, 400.0);
+        monkey.drag(edge, edge + vec2(150.0, 0.0), 6, true);
+        monkey.settle();
+        let buttons = [lang.strings().queue_save, lang.strings().clear_queue];
+        for name in buttons {
+            assert!(monkey.controls.iter().any(|c| c.label == name), "{name}");
+        }
+    }
 }
 
 /// The search opened while a page slides in on its tab, and a playlist deleted while its

@@ -2041,17 +2041,31 @@ impl OneumApp {
             }
         }
         ui.add_space(4.0);
+        let count = self.lang.song_count(queue.len());
+        let wide = |text: &str, font: egui::FontId| {
+            let text = text.to_string();
+            let laid = ui.painter().layout_no_wrap(text, font, egui::Color32::WHITE);
+            laid.size().x
+        };
+        let (small, spacing) = (egui::TextStyle::Small.resolve(ui.style()), ui.spacing());
+        let words = wide(s.show_queue, theme::semibold(15.0)) + wide(&count, small.clone());
+        let buttons = wide(s.queue_save, small.clone()) + wide(s.clear_queue, small);
+        let between = 4.0 * spacing.button_padding.x + 4.0 * spacing.item_spacing.x;
+        // (In a panel that was made narrow the buttons have a line of their own: beside
+        // the words they lay on how many songs there are.)
+        let beside = queue.is_empty() || words + buttons + between <= ui.available_width();
+        let title = |ui: &mut Ui| {
+            let title = RichText::new(s.show_queue).font(theme::semibold(15.0));
+            ui.label(title.strong());
+            ui.label(RichText::new(&count).small().color(theme::dim(ui)));
+        };
+        if !beside {
+            ui.horizontal(title);
+        }
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(s.show_queue)
-                    .font(theme::semibold(15.0))
-                    .strong(),
-            );
-            ui.label(
-                RichText::new(self.lang.song_count(queue.len()))
-                    .small()
-                    .color(theme::dim(ui)),
-            );
+            if beside {
+                title(ui);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !queue.is_empty() && ui.small_button(s.clear_queue).clicked() {
                     self.core.player.send(Command::ClearQueue);
