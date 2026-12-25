@@ -1071,6 +1071,34 @@ fn an_invalidated_stream_or_a_device_change_continues_at_the_same_position() {
     assert_eq!(changed.notice, None);
 }
 
+/// Windows ends the stream of a device whose default format was changed in the same
+/// words as that of a device that was unplugged. While the device is still listed the
+/// song goes on through a new stream, from where it was, without a notice; it was once
+/// stopped with "output device disconnected".
+#[test]
+fn a_song_plays_on_after_its_device_only_got_another_format() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rig = Rig::start_from(long_host(&dir), PlayerConfig::default(), |engine| {
+        engine.set_offline_listed(Some(true));
+    });
+    rig.send(play(&[LONG, A], 0));
+    let before = rig.wait("playing", |s| {
+        s.state == PlayState::Playing && s.position_ms >= 500
+    });
+    rig.signals.signal_lost();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.feeds() < 2 {
+        assert!(Instant::now() < deadline, "no new stream");
+        let s = rig.player.snapshot();
+        assert_eq!((s.notice, s.device_lost), (None, false));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let after = rig.wait("playing on", |s| s.state == PlayState::Playing);
+    assert_eq!(Rig::track(&after), Some(LONG));
+    assert!(after.position_ms >= before.position_ms);
+    assert_eq!(after.notice, None);
+}
+
 /// How long the players of the rigs below keep a song silent after the system moved
 /// the sound (`PlayerConfig::reroute_settle`). Longer than a player's own second:
 /// the tests look at what happens "while the output settles" and do a few things in

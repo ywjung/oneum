@@ -556,6 +556,14 @@ pub fn device_name_of(id: &str) -> Option<String> {
 /// opened on one device, and a stream that reports its device as gone has lost it.
 pub const SYSTEM_REROUTES: bool = cfg!(target_os = "android");
 
+/// Whether the system also ends the streams of a device that stays. Windows does: when
+/// a device's default format, its spatial sound or its enhancements are changed, and
+/// sometimes over a sleep, every stream on it is invalidated, and that is reported in
+/// the very words used for a device that was unplugged. Only the list of devices tells
+/// the two apart. (A Mac reports a device as gone only when it is, and a changed
+/// format as what it is.)
+pub const ENDS_STREAMS_OF_PRESENT_DEVICES: bool = cfg!(windows);
+
 /// Whether the device is connected. `None` when the system could not be asked, which
 /// says nothing about the device and must not be read as "gone".
 pub fn device_present(id: &str) -> Option<bool> {

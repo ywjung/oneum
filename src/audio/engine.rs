@@ -32,6 +32,10 @@ const FADE_WAIT_MAX: Duration = Duration::from_millis(120);
 const FADE_OUT: Duration = Duration::from_millis(10);
 /// A close this soon after a feed drained is the player reacting to that drain.
 const TAIL_WINDOW: Duration = Duration::from_millis(100);
+/// How long after a stream was reported lost the list of devices is asked a second
+/// time whether its device is still there (see [`loss_in_doubt`]): the list may lag
+/// behind a plug that was pulled.
+const LOSS_RECHECK: Duration = Duration::from_millis(500);
 /// A stream that the system ends for a change of the route this soon after it ended
 /// the one before follows it "in a row" (see [`RerouteRow`]). Longer than the player
 /// waits before it plays on after such a change, with the time a stream takes to be
@@ -88,7 +92,8 @@ enum Loss {
     /// ([`EngineEvent::OutputRerouted`]).
     Rerouted,
     /// The stream went stale while nothing played through it (the route changed and
-    /// it was not told): a new one is opened in its place, and plays at once.
+    /// it was not told), or was ended on a device that is still there: a new one is
+    /// opened in its place, and plays at once.
     Stale,
 }
 
@@ -109,6 +114,25 @@ fn loss_of(reroutes: bool, present: Option<bool>, start_failed: Option<bool>) ->
         // A stream that was only just opened and does not start is an output that
         // does not work: told as such, and not opened again and again.
         Some(false) => Loss::Device,
+    }
+}
+
+/// The same where the system also ends the streams of a device that stays
+/// (`output::ENDS_STREAMS_OF_PRESENT_DEVICES`), for a stream that was reported lost
+/// `since` ago; `None`: not to be told yet, the list is to be asked again.
+///
+/// `listed`: whether the stream's device is among the connected ones, if the system
+/// could be asked. `moved`: the system's default, which the stream followed, is another
+/// device now. That is what happens when headphones are unplugged, so it counts as
+/// that, also while the list still names them: a new stream would play the music on
+/// through the speakers.
+fn loss_in_doubt(listed: Option<bool>, moved: bool, since: Duration) -> Option<Loss> {
+    if listed != Some(true) || moved {
+        Some(Loss::Device)
+    } else if since < LOSS_RECHECK {
+        None
+    } else {
+        Some(Loss::Stale)
     }
 }
 
@@ -208,6 +232,9 @@ pub struct Engine {
     /// Offline engines only: `Some` pretends the output is one the system routes by
     /// itself (as on Android), and says whether it is still there.
     offline_routed: Option<bool>,
+    /// Offline engines only: `Some` pretends the system also ends the streams of a
+    /// device that stays (as Windows), and says whether the device is still listed.
+    offline_listed: Option<bool>,
     /// Offline engines only: `Some` pretends the output does not tell which rates it
     /// runs at (as an iPhone's): the highest rate it does run at, and the rates it
     /// has been asked for, in order.
@@ -224,6 +251,9 @@ pub struct Engine {
     /// The stream would not start (see `wake_stream`), and whether it had run before.
     /// Answered in the next poll.
     start_failed: Option<bool>,
+    /// When the open stream was reported lost, while it is not yet known whether its
+    /// device is gone (see [`loss_in_doubt`]).
+    lost_at: Option<Instant>,
     /// The changes of the route that have just followed each other.
     reroutes: RerouteRow,
 }
@@ -289,11 +319,13 @@ impl Engine {
             refused: RefusedRates::default(),
             offline_rates: Vec::new(),
             offline_routed: None,
+            offline_listed: None,
             offline_asked: None,
             offline_device: None,
             offline_default: None,
             offline_closes: None,
             start_failed: None,
+            lost_at: None,
             reroutes: RerouteRow::default(),
         }
     }
@@ -363,6 +395,14 @@ impl Engine {
     /// on a desk. So that what follows a lost stream can be tested without a phone.
     pub fn set_offline_routed(&mut self, present: Option<bool>) {
         self.offline_routed = present;
+    }
+
+    /// Offline engines: pretend the system also ends the streams of a device that stays
+    /// (as Windows does), and that the device is still listed (`Some(true)`) or gone
+    /// (`Some(false)`) when its stream is reported lost; `None` (as an engine starts):
+    /// only a device that is gone loses its stream.
+    pub fn set_offline_listed(&mut self, listed: Option<bool>) {
+        self.offline_listed = listed;
     }
 
     /// Offline engines: counts in `closes` how often the output is closed, after which
@@ -648,6 +688,7 @@ impl Engine {
     /// Closes the stream but keeps the claim on the device (the stream is about to be
     /// reopened on it).
     fn close_stream(&mut self) {
+        self.lost_at = None;
         self.let_tail_play_out();
         self.stop_feeds();
         if matches!(self.sink, Sink::Device(_)) {
@@ -1064,7 +1105,33 @@ impl Engine {
             _ => None,
         };
         let start_failed = self.start_failed.take();
-        if signal.lost || start_failed.is_some() {
+        let ends_alone = match &self.sink {
+            Sink::Device(_) => output::ENDS_STREAMS_OF_PRESENT_DEVICES,
+            _ => self.offline_listed.is_some(),
+        };
+        // (A stream that was only just opened and does not start is an output that
+        // does not work, as in `loss_of`.)
+        let first_told =
+            ends_alone && self.lost_at.is_none() && (signal.lost || start_failed == Some(true));
+        if first_told {
+            self.lost_at = Some(Instant::now());
+        }
+        if let Some(since) = self.lost_at.map(|at| at.elapsed()) {
+            // The stream is dead whatever became of its device, and nothing else that is
+            // reported of it matters. The list is asked at once and once more after the
+            // moment, not with every poll in between.
+            if first_told || since >= LOSS_RECHECK {
+                match loss_in_doubt(self.still_listed(), self.default_moved(), since) {
+                    None => tracing::debug!("a stream was lost and its device is still listed"),
+                    // One such end after the other: an output that does not work.
+                    Some(Loss::Stale) if !self.reroutes.another(Instant::now()) => {
+                        tracing::warn!("the output ends every stream that is started on it");
+                        self.answer_loss(Loss::Device, events);
+                    }
+                    Some(loss) => self.answer_loss(loss, events),
+                }
+            }
+        } else if signal.lost || start_failed.is_some() {
             let (reroutes, present) = match &self.sink {
                 Sink::Device(_) => (
                     output::SYSTEM_REROUTES,
@@ -1084,23 +1151,7 @@ impl Engine {
                 }
                 loss => loss,
             };
-            match loss {
-                Loss::Device => {
-                    tracing::warn!("output device lost");
-                    self.drop_output();
-                    events.push(EngineEvent::DeviceLost);
-                }
-                Loss::Rerouted => {
-                    tracing::info!("the system moved the sound to another output");
-                    self.close_stream();
-                    events.push(EngineEvent::OutputRerouted);
-                }
-                Loss::Stale => {
-                    tracing::info!("the output stream went stale while idle; opening anew");
-                    self.close_stream();
-                    events.push(EngineEvent::OutputChanged);
-                }
-            }
+            self.answer_loss(loss, events);
         } else if signal.invalidated {
             // A stream is also invalidated when its device is unplugged. Reopening would
             // then land on the default device, i.e. move the music to the speakers.
@@ -1186,6 +1237,51 @@ impl Engine {
             && self.loading.is_none()
         {
             let _ = stream.set_running(false);
+        }
+    }
+
+    /// Closes the stream that was lost and tells what is to become of what plays.
+    fn answer_loss(&mut self, loss: Loss, events: &mut Vec<EngineEvent>) {
+        match loss {
+            Loss::Device => {
+                tracing::warn!("output device lost");
+                self.drop_output();
+                events.push(EngineEvent::DeviceLost);
+            }
+            Loss::Rerouted => {
+                tracing::info!("the system moved the sound to another output");
+                self.close_stream();
+                events.push(EngineEvent::OutputRerouted);
+            }
+            Loss::Stale => {
+                tracing::info!("the output stream ended and its device did not; opening anew");
+                self.close_stream();
+                events.push(EngineEvent::OutputChanged);
+            }
+        }
+    }
+
+    /// Whether the device of the open stream is among the connected ones (`None`: the
+    /// system could not be asked).
+    fn still_listed(&self) -> Option<bool> {
+        match &self.sink {
+            Sink::Device(stream) => output::device_present(&stream.device_id),
+            _ => self.offline_listed,
+        }
+    }
+
+    /// Whether the open stream follows the system's default device and that is another
+    /// one by now.
+    fn default_moved(&self) -> bool {
+        match &self.sink {
+            Sink::Device(stream) => {
+                self.device_pref.is_none()
+                    && output::default_output_id().is_some_and(|id| id != stream.device_id)
+            }
+            _ => self
+                .offline_default
+                .as_ref()
+                .is_some_and(|id| !id.is_empty()),
         }
     }
 }
@@ -1353,6 +1449,87 @@ mod tests {
             engine.poll(&mut events);
             assert!(events.is_empty(), "{routed:?}: {events:?}");
         }
+    }
+
+    /// Windows ends a stream both when its device is unplugged and when the device only
+    /// got another format, in the same words. Only a device that is still listed a
+    /// moment later, and still the one the sound goes to, was not unplugged.
+    #[test]
+    fn a_lost_stream_on_windows_is_told_by_what_became_of_its_device() {
+        let (now, later) = (Duration::ZERO, LOSS_RECHECK);
+        assert_eq!(loss_in_doubt(Some(true), false, now), None, "asked again");
+        assert_eq!(loss_in_doubt(Some(true), false, later), Some(Loss::Stale));
+        for since in [now, later] {
+            for moved in [false, true] {
+                // Gone, or the system could not be asked.
+                assert_eq!(loss_in_doubt(Some(false), moved, since), Some(Loss::Device));
+                assert_eq!(loss_in_doubt(None, moved, since), Some(Loss::Device));
+            }
+            // The list lags behind the plug, the system's choice does not: the music
+            // must not go on through the speakers.
+            assert_eq!(loss_in_doubt(Some(true), true, since), Some(Loss::Device));
+        }
+    }
+
+    /// What the engine makes of it: nothing is told while it is in doubt, then the
+    /// stream is to be opened anew; a device that vanishes from the list meanwhile, or
+    /// is no longer the default, is lost. (The system's new default was once followed
+    /// by the poll of the devices, and must not be here.)
+    #[test]
+    fn a_stream_that_ended_on_a_listed_device_is_opened_anew_after_a_moment() {
+        let lost_engine = || {
+            let (mut engine, _renderer) =
+                Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+            engine.set_offline_listed(Some(true));
+            engine.active = Some(FeedHandle::stand_in(1, 48_000, false));
+            engine.output_signals().signal_lost();
+            let mut events = Vec::new();
+            engine.poll(&mut events);
+            assert_eq!(events, Vec::new(), "not known yet");
+            engine
+        };
+        let told = |engine: &mut Engine| {
+            let mut events = Vec::new();
+            engine.lost_at = Some(Instant::now() - LOSS_RECHECK);
+            // (The poll of the devices is due as well.)
+            engine.last_device_poll = Instant::now() - DEVICE_POLL;
+            engine.poll(&mut events);
+            events
+        };
+        let mut engine = lost_engine();
+        assert_eq!(told(&mut engine), vec![EngineEvent::OutputChanged]);
+        assert_eq!(engine.active_epoch(), None);
+        let mut engine = lost_engine();
+        engine.set_offline_listed(Some(false));
+        assert_eq!(told(&mut engine), vec![EngineEvent::DeviceLost]);
+        let mut engine = lost_engine();
+        engine.offline_default = Some("the speakers".to_string());
+        assert_eq!(told(&mut engine), vec![EngineEvent::DeviceLost]);
+        // Not listed when it is lost: told at once.
+        let (mut engine, _renderer) =
+            Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+        engine.set_offline_listed(Some(false));
+        engine.output_signals().signal_lost();
+        let mut events = Vec::new();
+        engine.poll(&mut events);
+        assert_eq!(events, vec![EngineEvent::DeviceLost]);
+        // A stream closed for another reason meanwhile leaves nothing in doubt.
+        let mut engine = lost_engine();
+        engine.close_output();
+        assert_eq!(engine.lost_at, None);
+        // A device that ends every stream does not work.
+        let (mut engine, _renderer) =
+            Engine::new_offline(48_000, 1.0, ReplayGainSettings::default());
+        engine.set_offline_listed(Some(true));
+        let mut events = Vec::new();
+        for _ in 0..=MAX_REROUTES_IN_A_ROW {
+            engine.output_signals().signal_lost();
+            engine.poll(&mut events);
+            events.extend(told(&mut engine));
+        }
+        assert_eq!(events.pop(), Some(EngineEvent::DeviceLost));
+        assert_eq!(events.len(), MAX_REROUTES_IN_A_ROW as usize);
+        assert!(events.iter().all(|e| *e == EngineEvent::OutputChanged));
     }
 
     /// An output that ends every stream right after it was started (and is "still
