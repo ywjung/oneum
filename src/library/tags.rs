@@ -566,7 +566,13 @@ fn read_file(path: &Path, want_picture: bool, want_tags: bool) -> Result<FileTag
             };
             let codec = match file.properties().format() {
                 WavFormat::PCM | WavFormat::IEEE_FLOAT => "PCM",
-                WavFormat::Other(tag) if wav_tag_is_pcm(*tag) => "PCM",
+                // (A-law and µ-law play, but not in the longer form of the header, which
+                // converters use for the higher rates.)
+                WavFormat::Other(tag)
+                    if wav_tag_is_pcm(*tag) && crate::audio::decoder::can_play(path).is_ok() =>
+                {
+                    "PCM"
+                }
                 // ADPCM plays if the decoder takes this variant of it.
                 WavFormat::Other(tag)
                     if WAVE_FORMAT_ADPCM.contains(tag)
@@ -593,6 +599,9 @@ fn read_file(path: &Path, want_picture: bool, want_tags: bool) -> Result<FileTag
                     | AiffCompressionType::ulaw
                     | AiffCompressionType::ULAW,
                 ) => {}
+                // Plain samples have more names than the tag library knows: what macOS
+                // converts to AIFF-C is "twos" in 16 bits, "in24" and "in32".
+                Some(_) if crate::audio::decoder::can_play(path).is_ok() => {}
                 Some(other) => {
                     return Err(ReadError::Unsupported(format!(
                         "AIFF-C with compression {}",
@@ -1242,6 +1251,81 @@ mod tests {
         }
         for name in ["a.txt", "a.jpg", "a.tta", "a.wma", "mp3", "a.mp3.part", "a"] {
             assert!(!has_audio_extension(Path::new(name)), "{name}");
+        }
+    }
+
+    /// What is in the library is what plays: plain samples under each of the names that
+    /// AIFF-C has for them, and A-law only under the header the decoder reads.
+    #[test]
+    fn aiff_c_and_a_law_are_listed_where_they_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk = |name: &[u8; 4], data: &[u8]| {
+            let mut chunk = name.to_vec();
+            chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            chunk.extend_from_slice(data);
+            chunk
+        };
+        for (name, bits, plays) in [
+            (b"NONE", 16u16, true),
+            (b"twos", 16, true),
+            (b"in24", 24, true),
+            (b"in32", 32, true),
+            (b"raw ", 8, true),
+            (b"ima4", 16, false),
+        ] {
+            let mut common = vec![0, 2];
+            common.extend_from_slice(&4_410u32.to_be_bytes());
+            common.extend_from_slice(&bits.to_be_bytes());
+            // (44100 as a number of 80 bits.)
+            common.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+            common.extend_from_slice(name);
+            common.extend_from_slice(&[0, 0]);
+            let sound = vec![0; 8 + 4_410 * 2 * usize::from(bits / 8)];
+            let body = [
+                b"AIFC".to_vec(),
+                chunk(b"COMM", &common),
+                chunk(b"SSND", &sound),
+            ]
+            .concat();
+            let path = dir.path().join("a.aif");
+            std::fs::write(&path, chunk(b"FORM", &body)).unwrap();
+            let what = String::from_utf8_lossy(name);
+            assert_eq!(
+                crate::audio::decoder::can_play(&path).is_ok(),
+                plays,
+                "{what}"
+            );
+            match read_tags(&path, false) {
+                Ok(tags) => assert!(plays && tags.duration_ms == 100, "{what}: {tags:?}"),
+                Err(error) => assert!(!plays, "{what}: {error:?}"),
+            }
+        }
+        for extensible in [false, true] {
+            let tag = if extensible { 0xFFFEu16 } else { 6 };
+            let mut format = tag.to_le_bytes().to_vec();
+            format.extend_from_slice(&[2, 0]);
+            format.extend_from_slice(&96_000u32.to_le_bytes());
+            format.extend_from_slice(&192_000u32.to_le_bytes());
+            format.extend_from_slice(&[2, 0, 8, 0]);
+            format.extend_from_slice(&[if extensible { 22 } else { 0 }, 0]);
+            if extensible {
+                format.extend_from_slice(&[8, 0, 3, 0, 0, 0, 6, 0]);
+                format.extend_from_slice(b"\0\0\0\0\x10\0\x80\0\0\xAA\0\x38\x9B\x71");
+            }
+            let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+            wav.extend_from_slice(&(format.len() as u32).to_le_bytes());
+            wav.extend_from_slice(&format);
+            wav.extend_from_slice(b"fact\x04\0\0\0\x80\x25\0\0data");
+            wav.extend_from_slice(&19_200u32.to_le_bytes());
+            wav.resize(wav.len() + 19_200, 0xD5);
+            let whole = wav.len() as u32 - 8;
+            wav[4..8].copy_from_slice(&whole.to_le_bytes());
+            let path = dir.path().join("a.wav");
+            std::fs::write(&path, wav).unwrap();
+            let plays = crate::audio::decoder::can_play(&path).is_ok();
+            let read = read_tags(&path, false);
+            assert_eq!(read.is_ok(), plays, "extensible {extensible}: {read:?}");
+            assert!(plays || extensible);
         }
     }
 
