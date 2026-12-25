@@ -1387,6 +1387,9 @@ mod tests {
         wav[4..8].fill(0xFF);
         let data = place(&wav, b"data");
         wav[data..data + 4].fill(0xFF);
+        let mut wav_of_none = wav.clone();
+        wav_of_none[4..8].fill(0);
+        wav_of_none[data..data + 4].fill(0);
         // (The last 36 bits before the checksum.)
         let mut flac = fixture("gap_a.flac");
         flac[21] &= 0xF0;
@@ -1404,6 +1407,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (name, bytes, seconds) in [
             ("a.wav", wav, 1),
+            ("none.wav", wav_of_none, 1),
             ("a.flac", flac, 1),
             ("a.wv", wavpack, 1),
             ("none.wv", wavpack_of_none, 1),

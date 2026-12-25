@@ -4,6 +4,7 @@
 //! See `docs/ARCHITECTURE.md` ("오디오 경로") for the design and threading rules.
 mod blocks;
 pub mod check;
+mod chunks;
 pub mod crossfeed;
 pub mod decoder;
 pub mod dsd;

@@ -913,7 +913,8 @@ impl MediaSource for FromOffset {
     }
 }
 
-/// The source with the ID3v2 tags at its start left out. Playback takes a song's tags
+/// The source with the ID3v2 tags at its start left out, and with true sizes where the
+/// file has others (see [`super::chunks`]). Playback takes a song's tags
 /// from the library and never from the demuxer, which would read every frame of a tag
 /// into memory: a crafted tag of a million small frames is hundreds of megabytes there.
 fn after_leading_tags(mut source: Box<dyn MediaSource>) -> Box<dyn MediaSource> {
@@ -940,13 +941,13 @@ fn after_leading_tags(mut source: Box<dyn MediaSource>) -> Box<dyn MediaSource> 
         start = 0;
         let _ = source.seek(SeekFrom::Start(0));
     }
-    if start == 0 {
-        return source;
+    if start > 0 {
+        source = Box::new(FromOffset {
+            inner: source,
+            start,
+        });
     }
-    Box::new(FromOffset {
-        inner: source,
-        start,
-    })
+    super::chunks::mended(source)
 }
 
 /// True if what `reader` holds starts like a DSD file. Leaves it at the start.
