@@ -1562,6 +1562,37 @@ fn a_file_that_never_opens_is_skipped_after_the_stall_timeout() {
     assert_eq!(rig.host.plays(), vec![A]);
 }
 
+/// Paused and played again while its file is still being opened (one on a server that
+/// takes its time), a song is still being opened: it is not told as playing, which
+/// moved the seek bar on without any sound, and back every half second.
+#[test]
+#[cfg(unix)]
+fn a_song_paused_while_it_is_opened_is_not_playing_before_it_is_heard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rig = Rig::start(stuck_host(&dir));
+    rig.send(play(&[STUCK], 0));
+    rig.wait("opening", |s| s.state == PlayState::Loading);
+    rig.send(Command::Pause);
+    rig.wait("paused", |s| s.state == PlayState::Paused);
+    rig.send(Command::Play);
+    let s = rig.wait("opening again", |s| s.state != PlayState::Paused);
+    assert_eq!((s.state, s.position_ms), (PlayState::Loading, 0));
+
+    // The same for a seek that is not heard yet, and once it is, it plays.
+    rig.send(play(&[A], 0));
+    rig.wait("playing", |s| s.state == PlayState::Playing);
+    rig.frozen.store(true, Ordering::Relaxed);
+    rig.send(Command::SeekTo(500));
+    rig.wait("seeking", |s| s.state == PlayState::Seeking);
+    rig.send(Command::Pause);
+    rig.wait("paused", |s| s.state == PlayState::Paused);
+    rig.send(Command::Play);
+    let s = rig.wait("seeking again", |s| s.state != PlayState::Paused);
+    assert_eq!((s.state, s.position_ms), (PlayState::Seeking, 500));
+    rig.frozen.store(false, Ordering::Relaxed);
+    rig.wait("playing", |s| s.state == PlayState::Playing);
+}
+
 /// The file that hangs is the one that is skipped, and not the song before it, which
 /// has just been heard to its end. (That one was once told to be unreadable: the file
 /// that hung was tried after it, for as long again, and told as a second failure. Two

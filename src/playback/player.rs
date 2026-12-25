@@ -2248,8 +2248,17 @@ impl<H: PlayerHost> Player<H> {
             }
             self.want_playing = true;
             self.engine.set_playing(true);
-            if self.state == PlayState::Paused {
-                self.state = PlayState::Playing;
+            if self.state == PlayState::Paused
+                && let Some(chain) = &self.chain
+            {
+                // (Paused before anything of the feed was heard, its file is still
+                // being opened: it plays once it is, see `follow_playback`.)
+                let heard = self.engine.played().0 == chain.epoch && !chain.segments.is_empty();
+                self.state = match (heard, chain.is_seek) {
+                    (true, _) => PlayState::Playing,
+                    (false, true) => PlayState::Seeking,
+                    (false, false) => PlayState::Loading,
+                };
             }
         } else {
             self.want_playing = true;
