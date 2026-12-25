@@ -487,6 +487,36 @@ fn a_server_that_asks_anew_is_answered_anew() {
     server.stop();
 }
 
+/// A server that takes every count of a question once (what the counting is for: an
+/// answer that was overheard cannot be given again) goes on letting the listener in
+/// after it has refused one folder they have no right to: the counting goes on where
+/// it was, and does not begin again.
+#[test]
+fn a_question_asked_again_is_answered_with_the_next_count() {
+    let last = Mutex::new(0u32);
+    let server = HttpServer::start(move |request| {
+        let given = request.header("authorization").unwrap_or("");
+        let count = field(given, "nc").and_then(|nc| u32::from_str_radix(nc, 16).ok());
+        let mut last = last.lock().unwrap();
+        let first_time = count.is_some_and(|count| count > *last);
+        if first_time {
+            *last = count.unwrap_or(0);
+        }
+        Reply::Bytes(
+            match first_time && answers(request, NONCE) && request.path != "/private" {
+                true => response(200, "OK", &[], b"a song"),
+                false => refusal(Asks::Digest),
+            },
+        )
+    });
+    let read = |path: &str| http::get_web(&server.url(path), &Limits::new(100), &account());
+    assert_eq!(read("/1").expect("a song"), b"a song");
+    assert!(matches!(read("/private"), Err(NetError::Status(401))));
+    for path in ["/2", "/3", "/4"] {
+        assert_eq!(read(path).expect("the next song"), b"a song", "{path}");
+    }
+}
+
 /// A server that sends the request on to another one: that one gets neither the name
 /// nor the password.
 #[test]

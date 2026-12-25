@@ -383,6 +383,35 @@ fn is_refused(server: &str, user: &str, password: &str) -> bool {
         .is_some_and(Standing::is_held)
 }
 
+/// The fields named `wanted` of the Digest challenges among `challenges`.
+fn digest_fields(challenges: &[String], wanted: &str) -> Vec<String> {
+    challenges
+        .iter()
+        .flat_map(|c| challenges_of(c))
+        .filter_map(|c| {
+            let (name, rest) = scheme(&c);
+            name.eq_ignore_ascii_case("digest").then(|| fields(rest))
+        })
+        .flatten()
+        .filter_map(|(name, value)| (name == wanted).then_some(value))
+        .collect()
+}
+
+/// Whether the server says that its question had grown old: the answer was right.
+fn says_stale(challenges: &[String]) -> bool {
+    digest_fields(challenges, "stale")
+        .iter()
+        .any(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Whether a server asks `now` what it asked `before`. Of a Digest question the
+/// nonce says it: the rest need not be written the same (the first asking of a new
+/// nonce says `stale`, the next ones do not).
+fn is_same_question(before: &[String], now: &[String]) -> bool {
+    let nonces = digest_fields(now, "nonce");
+    before == now || !nonces.is_empty() && nonces == digest_fields(before, "nonce")
+}
+
 /// The server answered 401 to an answer made for what it had just asked: name or
 /// password is not right. They are not given to it again for [`REFUSED_FOR`] (the
 /// requests are made as nobody), until the listener tries them anew ([`try_anew`]).
@@ -402,14 +431,7 @@ pub(super) fn note_refused(
     user: &str,
     password: &str,
 ) {
-    let stale = challenges.iter().flat_map(|c| challenges_of(c)).any(|c| {
-        let (name, rest) = scheme(&c);
-        name.eq_ignore_ascii_case("digest")
-            && fields(rest)
-                .iter()
-                .any(|(name, value)| name == "stale" && value.eq_ignore_ascii_case("true"))
-    });
-    if stale {
+    if says_stale(challenges) {
         return;
     }
     let mut standing = STANDING.lock().unwrap_or_else(|p| p.into_inner());
@@ -451,7 +473,10 @@ pub(super) fn refused_ahead(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&(server.to_string(), user.to_string()))
-        .is_some_and(|before| before.challenges == challenges);
+        .is_some_and(|before| {
+            before.challenges == challenges
+                || !says_stale(challenges) && is_same_question(&before.challenges, challenges)
+        });
     the_same_question
         && !STANDING
             .lock()
@@ -537,8 +562,15 @@ pub(super) fn answer_asked(
     }
     let key = (server.to_string(), user.to_string());
     let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
+    // The very question that was answered before, asked again (of a folder this name
+    // has no right to, say): the counting goes on. A server that keeps count takes
+    // no number twice, and would refuse every answer from then on.
+    let answers = asked
+        .get(&key)
+        .filter(|before| is_same_question(&before.challenges, challenges))
+        .map_or(Some(1), |before| before.answers.checked_add(1))?;
     let secure = uri_is_secure(server);
-    let answer = answer_counted(challenges, user, password, method, uri, 1, secure)?;
+    let answer = answer_counted(challenges, user, password, method, uri, answers, secure)?;
     if asked.len() >= MAX_REMEMBERED {
         asked.clear();
     }
@@ -546,7 +578,7 @@ pub(super) fn answer_asked(
         key,
         Asked {
             challenges: challenges.to_vec(),
-            answers: 1,
+            answers,
         },
     );
     Some(answer)

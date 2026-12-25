@@ -5,10 +5,13 @@
 //! Every run is made from its seed. A longer search: `ONEUM_MODEL_SEEDS=5000`.
 mod net_support;
 
+use md5::{Digest as _, Md5};
 use net_support::{HttpServer, Reply, Request, response};
 use oneum::audio::decoder::TrackDecoder;
 use oneum::audio::remote::RemoteFile;
 use oneum::audio::source::Budget;
+use oneum::net::http::{self, Access, Limits};
+use oneum::net::{NetError, dav};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -513,4 +516,574 @@ fn a_song_from_any_server_is_the_song_or_an_error() {
         *ends.entry(format!("{ended:?}")).or_insert(0) += 1;
     }
     eprintln!("{ends:?}");
+}
+
+/// The bytes a path stands for (a server's view of what it is asked for).
+fn unescaped(path: &str) -> Vec<u8> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let escape = (bytes[at] == b'%')
+            .then(|| path.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escape.unwrap_or(bytes[at]));
+        at += if escape.is_some() { 3 } else { 1 };
+    }
+    out
+}
+
+/// A name such as people give their files, and such as nobody would.
+fn a_name(dice: &mut Dice) -> String {
+    const PIECES: [&str; 40] = [
+        "a",
+        "B",
+        "song",
+        "01",
+        "2",
+        "10",
+        " ",
+        "  ",
+        "#",
+        "?",
+        "%",
+        "%20",
+        "%2F",
+        "%41",
+        "+",
+        "&",
+        "&amp;",
+        "<",
+        ">",
+        "'",
+        "\"",
+        ";",
+        ":",
+        "=",
+        "@",
+        "[",
+        "]",
+        "\\",
+        "|",
+        "~",
+        "é",
+        "e\u{301}",
+        "한글",
+        "\u{1112}\u{1161}\u{11ab}",
+        "🎵",
+        "ß",
+        "]]>",
+        ".",
+        ".flac",
+        ",",
+    ];
+    loop {
+        let name: String = (0..1 + dice.below(7))
+            .map(|_| PIECES[dice.below(PIECES.len())])
+            .collect();
+        // (Hidden files are left out on purpose; "a " and " a" are names.)
+        if !name.starts_with('.') && !name.trim().is_empty() {
+            return name;
+        }
+    }
+}
+
+/// How one server writes the addresses in its listings.
+#[derive(Debug)]
+struct Hand {
+    /// What it escapes: everything it may, or what it must.
+    all: bool,
+    lower_hex: bool,
+    /// Leaves letters outside ASCII, or spaces, as they are.
+    raw_letters: bool,
+    raw_spaces: bool,
+    /// What stands in front of the path.
+    front: &'static str,
+    prefix: &'static str,
+    cdata: bool,
+    numeric: bool,
+    /// Its own folder: left out, first or last.
+    own: usize,
+    /// A folder's address ends with a slash.
+    slash: bool,
+    /// The path it knows itself by, if it is another than it is reached by.
+    inside: Option<&'static str>,
+    line_breaks: bool,
+    shouts: bool,
+}
+
+impl Hand {
+    fn random(dice: &mut Dice) -> Hand {
+        Hand {
+            all: dice.one_in(2),
+            lower_hex: dice.one_in(3),
+            raw_letters: dice.one_in(4),
+            raw_spaces: dice.one_in(5),
+            front: ["", "", "http://inside:8080", "https://nas.example", "//nas"][dice.below(5)],
+            prefix: ["D:", "d:", "", "lp1:", "a-b.c:"][dice.below(5)],
+            cdata: dice.one_in(4),
+            numeric: dice.one_in(4),
+            own: dice.below(3),
+            slash: !dice.one_in(4),
+            inside: dice.one_in(5).then_some("/volume1/shared folder"),
+            line_breaks: dice.one_in(4),
+            shouts: dice.one_in(6),
+        }
+    }
+
+    fn step(&self, name: &str) -> String {
+        let mut out = String::new();
+        // (A space at the very end is escaped by all of them: nothing would tell it from
+        // the white space around an address.)
+        let trailing = name.trim_end().len();
+        for (at, c) in name.char_indices() {
+            let keep = c.is_ascii_alphanumeric()
+                || "-_.~".contains(c)
+                || !self.all && "!$&'()*+,;=:@[]|\\\"<>".contains(c)
+                || self.raw_letters && !c.is_ascii()
+                || self.raw_spaces && c == ' ' && at < trailing;
+            if keep {
+                out.push(c);
+                continue;
+            }
+            for byte in c.to_string().bytes() {
+                out.push_str(&match self.lower_hex {
+                    true => format!("%{byte:02x}"),
+                    false => format!("%{byte:02X}"),
+                });
+            }
+        }
+        out
+    }
+
+    fn text(&self, text: &str) -> String {
+        if self.cdata {
+            return format!("<![CDATA[{}]]>", text.replace("]]>", "]]]]><![CDATA[>"));
+        }
+        text.chars()
+            .map(|c| match c {
+                '&' if self.numeric => "&#38;".to_string(),
+                '<' if self.numeric => "&#x3C;".to_string(),
+                '&' => "&amp;".to_string(),
+                '<' => "&lt;".to_string(),
+                '>' => "&gt;".to_string(),
+                c if self.numeric && !c.is_ascii() => format!("&#x{:X};", c as u32),
+                c => c.to_string(),
+            })
+            .collect()
+    }
+
+    fn entry(&self, path: &str, folder: bool, size: Option<u64>) -> String {
+        let p = self.prefix;
+        let path = match folder && self.slash && !path.ends_with('/') {
+            true => format!("{path}/"),
+            false => path.to_string(),
+        };
+        let gap = if self.line_breaks { "\n    " } else { "" };
+        let kind = match folder {
+            true => format!("<{p}resourcetype><{p}collection/></{p}resourcetype>"),
+            false => format!("<{p}resourcetype/>"),
+        };
+        let size = size.map_or(String::new(), |size| {
+            format!("<{p}getcontentlength>{gap}{size}</{p}getcontentlength>")
+        });
+        format!(
+            "{gap}<{p}response>{gap}<{p}href>{gap}{}{gap}</{p}href><!-- x --><{p}propstat><{p}prop>\
+             {size}{kind}</{p}prop><{p}status>HTTP/1.1 200 OK</{p}status></{p}propstat>\
+             <{p}propstat><{p}prop><{p}displayname/></{p}prop><{p}status>HTTP/1.1 404 Not Found\
+             </{p}status></{p}propstat></{p}response>",
+            self.text(&format!("{}{path}", self.front))
+        )
+    }
+
+    /// The listing of the folder `steps` with `entries` in it.
+    fn listing(&self, steps: &[String], entries: &[(String, bool, Option<u64>)]) -> String {
+        let p = self.prefix;
+        let mut own = match self.inside {
+            Some(inside) => inside
+                .split('/')
+                .skip(1)
+                .map(|step| self.step(step))
+                .collect(),
+            None => Vec::new(),
+        };
+        // (The last step of the way is the folder's own name in both.)
+        let from = if self.inside.is_some() {
+            steps.len() - 1
+        } else {
+            0
+        };
+        own.extend(steps[from..].iter().map(|step| match self.shouts {
+            true => self.step(&step.to_ascii_uppercase()),
+            false => self.step(step),
+        }));
+        let folder = format!("/{}", own.join("/"));
+        let mut all: Vec<String> = entries
+            .iter()
+            .map(|(name, is_folder, size)| {
+                self.entry(&format!("{folder}/{}", self.step(name)), *is_folder, *size)
+            })
+            .collect();
+        match self.own {
+            0 => all.insert(0, self.entry(&folder, true, None)),
+            1 => all.push(self.entry(&folder, true, None)),
+            _ => {}
+        }
+        let namespace = match p.trim_end_matches(':') {
+            "" => "xmlns=\"DAV:\"".to_string(),
+            prefix => format!("xmlns:{prefix}='DAV:'"),
+        };
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<{p}multistatus {namespace}>{}</{p}multistatus>\n",
+            all.concat()
+        )
+    }
+}
+
+/// However a server writes what is in a folder: the names are the files' names, and
+/// at the address of each it is asked for that very file.
+#[test]
+fn a_folder_is_what_it_is_however_its_server_writes_it() {
+    for seed in seeds(300) {
+        let mut dice = Dice::new(seed);
+        let steps: Vec<String> = (0..1 + dice.below(3)).map(|_| a_name(&mut dice)).collect();
+        let mut hand = Hand::random(&mut dice);
+        let mut entries: Vec<(String, bool, Option<u64>)> = Vec::new();
+        for _ in 0..dice.below(12) {
+            let name = a_name(&mut dice);
+            // (What a folder holds has names that differ.)
+            if entries.iter().all(|(other, ..)| *other != name) {
+                let folder = dice.one_in(3);
+                let size = (!folder && !dice.one_in(4)).then(|| dice.next() >> dice.below(64));
+                entries.push((name, folder, size));
+            }
+        }
+        if hand.inside.is_some() && hand.own == 2 {
+            // (Then nothing says what the folder is called there.)
+            hand.own = 0;
+        }
+        let body = hand.listing(&steps, &entries);
+        let answer = body.clone();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let server = HttpServer::start(move |request| {
+            log.lock()
+                .unwrap()
+                .push((request.method.clone(), request.path.clone()));
+            Reply::Bytes(match request.method.as_str() {
+                "PROPFIND" => response(207, "Multi-Status", &[], answer.as_bytes()),
+                _ => response(200, "OK", &[], b"x"),
+            })
+        });
+        // (As the listener's own app wrote it when the folder was chosen: escaped.)
+        let ours = Hand {
+            all: true,
+            raw_letters: false,
+            raw_spaces: false,
+            ..Hand::random(&mut dice)
+        };
+        let way: Vec<String> = steps.iter().map(|step| ours.step(step)).collect();
+        let url = server.url(&format!("/{}/", way.join("/")));
+        let what = || format!("seed {seed}: {hand:?}\n{url}\n{body}");
+        let found = dav::list(&url, &Access::default())
+            .unwrap_or_else(|error| panic!("{error}: {}", what()));
+        let mut got: Vec<_> = found
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.folder, entry.size))
+            .collect();
+        got.sort();
+        entries.sort();
+        assert!(got == entries, "{got:?}\nand not\n{entries:?}\n{}", what());
+        for entry in &found {
+            http::get_web(&entry.url, &Limits::new(10), &Access::default())
+                .unwrap_or_else(|error| panic!("{}: {error}: {}", entry.url, what()));
+            let path = asked.lock().unwrap().last().unwrap().1.clone();
+            let mut steps = steps.clone();
+            if hand.shouts && hand.inside.is_none() {
+                steps = steps.iter().map(|step| step.to_ascii_uppercase()).collect();
+            }
+            let end = if entry.folder { "/" } else { "" };
+            let expected = format!("/{}/{}{end}", steps.join("/"), entry.name);
+            assert_eq!(
+                String::from_utf8_lossy(&unescaped(&path)),
+                expected,
+                "{}",
+                what()
+            );
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hashed(algorithm: &str, text: &str) -> String {
+    match algorithm {
+        "SHA-256" => hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref()),
+        _ => hex(&Md5::digest(text.as_bytes())),
+    }
+}
+
+/// `name=value` and `name="va\"lue"` after a scheme's name, read by the letter.
+fn parameters(text: &str) -> HashMap<String, String> {
+    let mut found = HashMap::new();
+    let mut chars = text.chars().peekable();
+    while chars.peek().is_some() {
+        let name: String = chars.by_ref().take_while(|c| *c != '=').collect();
+        let mut value = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => value.extend(chars.next()),
+                    '"' => break,
+                    c => value.push(c),
+                }
+            }
+            chars.by_ref().find(|c| *c == ',');
+        } else {
+            value = chars.by_ref().take_while(|c| *c != ',').collect();
+        }
+        found.insert(name.trim().to_string(), value);
+    }
+    found
+}
+
+/// A door that lets one name in, by the ways of [RFC 7616], and counts who failed.
+///
+/// [RFC 7616]: https://www.rfc-editor.org/rfc/rfc7616
+struct Door {
+    user: String,
+    word: String,
+    realm: String,
+    /// What it offers: the algorithm and the kinds of protection it names.
+    offers: Vec<(&'static str, Option<&'static str>)>,
+    /// Offers these beside them.
+    others: Vec<&'static str>,
+    in_one_header: bool,
+    /// A question is good for so many answers; it then says that it is `stale`, or
+    /// says nothing of it.
+    good_for: u32,
+    says_stale: bool,
+    nonce: u32,
+    answered: u32,
+    last_count: u32,
+    failed: usize,
+    let_in: usize,
+}
+
+impl Door {
+    fn nonce(&self) -> String {
+        format!("n{}==,\"{}", self.nonce, self.realm.len())
+    }
+
+    /// `Ok` for who may come in, or the question that is asked.
+    fn knock(&mut self, request: &Request) -> Result<(), Vec<u8>> {
+        let mut stale = false;
+        if let Some(given) = request.header("authorization") {
+            let given = parameters(given.strip_prefix("Digest ").expect("only a Digest answer"));
+            let get = |name: &str| given.get(name).map_or("", String::as_str);
+            if get("nonce") != self.nonce() || self.answered >= self.good_for {
+                stale = true;
+                self.nonce += u32::from(self.answered >= self.good_for);
+                self.answered = 0;
+                self.last_count = 0;
+            } else {
+                let algorithm = get("algorithm");
+                let hash = |text: &str| hashed(algorithm, text);
+                let (_, qop) = self
+                    .offers
+                    .iter()
+                    .find(|(name, _)| *name == algorithm)
+                    .expect("one of the ways that were offered");
+                let ha1 = hash(&format!("{}:{}:{}", self.user, self.realm, self.word));
+                let ha2 = hash(&format!("{}:{}", request.method, request.path));
+                let middle = match qop {
+                    None => String::new(),
+                    Some(_) => {
+                        let count = u32::from_str_radix(get("nc"), 16).expect("a count");
+                        assert!(count > self.last_count, "an answer that was given before");
+                        self.last_count = count;
+                        assert_eq!(get("qop"), "auth");
+                        assert!(!get("cnonce").is_empty());
+                        format!("{}:{}:auth:", get("nc"), get("cnonce"))
+                    }
+                };
+                assert_eq!(get("uri"), request.path);
+                assert_eq!(get("realm"), self.realm);
+                assert_eq!(get("opaque"), "op/aque");
+                if get("username") == self.user
+                    && get("response") == hash(&format!("{ha1}:{}:{middle}{ha2}", self.nonce()))
+                {
+                    self.answered += 1;
+                    self.let_in += 1;
+                    return Ok(());
+                }
+                self.failed += 1;
+            }
+        }
+        let quoted = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut questions: Vec<String> = self.others.iter().map(|text| text.to_string()).collect();
+        for (at, (algorithm, qop)) in self.offers.iter().enumerate() {
+            let mut text = format!(
+                "Digest realm=\"{}\", nonce=\"{}\",opaque=\"op/aque\"",
+                quoted(&self.realm),
+                quoted(&self.nonce())
+            );
+            if let Some(qop) = qop {
+                text.push_str(&format!(" , qop=\"{qop}\""));
+            }
+            // (MD5 is meant where nothing is said.)
+            if *algorithm != "MD5" || at % 2 == 0 {
+                text.push_str(&format!(", algorithm={algorithm}"));
+            }
+            if stale && self.says_stale {
+                text.push_str(", stale=TRUE");
+            }
+            questions.insert(questions.len() / 2, text);
+        }
+        if self.in_one_header {
+            questions = vec![questions.join(", ")];
+        }
+        let headers: Vec<(&str, &str)> = questions
+            .iter()
+            .map(|question| ("WWW-Authenticate", question.as_str()))
+            .collect();
+        Err(response(401, "Unauthorized", &headers, b"who?"))
+    }
+}
+
+/// Whoever has the right name and password gets in, whatever a server asks and
+/// however often it asks anew; a wrong password is given to it a few times at most,
+/// also one that was right until a moment ago; and nobody else is ever told anything.
+#[test]
+fn a_password_opens_its_door_and_is_shown_to_no_other() {
+    const WORDS: [&str; 7] = ["a", "\"", "\\", ",", " ", "비밀", "=:%"];
+    for seed in seeds(200) {
+        let mut dice = Dice::new(seed);
+        let mut text =
+            |n: usize| -> String { (0..n).map(|_| WORDS[dice.below(WORDS.len())]).collect() };
+        // (A name of its own for every run: what became of a password is remembered
+        // for as long as the program runs.)
+        let (user, word, realm) = (format!("u{seed}{}", text(2)), text(4), text(3));
+        let changed_word = format!("{word}!");
+        let mut offers = Vec::new();
+        for algorithm in ["MD5", "SHA-256", "MD5-sess", "SHA-512-256"] {
+            if dice.one_in(2) {
+                let qop = [None, Some("auth"), Some("auth-int,auth"), Some("auth-int")];
+                offers.push((algorithm, qop[dice.below(4)]));
+            }
+        }
+        if dice.one_in(2) {
+            offers.reverse();
+        }
+        let usable = offers.iter().any(|(algorithm, qop)| {
+            matches!(*algorithm, "MD5" | "SHA-256") && *qop != Some("auth-int")
+        });
+        let others = [
+            "Negotiate",
+            "Basic realm=\"x, y\"",
+            "Bearer realm=\"b\", scope=\"a b\"",
+        ];
+        let others: Vec<_> = others.into_iter().filter(|_| dice.one_in(3)).collect();
+        let basic = others.iter().any(|other| other.starts_with("Basic"));
+        let door = Arc::new(Mutex::new(Door {
+            user: user.clone(),
+            word: word.clone(),
+            realm,
+            offers,
+            others,
+            in_one_header: dice.one_in(2),
+            good_for: [1, 2, 5, 1000][dice.below(4)],
+            says_stale: dice.one_in(2),
+            nonce: seed as u32,
+            answered: 0,
+            last_count: 0,
+            failed: 0,
+            let_in: 0,
+        }));
+        let stranger = HttpServer::start(|request| {
+            assert!(request.header("authorization").is_none());
+            Reply::Bytes(response(200, "OK", &[], b"stranger"))
+        });
+        let away = stranger.url("/x");
+        let theirs = door.clone();
+        let server = HttpServer::start(move |request| {
+            if let Some(rest) = request.path.strip_prefix("/away") {
+                let to = format!("{away}{rest}");
+                return Reply::Bytes(response(302, "Found", &[("Location", &to)], b""));
+            }
+            let mut door = theirs.lock().unwrap_or_else(|p| p.into_inner());
+            Reply::Bytes(match door.knock(request) {
+                Ok(()) => match request.path.strip_prefix("/moved") {
+                    Some(rest) => {
+                        response(307, "Moved", &[("Location", &format!("/b{rest}"))], b"")
+                    }
+                    None => response(200, "OK", &[], b"inside"),
+                },
+                Err(question) => question,
+            })
+        });
+        let what = || {
+            let door = door.lock().unwrap_or_else(|p| p.into_inner());
+            format!(
+                "seed {seed}: {:?} {:?} in one header {}, good for {}, says stale {}, failed {}",
+                door.offers,
+                door.others,
+                door.in_one_header,
+                door.good_for,
+                door.says_stale,
+                door.failed
+            )
+        };
+        let mut n = 0;
+        let mut ask = |word: &str, fresh: bool, ways: usize, dice: &mut Dice| {
+            n += 1;
+            let path = ["/a", "/moved", "/a%20b?q=", "/away"][dice.below(ways)];
+            let access = Access {
+                account: Some((&user, word)),
+                pinned: None,
+                fresh,
+            };
+            let url = server.url(&format!("{path}{n}"));
+            (path, http::get_web(&url, &Limits::new(100), &access))
+        };
+        let mut held = 0;
+        for (word, right) in [(&changed_word, false), (&word, true)] {
+            for _ in 0..1 + dice.below(8) {
+                let (path, answer) = ask(word, false, 4, &mut dice);
+                match (path, answer) {
+                    ("/away", answer) => assert_eq!(answer.unwrap(), b"stranger"),
+                    (_, Ok(inside)) => assert!(right && usable && inside == b"inside"),
+                    (_, Err(NetError::Status(401))) => {
+                        assert!(!(right && usable), "not let in: {}", what());
+                    }
+                    (_, Err(NetError::PasswordInTheOpen)) => {
+                        assert!(basic && !usable, "{}", what());
+                    }
+                    (_, Err(error)) => panic!("{error}: {}", what()),
+                }
+            }
+            let failed = door.lock().unwrap().failed;
+            assert!(failed <= 1, "a wrong password given again: {}", what());
+            held = failed;
+        }
+        // The password is changed at the server. (Asked for what is behind the door: an
+        // address that anybody may have says that the password was taken.)
+        door.lock().unwrap().word = changed_word.clone();
+        for _ in 0..12 {
+            let (_, answer) = ask(&word, false, 3, &mut dice);
+            assert!(answer.is_err(), "{}", what());
+        }
+        let failed = door.lock().unwrap().failed - held;
+        assert!(failed <= 4, "an old password given again: {}", what());
+        // And told to the app: it is taken at once.
+        if usable {
+            for fresh in [true, false, false, false] {
+                let (_, answer) = ask(&changed_word, fresh, 4, &mut dice);
+                assert!(answer.is_ok(), "{answer:?}: {}", what());
+            }
+        }
+    }
 }
