@@ -432,3 +432,139 @@ fn switched_off_while_a_request_is_out_nothing_more_is_asked() {
     assert_eq!(source.find(&elsewhere), None);
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
+
+/// A service that answers anything at all, songs of any name, and the setting
+/// switched as the listener likes: nothing is asked while it is off, nothing but the
+/// four things that are told is ever sent, an answer that is no answer is not kept as
+/// "there are none", and what the service has is found in the end. (A longer search:
+/// `ONEUM_MODEL_SEEDS=5000`.)
+#[test]
+fn whatever_the_service_answers_only_the_song_is_told_and_only_when_allowed() {
+    let seeds: u64 = std::env::var("ONEUM_MODEL_SEEDS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(60);
+    let good = serde_json::json!({
+        "id": 1, "trackName": "x", "artistName": "y", "duration": 9.0, "instrumental": false,
+        "plainLyrics": PLAIN, "syncedLyrics": SYNCED,
+    })
+    .to_string();
+    const PIECES: [&str; 14] = [
+        "a", "&", "=", "#", "%41", "?", " ", "노래", "e\u{301}", "+", "/../", "\r\n", "🎵", "\"",
+    ];
+    for seed in 1..=seeds {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut dice = move |end: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 16) % end as u64) as usize
+        };
+        // What it answers next, and whether that says "there is no such song".
+        let next: Arc<Mutex<(Vec<u8>, bool)>> = Arc::default();
+        let seen: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let mut server = {
+            let (next, seen) = (next.clone(), seen.clone());
+            HttpServer::start(move |request| {
+                seen.lock().unwrap().push(request.clone());
+                Reply::Bytes(next.lock().unwrap().0.clone())
+            })
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let mut told_none = std::collections::HashSet::new();
+        for _ in 0..12 {
+            let mut name = |least: usize| -> String {
+                (0..least + dice(4))
+                    .map(|_| PIECES[dice(PIECES.len())])
+                    .collect()
+            };
+            let (title, artist, album) = (name(1), name(1), name(0));
+            let song = Song {
+                title: &title,
+                artist: &artist,
+                album: &album,
+                duration_ms: [0, 700, 200_000, 9_000_000][dice(4)],
+            };
+            let mut body = good.clone().into_bytes();
+            let mut none = false;
+            let reply = match dice(12) {
+                0 => response(500, "Internal Server Error", &[], b"oops"),
+                1 => response(503, "Service Unavailable", &[("Retry-After", "1")], b""),
+                2 => response(200, "OK", &[], b"<html>Sign in to this network</html>"),
+                3 => response(200, "OK", &[], &body[..dice(body.len())]),
+                4 => {
+                    let at = dice(body.len());
+                    body[at] = dice(256) as u8;
+                    response(200, "OK", &[], &body[..body.len() - 1 - at.min(9)])
+                }
+                5 => response(302, "Found", &[("Location", "http://127.0.0.1:1/")], b""),
+                6 => response(200, "OK", &[], b"[]"),
+                7 => b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"plain".to_vec(),
+                8 => Vec::new(),
+                9 | 10 => {
+                    none = true;
+                    response(404, "Not Found", &[], b"{}")
+                }
+                _ => response(200, "OK", &[], &body),
+            };
+            let whole = reply == response(200, "OK", &[], good.as_bytes());
+            *next.lock().unwrap() = (reply, none);
+            let source = Source::new(cache.path(), &server.url(""));
+            let at = |what: &str| format!("seed {seed}: {what}: {song:?}");
+            let tellable = !title.trim().is_empty() && !artist.trim().is_empty();
+            let key = format!("{song:?}");
+
+            source.set_allowed(false);
+            let before = seen.lock().unwrap().len();
+            let kept = source.find(&song);
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                before,
+                "{}",
+                at("asked while off")
+            );
+            assert!(kept.is_none(), "{}", at("a song that was not asked for"));
+            source.set_allowed(true);
+            let found = source.find(&song);
+            assert_eq!(found.is_some(), whole && tellable, "{}", at("found"));
+            if none && tellable {
+                told_none.insert(key.clone());
+            }
+
+            for request in &seen.lock().unwrap()[before..] {
+                assert_eq!((request.method.as_str(), request.body.len()), ("GET", 0));
+                let mut names: Vec<&str> = request
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                names.sort_unstable();
+                assert_eq!(
+                    names,
+                    ["accept-encoding", "connection", "host", "user-agent"]
+                );
+                for (name, told) in query(request) {
+                    let meant = match name.as_str() {
+                        "track_name" => title.trim(),
+                        "artist_name" => artist.trim(),
+                        "album_name" => album.trim(),
+                        "duration" => ["1", "200"][usize::from(told != "1")],
+                        _ => panic!("{}", at(&format!("told {name}"))),
+                    };
+                    assert_eq!(told, meant, "{}", at(&name));
+                }
+            }
+
+            // Later the service answers as it should.
+            *next.lock().unwrap() = (response(200, "OK", &[], good.as_bytes()), false);
+            let later = Source::new(cache.path(), &server.url(""));
+            let found = later.find(&song);
+            let there = tellable && !told_none.contains(&key);
+            assert_eq!(found.is_some(), there, "{}", at("found later"));
+            // (So that the next song of the same name is a new one.)
+            let _ = std::fs::remove_dir_all(cache.path().join("lyrics"));
+            told_none.clear();
+        }
+        server.stop();
+    }
+}
