@@ -9,4 +9,7 @@
     <string name="widget_name">Now Playing</string>
     <string name="widget_description">The song that is playing, with previous, play and next.</string>
     <string name="widget_nothing">Nothing playing</string>
+    <string name="late_kept">The file is saved.</string>
+    <string name="late_not_kept">The file was not saved: the system closed the app meanwhile. Please save it again.</string>
+    <string name="late_picked">The system closed the app while you were choosing. Please choose again.</string>
 </resources>

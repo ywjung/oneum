@@ -18,6 +18,9 @@ import android.view.inputmethod.InputMethodManager;
  * works out what was typed from the difference (src/platform/android/text_input.rs).
  */
 final class InputView extends View {
+    /** How many letters are deleted at once at most in the app's field (see deleteThere). */
+    private static final int MOST_DELETED = 2000;
+
     private final Editable held = Editable.Factory.getInstance().newEditable("");
     /** A text field of the app is being typed into (it asked for the keyboard). */
     private boolean typing;
@@ -173,20 +176,38 @@ final class InputView extends View {
             int have = Math.max(Selection.getSelectionStart(held), 0);
             boolean done = super.deleteSurroundingText(before, after);
             report();
-            for (int i = have; i < before; i++) {
-                Native.onKey(1);
-            }
+            deleteThere(before - have);
             return done;
         }
 
         @Override
         public boolean deleteSurroundingTextInCodePoints(int before, int after) {
-            int have = Math.max(Selection.getSelectionStart(held), 0);
+            int have = Character.codePointCount(
+                    held, 0, Math.max(Selection.getSelectionStart(held), 0));
             boolean done = super.deleteSurroundingTextInCodePoints(before, after);
             report();
-            for (int i = have; i < before; i++) {
+            deleteThere(before - have);
+            return done;
+        }
+
+        /**
+         * Deletes so many letters more in the app's field. (A keyboard that means "all
+         * of it" asks for as many as there can be: beyond what a field holds each is a
+         * key pressed for nothing, and two thousand million of them hold the app.)
+         */
+        private void deleteThere(int count) {
+            for (int i = Math.min(count, MOST_DELETED); i > 0; i--) {
                 Native.onKey(1);
             }
+        }
+
+        /** Android 14 on: a keyboard puts a correction in the place of a word. */
+        @android.annotation.TargetApi(34)
+        @Override
+        public boolean replaceText(int start, int end, CharSequence text, int newCursorPosition,
+                android.view.inputmethod.TextAttribute attribute) {
+            boolean done = super.replaceText(start, end, text, newCursorPosition, attribute);
+            report();
             return done;
         }
 

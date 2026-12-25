@@ -111,6 +111,17 @@ public final class MainActivity extends NativeActivity {
     private final SparseIntArray picking = new SparseIntArray();
     /** Which file is offered under which request code. */
     private final SparseArray<String> handingOut = new SparseArray<>();
+    /**
+     * The same two of the run before, where the system ended the app behind a picker (it
+     * wanted the memory) and made its screen anew for the answer. Nobody waits for that
+     * answer in this run (see answeredLate). Empty in any other run, and from the first
+     * picker of this run on.
+     */
+    private final SparseIntArray pickingBefore = new SparseIntArray();
+    private final SparseArray<String> handingOutBefore = new SparseArray<>();
+    private static final String KEPT_PICKING = "picking";
+    private static final String KEPT_HANDING_OUT = "handingOut";
+    private static final String KEPT_FILES = "handingOutFiles";
     private boolean askedForNotifications;
     /** A message that ends the app is on the screen, or on its way there (see alert). */
     private volatile boolean alertUp;
@@ -141,6 +152,7 @@ public final class MainActivity extends NativeActivity {
         tellEnvironment();
         super.onCreate(savedInstanceState);
         up = true;
+        rememberPickers(savedInstanceState);
         PlaybackService.startAfresh(this);
         Window window = getWindow();
         // The app draws under the system's bars and keeps clear of them itself.
@@ -820,6 +832,7 @@ public final class MainActivity extends NativeActivity {
                                     "primary:" + Environment.DIRECTORY_MUSIC));
                 }
             }
+            forgetPickersBefore();
             try {
                 picking.put(PICK_BASE + id, kind);
                 startActivityForResult(intent, PICK_BASE + id);
@@ -843,6 +856,7 @@ public final class MainActivity extends NativeActivity {
                     .setType(name.endsWith(".m3u8") || name.endsWith(".m3u")
                             ? "audio/x-mpegurl" : "application/octet-stream")
                     .putExtra(Intent.EXTRA_TITLE, name);
+            forgetPickersBefore();
             try {
                 handingOut.put(PICK_BASE + id, path);
                 startActivityForResult(intent, PICK_BASE + id);
@@ -917,9 +931,81 @@ public final class MainActivity extends NativeActivity {
         }
     }
 
+    /** What is asked of the user in another app's window, for a run after this one. */
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        int[] picks = new int[picking.size()];
+        for (int i = 0; i < picks.length; i++) {
+            picks[i] = picking.keyAt(i);
+        }
+        int[] offers = new int[handingOut.size()];
+        String[] files = new String[offers.length];
+        for (int i = 0; i < offers.length; i++) {
+            offers[i] = handingOut.keyAt(i);
+            files[i] = handingOut.valueAt(i);
+        }
+        state.putIntArray(KEPT_PICKING, picks);
+        state.putIntArray(KEPT_HANDING_OUT, offers);
+        state.putStringArray(KEPT_FILES, files);
+    }
+
+    /** What the run before kept in onSaveInstanceState (null: there is nothing). */
+    private void rememberPickers(Bundle state) {
+        int[] picks = state == null ? null : state.getIntArray(KEPT_PICKING);
+        int[] offers = state == null ? null : state.getIntArray(KEPT_HANDING_OUT);
+        String[] files = state == null ? null : state.getStringArray(KEPT_FILES);
+        for (int i = 0; picks != null && i < picks.length; i++) {
+            pickingBefore.put(picks[i], 1);
+        }
+        for (int i = 0; offers != null && files != null && i < offers.length; i++) {
+            handingOutBefore.put(offers[i], files[i]);
+        }
+    }
+
+    /**
+     * This run asks something itself, under numbers the run before used too: an answer
+     * from here on is one to this run. (The answer the screen was made anew for comes
+     * before anything can be asked.)
+     */
+    private void forgetPickersBefore() {
+        pickingBefore.clear();
+        handingOutBefore.clear();
+    }
+
+    /**
+     * The answer to a question of the run before, whose process the system ended while
+     * its picker was up. The file that was to be kept is written now (the place the user
+     * chose for it is there already, and empty); what was chosen to be read is asked for
+     * again: who asked for it, and what for, went with that run. Either way the user is
+     * told. False for any other answer.
+     */
+    private boolean answeredLate(int request, int result, Intent data) {
+        String from = handingOutBefore.get(request);
+        boolean picked = pickingBefore.indexOfKey(request) >= 0;
+        if (from == null && !picked) {
+            return false;
+        }
+        forgetPickersBefore();
+        if (result != RESULT_OK || data == null) {
+            return true;
+        }
+        Uri to = data.getData();
+        if (from != null && to != null) {
+            new Thread(() -> notice(getString(copyOut(new File(from), to)
+                    ? R.string.late_kept : R.string.late_not_kept)), "oneum-export").start();
+        } else {
+            notice(getString(from != null ? R.string.late_not_kept : R.string.late_picked));
+        }
+        return true;
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (answeredLate(request, result, data)) {
+            return;
+        }
         String from = handingOut.get(request);
         if (from != null) {
             handingOut.remove(request);

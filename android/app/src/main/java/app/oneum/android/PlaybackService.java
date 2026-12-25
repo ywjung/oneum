@@ -237,13 +237,22 @@ public final class PlaybackService extends Service {
                 || event.getRepeatCount() != 0 || !MainActivity.up) {
             return;
         }
+        tell(context, command);
+    }
+
+    /**
+     * Tells the app one of the commands of the media keys (see commandOf) that was given
+     * outside its window: a media key, a button of the widget. To play, the service
+     * comes first (see keyWithoutSession). Only while the app is up.
+     */
+    static void tell(Context context, int command) {
         if ((command == 0 || command == 2) && running == null && latest != null) {
             try {
                 context.startForegroundService(new Intent(context, PlaybackService.class)
                         .setAction(command == 0 ? ACTION_PLAY : ACTION_TOGGLE));
                 return;
             } catch (RuntimeException error) {
-                Log.w(TAG, "cannot start the playback service for a media key", error);
+                Log.w(TAG, "cannot start the playback service to play", error);
             }
         }
         Native.onMedia(command, 0);
@@ -374,6 +383,7 @@ public final class PlaybackService extends Service {
      */
     static void startAfresh(Context context) {
         context.getSystemService(NotificationManager.class).cancel(NOTIFICATION);
+        NowPlayingWidget.startAfresh(context);
     }
 
     @Override

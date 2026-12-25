@@ -8,4 +8,7 @@
     <string name="widget_name">재생 중인 곡</string>
     <string name="widget_description">재생 중인 곡과 이전 · 재생 · 다음 단추.</string>
     <string name="widget_nothing">재생 중인 곡 없음</string>
+    <string name="late_kept">파일을 저장했습니다.</string>
+    <string name="late_not_kept">파일을 저장하지 못했습니다. 그사이 시스템이 앱을 닫았습니다. 다시 저장해 주세요.</string>
+    <string name="late_picked">고르는 동안 시스템이 앱을 닫았습니다. 다시 골라 주세요.</string>
 </resources>

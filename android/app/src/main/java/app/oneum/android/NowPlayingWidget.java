@@ -87,6 +87,18 @@ public final class NowPlayingWidget extends AppWidgetProvider {
         shownPlaying = null;
     }
 
+    /**
+     * The app starts. The run before may have ended without a word (a crash, the app
+     * stopped by hand or by a battery saver) and left the widgets saying that its song
+     * plays: they say that it does not. (Where this process has told them something
+     * already, they show what is so.)
+     */
+    static void startAfresh(Context context) {
+        if (shownPlaying == null) {
+            appGone(context);
+        }
+    }
+
     /** The launcher asks what to show: a widget was added, or the phone started. */
     @Override
     public void onUpdate(Context context, AppWidgetManager manager, int[] ids) {
