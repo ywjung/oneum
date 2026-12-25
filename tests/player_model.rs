@@ -1737,3 +1737,373 @@ fn ends_as_asked(seed: u64) -> bool {
     );
     true
 }
+
+// ----- places in songs ------------------------------------------------------------------
+
+/// Where a feed has to begin: the queue place of the song, and the frame of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Goal {
+    song: usize,
+    frame: i64,
+}
+
+/// Seeks to anywhere (near the end, beyond it, while two songs are mixed, while the last
+/// seek is not heard yet), other songs chosen, pauses, a sleep timer that runs out or is
+/// taken back, all at random moments of a few songs that go round. Every feed begins
+/// where it was asked to, and within a feed each song is followed by the next one,
+/// joined or mixed as it should be, without a frame left out or heard twice.
+#[test]
+fn wherever_a_song_is_sent_it_goes_on_from_there_as_it_should() {
+    for_each_seed(8, goes_anywhere);
+}
+
+fn goes_anywhere(seed: u64) {
+    let world = World::get();
+    let mut rng = fastrand::Rng::with_seed(seed.wrapping_mul(0x71_3D_05) ^ 0x33);
+    let mut queue: Vec<TrackId> = vec![7, 8, 9, 10];
+    rng.shuffle(&mut queue);
+    queue.truncate(3);
+    // (Two songs of one album, which are never mixed.)
+    queue.splice(1..1, [5, 6]);
+    let songs: Vec<Coded> = queue
+        .iter()
+        .map(|id| world.coded(*id).expect("coded"))
+        .collect();
+    let crossfade = [0, 1, 2, 5][rng.usize(..4)];
+    let host = world.host();
+    let lengths: Vec<u64> = queue.iter().map(|id| host.tracks[id].duration_ms).collect();
+    let mix = |n: usize| -> i64 {
+        let next = (n + 1) % queue.len();
+        let fade = (u64::from(crossfade) * 1000)
+            .min(lengths[n] / 2)
+            .min(lengths[next] / 2);
+        if fade < 500 || (queue[n], queue[next]) == (5, 6) {
+            0
+        } else {
+            fade as i64 * i64::from(RATE) / 1000
+        }
+    };
+    let config = PlayerConfig {
+        default_volume: 1.0,
+        crossfade_secs: crossfade,
+        ..Default::default()
+    };
+    let rig = Rig::start_from(host, config, |_| {});
+    let mut said = vec![format!("{queue:?} crossfade {crossfade}")];
+    rig.send(play(&queue, 0));
+    rig.send(Command::SetRepeat(RepeatMode::All));
+    let place = Duration::from_secs(20);
+    let now = |said: &[String]| {
+        wait_asking(&rig, place, |_| true)
+            .unwrap_or_else(|s| panic!("no answer: {s:?}\n  {}", said.join("\n  ")))
+    };
+    // What each feed that was heard had to begin with, as far as that is known.
+    let mut goals: HashMap<u16, Goal> = HashMap::new();
+    let mut goal = Some(Goal { song: 0, frame: 0 });
+    for _ in 0..rng.usize(8..30) {
+        if rng.u8(..3) > 0 {
+            // (Until it is heard: then the feed is the one that was asked for.)
+            let heard = wait_asking(&rig, place, |s| s.state == PlayState::Playing);
+            assert!(heard.is_ok(), "{heard:?}\n  {}", said.join("\n  "));
+            if let Some(goal) = goal.take() {
+                goals.insert(rig.output.position().0, goal);
+            }
+            std::thread::sleep(Duration::from_millis(rng.u64(..250)));
+        }
+        let before = now(&said);
+        let song = before.queue_index.expect("a song");
+        let len = lengths[song];
+        let (command, to) = match rng.usize(..10) {
+            0..=2 => {
+                let ms = rng.u64(..len);
+                (Command::SeekTo(ms), Some((song, ms)))
+            }
+            3 | 4 => {
+                let ms = len - 30 + rng.u64(..30);
+                (Command::SeekTo(ms), Some((song, ms)))
+            }
+            5 => (Command::SeekTo(len + rng.u64(..5_000)), Some((song, len))),
+            6 => {
+                let to = rng.usize(..queue.len());
+                (Command::JumpTo(before.queue[to].id), Some((to, 0)))
+            }
+            7 => (Command::Next, Some(((song + 1) % queue.len(), 0))),
+            8 => (Command::Pause, None),
+            _ => (
+                Command::SetSleepTimer(Some(Duration::from_millis(rng.u64(..300)))),
+                None,
+            ),
+        };
+        said.push(format!(
+            "{:?} {song} {}: {command:?}",
+            before.state, before.position_ms
+        ));
+        let sleeps = matches!(command, Command::SetSleepTimer(_));
+        rig.send(command);
+        if let Some((song, ms)) = to {
+            let after = now(&said);
+            // (A song may have ended between the two: then it is not known which one
+            // was sent there, and near its end it may be over by now.)
+            let there = after.queue_index == Some(song);
+            goal = there.then_some(Goal {
+                song,
+                frame: (ms * u64::from(RATE) / 1000) as i64,
+            });
+            continue;
+        }
+        if sleeps && rng.bool() {
+            // Taken back, somewhere in its fade: as loud as before.
+            std::thread::sleep(Duration::from_millis(rng.u64(..200)));
+            rig.send(Command::SetSleepTimer(None));
+        } else {
+            let paused = wait_asking(&rig, place, |s| s.state == PlayState::Paused);
+            let s = paused.unwrap_or_else(|s| panic!("plays on: {s:?}\n  {}", said.join("\n  ")));
+            assert!(s.sleep_at.is_none() && s.volume == 1.0, "{s:?}");
+            std::thread::sleep(Duration::from_millis(rng.u64(..60)));
+        }
+        // (A song that was sent somewhere before it was paused may have been stopped
+        // before its feed was heard: the next feed begins there as well.)
+        rig.send(Command::Play);
+    }
+    rig.send(Command::SetSleepTimer(None));
+    rig.send(Command::Play);
+    let heard = wait_asking(&rig, place, |s| s.state == PlayState::Playing);
+    assert!(heard.is_ok(), "{heard:?}\n  {}", said.join("\n  "));
+    std::thread::sleep(Duration::from_millis(300));
+    let last = rig.player.snapshot();
+    rig.send(Command::Stop);
+    now(&said);
+
+    let epochs: Vec<u16> = rig
+        .audio
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(e, _)| *e)
+        .collect();
+    let (heard, feeds) = stretches(&rig);
+    let ran_dry = rig.ran_dry();
+    let story = || {
+        format!(
+            "{heard:?}\n{epochs:?} {feeds:?}\n{goals:?}\ndry {ran_dry}\n  {}",
+            said.join("\n  ")
+        )
+    };
+    let of = |code: u16| {
+        songs
+            .iter()
+            .position(|song| song.code == code)
+            .expect("in the queue")
+    };
+    // Where in a feed a song begins, when the song `one` began at `begins` (before the
+    // feed, if it was not begun at its beginning): every song between them has its place
+    // too, also one of which nothing was heard as it is (mixed from its beginning to
+    // its end, or while the sleep timer turned the sound down).
+    let begins_at = |one: usize, begins: i64, other: usize| -> (i64, i64) {
+        let ends = begins + songs[one].len() as i64;
+        // (Where the feed began behind the place from which the next is mixed in, there
+        // is less left than that.)
+        let mut at = if -begins <= songs[one].len() as i64 - mix(one) {
+            (ends - mix(one), ends - mix(one))
+        } else {
+            (0, ends)
+        };
+        let mut song = (one + 1) % songs.len();
+        while song != other {
+            let step = songs[song].len() as i64 - mix(song);
+            at = (at.0 + step, at.1 + step);
+            song = (song + 1) % songs.len();
+        }
+        at
+    };
+    let within = |(from, to): (i64, i64), at: i64| (from - 45..=to + 45).contains(&at);
+    let mut looked_at = 0;
+    for (feed, epoch) in epochs.iter().enumerate() {
+        let of_feed: Vec<&Stretch> = heard.iter().filter(|s| s.feed == feed).collect();
+        if let (Some(goal), Some(first)) = (goals.get(epoch), of_feed.first()) {
+            let song = of(first.code);
+            let there = song == goal.song && within((-goal.frame, -goal.frame), first.begins);
+            assert!(
+                there || within(begins_at(goal.song, -goal.frame, song), first.begins),
+                "feed {epoch} begins with {first:?}, not at {goal:?}\n{}",
+                story()
+            );
+            looked_at += 1;
+        }
+        for pair in of_feed.windows(2) {
+            let (one, other) = (of(pair[0].code), of(pair[1].code));
+            let right = begins_at(one, pair[0].begins, other);
+            assert!(
+                within(right, pair[1].begins),
+                "feed {epoch}: {pair:?}, not at {right:?}\n{}",
+                story()
+            );
+        }
+    }
+    assert!(looked_at > 0, "nothing was looked at\n{}", story());
+    assert!(last.queue_index.is_some());
+}
+
+/// Another speed, a room correction, virtual speakers, another output setting, for a
+/// moment each and one after the other while a song plays: the song goes on where it is,
+/// at each change and back again, by as much as was heard at that speed.
+#[test]
+fn a_song_goes_on_where_it_is_whatever_its_sound_becomes() {
+    for_each_seed(8, sounds_come_and_go);
+}
+
+fn sounds_come_and_go(seed: u64) {
+    let world = World::get();
+    let mut rng = fastrand::Rng::with_seed(seed.wrapping_mul(0x9D_2C_57) ^ 0x44);
+    let config = PlayerConfig {
+        default_volume: 1.0,
+        ..Default::default()
+    };
+    let rig = Rig::start_from(world.host(), config, |_| {});
+    rig.pace_ms.store(4, Ordering::Relaxed);
+    let place = Duration::from_secs(20);
+    let mut said = Vec::new();
+    rig.send(play(&[10], 0));
+    /// What was changed: where the output was (feed and frames) before and after the
+    /// player took each of the two commands, and the speed in between.
+    struct Round {
+        on: [(u16, u64); 2],
+        off: [(u16, u64); 2],
+        after: u16,
+        speed: u64,
+        late: u64,
+    }
+    let mut rounds: Vec<Round> = Vec::new();
+    let until_heard = |old: u16, said: &[String]| -> Option<u16> {
+        let heard = wait_asking(&rig, place, |s| {
+            s.state == PlayState::Ended
+                || (s.state == PlayState::Playing && rig.output.position().0 != old)
+        });
+        let s = heard.unwrap_or_else(|s| panic!("{s:?}\n  {}", said.join("\n  ")));
+        (s.state == PlayState::Playing).then(|| rig.output.position().0)
+    };
+    let tell = |command: Command| -> [(u16, u64); 2] {
+        let before = rig.output.position();
+        rig.send(command);
+        let answer = wait_asking(&rig, place, |_| true);
+        assert!(answer.is_ok(), "{answer:?}");
+        [before, rig.output.position()]
+    };
+    let mut feed = until_heard(0, &said).expect("it plays");
+    loop {
+        std::thread::sleep(Duration::from_millis(rng.u64(20..90)));
+        // (A response whose peak lies late lets the song out that much later: until then
+        // it does not go on, see `Convolver::delay_frames`.)
+        let mut late = 0;
+        let (on, off, speed) = match rng.usize(..5) {
+            0 | 1 => {
+                let speed = [50, 75, 90, 125, 150, 200][rng.usize(..6)];
+                (
+                    Command::SetSpeed(speed),
+                    Command::SetSpeed(100),
+                    u64::from(speed),
+                )
+            }
+            2 => {
+                let is_late = rng.bool();
+                late = if is_late { u64::from(RATE) / 3 } else { 0 };
+                (
+                    Command::SetRoom(Some(impulse(is_late))),
+                    Command::SetRoom(None),
+                    100,
+                )
+            }
+            3 => (Command::SetSpatial(true), Command::SetSpatial(false), 100),
+            _ => {
+                let output = OutputSettings {
+                    exclusive: true,
+                    ..Default::default()
+                };
+                (
+                    Command::SetOutput(output),
+                    Command::SetOutput(OutputSettings::default()),
+                    100,
+                )
+            }
+        };
+        said.push(
+            format!("{:?}: {on:?}", rig.output.position())
+                .chars()
+                .take(90)
+                .collect(),
+        );
+        let on = tell(on);
+        let Some(with) = until_heard(feed, &said) else {
+            break;
+        };
+        // (At another speed for longer: one that is a little off shows only then.)
+        let stay = if speed == 100 { 0..150 } else { 100..400 };
+        std::thread::sleep(Duration::from_millis(rng.u64(stay)));
+        let off = tell(off);
+        let Some(after) = until_heard(with, &said) else {
+            break;
+        };
+        if on[0].0 == feed && off[0].0 == with {
+            rounds.push(Round {
+                on,
+                off,
+                after,
+                speed,
+                late,
+            });
+        }
+        feed = after;
+    }
+    let audio = rig.audio.lock().expect("lock").clone();
+    let epochs: Vec<u16> = audio.iter().map(|(epoch, _)| *epoch).collect();
+    let (heard, feeds) = stretches(&rig);
+    let start = |epoch: u16| {
+        let feed = epochs.iter().position(|e| *e == epoch)?;
+        let first = heard.iter().find(|s| s.feed == feed)?;
+        Some(-first.begins)
+    };
+    let mut looked_at = 0;
+    for Round {
+        on,
+        off,
+        after,
+        speed,
+        late,
+    } in &rounds
+    {
+        let story = || {
+            format!(
+                "{on:?} {off:?} {after} at {speed} %\n{heard:?}\n{epochs:?} {feeds:?}\n  {}",
+                said.join("\n  ")
+            )
+        };
+        let (Some(from), Some(to)) = (start(on[0].0), start(*after)) else {
+            continue;
+        };
+        // How far a feed had got when the player took a command, at the least and at the
+        // most. (Later than that answer the feed after it may have begun: then the one
+        // before it had got as far as it ever did.)
+        let got = |told: &[(u16, u64); 2], speed: u64, late: u64| -> (i64, i64) {
+            let feed = told[0].0;
+            let most = if told[1].0 == feed {
+                told[1].1
+            } else {
+                let at = epochs.iter().position(|e| *e == feed).expect("heard");
+                feeds[at] as u64
+            };
+            let song = |frames: u64| (frames.saturating_sub(late) * speed / 100) as i64;
+            (song(told[0].1), song(most))
+        };
+        let (first, second) = (got(on, 100, 0), got(off, *speed, *late));
+        // (A block is under way, and places are told in milliseconds.)
+        let least = from + first.0 + second.0 - 4 * 45;
+        let most = from + first.1 + second.1 + 2 * 512 + 4 * 45;
+        assert!(
+            (least..=most).contains(&to),
+            "goes on at {to}, not between {least} and {most}: {}",
+            story()
+        );
+        looked_at += 1;
+    }
+    assert!(looked_at > 0 || rounds.len() < 2, "nothing was looked at");
+}
