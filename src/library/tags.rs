@@ -262,18 +262,33 @@ struct Audio {
 impl Audio {
     /// Counts the sound of a file that does not say how long it is.
     fn count_if_unknown(&mut self, path: &Path) {
-        use crate::audio::decoder::{TrackDecoder, count_packets};
         if self.duration_ms > 0 {
             return;
         }
         // (The decoder may know: it looks for the end of a WavPack file.)
-        let known = (TrackDecoder::open(path).ok())
-            .and_then(|decoder| decoder.info().total_frames)
-            .filter(|frames| *frames > 0);
-        match known {
-            Some(frames) => self.duration_ms = self.ms(frames),
-            None => self.take(count_packets(path)),
+        match self.as_played(path) {
+            Some(duration_ms) => self.duration_ms = duration_ms,
+            None => self.take(crate::audio::decoder::count_packets(path)),
         }
+    }
+
+    /// Takes the length of all streams of an Ogg file that are chained one after the
+    /// other (a recording of a radio station): the tag library gives that of the last.
+    fn count_every_stream(&mut self, path: &Path) {
+        // (Of a file of one stream the two say the same but for the rounding. There the
+        // length stays as it was read before: a file that was moved is known again by
+        // it, to the millisecond.)
+        let played = self.as_played(path).unwrap_or(self.duration_ms);
+        if played.abs_diff(self.duration_ms) > 100 {
+            self.duration_ms = played;
+        }
+    }
+
+    /// How long the decoder says the file is, if it does.
+    fn as_played(&self, path: &Path) -> Option<u64> {
+        let decoder = crate::audio::decoder::TrackDecoder::open(path).ok()?;
+        let frames = decoder.info().total_frames.filter(|frames| *frames > 0)?;
+        Some(self.ms(frames))
     }
 
     fn take(&mut self, counted: Option<crate::audio::decoder::Counted>) {
@@ -690,6 +705,9 @@ fn read_file(path: &Path, want_picture: bool, want_tags: bool) -> Result<FileTag
     // takes all of it to be like its first frame.
     if file_type == FileType::Mpeg {
         audio.take(crate::audio::decoder::count_mpeg(path));
+    }
+    if matches!(file_type, FileType::Vorbis | FileType::Opus) {
+        audio.count_every_stream(path);
     }
     audio.count_if_unknown(path);
 
@@ -1251,6 +1269,25 @@ mod tests {
         }
         for name in ["a.txt", "a.jpg", "a.tta", "a.wma", "mp3", "a.mp3.part", "a"] {
             assert!(!has_audio_extension(Path::new(name)), "{name}");
+        }
+    }
+
+    /// A chained Ogg file is as long as all of its streams.
+    #[test]
+    fn a_chained_ogg_file_is_as_long_as_all_its_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        for kind in ["ogg", "opus"] {
+            let (one, other) = (format!("gap_a.{kind}"), format!("gap_b.{kind}"));
+            let path = dir.path().join(&one);
+            let length_of = |pieces: &[&str]| {
+                let bytes: Vec<u8> = pieces.iter().flat_map(|name| fixture(name)).collect();
+                std::fs::write(&path, bytes).unwrap();
+                read_tags(&path, false).unwrap().duration_ms
+            };
+            let alone = length_of(&[&one]);
+            assert!((900..1_100).contains(&alone), "{kind}: {alone}");
+            let chained = length_of(&[&one, &other]);
+            assert!(chained.abs_diff(2 * alone) < 10, "{kind}: {chained}");
         }
     }
 
