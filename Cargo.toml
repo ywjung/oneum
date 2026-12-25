@@ -137,6 +137,12 @@ strip = "debuginfo"
 [profile.dev.package."*"]
 opt-level = 2
 
+# The step size of a damaged MS ADPCM block grows until it wraps around. In the app that
+# is a noise of one block; with these checks it would end the test that damages files.
+[profile.dev.package.symphonia-codec-adpcm]
+opt-level = 2
+overflow-checks = false
+
 # lofty 0.25.5, mended to build without its default feature and to read tags as other
 # programs really wrote them (vendor/lofty/README-ONEUM.md, which says when it can go).
 [patch.crates-io]

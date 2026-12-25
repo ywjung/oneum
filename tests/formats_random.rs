@@ -3,7 +3,8 @@
 //! beginning to its end, and that is then what everything else about it has to agree
 //! with: the length its header, the library and the loudness measurement go by, a
 //! second decoder's (ffmpeg's) samples, what is heard after going to a place, and the
-//! parts a CUE sheet cuts it into, which together are the file and nothing else.
+//! parts a CUE sheet cuts it into, which together are the file and nothing else. At last
+//! it is written to while it is played.
 //!
 //! The files are made with ffmpeg (DSD files here); without it the test is skipped.
 #[path = "library_support.rs"]
@@ -657,6 +658,61 @@ fn listen(
     }
 }
 
+/// The file at `path` is written to while it is played: cut, emptied, filled with noise
+/// or zeros, or moved along by a program that rewrites its tag in place. What is then
+/// heard is of no matter, but it comes to an end, in numbers, and so does going to
+/// another place afterwards.
+fn changed_while_played(path: &Path, noise: &mut Noise, say: &mut impl FnMut(String)) {
+    let Ok(mut decoder) = TrackDecoder::open(path) else {
+        return; // (Told by `listen`.)
+    };
+    let bytes = std::fs::read(path).expect("the file");
+    let info = decoder.info().clone();
+    let frames = info.total_frames.unwrap_or(0);
+    let mut packet = Vec::new();
+    let mut heard = 0;
+    let until = noise.below(frames) * info.channels as u64;
+    while heard < until && decoder.next(&mut packet).unwrap_or(false) {
+        heard += packet.len() as u64;
+    }
+
+    let at = noise.below(bytes.len() as u64) as usize;
+    let by = 1 + noise.below(5_000) as usize;
+    let mut random = |n: usize| (0..n).map(|_| noise.below(256) as u8).collect::<Vec<_>>();
+    let (what, changed) = match random(1)[0] % 6 {
+        0 => ("cut", bytes[..at].to_vec()),
+        1 => ("emptied", Vec::new()),
+        2 => ("noise", [&bytes[..at], &random(bytes.len() - at)].concat()),
+        3 => ("grown", [&bytes[..], &random(100_000)].concat()),
+        4 => {
+            let (head, rest) = bytes.split_at(at.min(200));
+            ("moved along", [head, &vec![0; by], rest].concat())
+        }
+        _ => ("moved up", bytes[by.min(bytes.len())..].to_vec()),
+    };
+    // (Into the same file, not beside it: the decoder has it open.)
+    std::fs::write(path, changed).expect("written");
+
+    // Half an hour at the lowest rate is far more than any of the files can hold.
+    const ENDLESS: usize = 8_000 * 60 * 30;
+    let mut to_the_end = |decoder: &mut TrackDecoder, after: &str| {
+        let mut samples = 0;
+        while decoder.next(&mut packet).unwrap_or(false) {
+            samples += packet.len();
+            if packet.iter().any(|sample| !sample.is_finite()) {
+                return say(format!("{what} while played, {after}: not a number"));
+            }
+            if samples > ENDLESS {
+                return say(format!("{what} while played, {after}: endless"));
+            }
+        }
+    };
+    to_the_end(&mut decoder, "played on");
+    if decoder.seek(frames / 3).is_ok() {
+        to_the_end(&mut decoder, "another place");
+    }
+}
+
 /// More seeds for a longer search: ONEUM_MODEL_SEEDS=200 cargo test … every_format, and
 /// ONEUM_FORMATS="FLAC,WavPack" for the kinds whose names begin so.
 #[test]
@@ -714,9 +770,9 @@ fn every_format_plays_the_same_from_every_place() {
             files += 1;
             let path = path.canonicalize().expect("still there");
             let listed_ms = listed.get(&path).copied();
-            listen(&path, kind, listed_ms, &mut noise, &mut |wrong| {
-                problems.push(format!("{what}: {wrong}"));
-            });
+            let mut say = |wrong| problems.push(format!("{what}: {wrong}"));
+            listen(&path, kind, listed_ms, &mut noise, &mut say);
+            changed_while_played(&path, &mut noise, &mut say);
         }
     }
     println!("{files} files");
