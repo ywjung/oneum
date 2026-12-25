@@ -4452,6 +4452,7 @@ impl OneumApp {
             "window_size": ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width(), r.height()]),
         });
         // (Added here: the list above is as long as the macro takes.)
+        state["zoom"] = serde_json::json!(ctx.zoom_factor());
         // The device the sound goes to, whether the settings in force are its own,
         // which devices have their own, and which outputs are connected.
         state["device_sound"] = serde_json::json!({

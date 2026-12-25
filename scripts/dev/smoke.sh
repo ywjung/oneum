@@ -186,6 +186,18 @@ check mp2.json 'd["state"] == "Paused" and d["mini"]' "Space pauses in it"
 check mp3.json 'd["state"] == "Playing"' "…and plays again"
 check mp4.json 'not d["mini"] and d["window_size"] == [1180.0, 760.0] and d["nav"] == "Songs" and d["rows"] == 20' "its button brings the full window back as it was"
 
+echo "== zoom"
+# ⌘+ five times in a small window: everything is one and a half times as large, and the
+# window grows to have room for it (its size is told in the enlarged points). ⌘0 puts
+# the zoom back; the window stays as large as it has become.
+ui 'resize 800 500' 'wait 400' 'dump z0.json' \
+   'key Plus cmd' 'key Plus cmd' 'key Plus cmd' 'key Plus cmd' 'key Plus cmd' 'wait 900' 'dump z1.json' \
+   'key 0 cmd' 'wait 900' 'dump z2.json' 'resize 1180 760' 'wait 500' 'dump z3.json'
+check z0.json 'd["zoom"] == 1.0 and d["window_size"] == [800.0, 500.0]' "a small window at its own size"
+check z1.json 'abs(d["zoom"] - 1.5) < 0.01 and d["window_size"][0] >= 759 and d["window_size"][1] >= 479' "zoomed in, the window has grown to have room"
+check z2.json 'd["zoom"] == 1.0 and d["window_size"][0] >= 1139 and d["window_size"][1] >= 719' "…and stays that large when the zoom is put back"
+check z3.json 'd["window_size"] == [1180.0, 760.0] and d["nav"] == "Songs"' "the window as it was, for the checks that follow"
+
 echo "== modes"
 ui "click $SHUFFLE" 'wait 400' 'dump m1.json' "click $SHUFFLE" 'wait 400' 'dump m2.json' "click $REPEAT" 'wait 300' 'dump m3.json' "click $REPEAT" 'wait 300' 'dump m4.json' "click $REPEAT" 'wait 300' 'dump m5.json'
 check m1.json 'd["shuffle"] and d["queue_index"] == 0' "shuffle on keeps the current track first"
