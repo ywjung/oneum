@@ -1081,6 +1081,9 @@ impl<H: PlayerHost> Player<H> {
     fn catch_up(&mut self, events: &mut Vec<EngineEvent>) {
         self.engine.poll(events);
         for event in events.drain(..) {
+            // (First how far it has got: an output that ended is opened anew at the
+            // place of the song that was heard last, which may be the next one by now.)
+            self.follow_playback();
             self.on_engine_event(event);
         }
         self.follow_playback();
@@ -2432,7 +2435,7 @@ impl<H: PlayerHost> Player<H> {
                 }
             }
             EngineEvent::DeviceLost => {
-                let position = self.last_heard_ms();
+                let position = self.position_ms();
                 self.chain = None;
                 self.want_playing = false;
                 self.rerouted_at = None;
@@ -2450,14 +2453,14 @@ impl<H: PlayerHost> Player<H> {
                 self.save_session(false);
             }
             EngineEvent::OutputChanged => {
-                let position = self.last_heard_ms();
+                let position = self.position_ms();
                 self.chain = None;
                 if self.holds_a_song() {
                     self.start_current(position, true);
                 }
             }
             EngineEvent::OutputRerouted => {
-                let position = self.last_heard_ms();
+                let position = self.position_ms();
                 self.chain = None;
                 if !self.holds_a_song() {
                     return;
@@ -2472,13 +2475,6 @@ impl<H: PlayerHost> Player<H> {
                 self.start_current(position, true);
             }
         }
-    }
-
-    /// The place of the song that was heard when the output ended: the next song may
-    /// have begun since the player looked last, and is the current one then.
-    fn last_heard_ms(&mut self) -> u64 {
-        self.follow_playback();
-        self.position_ms()
     }
 
     /// After the system moved the sound to another output: when the time a pause may

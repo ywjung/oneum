@@ -22,7 +22,7 @@ use oneum::playback::{
 };
 use player_support::*;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -728,9 +728,16 @@ fn storm(seed: u64) {
                 format!("away: {away:?}")
             }
             8 => {
+                // (Not every look: the rig plays some six times as fast as a clock, and
+                // very short songs would go by faster than they can be looked up.)
                 let ms = rng.u64(..30);
+                let looks = AtomicU64::new(0);
                 *rig.host.on_lookup.lock().expect("lock") = (ms > 5).then(|| -> LookupHook {
-                    Box::new(move |_| std::thread::sleep(Duration::from_millis(ms / 5)))
+                    Box::new(move |_| {
+                        if looks.fetch_add(1, Ordering::Relaxed) % 16 == 15 {
+                            std::thread::sleep(Duration::from_millis(ms));
+                        }
+                    })
                 });
                 format!("the library takes {ms}")
             }
@@ -753,13 +760,8 @@ fn storm(seed: u64) {
 
         let story = || said[said.len().saturating_sub(25)..].join("\n  ");
         let s = rig.player.snapshot();
-        let slow = rig.host.on_lookup.lock().expect("lock").is_some();
-        let placed = |()| match slow {
-            // (The rig outruns such a library, and the player follows it at a distance.)
-            true => Ok(()),
-            false => comes_to_a_place_in_the_song(&rig),
-        };
-        if let Err(why) = check_snapshot(&s).and_then(placed) {
+        let right = check_snapshot(&s).and_then(|()| comes_to_a_place_in_the_song(&rig));
+        if let Err(why) = right {
             panic!("{why}\n  {}", story());
         }
         assert_eq!(
