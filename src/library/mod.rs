@@ -4432,6 +4432,63 @@ mod tests {
         }
     }
 
+    /// A drive that is away when a scan asks for its files, and back when the scan has
+    /// come to letting them go: their songs stay as they are. (They were removed, with
+    /// their plays, ratings and places in the queue: the files had been found gone,
+    /// and the drive was not away.)
+    #[test]
+    #[cfg(unix)]
+    fn a_drive_that_is_back_before_the_scan_ends_keeps_its_songs() {
+        for behind_link in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (music, drive) = (dir.path().join("music"), dir.path().join("drive"));
+            let away = dir.path().join("away");
+            fs::create_dir_all(&music).unwrap();
+            fs::create_dir_all(&drive).unwrap();
+            write_wav(&drive.join("song.wav"));
+            let folder = match behind_link {
+                // Part of the collection is on the drive.
+                true => {
+                    // (Another song: the copy of one that is gone takes its place.)
+                    write_wav(&music.join("here.wav"));
+                    let mut bytes = fs::read(music.join("here.wav")).unwrap();
+                    bytes.extend_from_slice(&[0u8; 64]);
+                    fs::write(music.join("here.wav"), bytes).unwrap();
+                    std::os::unix::fs::symlink(&drive, music.join("linked")).unwrap();
+                    &music
+                }
+                false => &drive,
+            };
+            let (library, _) = Library::open(LibraryPaths {
+                data_dir: dir.path().join("data"),
+                cache_dir: dir.path().join("cache"),
+            })
+            .unwrap();
+            library.add_folder(folder).unwrap();
+            assert!(library.wait_for_scan(Duration::from_secs(30)));
+            let ids: Vec<TrackId> = library.snapshot().tracks.iter().map(|t| t.id).collect();
+            library.set_rating(&ids, 4).unwrap();
+            let songs = library.snapshot().tracks.clone();
+
+            fs::rename(&drive, &away).unwrap();
+            if !behind_link {
+                // The place where the drive was mounted stays, empty.
+                fs::create_dir(&drive).unwrap();
+            }
+            lock(&library.inner.steps_in).insert("missing files found", {
+                let (drive, away) = (drive.clone(), away.clone());
+                Box::new(move || {
+                    let _ = fs::remove_dir(&drive);
+                    fs::rename(away, drive).unwrap();
+                })
+            });
+            library.rescan();
+            assert!(library.wait_for_scan(Duration::from_secs(30)));
+            assert!(lock(&library.inner.steps_in).is_empty());
+            assert_eq!(library.snapshot().tracks, songs, "by a link: {behind_link}");
+        }
+    }
+
     /// A song whose album the listener corrected, and whose file is marked as one of a
     /// compilation (or no longer) since: the album it is on is the same right after
     /// the scan as after a restart. (The scan went by the mark the file had before.)

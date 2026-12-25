@@ -3143,6 +3143,9 @@ fn finish_scan(
         met.others_of(path)
             .any(|now| same_file(file, super::cue::backing_file(now)))
     };
+    let no_track_of_its_sheet =
+        |path: &Path, id: TrackId| given(path) == Some(false) || outdone.contains(&id);
+    let not_there = |path: &Path| file_is_gone(path) || respelled(path);
     // Never missing: what lies where the walk was not let in. It was not seen, and
     // that is all that is known of it.
     let mut missing: Vec<(&Path, TrackId)> = known
@@ -3150,13 +3153,12 @@ fn finish_scan(
         .filter(|(path, known)| {
             !replaced.contains(&known.id)
                 && !walk.is_closed(path)
-                && (given(path) == Some(false)
-                    || outdone.contains(&known.id)
-                    || (!walk.encountered.contains(*path)
-                        && (file_is_gone(path) || respelled(path))))
+                && (no_track_of_its_sheet(path, known.id)
+                    || (!walk.encountered.contains(*path) && not_there(path)))
         })
         .map(|(path, known)| (path.as_path(), known.id))
         .collect();
+    inner.step_in("missing files found");
 
     let root_present = root_path.is_dir();
     let mut relinked = 0;
@@ -3280,13 +3282,17 @@ fn finish_scan(
             "none of the known files of a music folder were found; keeping its tracks as unavailable"
         );
     }
+    // A file is asked for once more before anything is done with its song. It was found
+    // gone some time ago (sounds may have been read since), and whether its drive is
+    // away was asked after that: a drive that came back in between (a network volume
+    // that was lost for a moment) is not away, and the file is where it was.
     let candidates: Vec<(TrackId, bool)> = missing
         .iter()
-        .map(|(path, id)| {
+        .filter_map(|(path, id)| {
             let keep = in_doubt(*id)
                 || behind_broken_symlink(path, root_path)
                 || held.to_keep.contains(id);
-            (*id, keep)
+            (no_track_of_its_sheet(path, *id) || not_there(path)).then_some((*id, keep))
         })
         .collect();
     let (unavailable, removed) = inner.retire_missing(&candidates, cancel);

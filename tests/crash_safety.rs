@@ -882,3 +882,185 @@ fn what_the_database_refuses_is_told_and_changes_nothing() {
     }
     eprintln!("{told} refused and told, {done} done");
 }
+
+/// What the listener and the library know of the songs, by their paths: the row
+/// itself (a song whose row is made anew has lost its plays and its date).
+fn known(library: &Library) -> BTreeMap<PathBuf, (TrackId, u8, bool, u32, i64, String)> {
+    let row = |t: &Arc<oneum::model::Track>| {
+        let title = t.title.clone();
+        (t.id, t.rating, t.favorite, t.play_count, t.added_at, title)
+    };
+    let snapshot = library.snapshot();
+    let tracks = snapshot.tracks.iter();
+    tracks.map(|t| (t.path.clone(), row(t))).collect()
+}
+
+/// The songs that are not in `now` as they were `before`, and the other way round.
+fn other_rows<T: PartialEq + std::fmt::Debug>(
+    now: &BTreeMap<PathBuf, T>,
+    before: &BTreeMap<PathBuf, T>,
+) -> Vec<String> {
+    let paths: BTreeSet<&PathBuf> = now.keys().chain(before.keys()).collect();
+    paths
+        .into_iter()
+        .filter(|path| now.get(*path) != before.get(*path))
+        .map(|path| {
+            let (now, before) = (now.get(path), before.get(path));
+            format!("{}: {now:?}, was {before:?}", name_of(path))
+        })
+        .collect()
+}
+
+/// The drive with the music, or a part of it, goes away and comes back at any moment:
+/// in the middle of a scan, of measuring, of checking files, of reading covers, and
+/// while the app starts and quits. No song leaves the library for it, none becomes
+/// another one, and the app quits in time.
+#[test]
+#[cfg(unix)]
+fn a_drive_that_comes_and_goes_at_any_moment_costs_nothing() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let rights = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for seed in seeds(1) {
+        let mut dice = Dice::new(seed);
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place(dir.path().to_path_buf());
+        let (music, other) = (place.music(), place.0.join("other"));
+        for folder in ["music", "data", "cache", "other"] {
+            std::fs::create_dir(place.0.join(folder)).unwrap();
+        }
+        for n in 0..40 {
+            place.new_file(&n.to_string());
+        }
+        // (Part of the collection is on another drive.)
+        for n in 0..10 {
+            std::fs::rename(music.join(n.to_string()), other.join(n.to_string())).unwrap();
+        }
+        symlink(&other, music.join("linked")).unwrap();
+        let (mut library, _) = place.open();
+        library.add_folder(&music).unwrap();
+        assert!(library.wait_for_scan(TIMEOUT));
+        let ids: Vec<TrackId> = library.snapshot().tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 40);
+        let some = |dice: &mut Dice| -> Vec<TrackId> {
+            ids.iter().copied().filter(|_| dice.below(4) == 0).collect()
+        };
+        library.set_rating(&some(&mut dice), 4).unwrap();
+        library.set_favorite(&some(&mut dice), true).unwrap();
+        let list = library
+            .create_playlist_with("List", &some(&mut dice))
+            .unwrap();
+        library.save_session(Some(&(1..).zip(some(&mut dice)).collect::<Vec<_>>()), &[]);
+        for id in some(&mut dice) {
+            library.try_record_play(id, 1_000_000).unwrap();
+        }
+        let mut have = known(&library);
+        let items = library.playlist_items(list);
+        let queue = library.read_queue().unwrap();
+
+        // What is away, by how it went.
+        let (gone, gone_other) = (place.0.join("music.away"), place.0.join("other.away"));
+        let sub = music.join("20");
+        let mut away: Option<usize> = None;
+        let mut steps: Vec<String> = Vec::new();
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_micros(
+                dice.next() % [1, 300, 3_000][dice.below(3)],
+            ));
+            match (dice.below(9), away) {
+                (0..=2, None) => {
+                    let how = dice.below(5);
+                    match how {
+                        0 => std::fs::rename(&music, &gone).unwrap(),
+                        // The place where it was mounted stays, empty.
+                        1 => {
+                            std::fs::rename(&music, &gone).unwrap();
+                            std::fs::create_dir(&music).unwrap();
+                        }
+                        2 => rights(&music, 0o000),
+                        3 => rights(&sub, 0o000),
+                        _ => std::fs::rename(&other, &gone_other).unwrap(),
+                    }
+                    steps.push(format!("away {how}"));
+                    away = Some(how);
+                }
+                (0..=2, Some(how)) => {
+                    match how {
+                        0 => std::fs::rename(&gone, &music).unwrap(),
+                        1 => {
+                            std::fs::remove_dir(&music).unwrap();
+                            std::fs::rename(&gone, &music).unwrap();
+                        }
+                        2 => rights(&music, 0o755),
+                        3 => rights(&sub, 0o755),
+                        _ => std::fs::rename(&gone_other, &other).unwrap(),
+                    }
+                    steps.push(format!("back {how}"));
+                    away = None;
+                }
+                (3 | 4, _) => {
+                    library.rescan();
+                    steps.push("scan".into());
+                }
+                (5, _) => {
+                    library.measure_loudness();
+                    library.check_files();
+                    steps.push("read".into());
+                }
+                (6, _) => {
+                    for track in library.snapshot().tracks.iter().take(8) {
+                        if let Some(art) = &track.art_id {
+                            library.load_art_rgba(art, 32);
+                        }
+                    }
+                    let id = ids[dice.below(ids.len())];
+                    let rating = dice.below(6) as u8;
+                    library.set_rating(&[id], rating).unwrap();
+                    let row = have.values_mut().find(|row| row.0 == id).unwrap();
+                    row.1 = rating;
+                    steps.push("rate".into());
+                }
+                (7, _) => {
+                    let began = std::time::Instant::now();
+                    library.shutdown();
+                    let took = began.elapsed();
+                    assert!(
+                        took < Duration::from_secs(4),
+                        "seed {seed}: quit in {took:?}"
+                    );
+                    library = place.open().0;
+                    steps.push("start".into());
+                }
+                _ => {
+                    assert!(library.wait_for_scan(TIMEOUT));
+                    steps.push("wait".into());
+                }
+            }
+            let at = || format!("seed {seed}: {steps:?}");
+            let other = other_rows(&known(&library), &have);
+            assert!(other.is_empty(), "{}: {other:?}", at());
+            assert_eq!(library.playlist_items(list), items, "{}", at());
+            assert_eq!(library.read_queue().unwrap(), queue, "{}", at());
+        }
+        match away {
+            Some(0) => std::fs::rename(&gone, &music).unwrap(),
+            Some(1) => {
+                std::fs::remove_dir(&music).unwrap();
+                std::fs::rename(&gone, &music).unwrap();
+            }
+            Some(2) => rights(&music, 0o755),
+            Some(3) => rights(&sub, 0o755),
+            Some(_) => std::fs::rename(&gone_other, &other).unwrap(),
+            None => {}
+        }
+        library.rescan();
+        assert!(library.wait_for_scan(TIMEOUT));
+        let other = other_rows(&known(&library), &have);
+        assert!(other.is_empty(), "seed {seed}: {steps:?}: {other:?}");
+        for track in &library.snapshot().tracks {
+            assert!(track.available, "seed {seed}: {:?} {steps:?}", track.path);
+            cover(&library, track.art_id.as_ref().expect("a cover"));
+        }
+    }
+}
