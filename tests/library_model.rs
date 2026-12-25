@@ -1068,13 +1068,9 @@ impl Run {
         self.scan_all();
     }
 
-    fn scan_all(&mut self) {
-        let before = Given::of(&self.library);
-        self.told("scan");
-        rescan(&self.library);
-        self.nothing_lost(&before);
-        // (A file opened by itself is one of its music folder's from when there is one,
-        // and none of the library's once it went.)
+    /// After a scan: a file opened by itself is one of its music folder's from when
+    /// there is one, and none of the library's once it went.
+    fn forget_opened_files(&mut self) {
         let roots: Vec<PathBuf> = self.roots.values().map(|(root, _)| root.clone()).collect();
         let snapshot = self.library.snapshot();
         let known: HashSet<String> = snapshot.tracks.iter().map(|t| same_name(&t.path)).collect();
@@ -1083,6 +1079,23 @@ impl Run {
             (disk.there(file).is_some() || known.contains(&same_name(file)))
                 && !roots.iter().any(|root| file.starts_with(root))
         });
+    }
+
+    /// The scan that the library asks for itself where it finds that a file is not as
+    /// it knows it.
+    fn scan_it_asked_for(&mut self, before: &Given) {
+        self.told("  not done; a scan was asked for");
+        wait_scan(&self.library);
+        self.nothing_lost(before);
+        self.forget_opened_files();
+    }
+
+    fn scan_all(&mut self) {
+        let before = Given::of(&self.library);
+        self.told("scan");
+        rescan(&self.library);
+        self.nothing_lost(&before);
+        self.forget_opened_files();
         self.library_is_the_files();
         let (reads, shown) = (self.library.debug_tag_reads(), picture(&self.library));
         rescan(&self.library);
@@ -1409,13 +1422,11 @@ impl Run {
                     (gone, keep) = (keep, gone);
                 }
                 self.told(format!("to be taken back: fold {gone} into {keep}"));
+                let before = Given::of(&self.library);
                 match self.library.fold_copy(gone, keep) {
                     Ok(linked) => Done::Linked(Box::new(linked)),
-                    // (The file of the one that stays is gone: a scan was asked for.)
-                    Err(_) => {
-                        wait_scan(&self.library);
-                        return;
-                    }
+                    // (The file of the one that stays is gone.)
+                    Err(_) => return self.scan_it_asked_for(&before),
                 }
             }
             7 | 8 => {
@@ -1438,12 +1449,10 @@ impl Run {
                     },
                 };
                 self.told(format!("to be taken back: link {gone} to {to}"));
+                let before = Given::of(&self.library);
                 match self.library.link_missing(gone, to) {
                     Ok(linked) => Done::Linked(Box::new(linked)),
-                    Err(_) => {
-                        wait_scan(&self.library);
-                        return;
-                    }
+                    Err(_) => return self.scan_it_asked_for(&before),
                 }
             }
             _ => {
@@ -1546,7 +1555,9 @@ impl Run {
             .collect();
         self.told(format!("remove {ids:?} {paths:?}"));
         self.library.remove_tracks(&ids).unwrap();
-        self.loose.retain(|file| !paths.contains(file));
+        // (By name: the library knows a file by the spelling it had when it came.)
+        let names: HashSet<String> = paths.iter().map(|path| same_name(path)).collect();
+        self.loose.retain(|file| !names.contains(&same_name(file)));
         self.removed.extend(paths);
         for id in ids {
             assert!(self.library.track(id).is_none());
