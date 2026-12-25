@@ -1,0 +1,765 @@
+//! The app's process is killed at any moment (a crash, a power key held down, a phone
+//! that takes the memory back): what was done before is there at the next start, what
+//! was being done was done whole or not at all, and nothing half written is taken for
+//! something good.
+//!
+//! The work is done by a process of its own: this test program started again with
+//! [`FOLDER`] set. It tells each thing it is about to do and that it has done it; the
+//! test kills it in the middle and looks at what is there against a plain model.
+//!
+//! Every run is made from its seed, but where the kill lands is up to the clock. A
+//! longer search: `ONEUM_MODEL_SEEDS=100`.
+#[path = "library_support.rs"]
+mod support;
+
+use oneum::app::settings::{Settings, SmartPlaylist};
+use oneum::library::Library;
+use oneum::library::correct::{Change, FieldChange};
+use oneum::model::TrackId;
+use oneum::storage::settings::{load_json, save_json_atomic};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use support::{TIMEOUT, write_wav_of};
+
+/// The folder the worker process works in; without it the worker test does nothing.
+const FOLDER: &str = "ONEUM_CRASH_FOLDER";
+
+fn seeds(usual: u64) -> std::ops::RangeInclusive<u64> {
+    let of = |name: &str| std::env::var(name).ok().and_then(|n| n.parse().ok());
+    let first: u64 = of("ONEUM_MODEL_FIRST").unwrap_or(1);
+    first..=of("ONEUM_MODEL_SEEDS").unwrap_or(usual)
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Dice {
+        Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, end: usize) -> usize {
+        ((self.next() >> 16) % end.max(1) as u64) as usize
+    }
+    /// A few of `from`, in any order, one of them more than once now and then.
+    fn some(&mut self, from: &[String], most: usize) -> Vec<String> {
+        if from.is_empty() {
+            return Vec::new();
+        }
+        (0..1 + self.below(most))
+            .map(|_| from[self.below(from.len())].clone())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Song {
+    rating: u8,
+    favorite: bool,
+    plays: Vec<(i64, Option<u64>)>,
+    /// The title it was corrected to.
+    title: Option<String>,
+    resume: Option<u64>,
+}
+
+/// What the listener has: the songs by their names (`n` is the folder `n` of the music
+/// folder), and all that hangs on them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Have {
+    songs: BTreeMap<String, Song>,
+    /// Taken out of the library, the files left in their place.
+    removed: BTreeSet<String>,
+    lists: Vec<(String, Vec<String>)>,
+    queue: Vec<String>,
+    session: Option<String>,
+    settings: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum Deed {
+    NewFile(String),
+    Rate(Vec<String>, u8),
+    Favorite(Vec<String>, bool),
+    Play(String, i64),
+    Listened(String, u64),
+    Resume(String, Option<u64>),
+    Correct(Vec<String>, Option<String>),
+    NewList(String, Vec<String>),
+    RenameList(usize, String),
+    DeleteList(usize),
+    AddTo(usize, Vec<String>),
+    Replace(usize, Vec<String>),
+    TakeFrom(usize, Vec<usize>),
+    Move(usize, Vec<usize>, usize),
+    Session(Option<Vec<String>>, String),
+    Remove(Vec<String>),
+    RestoreRemoved,
+    Settings(usize),
+    /// Written beside the library, where nothing of the model changes.
+    Export,
+    ExportList(usize),
+    Rescan,
+}
+
+impl Have {
+    fn after(&self, deed: &Deed) -> Have {
+        let mut have = self.clone();
+        match deed.clone() {
+            Deed::NewFile(name) => {
+                have.songs.entry(name).or_default();
+            }
+            Deed::Rate(names, rating) => {
+                for name in names {
+                    have.songs.get_mut(&name).unwrap().rating = rating;
+                }
+            }
+            Deed::Favorite(names, favorite) => {
+                for name in names {
+                    have.songs.get_mut(&name).unwrap().favorite = favorite;
+                }
+            }
+            Deed::Play(name, at) => have.songs.get_mut(&name).unwrap().plays.push((at, None)),
+            Deed::Listened(name, ms) => {
+                have.songs
+                    .get_mut(&name)
+                    .unwrap()
+                    .plays
+                    .last_mut()
+                    .unwrap()
+                    .1 = Some(ms);
+            }
+            Deed::Resume(name, at) => have.songs.get_mut(&name).unwrap().resume = at,
+            Deed::Correct(names, title) => {
+                for name in names {
+                    have.songs.get_mut(&name).unwrap().title = title.clone();
+                }
+            }
+            Deed::NewList(name, songs) => have.lists.push((name, songs)),
+            Deed::RenameList(at, name) => have.lists[at].0 = name,
+            Deed::DeleteList(at) => {
+                have.lists.remove(at);
+            }
+            Deed::AddTo(at, songs) => have.lists[at].1.extend(songs),
+            Deed::Replace(at, songs) => have.lists[at].1 = songs,
+            Deed::TakeFrom(at, places) => {
+                let mut place = 0;
+                have.lists[at].1.retain(|_| {
+                    place += 1;
+                    !places.contains(&(place - 1))
+                });
+            }
+            Deed::Move(at, places, to) => {
+                let list = &mut have.lists[at].1;
+                let (mut moved, mut rest) = (Vec::new(), Vec::new());
+                for (place, song) in list.drain(..).enumerate() {
+                    let part = if places.contains(&place) {
+                        &mut moved
+                    } else {
+                        &mut rest
+                    };
+                    part.push(song);
+                }
+                let to = to.min(rest.len());
+                rest.splice(to..to, moved);
+                *list = rest;
+            }
+            Deed::Session(queue, value) => {
+                if let Some(queue) = queue {
+                    have.queue = queue;
+                }
+                have.session = Some(value);
+            }
+            Deed::Remove(names) => {
+                for name in names {
+                    have.songs.remove(&name);
+                    have.queue.retain(|song| *song != name);
+                    for (_, list) in &mut have.lists {
+                        list.retain(|song| *song != name);
+                    }
+                    have.removed.insert(name);
+                }
+            }
+            Deed::RestoreRemoved => {
+                for name in std::mem::take(&mut have.removed) {
+                    have.songs.insert(name, Song::default());
+                }
+            }
+            Deed::Settings(n) => have.settings = n,
+            Deed::Export | Deed::ExportList(_) | Deed::Rescan => {}
+        }
+        have
+    }
+}
+
+/// The settings numbered `n`: more in them the higher the number's last digits, so that
+/// one version is longer or shorter than the one before.
+fn settings_of(n: usize) -> Settings {
+    if n == 0 {
+        return Settings::default();
+    }
+    Settings {
+        crossfade_secs: (n % 12) as u8,
+        smart_playlists: (0..1 + n % 90)
+            .map(|at| SmartPlaylist {
+                name: format!("search {at} of {n}"),
+                query: "genre:jazz ".repeat(at % 9 + 1).trim().to_string(),
+            })
+            .collect(),
+        ..Settings::default()
+    }
+}
+
+struct Place(PathBuf);
+
+impl Place {
+    fn music(&self) -> PathBuf {
+        self.0.join("music")
+    }
+    fn open(&self) -> (Arc<Library>, oneum::library::OpenReport) {
+        Library::open(oneum::library::LibraryPaths {
+            data_dir: self.0.join("data"),
+            cache_dir: self.0.join("cache"),
+        })
+        .expect("the library opens")
+    }
+    fn settings(&self) -> PathBuf {
+        self.0.join("data/settings.json")
+    }
+    fn exported(&self) -> PathBuf {
+        self.0.join("out/library.json")
+    }
+    fn exported_list(&self) -> PathBuf {
+        self.0.join("out/list.m3u8")
+    }
+
+    /// A song of its own sound and length, in a folder of its own with a cover of its
+    /// own colour. It is there whole or not at all.
+    fn new_file(&self, name: &str) {
+        let made = self.0.join("made").join(name);
+        let n: u32 = name.parse().unwrap();
+        write_wav_of(
+            &made.join("song.wav"),
+            300 + 10 * n,
+            20 + n,
+            &[("INAM", &format!("Song {name}")), ("IART", "Artist")],
+        );
+        image::RgbImage::from_pixel(600, 600, image::Rgb(colour(name)))
+            .save(made.join("cover.png"))
+            .unwrap();
+        std::fs::rename(made, self.music().join(name)).unwrap();
+    }
+}
+
+fn colour(name: &str) -> [u8; 3] {
+    let n: u32 = name.parse().unwrap();
+    [
+        (n * 37 % 256) as u8,
+        (n * 91 % 256) as u8,
+        (n * 53 % 256) as u8,
+    ]
+}
+
+fn name_of(path: &Path) -> String {
+    let folder = path.parent().unwrap().file_name().unwrap();
+    folder.to_str().unwrap().to_string()
+}
+
+fn ids(library: &Library) -> HashMap<String, TrackId> {
+    let snapshot = library.snapshot();
+    let tracks = snapshot.tracks.iter();
+    tracks.map(|t| (name_of(&t.path), t.id)).collect()
+}
+
+/// What is in the library and in the settings, in the words of the model.
+fn found(place: &Place, library: &Library, removed: &BTreeSet<String>) -> Have {
+    let names: HashMap<TrackId, String> = ids(library)
+        .into_iter()
+        .map(|(name, id)| (id, name))
+        .collect();
+    let mut have = Have {
+        removed: removed.clone(),
+        session: library.kv_read("session").unwrap(),
+        ..Have::default()
+    };
+    assert_eq!(
+        library.removed_count(),
+        removed.len(),
+        "how many are removed"
+    );
+    for (id, name) in &names {
+        let track = library.track(*id).unwrap();
+        assert!(track.available, "{name} is there");
+        let own = format!("Song {name}");
+        have.songs.insert(
+            name.clone(),
+            Song {
+                rating: track.rating,
+                favorite: track.favorite,
+                plays: Vec::new(),
+                title: (track.title != own).then(|| track.title.clone()),
+                resume: library.resume_point(*id),
+            },
+        );
+    }
+    for (id, at, listened) in library.plays_since(i64::MIN) {
+        let song = have.songs.get_mut(&names[&id]).unwrap();
+        song.plays.push((at, listened));
+    }
+    for (id, name) in &names {
+        let (track, song) = (library.track(*id).unwrap(), &have.songs[name]);
+        assert_eq!(
+            track.play_count as usize,
+            song.plays.len(),
+            "plays of {name}"
+        );
+        assert_eq!(track.last_played_at, song.plays.last().map(|play| play.0));
+    }
+    for list in library.playlists() {
+        let items = library.playlist_items(list.id);
+        assert_eq!(items.len(), list.item_count);
+        let songs = items.iter().map(|item| names[&item.track_id].clone());
+        have.lists.push((list.name, songs.collect()));
+    }
+    // (Lists are shown by their names; the model has them in the order they were made.)
+    have.lists.sort();
+    let queue = library.read_queue().unwrap();
+    have.queue = queue.iter().map(|(_, id)| names[id].clone()).collect();
+    let settings: Settings = load_json(&place.settings());
+    let first = settings.smart_playlists.first();
+    have.settings = first.map_or(0, |search| {
+        let number = search.name.rsplit(' ').next().unwrap();
+        number.parse().unwrap()
+    });
+    assert!(
+        settings == settings_of(have.settings),
+        "the settings are whole"
+    );
+    have
+}
+
+fn sorted(have: &Have) -> Have {
+    let mut have = have.clone();
+    have.lists.sort();
+    have
+}
+
+/// What `there` has another than `have`.
+fn difference(there: &Have, have: &Have) -> String {
+    let members = |have: &Have| -> BTreeMap<String, serde_json::Value> {
+        let serde_json::Value::Object(mut all) = serde_json::to_value(have).unwrap() else {
+            unreachable!("a structure");
+        };
+        let songs = all["songs"].take();
+        let songs = songs.as_object().unwrap().clone().into_iter();
+        songs
+            .map(|(name, song)| (format!("song {name}"), song))
+            .chain(all)
+            .collect()
+    };
+    let (there, have) = (members(there), members(have));
+    let names: BTreeSet<&String> = there.keys().chain(have.keys()).collect();
+    names
+        .into_iter()
+        .filter(|name| there.get(*name) != have.get(*name))
+        .map(|name| format!("\n{name}: {:?}, not {:?}", there.get(name), have.get(name)))
+        .collect()
+}
+
+/// The next thing to do, one that can be done with what there is.
+fn next_deed(dice: &mut Dice, have: &Have, files: usize, last_play: Option<&String>) -> Deed {
+    let songs: Vec<String> = have.songs.keys().cloned().collect();
+    let song = |dice: &mut Dice| songs[dice.below(songs.len())].clone();
+    let list = dice.below(have.lists.len());
+    let places = |dice: &mut Dice| -> Vec<usize> {
+        let all = have.lists[list].1.len();
+        (0..all).filter(|_| dice.below(3) == 0).collect()
+    };
+    let number = dice.next() % 1_000_000;
+    if songs.len() < 3 {
+        return if have.removed.is_empty() || dice.below(2) == 0 {
+            Deed::NewFile(files.to_string())
+        } else {
+            Deed::RestoreRemoved
+        };
+    }
+    loop {
+        let deed = match dice.below(24) {
+            0 | 1 if files < 60 => Deed::NewFile(files.to_string()),
+            2 => Deed::Rate(dice.some(&songs, 5), dice.below(6) as u8),
+            3 => Deed::Favorite(dice.some(&songs, 5), dice.below(2) == 0),
+            4 | 5 => {
+                let name = song(dice);
+                let last = have.songs[&name]
+                    .plays
+                    .last()
+                    .map_or(1_000_000, |play| play.0);
+                Deed::Play(name, last + 1 + dice.below(500) as i64)
+            }
+            6 if last_play.is_some_and(|name| have.songs.contains_key(name)) => {
+                Deed::Listened(last_play.unwrap().clone(), number)
+            }
+            7 => Deed::Resume(song(dice), (dice.below(3) > 0).then_some(number)),
+            8 => {
+                let title = (dice.below(3) > 0).then(|| format!("Title {number}"));
+                Deed::Correct(dice.some(&songs, 4), title)
+            }
+            9 => Deed::NewList(format!("List {number}"), dice.some(&songs, 12)),
+            10 if !have.lists.is_empty() => Deed::RenameList(list, format!("Name {number}")),
+            11 if have.lists.len() > 4 => Deed::DeleteList(list),
+            12 if !have.lists.is_empty() => Deed::AddTo(list, dice.some(&songs, 9)),
+            13 if !have.lists.is_empty() => Deed::Replace(list, dice.some(&songs, 9)),
+            14 if !have.lists.is_empty() => Deed::TakeFrom(list, places(dice)),
+            15 if !have.lists.is_empty() => {
+                Deed::Move(list, places(dice), dice.below(have.lists[list].1.len() + 1))
+            }
+            16 | 17 => {
+                let queue = (dice.below(2) == 0).then(|| dice.some(&songs, 40));
+                Deed::Session(queue, format!("at {number}"))
+            }
+            18 if dice.below(2) == 0 => Deed::Remove(dice.some(&songs, 2)),
+            19 if !have.removed.is_empty() => Deed::RestoreRemoved,
+            20 => Deed::Settings(1 + dice.below(9_000)),
+            21 => Deed::Export,
+            22 if !have.lists.is_empty() => Deed::ExportList(list),
+            23 => Deed::Rescan,
+            _ => continue,
+        };
+        return deed;
+    }
+}
+
+/// Does it with the library. The lists are found by their names, which are all others.
+fn carry_out(deed: &Deed, place: &Place, library: &Library, have: &Have) {
+    let known = ids(library);
+    let of = |names: &[String]| names.iter().map(|name| known[name]).collect::<Vec<_>>();
+    let list = |at: usize| {
+        let lists = library.playlists();
+        let found = lists.iter().find(|list| list.name == have.lists[at].0);
+        found.expect("the list is there").id
+    };
+    let items = |id: i64, places: &[usize]| {
+        let items = library.playlist_items(id);
+        places
+            .iter()
+            .map(|at| items[*at].item_id)
+            .collect::<Vec<_>>()
+    };
+    match deed {
+        Deed::NewFile(name) => {
+            place.new_file(name);
+            library.rescan();
+            assert!(library.wait_for_scan(TIMEOUT));
+        }
+        Deed::Rate(names, rating) => library.set_rating(&of(names), *rating).unwrap(),
+        Deed::Favorite(names, favorite) => library.set_favorite(&of(names), *favorite).unwrap(),
+        Deed::Play(name, at) => library.try_record_play(known[name], *at).unwrap(),
+        Deed::Listened(name, ms) => library.try_record_listened(known[name], *ms).unwrap(),
+        Deed::Resume(name, at) => library.try_set_resume_point(known[name], *at, 5).unwrap(),
+        Deed::Correct(names, title) => {
+            let change = Change {
+                title: match title {
+                    Some(title) => FieldChange::Set(title.clone()),
+                    None => FieldChange::FromFile,
+                },
+                ..Change::default()
+            };
+            library.correct(&of(names), &change).unwrap();
+        }
+        Deed::NewList(name, songs) => {
+            library.create_playlist_with(name, &of(songs)).unwrap();
+        }
+        Deed::RenameList(at, name) => library.rename_playlist(list(*at), name).unwrap(),
+        Deed::DeleteList(at) => library.delete_playlist(list(*at)).unwrap(),
+        Deed::AddTo(at, songs) => library.add_to_playlist(list(*at), &of(songs)).unwrap(),
+        Deed::Replace(at, songs) => {
+            library
+                .replace_playlist_items(list(*at), &of(songs))
+                .unwrap();
+        }
+        Deed::TakeFrom(at, places) => {
+            let id = list(*at);
+            library
+                .remove_playlist_items(id, &items(id, places))
+                .unwrap();
+        }
+        Deed::Move(at, places, to) => {
+            let id = list(*at);
+            library
+                .move_playlist_items(id, &items(id, places), *to)
+                .unwrap();
+        }
+        Deed::Session(queue, value) => {
+            let queue: Option<Vec<(u64, TrackId)>> =
+                queue.as_ref().map(|songs| (1..).zip(of(songs)).collect());
+            assert!(library.save_session(queue.as_deref(), &[("session", value)]));
+        }
+        Deed::Remove(names) => library.remove_tracks(&of(names)).unwrap(),
+        Deed::RestoreRemoved => {
+            library.restore_removed();
+            assert!(library.wait_for_scan(TIMEOUT));
+        }
+        Deed::Settings(n) => save_json_atomic(&place.settings(), &settings_of(*n)).unwrap(),
+        Deed::Export => {
+            library.export_data(&place.exported(), &[]).unwrap();
+        }
+        Deed::ExportList(at) => {
+            library
+                .export_m3u8(list(*at), &place.exported_list())
+                .unwrap();
+        }
+        Deed::Rescan => {
+            library.rescan();
+            library.measure_loudness();
+            for track in &library.snapshot().tracks {
+                if let Some(art) = &track.art_id {
+                    library.load_art_rgba(art, 64);
+                }
+            }
+        }
+    }
+}
+
+/// The process that is killed (see the head of this file). Not a test by itself.
+#[test]
+fn worker() {
+    let Some(folder) = std::env::var_os(FOLDER) else {
+        return;
+    };
+    let place = Place(folder.into());
+    let read = std::fs::read(place.0.join("have.json")).unwrap();
+    let (seed, mut have): (u64, Have) = serde_json::from_slice(&read).unwrap();
+    let mut dice = Dice::new(seed);
+    let tell = |text: String| {
+        // (Not `println!`: what a test prints is held back until it has ended.)
+        let mut out = std::io::stderr().lock();
+        out.write_all(format!("@{text}\n").as_bytes()).unwrap();
+    };
+    let (library, _) = place.open();
+    library.rescan();
+    assert!(library.wait_for_scan(TIMEOUT));
+    let mut files = std::fs::read_dir(place.music()).unwrap().count();
+    let mut last_play = None;
+    loop {
+        let deed = next_deed(&mut dice, &have, files, last_play.as_ref());
+        tell(serde_json::to_string(&deed).unwrap());
+        carry_out(&deed, &place, &library, &have);
+        tell("done".to_string());
+        match &deed {
+            Deed::NewFile(_) => files += 1,
+            Deed::Play(name, _) => last_play = Some(name.clone()),
+            // (A song that comes back is another one: nothing is told of it.)
+            Deed::Remove(_) => last_play = None,
+            _ => {}
+        }
+        have = have.after(&deed);
+    }
+}
+
+/// Every file below `dir`.
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// Files that are something only until they have their own name.
+fn half_made(place: &Place) -> Vec<PathBuf> {
+    let mut files = files_below(&place.0);
+    files.retain(|file| {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        !file.starts_with(place.0.join("made")) && (name.contains(".tmp") || name.contains(".part"))
+    });
+    files
+}
+
+#[test]
+fn a_process_killed_at_any_moment_loses_nothing_that_was_done() {
+    let (mut kills, mut halves, mut left) = (0, 0, 0);
+    for seed in seeds(1) {
+        let mut dice = Dice::new(seed);
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place(dir.path().to_path_buf());
+        for folder in ["music", "data", "cache", "out"] {
+            std::fs::create_dir(place.0.join(folder)).unwrap();
+        }
+        let mut have = Have::default();
+        for name in 0..4 {
+            place.new_file(&name.to_string());
+            have.songs.insert(name.to_string(), Song::default());
+        }
+        {
+            let (library, _) = place.open();
+            library.add_folder(&place.music()).unwrap();
+            assert!(library.wait_for_scan(TIMEOUT));
+        }
+        for round in 0..10 {
+            let at = |deed: Option<&Deed>| format!("seed {seed}, round {round}, during {deed:?}");
+            let start = serde_json::to_vec(&(dice.next(), &have)).unwrap();
+            std::fs::write(place.0.join("have.json"), start).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "worker", "--nocapture", "--test-threads", "1"])
+                .env(FOLDER, &place.0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut told = BufReader::new(child.stderr.take().unwrap());
+            // It is killed a moment after it began with one of the first things it does.
+            let mut before = dice.below(25);
+            let moment = Duration::from_micros(dice.next() % [200, 2_000, 20_000][dice.below(3)]);
+            let mut doing: Option<Deed> = None;
+            let mut other = String::new();
+            let mut take = |line: &str, have: &mut Have, doing: &mut Option<Deed>| match line
+                .trim_end()
+                .strip_prefix('@')
+            {
+                Some("done") => *have = have.after(&doing.take().unwrap()),
+                Some(deed) => *doing = Some(serde_json::from_str(deed).unwrap()),
+                None => other.push_str(line),
+            };
+            let mut line = String::new();
+            while told.read_line(&mut line).unwrap() > 0 {
+                take(&line, &mut have, &mut doing);
+                line.clear();
+                if doing.is_some() {
+                    if before == 0 {
+                        break;
+                    }
+                    before -= 1;
+                }
+            }
+            std::thread::sleep(moment);
+            let _ = child.kill();
+            child.wait().unwrap();
+            let mut rest = String::new();
+            told.read_to_string(&mut rest).unwrap();
+            for line in rest
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+            {
+                take(line, &mut have, &mut doing);
+            }
+            assert!(
+                !other.contains("panicked"),
+                "{}: {other}",
+                at(doing.as_ref())
+            );
+            kills += 1;
+
+            // The next start.
+            let db = rusqlite::Connection::open(place.0.join("data/library.db"));
+            let whole: String = db
+                .unwrap()
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(whole, "ok", "{}", at(doing.as_ref()));
+            let (library, report) = place.open();
+            assert!(report.recovered_corrupt_db.is_none());
+            library.rescan();
+            assert!(library.wait_for_scan(TIMEOUT));
+            // What was being done was done whole or not at all.
+            let then = doing.as_ref().map(|deed| have.after(deed));
+            let went = then.filter(|then| {
+                let on_disk = std::fs::read_dir(place.music()).unwrap().count();
+                match doing.as_ref().unwrap() {
+                    Deed::NewFile(_) => on_disk == have.songs.len() + have.removed.len() + 1,
+                    Deed::Remove(_) | Deed::RestoreRemoved => {
+                        library.removed_count() == then.removed.len()
+                    }
+                    _ => true,
+                }
+            });
+            let removed = went.as_ref().map_or(&have.removed, |then| &then.removed);
+            let there = found(&place, &library, removed);
+            match went {
+                Some(then) if there == sorted(&then) => have = then,
+                _ => {
+                    let differs = difference(&there, &sorted(&have));
+                    assert!(differs.is_empty(), "{}: {differs}", at(doing.as_ref()));
+                }
+            }
+            halves += usize::from(doing.is_some());
+
+            // Its covers are what they were made from, and what was written for the
+            // listener is a whole one.
+            for track in &library.snapshot().tracks {
+                let art = track.art_id.as_ref().expect("a cover");
+                let image = cover(&library, art);
+                let (name, here) = (name_of(&track.path), &image.rgba[..3]);
+                let near = |(a, b): (&u8, &u8)| a.abs_diff(*b) < 12;
+                assert!(
+                    here.iter().zip(&colour(&name)).all(near),
+                    "{}: the cover of {name} is {here:?}",
+                    at(doing.as_ref())
+                );
+            }
+            if let Ok(bytes) = std::fs::read(place.exported()) {
+                let data = oneum::library::backup::parse(&bytes);
+                assert!(data.is_ok(), "{}: {data:?}", at(doing.as_ref()));
+            }
+            if let Ok(text) = std::fs::read_to_string(place.exported_list()) {
+                assert!(text.starts_with("#EXTM3U") && text.ends_with('\n'));
+            }
+            library.shutdown();
+            drop(library);
+
+            // What was half made is gone some time later.
+            let old = SystemTime::now() - Duration::from_secs(3600);
+            let halves = half_made(&place);
+            left += halves.len();
+            for file in &halves {
+                let file = std::fs::File::options().write(true).open(file).unwrap();
+                file.set_modified(old).unwrap();
+            }
+            let (library, _) = place.open();
+            load_json::<Settings>(&place.settings());
+            // (Beside a file the listener chose the place of, that is when the next is
+            // written there.)
+            library.export_data(&place.exported(), &[]).unwrap();
+            if let Some(list) = library.playlists().first() {
+                library
+                    .export_m3u8(list.id, &place.exported_list())
+                    .unwrap();
+            }
+            drop(library);
+            let still = half_made(&place);
+            assert!(
+                still.is_empty(),
+                "{}: left for ever: {still:?}",
+                at(doing.as_ref())
+            );
+        }
+    }
+    eprintln!("{kills} kills, {halves} in the middle of something, {left} files half made");
+}
+
+fn cover(library: &Library, art: &str) -> oneum::library::ArtImage {
+    let until = std::time::Instant::now() + TIMEOUT;
+    loop {
+        if let Some(image) = library.load_art_rgba(art, 32) {
+            return image;
+        }
+        assert!(std::time::Instant::now() < until, "no cover {art}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

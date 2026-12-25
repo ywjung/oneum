@@ -6,9 +6,10 @@
 //! (`<name>.unreadable`) before the first save that would replace it. Either way the
 //! user's data is not silently overwritten. Saving is atomic: the content is written to
 //! a temporary file in the same directory, synced, and renamed over the destination.
+//! A temporary file that a process left when it ended in between goes at a later start.
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -27,10 +28,18 @@ const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const READ_ATTEMPTS: u32 = 3;
 const READ_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// How old a temporary file has to be before it is taken for one that a process ended
+/// in the middle of a write left behind: another one may be at its write right now.
+const LEFT_BEHIND_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Loads `path` as JSON. Missing or corrupt files yield `T::default()`; so does a file
 /// that cannot be read, which is left where it is, and remembered: the first save moves
 /// it aside before it puts anything in its place (see [`set_unread_aside`]).
+///
+/// Read once at the start, so this is also where what an earlier process left half
+/// written beside the file goes (see [`clear_left_behind`]).
 pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    clear_left_behind(path);
     let read = || super::files::read_bounded(path, MAX_BYTES);
     let mut attempt = 1;
     let bytes = loop {
@@ -225,6 +234,7 @@ pub(crate) fn write_chosen(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // (The folder is there: the user chose in it. Where it cannot even be asked
     // about, the file's own error is the one to tell.)
     let _ = fs::create_dir_all(&dir);
+    clear_left_behind(path);
     match File::create(&temp_path) {
         Ok(file) => replace_through(file, &temp_path, path, &dir, bytes),
         Err(_) => {
@@ -244,15 +254,50 @@ fn temp_beside(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let mut temp_name = OsString::from(".");
-    temp_name.push(file_name);
+    let mut temp_name = temp_start(file_name);
     temp_name.push(format!(
-        ".tmp-{}-{}",
+        "{}-{}",
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let temp_path = dir.join(temp_name);
     Ok((dir, temp_path))
+}
+
+/// How the names of all temporary files for `file_name` begin (the process and a count
+/// follow).
+fn temp_start(file_name: &OsStr) -> OsString {
+    let mut start = OsString::from(".");
+    start.push(file_name);
+    start.push(".tmp-");
+    start
+}
+
+/// Deletes the temporary files of `path` that a process left when it ended in the
+/// middle of a write (a crash, a power cut): each such name is used once, so nothing
+/// else would ever take them away.
+fn clear_left_behind(path: &Path) {
+    let (Some(dir), Some(file_name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let start = temp_start(file_name);
+    // (A folder that cannot be listed, as in a sandbox, has none that could be found.)
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .as_encoded_bytes()
+            .strip_prefix(start.as_encoded_bytes())
+            .is_some_and(|rest| {
+                !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit() || *b == b'-')
+            });
+        let old = || {
+            let modified = entry.metadata().and_then(|meta| meta.modified());
+            modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFT_BEHIND_AFTER))
+        };
+        if ours && old() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Fills the temporary `file` (at `temp_path`) and puts it in the place of `path`.
@@ -316,6 +361,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let loaded: Sample = load_json(&dir.path().join("settings.json"));
         assert_eq!(loaded, Sample::default());
+    }
+
+    /// What a process that ended in the middle of a write left beside the file goes at
+    /// a later start; what may be another process's write, and every other file, stays.
+    #[test]
+    fn what_a_write_that_was_cut_off_left_goes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = std::time::SystemTime::now() - 2 * LEFT_BEHIND_AFTER;
+        let make = |name: &str, old_one: bool| {
+            let file = File::create(dir.path().join(name)).unwrap();
+            if old_one {
+                file.set_modified(old).unwrap();
+            }
+        };
+        make(".settings.json.tmp-1-0", true);
+        make(".settings.json.tmp-1-1", false);
+        make(".settings.json.tmp-mine", true);
+        make(".other.json.tmp-1-0", true);
+        make("settings.json.corrupt", true);
+        let names = || {
+            let files = fs::read_dir(dir.path()).unwrap();
+            let mut names: Vec<String> = files
+                .map(|file| file.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let _: Sample = load_json(&path);
+        let stay = [
+            ".other.json.tmp-1-0",
+            ".settings.json.tmp-1-1",
+            ".settings.json.tmp-mine",
+            "settings.json.corrupt",
+        ];
+        assert_eq!(names(), stay);
+        // The same beside a file the listener has written.
+        write_chosen(&dir.path().join("other.json"), b"{}").unwrap();
+        assert!(!names().contains(&stay[0].to_string()));
+        assert_eq!(names().len(), stay.len(), "that one for the file itself");
     }
 
     #[test]
