@@ -3326,11 +3326,16 @@ fn finish_scan(
     };
     // A scoped scan that simply found nothing missing says nothing about the folder.
     // Nor does a whole scan that was not let into part of it, unless it saw one of the
-    // files the doubt is about: the others may all lie where it could not look.
+    // files the doubt is about: the others may all lie where it could not look. Nor one
+    // that saw none of them while files the listener removed from the library are not
+    // there: the songs that were missing are gone from the library, and what is said
+    // of the folder is about their files (see `forget_removed_that_are_gone`).
+    let nothing_awaited =
+        || walk.closed.is_empty() && inner.removed_that_are_gone(root_path).is_empty();
     let verdict = match (alive, unconfirmed) {
         (false, None) => Some(Some(newest_before)),
         (true, Some(_))
-            if !missing.is_empty() || (full && (walk.closed.is_empty() || by_its_tracks)) =>
+            if !missing.is_empty() || (full && (by_its_tracks || nothing_awaited())) =>
         {
             Some(None)
         }

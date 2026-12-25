@@ -1498,12 +1498,21 @@ impl Inner {
     /// that a drive left empty no file is there, and the songs removed from that
     /// drive were back as new ones when it returned.
     pub(crate) fn forget_removed_that_are_gone(&self, root: &Path) {
+        let gone = self.removed_that_are_gone(root);
+        if !gone.is_empty() {
+            self.forget_removed(|path| gone.contains(path));
+        }
+    }
+
+    /// The files of a music folder that were removed from the library and are not where
+    /// they were (those behind a link that leads nowhere just now left out).
+    pub(crate) fn removed_that_are_gone(&self, root: &Path) -> HashSet<PathBuf> {
         let under_root: Vec<PathBuf> = lock(&self.removed)
             .iter()
             .filter(|path| path.starts_with(root))
             .cloned()
             .collect();
-        let gone: HashSet<PathBuf> = under_root
+        under_root
             .into_iter()
             .filter(|path| {
                 let file = cue::backing_file(path);
@@ -1512,10 +1521,7 @@ impl Inner {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound
                 ) && !scan::behind_broken_symlink(file, root)
             })
-            .collect();
-        if !gone.is_empty() {
-            self.forget_removed(|path| gone.contains(path));
-        }
+            .collect()
     }
 
     /// Writes scanned files to the database and the in-memory state, in one transaction.

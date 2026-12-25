@@ -5606,6 +5606,43 @@ fn removed_songs_of_a_folder_with_no_other_song_are_not_forgotten_while_it_is_aw
     assert_eq!(titles(&library), ["Two Again"]);
 }
 
+/// The same where another file lies in the place that the drive left, and the songs are
+/// removed while they are missing: with none of its songs left the folder was in doubt
+/// no longer, and the other file then stood for all of it.
+#[test]
+fn missing_songs_that_are_removed_stay_out_when_their_drive_returns() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("one.wav"), 300, "One", "Artist", "Album");
+    write_tagged_wav(&music.join("two.wav"), 320, "Two", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    let songs = [by_title(&library, "One").id, by_title(&library, "Two").id];
+    let away = music.with_file_name("away");
+    fs::rename(&music, &away).unwrap();
+    fs::create_dir(&music).unwrap();
+    write_tagged_wav(&music.join("stray.wav"), 340, "Stray", "Other", "Else");
+    rescan(&library);
+    assert!(
+        songs
+            .iter()
+            .all(|&id| !library.track(id).unwrap().available)
+    );
+    library.remove_tracks(&songs).unwrap();
+    wait_scan(&library);
+    for _ in 0..2 {
+        rescan(&library);
+        assert_eq!(library.removed_count(), 2, "still known as removed");
+    }
+    fs::remove_dir_all(&music).unwrap();
+    fs::rename(&away, &music).unwrap();
+    rescan(&library);
+    let available: Vec<String> = (library.snapshot().tracks.iter())
+        .filter(|track| track.available)
+        .map(|track| track.title.clone())
+        .collect();
+    assert_eq!(available, [""; 0], "neither is back as a new song");
+}
+
 /// A removed song whose file is reached through a link out of the music folder (part
 /// of the collection on another drive) stays removed while that drive is away: the
 /// link leads nowhere then, which is not the file being gone.
