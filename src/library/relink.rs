@@ -269,9 +269,13 @@ impl Library {
             };
             note_merged(&self.inner, gone, to);
             let mut state = lock(&self.inner.state);
-            state.remove(gone);
+            let left = state.remove(gone);
             let mut albums = HashSet::new();
-            loudness::insert_merged(&mut state, row, &mut albums);
+            let now = loudness::insert_merged(&mut state, row, &mut albums);
+            if let Some(left) = left {
+                // (Its album may be gone with it: a pin on it goes along.)
+                state.album_moved(left.album_key, now);
+            }
             drop(state);
             loudness::forget_albums(&mut db, &self.inner.state, &albums);
             undo

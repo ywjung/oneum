@@ -883,3 +883,49 @@ fn a_missing_song_is_offered_the_same_title_in_another_unicode_form() {
         .collect();
     assert_eq!(offered, [Likeness::SameTitle]);
 }
+
+/// An album whose songs go one by one into those of another (missing ones linked to a new
+/// copy with another album name, copies taken out of the library) is that album from then
+/// on: what is kept under its key (a pin in the sidebar) is told where it went, as when a
+/// scan or the removal of a folder hands the songs over.
+#[test]
+fn an_album_taken_into_another_song_by_song_is_told_as_that_one() {
+    for missing in [true, false] {
+        let env = TestEnv::new();
+        let music = env.music();
+        for (name, millis) in [("One", 1000), ("Two", 1200)] {
+            let old = music.join(format!("old/{name}.wav"));
+            write_tagged_wav(&old, millis, name, "Band", "Album");
+            let new = music.join(format!("new/{name}.wav"));
+            write_tagged_wav(&new, millis + 100, name, "Band", "Album (Remaster)");
+        }
+        let (library, _) = env.open_scanned();
+        let songs = |album: &str| -> Vec<Arc<Track>> {
+            let mut songs = library.snapshot().tracks.clone();
+            songs.retain(|t| t.album == album);
+            songs.sort_by(|a, b| a.title.cmp(&b.title));
+            songs
+        };
+        let (old, new) = (songs("Album"), songs("Album (Remaster)"));
+        if missing {
+            let ids: Vec<TrackId> = old.iter().map(|t| t.id).collect();
+            library.set_favorite(&ids, true).unwrap();
+            for song in &old {
+                fs::remove_file(&song.path).unwrap();
+            }
+            rescan(&library);
+            assert_eq!(library.missing_tracks().len(), 2);
+        }
+        let take = |nth: usize| match missing {
+            true => library.link_missing(old[nth].id, new[nth].id).unwrap(),
+            false => library.fold_copy(old[nth].id, new[nth].id).unwrap(),
+        };
+        take(0);
+        assert_eq!(library.take_albums_gone(), [], "a song of it is left");
+        take(1);
+        assert_eq!(
+            library.take_albums_gone(),
+            [(old[0].album_key, new[0].album_key)]
+        );
+    }
+}

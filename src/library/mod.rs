@@ -2423,8 +2423,9 @@ impl Library {
     }
 
     /// The albums that are gone because a scan found their songs on others (new tags, a
-    /// folder with another name), or because their music folder was moved
-    /// ([`Library::follow_folder`]), each with the one most of its songs are on now (their
+    /// folder with another name), because their music folder was moved
+    /// ([`Library::follow_folder`]), or because the listener linked or folded their songs
+    /// into those of others, each with the one most of its songs are on now (their
     /// keys, old and new), in the order in which it was found; told once. As
     /// `OpenReport::album_keys_changed` for what is kept elsewhere under an album's key
     /// (a pin), but while the app runs.
