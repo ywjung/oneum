@@ -1508,7 +1508,10 @@ fn ends_as_asked(seed: u64) -> bool {
         plan.push((early(&mut rng), "radio"));
     }
     if section {
-        let a = rng.u64(..last - 900);
+        // (Close to where the next song is mixed in, too; at the end of a song that is
+        // not mixed there is no room for a section.)
+        let room = if mixed(first, queue[1]) > 0 { 350 } else { 900 };
+        let a = rng.u64(..last - room);
         plan.push((a, "mark"));
         plan.push((rng.u64(a + 20..last - 250), "mark"));
     }
@@ -2106,4 +2109,48 @@ fn sounds_come_and_go(seed: u64) {
         looked_at += 1;
     }
     assert!(looked_at > 0 || rounds.len() < 2, "nothing was looked at");
+}
+
+/// Two marks close together, shortly before the next song is mixed in: the section is
+/// made half a second long, which is beyond where the mix begins, and that was decoded
+/// already. It is the section that is played then, and not the next song.
+#[test]
+fn a_section_marked_right_before_a_crossfade_is_repeated() {
+    let config = PlayerConfig {
+        default_volume: 1.0,
+        crossfade_secs: 3,
+        ..Default::default()
+    };
+    let rig = Rig::start_from(World::get().host(), config, |_| {});
+    rig.pace_ms.store(8, Ordering::Relaxed);
+    // (The second song is mixed in one second before the end of the first.)
+    rig.send(play(&[9, 8], 0));
+    let place = Duration::from_secs(20);
+    wait_asking(&rig, place, |s| s.position_ms >= 1_700).expect("nearly there");
+    rig.send(Command::MarkSection);
+    rig.send(Command::MarkSection);
+    let marked = wait_for(&rig, place, |s| s.section.is_some()).expect("marked");
+    let section = marked.section.expect("marked");
+    let (from, to) = (section.from_ms, section.to_ms.expect("its end"));
+    assert_eq!(to, from + 500, "as short as a section may be");
+    assert!((1_700..1_950).contains(&from), "marked in time: {from}");
+    // Three rounds of it.
+    let furthest = AtomicU64::new(0);
+    for round in 0..3 {
+        furthest.store(0, Ordering::Relaxed);
+        let back = wait_asking(&rig, place, |s| {
+            assert_eq!(Rig::track(s), Some(9), "the next song in round {round}");
+            assert_eq!(s.section, Some(section));
+            s.position_ms < furthest.fetch_max(s.position_ms, Ordering::Relaxed)
+        });
+        assert!(back.is_ok(), "does not go back");
+    }
+    // Nothing of the next song was heard, also not mixed into this one.
+    let (heard, _) = stretches(&rig);
+    assert!(heard.iter().all(|s| s.code == 9), "{heard:?}");
+    let last_whole = heard[1..].iter().map(|s| s.to).max().expect("rounds");
+    assert!(
+        last_whole >= to as usize * 441 / 10 - 45,
+        "to its end: {heard:?}"
+    );
 }

@@ -2320,10 +2320,33 @@ impl<H: PlayerHost> Player<H> {
         }
         .map(|section| (item, section));
         self.dirty = true;
+        if self.next_begins_in_section(position) {
+            // (The next song was mixed in already before where the section ends: the
+            // song goes on in a feed without it.)
+            self.start_current(position, true);
+            return;
+        }
         // Whether the next song is mixed in goes by whether a section is repeated:
         // what follows is told anew. (After whatever the decode thread is at by now,
         // which may be the next song already: not after the song that is current.)
         self.sync_next();
+    }
+
+    /// Whether the next song begins, in what is decoded already, before the section that
+    /// was just marked is over: two marks close together shortly before a crossfade
+    /// (a section has a least length). The next song would be the current one then, and
+    /// the section gone.
+    fn next_begins_in_section(&self, position: u64) -> bool {
+        let to = self.section.as_ref().and_then(|(_, section)| section.to_ms);
+        let (Some(to), Some(chain)) = (to, &self.chain) else {
+            return false;
+        };
+        let (Some(now), Some(next)) = (chain.segments.front(), chain.segments.get(1)) else {
+            return false;
+        };
+        let begins = now.start_ms + chain.song_ms(next.at_frame.saturating_sub(now.at_frame));
+        // (Marked where it ends, it goes back at once.)
+        position < to && begins < to + SECTION_BEFORE_END_MS
     }
 
     /// The section that is repeated belongs to one song: another one being current
