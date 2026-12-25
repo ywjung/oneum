@@ -7,10 +7,10 @@ use super::source::FileInMemory;
 use super::{PlaybackError, PlaybackErrorKind};
 use std::path::Path;
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::FORMAT_ID_OGG;
+use symphonia::core::formats::well_known::{FORMAT_ID_OGG, FORMAT_ID_WAVE};
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo, TrackType,
 };
@@ -262,6 +262,9 @@ struct MediaDecoder {
     /// The time of the stream's first audio, in the track's own units: a seek asks
     /// its reader for no time before it (the reader would know none).
     first_time: i64,
+    /// How many of the track's units of time one of the units is that its reader goes
+    /// to places in: one, but in an ADPCM WAV (see [`frames_sought_in`]).
+    sought_in: i64,
     /// A chained Ogg file: the frames of music in its streams before the one that is
     /// being read (see [`MediaDecoder::next_stream`]). Zero in every other file.
     base: u64,
@@ -401,6 +404,18 @@ fn length_from(origin: i64, stated: Option<u64>) -> Option<u64> {
         Ok(begins) if begins > 0 => stated?.checked_sub(begins).filter(|n| *n > 0),
         _ => stated,
     }
+}
+
+/// How many frames one step is of what the reader is asked for in a seek. The reader
+/// of WAV files takes the frame it is asked for as the number of a block: it goes as
+/// many blocks into the file as frames were asked for. In PCM a block is a frame. In
+/// ADPCM it is some hundreds or thousands of them, so that nearly every place lay past
+/// the end of the file. Asked for the block the place is in, it stops at that block or
+/// before it, and what it reads there has the right time.
+fn frames_sought_in(format: &dyn FormatReader, params: &AudioCodecParameters) -> i64 {
+    let wave = format.format_info().format == FORMAT_ID_WAVE;
+    let frames = params.frames_per_block.filter(|_| wave).unwrap_or(1);
+    i64::try_from(frames).unwrap_or(1).max(1)
 }
 
 /// The most that is read through to come to a place the reader knows no way to
@@ -1282,6 +1297,7 @@ impl MediaDecoder {
         // Where the stream begins in its own time: from its first packet, where that
         // can be another time than zero.
         let ogg = begins_anywhere(format.as_ref());
+        let sought_in = frames_sought_in(format.as_ref(), &params);
         let ahead = ogg.then(|| next_of(format.as_mut(), track_id));
         let first_time = match &ahead {
             Some(Ok(Some(packet))) => Some(audio_time(packet)),
@@ -1362,6 +1378,7 @@ impl MediaDecoder {
             ogg,
             origin,
             first_time: first_time.unwrap_or(i64::MIN),
+            sought_in,
             base: 0,
             stream_frames: total_frames,
             followed: None,
@@ -1533,13 +1550,18 @@ impl MediaDecoder {
 
     /// Tells the reader to go to `time` of the track: where it went, or why not.
     fn ask(&mut self, time: i64) -> symphonia::core::errors::Result<SeekedTo> {
-        self.format.seek(
+        let mut sought = self.format.seek(
             SeekMode::Accurate,
             SeekTo::Timestamp {
-                ts: Timestamp::new(time),
+                ts: Timestamp::new(time / self.sought_in),
                 track_id: self.track_id,
             },
-        )
+        )?;
+        if self.sought_in > 1 {
+            let went = sought.actual_ts.get().saturating_mul(self.sought_in);
+            sought.actual_ts = Timestamp::new(went);
+        }
+        Ok(sought)
     }
 
     /// Whether the reader stands right behind the packet read ahead after a seek:

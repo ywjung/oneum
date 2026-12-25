@@ -297,6 +297,74 @@ fn wavpack_seeks_to_the_frame() {
     assert!(!dec.next(&mut buf).expect("decodes"));
 }
 
+/// A stereo IMA ADPCM WAV of `blocks` blocks: 1017 frames each, of whatever sound the
+/// noise in them comes to.
+fn write_ima_adpcm(path: &std::path::Path, rate: u32, blocks: usize) {
+    const BLOCK: usize = 1024;
+    const FRAMES: u32 = 1017;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut data = Vec::with_capacity(blocks * BLOCK);
+    for _ in 0..blocks {
+        // The block's head: each channel's first sample and how large its steps are.
+        for _ in 0..2 {
+            data.extend_from_slice(&[0, 0, 20, 0]);
+        }
+        for _ in 8..BLOCK {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            data.push(state as u8);
+        }
+    }
+    let mut bytes = Vec::with_capacity(60 + data.len());
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(52 + data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&20u32.to_le_bytes());
+    bytes.extend_from_slice(&0x11u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate / FRAMES * BLOCK as u32).to_le_bytes());
+    bytes.extend_from_slice(&(BLOCK as u16).to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&(FRAMES as u16).to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&data);
+    std::fs::write(path, bytes).expect("wav written");
+}
+
+/// A place in an ADPCM WAV is found: what comes after a seek is the file from that
+/// frame on. (The song ended at once wherever it was sought: the reader takes the
+/// frame it is asked for as the number of a block, and a block holds a thousand.)
+#[test]
+fn a_place_in_an_adpcm_file_is_found() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("speech.wav");
+    write_ima_adpcm(&path, 22_050, 2_500);
+    let whole = decode_path(&path);
+    let frames = whole.len() as u64 / 2;
+    assert_eq!(frames, 2_500 * 1_017);
+    for frame in [
+        0,
+        1,
+        1_016,
+        1_017,
+        1_152,
+        30_000,
+        1_171_584,
+        1_171_583,
+        1_300_000,
+        frames - 1,
+        frames,
+    ] {
+        let rest = decode_from(&path, frame).expect("seeks");
+        assert_eq!(rest.len(), whole.len() - frame as usize * 2, "from {frame}");
+        assert!(rest == whole[frame as usize * 2..], "from frame {frame}");
+    }
+}
+
 /// Opus is always 48 kHz. What the file says about its start (the pre-skip) and its
 /// end is taken out: a second of tone is a second of tone, close to the original.
 #[test]
