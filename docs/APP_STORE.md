@@ -402,6 +402,8 @@ Mac은 같은 아침 0.4.0을 꺼내고 0.5.0으로 바꿔 냈습니다([MAC_APP
 - Mac: `ONEUM_MAC_TEAM=<팀 ID> scripts/mac-app-store.sh dist/mas/OnEum.app --upload` → "Uploaded OnEum"(119초). 만들어 둔 앱을 다시 빌드하지 않고 서명만 새로 해 보냅니다. dSYM이 없다는 경고는 전과 같습니다.
 - 둘을 동시에 돌렸습니다.
 
-**확인하지 못한 것**: Apple의 처리 결과(TestFlight의 "제출 준비 완료"). App Store Connect의 로그인이 풀려 있었습니다.
+- 같은 날 밤, 사용자가 로그인한 뒤 TestFlight에서 본 것: iOS와 macOS 모두 "0.5.1 (610) 제출 준비 완료", 90일 후 만료. 내부 테스트 그룹(사용자 본인)에 저절로 들어가 있어 TestFlight 앱으로 설치할 수 있습니다. 0.5.0은 iOS와 macOS 모두 "심사 대기 중"이었습니다.
+
+**확인하지 못한 것**: TestFlight로 실제 기기에 설치해 돌려 보는 것.
 
 **제출할 때 남은 일**: 버전 0.5.1 만들기, "새로운 기능" 글([APP_STORE_LISTING.md](APP_STORE_LISTING.md)의 0.5.1 글) 넣기, 빌드 610 고르기, 심사에 내기. 0.5.0이 나오기 전에 바꿔 낸다면 그 글 앞에 0.5.0의 새 기능을 넣습니다.
