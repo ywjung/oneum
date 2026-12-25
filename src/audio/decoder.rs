@@ -788,7 +788,8 @@ pub(crate) fn map_file_error(e: &std::io::Error) -> PlaybackError {
 
 /// Whether the decoder can play the file at all: opens it and decodes its first packet.
 /// For the scanner, to tell apart what a file's header calls by one name: AAC-LC in
-/// stereo plays, HE-AAC and 5.1 AAC do not. `Err` says why not.
+/// stereo plays, HE-AAC and 5.1 AAC do not. `Err` says why not. (HE-AAC that names itself
+/// AAC-LC first, for players that know no more, plays as that: without its treble.)
 pub fn can_play(path: &Path) -> Result<(), PlaybackError> {
     let mut decoder = TrackDecoder::open(path)?;
     let mut first = Vec::new();
