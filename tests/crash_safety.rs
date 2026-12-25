@@ -982,6 +982,7 @@ fn work_with_refusals(seed: u64, refusal: Refusal) -> (usize, usize) {
 
 /// What the listener and the library know of the songs, by their paths: the row
 /// itself (a song whose row is made anew has lost its plays and its date).
+#[cfg(unix)]
 fn known(library: &Library) -> BTreeMap<PathBuf, (TrackId, u8, bool, u32, i64, String)> {
     let row = |t: &Arc<oneum::model::Track>| {
         let title = t.title.clone();
@@ -993,6 +994,7 @@ fn known(library: &Library) -> BTreeMap<PathBuf, (TrackId, u8, bool, u32, i64, S
 }
 
 /// The songs that are not in `now` as they were `before`, and the other way round.
+#[cfg(unix)]
 fn other_rows<T: PartialEq + std::fmt::Debug>(
     now: &BTreeMap<PathBuf, T>,
     before: &BTreeMap<PathBuf, T>,

@@ -306,7 +306,7 @@ To listen with other sound settings through speakers than through headphones or 
 | ⌘U / ⌘I | Up Next / Song Info |
 | ⌘⇧U | VU meter |
 | ⌘E | Equalizer |
-| ⌘+ / ⌘− / ⌘0 | Larger / smaller / actual size (kept for the next start) |
+| ⌘+ / ⌘− / ⌘0 | Larger / smaller / actual size (kept for the next start). Zoomed in, the smallest size of the window grows with it |
 | Return | Play the selected song |
 | ⌘Return / ⌘⇧Return | Play the selected songs next / add them to the end of the queue |
 | ⌘D | Add to or remove from favorites |
