@@ -27,6 +27,7 @@ pub mod resample;
 pub mod room;
 pub mod source;
 pub mod spatial;
+mod tail;
 pub mod upsample;
 
 pub use crossfeed::Crossfeed;

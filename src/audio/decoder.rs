@@ -913,15 +913,17 @@ impl MediaSource for FromOffset {
     }
 }
 
-/// The source with the ID3v2 tags at its start left out, and with true sizes where the
-/// file has others (see [`super::chunks`]). Playback takes a song's tags
+/// The source with the ID3v2 tags at its start left out. Playback takes a song's tags
 /// from the library and never from the demuxer, which would read every frame of a tag
 /// into memory: a crafted tag of a million small frames is hundreds of megabytes there.
+///
+/// What the demuxers of a WAV or AIFF file and of a FLAC file trip over is mended (see
+/// [`super::chunks`] and [`super::tail`]).
 fn after_leading_tags(mut source: Box<dyn MediaSource>) -> Box<dyn MediaSource> {
     use std::io::{Read, Seek, SeekFrom};
     let mut start = 0u64;
+    let mut header = [0u8; 10];
     for _ in 0..MAX_LEADING_TAGS {
-        let mut header = [0u8; 10];
         if source.seek(SeekFrom::Start(start)).is_err() || source.read_exact(&mut header).is_err() {
             break;
         }
@@ -947,7 +949,11 @@ fn after_leading_tags(mut source: Box<dyn MediaSource>) -> Box<dyn MediaSource> 
             start,
         });
     }
-    super::chunks::mended(source)
+    match &header[..4] {
+        b"RIFF" | b"FORM" => super::chunks::mended(source),
+        b"fLaC" => super::tail::cut_off(source),
+        _ => source,
+    }
 }
 
 /// True if what `reader` holds starts like a DSD file. Leaves it at the start.
