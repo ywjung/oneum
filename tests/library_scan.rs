@@ -1901,6 +1901,64 @@ fn files_copied_to_another_folder_take_over_when_the_old_ones_go() {
     assert_eq!(items, [copy.id]);
 }
 
+/// Two copies of one song in the library, each with something done with it, and one of
+/// the file left: another name in the same folder (one copy moved, one deleted), or a
+/// copy in the folder that stays when theirs is taken out of the library. What was done
+/// with both is the song's that is there. (With two that went it was taken for unclear
+/// whose file it was: nothing was handed over, and with the folder both songs' stars,
+/// plays and places in playlists were gone.)
+#[test]
+fn what_was_done_with_two_copies_goes_to_the_one_that_is_left() {
+    for folder_goes in [false, true] {
+        let env = TestEnv::new();
+        let music = env.music();
+        let other = env.dir.path().join("other");
+        write_tagged_wav(&music.join("a/one.wav"), 300, "Song", "Artist", "Album");
+        fs::create_dir_all(music.join("b")).unwrap();
+        fs::copy(music.join("a/one.wav"), music.join("b/two.wav")).unwrap();
+        write_tagged_wav(&music.join("stays.wav"), 400, "Stays", "Artist", "Album");
+        write_tagged_wav(&other.join("else.wav"), 500, "Else", "Artist", "Album");
+        let library = env.open();
+        let root = library.add_folder(&music).unwrap();
+        wait_scan(&library);
+        library.add_folder(&other).unwrap();
+        wait_scan(&library);
+        let at = |path: PathBuf| {
+            let snapshot = library.snapshot();
+            let track = snapshot.tracks.iter().find(|t| t.path == path);
+            track.expect("a song at the path").id
+        };
+        let one = at(music.join("a/one.wav"));
+        let two = at(music.join("b/two.wav"));
+        let playlist = library.create_playlist("Mix").unwrap();
+        library.add_to_playlist(playlist, &[one]).unwrap();
+        library.record_play(one);
+        library.set_rating(&[two], 4).unwrap();
+        library.record_play(two);
+
+        let left = if folder_goes {
+            let left = other.join("three.wav");
+            fs::copy(music.join("a/one.wav"), &left).unwrap();
+            rescan(&library);
+            library.remove_folder(root).unwrap();
+            left
+        } else {
+            let left = music.join("three.wav");
+            fs::rename(music.join("a/one.wav"), &left).unwrap();
+            fs::remove_file(music.join("b/two.wav")).unwrap();
+            rescan(&library);
+            left
+        };
+        let song = library.track(at(left)).unwrap();
+        assert_eq!((song.rating, song.play_count), (4, 2), "{folder_goes}");
+        let items = library.playlist_items(playlist);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].track_id, song.id);
+        assert!(library.missing_tracks().is_empty());
+        assert_eq!(library.snapshot().len(), if folder_goes { 2 } else { 3 });
+    }
+}
+
 /// Another take under the same tags and of the same length (and so of the same size,
 /// as WAV files are) in another music folder: when the folder of the first goes, its
 /// stars and plays do not go over to the other take, whose sound is known to be other.

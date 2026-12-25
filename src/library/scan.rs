@@ -2424,7 +2424,10 @@ fn relink_key(track: &Track) -> RelinkKey {
 
 /// Pairs missing tracks with newly found files. A pair is made only when it is
 /// unambiguous: one missing track and one new file share a key, or — among several —
-/// exactly one of each has the same file name.
+/// exactly one of each has the same file name. Several missing tracks and one new file
+/// are no such doubt where the file says what it is (a title): they were copies of one
+/// song, and what was done with any of them belongs to the one that is there. All are
+/// paired with it then, the one that had its file name first.
 pub(super) fn match_relinks(missing: &[Arc<Track>], new: &[Arc<Track>]) -> Vec<(TrackId, TrackId)> {
     // Per key: (missing tracks, new files).
     type Group<'a> = (Vec<&'a Arc<Track>>, Vec<&'a Arc<Track>>);
@@ -2438,12 +2441,21 @@ pub(super) fn match_relinks(missing: &[Arc<Track>], new: &[Arc<Track>]) -> Vec<(
         }
     }
     let mut pairs = Vec::new();
-    for (gone, found) in groups.into_values() {
+    for (key, (gone, found)) in groups {
         if found.is_empty() {
             continue;
         }
         if gone.len() == 1 && found.len() == 1 {
             pairs.push((gone[0].id, found[0].id));
+            continue;
+        }
+        if let [found] = found[..]
+            && key.title.is_some()
+        {
+            let mut copies = gone;
+            let name = found.path.file_name();
+            copies.sort_by_key(|t| (t.path.file_name() != name, t.id));
+            pairs.extend(copies.iter().map(|copy| (copy.id, found.id)));
             continue;
         }
         for old in &gone {
@@ -3201,11 +3213,19 @@ fn finish_scan(
     let mut found_here: Vec<TrackId> = Vec::new();
     let mut held = SoundsHeld::default();
     if root_present {
-        let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
-        let again = relink_moved(inner, &ids, new_ids, cancel);
-        relinked = again.done.len();
-        missing.retain(|(_, id)| !again.done.contains(id));
-        found_here = again.found_here;
+        // Again for as long as songs find files: of several copies of a song that went
+        // while one came, the first takes that file, and the others are then copies of
+        // a song that is there.
+        loop {
+            let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
+            let again = relink_moved(inner, &ids, new_ids, cancel);
+            relinked += again.done.len();
+            missing.retain(|(_, id)| !again.done.contains(id));
+            found_here.extend(again.found_here);
+            if again.done.is_empty() || missing.is_empty() {
+                break;
+            }
+        }
         let left: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
         held = sounds_held(inner, &left, new_ids, cancel);
     }
@@ -3878,6 +3898,18 @@ mod tests {
         let mut pairs = match_relinks(&missing, &moved);
         pairs.sort();
         assert_eq!(pairs, [(1, 9), (2, 8)]);
+        // Two that went, copies of one song, and one that is there: it is what both were.
+        let one = [track(9, "/m/b/new.mp3", "Song", 100, 5000)];
+        assert_eq!(match_relinks(&missing, &one), [(1, 9), (2, 9)]);
+        let one = [track(9, "/m/b/two.mp3", "Song", 100, 5000)];
+        assert_eq!(match_relinks(&missing, &one), [(2, 9), (1, 9)]);
+        // Not with nothing but their length to say that they were one song.
+        let untitled = [
+            track(1, "/m/a/take 1.wav", "take 1", 100, 5000),
+            track(2, "/m/a/take 2.wav", "take 2", 100, 5000),
+        ];
+        let one = [track(9, "/m/b/take 3.wav", "take 3", 100, 5000)];
+        assert!(match_relinks(&untitled, &one).is_empty());
         // One missing track but two copies of it: ambiguous.
         let copies = [
             track(8, "/m/b/copy1.mp3", "Song", 100, 5000),
