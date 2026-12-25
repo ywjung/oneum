@@ -1692,9 +1692,6 @@ pub const LONGEST_CROSSFADE_MS: u32 = 12_000;
 /// pacer by then, and a length that is not quite what the file says, are far less.
 const HOLD_AHEAD_MS: u64 = 2000;
 
-/// How many milliseconds of a track are still to be heard when `taken` of its frames
-/// have been decoded from frame `begun_at` on, at `speed` times its own speed. `None`
-/// when the track's length is not known.
 /// How much of the end of a track is held back for the track that follows, where
 /// `hold_ms` is asked for: nothing of a DSD track, whose last frames are made with the
 /// next track's first ones.
@@ -1705,6 +1702,9 @@ fn held_of(info: &SourceInfo, hold_ms: u32) -> u32 {
     }
 }
 
+/// How many milliseconds of a track are still to be heard when `taken` of its frames
+/// have been decoded from frame `begun_at` on, at `speed` times its own speed. `None`
+/// when the track's length is not known.
 fn left_ms(info: &SourceInfo, begun_at: u64, taken: u64, speed: f32) -> Option<u64> {
     let left = info
         .total_frames?
