@@ -674,8 +674,9 @@ impl Run {
         let id = self.library.add_folder(path).unwrap();
         wait_scan(&self.library);
         self.roots.insert(id, (path.to_path_buf(), true));
+        // (The new folder was scanned, and no other.)
         self.removed
-            .retain(|file| named_so(file) || sheet_there(file));
+            .retain(|file| !file.starts_with(path) || named_so(file) || sheet_there(file));
     }
 
     /// Whether a file lies in a music folder that is there.
@@ -1670,6 +1671,8 @@ impl Run {
         wait_scan(&self.library);
         let after = Given::of(&self.library);
         self.removed.retain(|file| !file.starts_with(&folder));
+        // (A file that was opened by itself was one of the folder's.)
+        self.loose.retain(|file| !file.starts_with(&folder));
         for (id, was) in &before.tracks {
             if after.tracks.contains_key(id) || was.path.starts_with(&folder) {
                 continue;
