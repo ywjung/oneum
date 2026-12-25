@@ -314,16 +314,116 @@ fn resume_row(conn: &Connection, track: TrackId) -> SqlResult<Option<(i64, i64)>
     .optional()
 }
 
-/// What the listener did with a track, as [`Db::absorb_track`] merges it.
+/// What the listener did with a track, as [`Db::absorb_track`] merges it. (Not how often
+/// it was played: the plays of a row that goes are added, and taken off again.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KeptState {
     favorite: bool,
-    play_count: u32,
     last_played_at: Option<i64>,
     rating: u8,
     added_at: i64,
     /// What the listener corrected of its album details (see `model::Correction`).
     correction: Correction,
+    /// The place left off in it: the position, and when it was saved.
+    resume: Option<(i64, i64)>,
+}
+
+impl KeptState {
+    fn of(conn: &Connection, row: &StoredTrack) -> SqlResult<Self> {
+        Ok(Self {
+            favorite: row.track.favorite,
+            last_played_at: row.track.last_played_at,
+            rating: row.track.rating,
+            added_at: row.track.added_at,
+            correction: row.correction.clone().unwrap_or_default(),
+            resume: resume_row(conn, row.track.id)?,
+        })
+    }
+
+    /// The same once a row with `other` has been taken in. (What was corrected and the
+    /// file says itself is not left out: see `SETTLE_CORRECTIONS_SQL`.)
+    fn with(&self, other: &Self, corrections: bool) -> Self {
+        let resume = match (self.resume, other.resume) {
+            (Some(own), Some(came)) => Some(if came.1 > own.1 { came } else { own }),
+            (own, came) => own.or(came),
+        };
+        Self {
+            favorite: self.favorite || other.favorite,
+            last_played_at: self.last_played_at.max(other.last_played_at),
+            rating: if self.rating == 0 {
+                other.rating
+            } else {
+                self.rating
+            },
+            added_at: self.added_at.min(other.added_at),
+            correction: if corrections && self.correction.is_empty() {
+                other.correction.clone()
+            } else {
+                self.correction.clone()
+            },
+            resume,
+        }
+    }
+
+    /// This state of a row that had `was` before and would have had `now` instead: what
+    /// is as it was then is as in `now`, and what was changed since stays.
+    fn had_it_been(&self, was: &Self, now: &Self) -> Self {
+        fn either<T: Clone + PartialEq>(is: &T, was: &T, now: &T) -> T {
+            if is == was { now } else { is }.clone()
+        }
+        Self {
+            favorite: either(&self.favorite, &was.favorite, &now.favorite),
+            last_played_at: either(
+                &self.last_played_at,
+                &was.last_played_at,
+                &now.last_played_at,
+            ),
+            rating: either(&self.rating, &was.rating, &now.rating),
+            added_at: either(&self.added_at, &was.added_at, &now.added_at),
+            correction: either(&self.correction, &was.correction, &now.correction),
+            resume: either(&self.resume, &was.resume, &now.resume),
+        }
+    }
+}
+
+/// A row that went into another one: what each had, and what the row that stays had
+/// then.
+#[derive(Debug, Clone)]
+struct Merge {
+    keep: TrackId,
+    gone: TrackId,
+    before: KeptState,
+    brought: KeptState,
+    /// What was corrected of the row that went went along.
+    corrections: bool,
+    merged: KeptState,
+}
+
+/// Takes the merge of row `gone` into row `keep` out of `merges` (in the order in which
+/// they were made): those into the same row after it are then as if it had never been
+/// made. Returns what the row had after the last of them, and what it would have had
+/// without that one; `None` where there is no such merge.
+fn unmerge(
+    merges: &mut Vec<Merge>,
+    keep: TrackId,
+    gone: TrackId,
+) -> Option<(KeptState, KeptState)> {
+    let at = merges
+        .iter()
+        .position(|merge| merge.keep == keep && merge.gone == gone)?;
+    let undone = merges.remove(at);
+    let (mut was, mut now) = (undone.merged, undone.before);
+    for later in merges[at..].iter_mut().filter(|later| later.keep == keep) {
+        let before = later.before.had_it_been(&was, &now);
+        let mut merged = before.with(&later.brought, later.corrections);
+        if before.correction == later.before.correction {
+            merged.correction.clone_from(&later.merged.correction);
+        }
+        later.before = before;
+        was = std::mem::replace(&mut later.merged, merged.clone());
+        now = merged;
+    }
+    Some((was, now))
 }
 
 /// What [`Db::follow_folder`] did.
@@ -342,9 +442,6 @@ pub struct AbsorbUndo {
     /// The row that took over, and the one that went.
     pub keep: TrackId,
     pub gone: TrackId,
-    /// The row that took over, before and after.
-    before: KeptState,
-    merged: KeptState,
     /// The plays of the row that went.
     gone_plays: u32,
     /// The rows that named the track that went.
@@ -352,10 +449,6 @@ pub struct AbsorbUndo {
     history: Vec<i64>,
     /// The print of the file that went (with the state of the file it is of).
     print: Option<(i64, u64, [u8; 16])>,
-    /// The place left off in the row that went and in the row that took over, as
-    /// they were (position and when it was saved).
-    gone_resume: Option<(i64, i64)>,
-    keep_resume: Option<(i64, i64)>,
 }
 
 /// A track of a media server on the network, as stored (see `library::remote`).
@@ -611,6 +704,10 @@ pub struct Db {
     /// The database keeps what the listener corrected of songs (`SCHEMA_V10`, `SCHEMA_V11`):
     /// only not one that tests open at an older version.
     corrections_kept: bool,
+    /// The rows that went into others and can be there again (see
+    /// [`Db::absorb_track_undoable`]), in the order in which they went; and those that
+    /// went into the same rows after them, for good.
+    merges: Vec<Merge>,
 }
 
 type SqlResult<T> = rusqlite::Result<T>;
@@ -733,6 +830,7 @@ impl Db {
                 conn,
                 prints_foreign: false,
                 corrections_kept: migrations.len() >= 11,
+                merges: Vec::new(),
             },
             recovered_corrupt_db,
             migrated_from,
@@ -1098,6 +1196,7 @@ impl Db {
         let Some(target) = self.get_track(keep)? else {
             return Ok(None);
         };
+        let states = self.states_before(&target, &source, false)?;
         let tx = self.conn.transaction()?;
         for table in ["playlist_items", "queue", "history"] {
             tx.execute(
@@ -1163,7 +1262,60 @@ impl Db {
             ],
         )?;
         tx.commit()?;
-        self.get_track(keep)
+        // (The song was added when it was: the row of its file has no say in that.)
+        let states = states.map(|(before, brought)| {
+            let added_at = before.added_at;
+            (
+                before,
+                KeptState {
+                    added_at,
+                    ..brought
+                },
+            )
+        });
+        self.merged_into(keep, take, states, true)
+    }
+
+    /// What the two rows of a merge have before it, where a merge into the same row may
+    /// yet be undone (`undoable`: this one).
+    fn states_before(
+        &self,
+        keep: &StoredTrack,
+        gone: &StoredTrack,
+        undoable: bool,
+    ) -> SqlResult<Option<(KeptState, KeptState)>> {
+        if !undoable && !self.merges.iter().any(|m| m.keep == keep.track.id) {
+            return Ok(None);
+        }
+        let of = |row| KeptState::of(&self.conn, row);
+        Ok(Some((of(keep)?, of(gone)?)))
+    }
+
+    /// Row `gone` went into row `keep`, which is returned; `states`: what they had, to be
+    /// noted (see [`Self::states_before`]).
+    fn merged_into(
+        &mut self,
+        keep: TrackId,
+        gone: TrackId,
+        states: Option<(KeptState, KeptState)>,
+        corrections: bool,
+    ) -> SqlResult<Option<StoredTrack>> {
+        let Some(row) = self.get_track(keep)? else {
+            return Ok(None);
+        };
+        if let Some((before, brought)) = states {
+            let merged = KeptState::of(&self.conn, &row)?;
+            self.merges.retain(|merge| merge.gone != gone);
+            self.merges.push(Merge {
+                keep,
+                gone,
+                before,
+                brought,
+                corrections,
+                merged,
+            });
+        }
+        Ok(Some(row))
     }
 
     /// Row `keep` takes over what the listener did with row `gone` (favourite, rating,
@@ -1174,16 +1326,17 @@ impl Db {
     /// the library as another track, which may be the one that is playing. Returns
     /// the row that is kept.
     pub fn absorb_track(&mut self, keep: TrackId, gone: TrackId) -> SqlResult<Option<StoredTrack>> {
-        self.absorb(keep, gone, true)
+        self.absorb(keep, gone, true, false)
     }
 
     /// [`Db::absorb_track`]; `corrections`: whether what was corrected of row `gone` goes
-    /// over with the rest.
+    /// over with the rest; `undoable`: whether it may be undone.
     fn absorb(
         &mut self,
         keep: TrackId,
         gone: TrackId,
         corrections: bool,
+        undoable: bool,
     ) -> SqlResult<Option<StoredTrack>> {
         let Some(source) = self.get_track(gone)? else {
             return Ok(None);
@@ -1191,6 +1344,7 @@ impl Db {
         let Some(target) = self.get_track(keep)? else {
             return Ok(None);
         };
+        let states = self.states_before(&target, &source, undoable)?;
         // (A savepoint: this is done as a part of more, too. See `Db::whole`.)
         let tx = self.conn.savepoint()?;
         for table in ["playlist_items", "queue", "history"] {
@@ -1228,7 +1382,7 @@ impl Db {
             ],
         )?;
         tx.commit()?;
-        self.get_track(keep)
+        self.merged_into(keep, gone, states, corrections)
     }
 
     /// [`Db::absorb_track`], remembering what it changes so that it can be changed
@@ -1292,31 +1446,16 @@ impl Db {
         let playlist_items = ids(&self.conn, "playlist_items")?;
         let history = ids(&self.conn, "history")?;
         let print = self.print_of(gone)?;
-        let (gone_resume, keep_resume) =
-            (resume_row(&self.conn, gone)?, resume_row(&self.conn, keep)?);
-        let state_of = |row: &StoredTrack| KeptState {
-            favorite: row.track.favorite,
-            play_count: row.track.play_count,
-            last_played_at: row.track.last_played_at,
-            rating: row.track.rating,
-            added_at: row.track.added_at,
-            correction: row.correction.clone().unwrap_or_default(),
-        };
-        let before = state_of(&target);
-        let Some(kept) = self.absorb(keep, gone, corrections)? else {
+        let Some(kept) = self.absorb(keep, gone, corrections, true)? else {
             return Ok(None);
         };
         let undo = AbsorbUndo {
             keep,
             gone,
-            before,
-            merged: state_of(&kept),
             gone_plays: source.track.play_count,
             playlist_items,
             history,
             print: print.map(|print| (source.track.mtime_ns, source.track.file_size, print)),
-            gone_resume,
-            keep_resume,
         };
         Ok(Some((kept, undo)))
     }
@@ -1378,6 +1517,15 @@ impl Db {
         if returned.is_none() && folder_gone {
             return Ok(None);
         }
+        // (Noted once it is written.)
+        let mut merges = self.merges.clone();
+        let brought = (merges.iter())
+            .find(|merge| merge.gone == gone)
+            .and_then(|merge| merge.brought.resume);
+        let Some((was, without)) = unmerge(&mut merges, keep, gone) else {
+            return Ok(None);
+        };
+        let is = KeptState::of(&self.conn, &now)?;
         let tx = self.conn.transaction()?;
         let back = match returned {
             Some(returned) => {
@@ -1435,68 +1583,43 @@ impl Db {
                 stmt.execute(params![back, row, keep])?;
             }
         }
-        // Of the row that stays, what the merge made of it goes back to what it was;
-        // what was changed since stays as it is now.
-        let (was, merged, is) = (&undo.before, &undo.merged, &now.track);
+        // Of the row that stays, what the merge made of it goes back to what it was
+        // (with what was merged into it after that one); what was changed since stays as
+        // it is now.
+        let left = is.had_it_been(&was, &without);
         tx.execute(
             "UPDATE tracks SET favorite = ?2, play_count = ?3, last_played_at = ?4, \
              rating = ?5, added_at = ?6 WHERE id = ?1",
             params![
                 keep,
-                if is.favorite == merged.favorite {
-                    was.favorite
-                } else {
-                    is.favorite
-                },
-                is.play_count.saturating_sub(undo.gone_plays),
-                if is.last_played_at == merged.last_played_at {
-                    was.last_played_at
-                } else {
-                    is.last_played_at
-                },
-                if is.rating == merged.rating {
-                    was.rating
-                } else {
-                    is.rating
-                },
-                if is.added_at == merged.added_at {
-                    was.added_at
-                } else {
-                    is.added_at
-                },
+                left.favorite,
+                now.track.play_count.saturating_sub(undo.gone_plays),
+                left.last_played_at,
+                left.rating,
+                left.added_at,
             ],
         )?;
-        // (Likewise what was corrected of it: what the song brought goes back with
-        // it, unless it was corrected again since.)
-        if now.correction.clone().unwrap_or_default() == merged.correction {
-            write_correction(&tx, keep, &was.correction)?;
+        if left.correction != is.correction {
+            write_correction(&tx, keep, &left.correction)?;
+            tx.execute(&SETTLE_CORRECTIONS_SQL, params![keep])?;
         }
         // The place left off in the song is the song's again (a row that came with a
-        // place of its own keeps that one); the row that stays has the one it had,
-        // unless the listener left off in it anew since.
-        if let Some((position_ms, saved_at)) = undo.gone_resume {
+        // place of its own keeps that one).
+        tx.execute(
+            "INSERT OR IGNORE INTO resume_points (track_id, position_ms, saved_at) \
+             SELECT ?1, ?2, ?3 WHERE ?2 IS NOT NULL",
+            params![back, brought.map(|r| r.0), brought.map(|r| r.1)],
+        )?;
+        if left.resume != is.resume {
             tx.execute(
-                "INSERT OR IGNORE INTO resume_points (track_id, position_ms, saved_at) \
-                 VALUES (?1, ?2, ?3)",
-                params![back, position_ms, saved_at],
+                "DELETE FROM resume_points WHERE track_id = ?1",
+                params![keep],
             )?;
-        }
-        let merged_resume = match (undo.gone_resume, undo.keep_resume) {
-            (Some(gone), Some(keep)) => Some(if gone.1 > keep.1 { gone } else { keep }),
-            (gone, keep) => gone.or(keep),
-        };
-        if resume_row(&tx, keep)? == merged_resume && merged_resume != undo.keep_resume {
-            match undo.keep_resume {
-                Some((position_ms, saved_at)) => tx.execute(
-                    "UPDATE resume_points SET position_ms = ?2, saved_at = ?3 \
-                     WHERE track_id = ?1",
-                    params![keep, position_ms, saved_at],
-                )?,
-                None => tx.execute(
-                    "DELETE FROM resume_points WHERE track_id = ?1",
-                    params![keep],
-                )?,
-            };
+            tx.execute(
+                "INSERT INTO resume_points (track_id, position_ms, saved_at) \
+                 SELECT ?1, ?2, ?3 WHERE ?2 IS NOT NULL",
+                params![keep, left.resume.map(|r| r.0), left.resume.map(|r| r.1)],
+            )?;
         }
         // (A row that came is of its own file: a print of it is made when it is due, and
         // it is measured and checked when that is asked for.)
@@ -1527,6 +1650,7 @@ impl Db {
         // nothing was changed.)
         let rows = track_on(&tx, back)?.zip(track_on(&tx, keep)?);
         tx.commit()?;
+        self.merges = merges;
         Ok(rows)
     }
 
@@ -3324,6 +3448,94 @@ mod tests {
             db.get_track(gone).unwrap().unwrap().correction,
             Some(Correction::default())
         );
+    }
+
+    /// Songs that were taken into the same row one after the other, by hand or by a
+    /// scan, taken back in any order: the row has what it would have had without those,
+    /// and the others' hearts, stars, dates, places and corrections stay. (The older of
+    /// two links taken back took away the heart that the newer one had brought.)
+    #[test]
+    fn a_merge_undone_leaves_what_the_other_merges_brought() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&db_path(&dir)).unwrap().db;
+        // What each song has: the row that stays, two linked by hand, one by a scan.
+        let rows = |db: &mut Db, name: String, marked: u32| -> Vec<TrackId> {
+            let tracks: Vec<StoredTrack> = (0..4)
+                .map(|i| sample_track(&format!("/m/{name}/{i}.flac"), None))
+                .collect();
+            let ids = db.upsert_tracks(&tracks).unwrap();
+            for (i, &id) in ids.iter().enumerate() {
+                let at = i as i64;
+                db.conn
+                    .execute(
+                        "UPDATE tracks SET added_at = ?2 WHERE id = ?1",
+                        params![id, 1000 - 10 * (at * 7 % 4)],
+                    )
+                    .unwrap();
+                if marked >> i & 1 == 0 {
+                    continue;
+                }
+                db.set_favorite(&[id], true).unwrap();
+                db.set_rating(&[id], 1 + i as u8).unwrap();
+                db.record_play(id, 5000 + 10 * (at * 7 % 4)).unwrap();
+                db.set_resume_point(id, Some(100_000 + i as u64), 6000 + 10 * (at * 3 % 4))
+                    .unwrap();
+                let album = Some(format!("Album {i}"));
+                let fix = Correction {
+                    album,
+                    ..Correction::default()
+                };
+                db.set_corrections(&[(id, fix)]).unwrap();
+            }
+            ids
+        };
+        let has = |db: &Db, id: TrackId| {
+            let row = db.get_track(id).unwrap().unwrap();
+            let t = &row.track;
+            (
+                (t.favorite, t.rating, t.play_count),
+                (t.last_played_at, t.added_at),
+                db.resume_point(id).unwrap(),
+                row.correction,
+            )
+        };
+        let mut case = 0;
+        for marked in 0..16 {
+            for order in [[1, 2, 3], [1, 3, 2], [3, 1, 2]] {
+                for back in [&[1][..], &[2], &[1, 2], &[2, 1]] {
+                    case += 1;
+                    let (ids, twins) = (
+                        rows(&mut db, format!("{case}"), marked),
+                        rows(&mut db, format!("{case} twin"), marked),
+                    );
+                    let own: Vec<_> = twins.iter().map(|&id| has(&db, id)).collect();
+                    let mut undo = HashMap::new();
+                    for from in order {
+                        if from == 3 {
+                            db.absorb_track(ids[0], ids[from]).unwrap().unwrap();
+                        } else {
+                            let (_, how) = db
+                                .absorb_track_undoable(ids[0], ids[from])
+                                .unwrap()
+                                .unwrap();
+                            undo.insert(from, how);
+                        }
+                        if !back.contains(&from) {
+                            db.absorb_track(twins[0], twins[from]).unwrap().unwrap();
+                        }
+                    }
+                    for from in back {
+                        db.undo_absorb(&undo[from]).unwrap().expect("undone");
+                        assert_eq!(has(&db, ids[*from]), own[*from], "{marked:b} {order:?}");
+                    }
+                    assert_eq!(
+                        has(&db, ids[0]),
+                        has(&db, twins[0]),
+                        "marked {marked:04b}, taken in {order:?}, taken back {back:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// A correction that comes to a row whose file says so itself is none: kept, it
