@@ -3127,11 +3127,17 @@ impl Library {
         if ids.is_empty() {
             return Ok(());
         }
+        let missing_in: HashSet<i64>;
         {
             let mut db = lock(&self.inner.db);
             // (The tracks' lock is not held while the database writes.)
             let tracks: Vec<(TrackId, PathBuf)> = {
                 let state = lock(&self.inner.state);
+                let gone = |id| state.tracks.get(id).filter(|entry| !entry.track.available);
+                missing_in = ids
+                    .iter()
+                    .filter_map(|id| gone(id)?.track.root_id)
+                    .collect();
                 ids.iter()
                     .filter_map(|&id| Some((id, state.tracks.get(&id)?.track.path.clone())))
                     .collect()
@@ -3146,6 +3152,15 @@ impl Library {
         }
         self.inner.reload_playlists();
         self.inner.publish();
+        // The file of a missing song is not passed by, it is not there. A whole scan of
+        // its folder forgets it, where it shows that the folder is not merely away: a
+        // file put under that name later is then a new one. (The folder watcher scans
+        // the one folder that changed, which says nothing of what was removed before.)
+        for root in missing_in {
+            self.inner
+                .scan
+                .request_root(&self.inner.counters, root, None);
+        }
         Ok(())
     }
 

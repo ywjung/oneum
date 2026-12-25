@@ -674,9 +674,16 @@ impl Run {
         let id = self.library.add_folder(path).unwrap();
         wait_scan(&self.library);
         self.roots.insert(id, (path.to_path_buf(), true));
-        // (The new folder was scanned, and no other.)
-        self.removed
-            .retain(|file| !file.starts_with(path) || named_so(file) || sheet_there(file));
+        self.scanned(path);
+    }
+
+    /// After one music folder was scanned as a whole, and no other: what was removed
+    /// from it and is not there is removed no longer (while the folder is there).
+    fn scanned(&mut self, folder: &Path) {
+        let there = self.roots.values().any(|(root, on)| *on && root == folder);
+        self.removed.retain(|file| {
+            !(there && file.starts_with(folder)) || named_so(file) || sheet_there(file)
+        });
     }
 
     /// Whether a file lies in a music folder that is there.
@@ -1545,6 +1552,14 @@ impl Run {
             .filter_map(|id| self.library.track(*id))
             .map(|t| t.path.clone())
             .collect();
+        // (Where a missing song goes, the library looks at its folder again.)
+        let snapshot = self.library.snapshot();
+        let looked_at: Vec<PathBuf> = snapshot
+            .tracks
+            .iter()
+            .filter(|t| ids.contains(&t.id) && !t.available)
+            .filter_map(|t| Some(self.roots.get(&t.root_id?)?.0.clone()))
+            .collect();
         self.told(format!("remove {ids:?} {paths:?}"));
         self.library.remove_tracks(&ids).unwrap();
         // (By name: the library knows a file by the spelling it had when it came.)
@@ -1553,6 +1568,16 @@ impl Run {
         self.removed.extend(paths);
         for id in ids {
             assert!(self.library.track(id).is_none());
+        }
+        if !looked_at.is_empty() {
+            let before = Given::of(&self.library);
+            self.told("  a scan was asked for");
+            wait_scan(&self.library);
+            self.nothing_lost(&before);
+            self.forget_opened_files();
+        }
+        for root in looked_at {
+            self.scanned(&root);
         }
     }
 
@@ -1838,6 +1863,7 @@ fn what_the_listener_gave_goes_to_another_library_and_stays_as_it_was() {
             .map(|t| t.id)
             .collect();
         run.library.remove_tracks(&not_there).unwrap();
+        wait_scan(&run.library);
         run.library.export_data(&file, &[]).unwrap();
         let elsewhere = run.env.dir.path().canonicalize().unwrap().join("elsewhere");
         for (place, renamed) in [(None, false), (Some("same"), false), (Some("other"), true)] {

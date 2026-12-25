@@ -5484,6 +5484,52 @@ fn removed_songs_are_forgotten_with_their_folder_or_their_file() {
     assert_eq!(titles(&library), ["One", "Two Again"]);
 }
 
+/// A song whose file has gone is kept in the list where something was done with it.
+/// Removed from there, it leaves its name to the next file: one that is put under it is
+/// in the library as any other. (The name was remembered as that of a file to be left
+/// out, until a whole scan or the next start came by before the new file did: a song
+/// ripped anew under its old name did not show up at all.) While the folder is away the
+/// file may be there still, and stays removed.
+#[test]
+fn a_missing_song_that_is_removed_leaves_its_name_to_the_next_file() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let folder = music.join("album");
+    fs::create_dir_all(&folder).unwrap();
+    write_tagged_wav(&folder.join("one.wav"), 300, "One", "Artist", "Album");
+    write_tagged_wav(&folder.join("two.wav"), 320, "Two", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    let two = by_title(&library, "Two").id;
+    library.set_favorite(&[two], true).unwrap();
+    // (What the file watcher asks for: a scan of the one folder.)
+    fs::remove_file(folder.join("two.wav")).unwrap();
+    library.debug_rescan_dirs(std::slice::from_ref(&folder));
+    wait_scan(&library);
+    assert!(!library.track(two).unwrap().available);
+    library.remove_tracks(&[two]).unwrap();
+    wait_scan(&library);
+    write_tagged_wav(&folder.join("two.wav"), 500, "Two Again", "Artist", "Album");
+    library.debug_rescan_dirs(std::slice::from_ref(&folder));
+    wait_scan(&library);
+    assert_eq!(titles(&library), ["One", "Two Again"]);
+    assert_eq!(library.removed_count(), 0);
+
+    // The same while the drive with the folder is away.
+    let one = by_title(&library, "One").id;
+    let away = music.with_file_name("away");
+    fs::rename(&music, &away).unwrap();
+    fs::create_dir(&music).unwrap();
+    rescan(&library);
+    assert!(!library.track(one).unwrap().available);
+    library.remove_tracks(&[one]).unwrap();
+    wait_scan(&library);
+    assert_eq!(library.removed_count(), 1);
+    fs::remove_dir(&music).unwrap();
+    fs::rename(&away, &music).unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["Two Again"]);
+}
+
 /// A song removed from the library stays removed while its folder is merely away (a
 /// drive that left its mount point): that its file is not there says as little as it
 /// does of the folder's other songs, which are kept. (It was forgotten as removed, and
