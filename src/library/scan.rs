@@ -3005,6 +3005,7 @@ fn relink_moved(inner: &Inner, missing: &[TrackId], came: &Came, cancel: &Atomic
         |gone, there| file_is_gone(&there.path) || sounds.differ(gone, there),
     ));
     let mut moved: Vec<(TrackId, TrackId)> = Vec::new();
+    let mut albums = HashSet::new();
     for chunk in pairs.chunks(SMALL_CHUNK) {
         let mut db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {
@@ -3016,7 +3017,8 @@ fn relink_moved(inner: &Inner, missing: &[TrackId], came: &Came, cancel: &Atomic
                     super::note_merged(inner, take, keep);
                     let mut state = lock(&inner.state);
                     state.remove(take);
-                    state.insert_stored(row);
+                    // (What was corrected of the one may put the other on its album.)
+                    super::loudness::insert_merged(&mut state, row, &mut albums);
                     relinked.done.insert(keep);
                     if confirmed.contains(&keep) && new.contains(&take) {
                         relinked.found_here.push(keep);
@@ -3028,7 +3030,6 @@ fn relink_moved(inner: &Inner, missing: &[TrackId], came: &Came, cancel: &Atomic
             }
         }
     }
-    let mut albums = HashSet::new();
     for chunk in absorbed.chunks(SMALL_CHUNK) {
         let mut db = lock(&inner.db);
         if cancel.load(Ordering::Relaxed) {

@@ -525,6 +525,48 @@ fn albums_that_a_correction_changes_are_measured_again() {
     assert_eq!(titles.map(|title| gains(&library, title)), before);
 }
 
+/// A song is copied to another place, the copy is put on another album by a correction,
+/// and the first file goes: the song is found again in the copy and takes its
+/// correction over. The gain of the album it left is not its own any more, nor is it
+/// that album's.
+#[test]
+fn a_moved_song_that_comes_to_another_album_has_no_gain_of_the_one_it_left() {
+    let env = TestEnv::new();
+    let music = env.music();
+    for (file, period, title) in [("a/1.wav", 40, "One"), ("a/2.wav", 8, "Two")] {
+        let info = [("INAM", title), ("IART", "Band"), ("IPRD", "First")];
+        write_wav_of(&music.join(file), 3_000, period, &info);
+    }
+    let (library, _) = env.open_scanned();
+    measure(&library);
+    let one = by_title(&library, "One");
+    let [(of_one, album), (of_two, _)] = ["One", "Two"].map(|title| gains(&library, title));
+    assert!(of_one.is_some() && album.is_some());
+
+    let (first, copy) = (music.join("a/1.wav"), music.join("b/1.wav"));
+    let written = fs::metadata(&first).unwrap().modified().unwrap();
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::copy(&first, &copy).unwrap();
+    let opened = fs::File::options().write(true).open(&copy).unwrap();
+    opened.set_modified(written).unwrap();
+    drop(opened);
+    rescan(&library);
+    let snapshot = library.snapshot();
+    let copied = snapshot.tracks.iter().find(|t| t.path == copy).unwrap();
+    let another = Change {
+        album: FieldChange::Set("Second".into()),
+        ..Change::default()
+    };
+    library.correct(&[copied.id], &another).expect("corrected");
+    fs::remove_file(&first).unwrap();
+    rescan(&library);
+
+    let moved = library.track(one.id).expect("the same song");
+    assert_eq!((&moved.path, moved.album.as_str()), (&copy, "Second"));
+    assert_eq!(gains(&library, "One"), (of_one, None));
+    assert_eq!(gains(&library, "Two"), (of_two, None));
+}
+
 /// A copy that is taken out and put back has what was measured and checked of it.
 #[test]
 fn what_was_measured_of_a_copy_comes_back_with_it() {
