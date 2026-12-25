@@ -13,8 +13,8 @@
 mod support;
 
 use oneum::app::settings::{Settings, SmartPlaylist};
-use oneum::library::Library;
 use oneum::library::correct::{Change, FieldChange};
+use oneum::library::{Library, LibraryError};
 use oneum::model::TrackId;
 use oneum::storage::settings::{load_json, save_json_atomic};
 use serde::{Deserialize, Serialize};
@@ -290,11 +290,12 @@ fn found(place: &Place, library: &Library, removed: &BTreeSet<String>) -> Have {
         session: library.kv_read("session").unwrap(),
         ..Have::default()
     };
-    assert_eq!(
-        library.removed_count(),
-        removed.len(),
-        "how many are removed"
-    );
+    // (Their names are not to be had, only how many there are.)
+    if library.removed_count() != removed.len() {
+        have.removed = (0..library.removed_count())
+            .map(|n| format!("removed song {n}"))
+            .collect();
+    }
     for (id, name) in &names {
         let track = library.track(*id).unwrap();
         assert!(track.available, "{name} is there");
@@ -438,7 +439,12 @@ fn next_deed(dice: &mut Dice, have: &Have, files: usize, last_play: Option<&Stri
 }
 
 /// Does it with the library. The lists are found by their names, which are all others.
-fn carry_out(deed: &Deed, place: &Place, library: &Library, have: &Have) {
+fn carry_out(
+    deed: &Deed,
+    place: &Place,
+    library: &Library,
+    have: &Have,
+) -> Result<(), LibraryError> {
     let known = ids(library);
     let of = |names: &[String]| names.iter().map(|name| known[name]).collect::<Vec<_>>();
     let list = |at: usize| {
@@ -459,11 +465,11 @@ fn carry_out(deed: &Deed, place: &Place, library: &Library, have: &Have) {
             library.rescan();
             assert!(library.wait_for_scan(TIMEOUT));
         }
-        Deed::Rate(names, rating) => library.set_rating(&of(names), *rating).unwrap(),
-        Deed::Favorite(names, favorite) => library.set_favorite(&of(names), *favorite).unwrap(),
-        Deed::Play(name, at) => library.try_record_play(known[name], *at).unwrap(),
-        Deed::Listened(name, ms) => library.try_record_listened(known[name], *ms).unwrap(),
-        Deed::Resume(name, at) => library.try_set_resume_point(known[name], *at, 5).unwrap(),
+        Deed::Rate(names, rating) => library.set_rating(&of(names), *rating)?,
+        Deed::Favorite(names, favorite) => library.set_favorite(&of(names), *favorite)?,
+        Deed::Play(name, at) => library.try_record_play(known[name], *at)?,
+        Deed::Listened(name, ms) => library.try_record_listened(known[name], *ms)?,
+        Deed::Resume(name, at) => library.try_set_resume_point(known[name], *at, 5)?,
         Deed::Correct(names, title) => {
             let change = Change {
                 title: match title {
@@ -472,49 +478,43 @@ fn carry_out(deed: &Deed, place: &Place, library: &Library, have: &Have) {
                 },
                 ..Change::default()
             };
-            library.correct(&of(names), &change).unwrap();
+            library.correct(&of(names), &change)?;
         }
         Deed::NewList(name, songs) => {
-            library.create_playlist_with(name, &of(songs)).unwrap();
+            library.create_playlist_with(name, &of(songs))?;
         }
-        Deed::RenameList(at, name) => library.rename_playlist(list(*at), name).unwrap(),
-        Deed::DeleteList(at) => library.delete_playlist(list(*at)).unwrap(),
-        Deed::AddTo(at, songs) => library.add_to_playlist(list(*at), &of(songs)).unwrap(),
+        Deed::RenameList(at, name) => library.rename_playlist(list(*at), name)?,
+        Deed::DeleteList(at) => library.delete_playlist(list(*at))?,
+        Deed::AddTo(at, songs) => library.add_to_playlist(list(*at), &of(songs))?,
         Deed::Replace(at, songs) => {
-            library
-                .replace_playlist_items(list(*at), &of(songs))
-                .unwrap();
+            library.replace_playlist_items(list(*at), &of(songs))?;
         }
         Deed::TakeFrom(at, places) => {
             let id = list(*at);
-            library
-                .remove_playlist_items(id, &items(id, places))
-                .unwrap();
+            library.remove_playlist_items(id, &items(id, places))?;
         }
         Deed::Move(at, places, to) => {
             let id = list(*at);
-            library
-                .move_playlist_items(id, &items(id, places), *to)
-                .unwrap();
+            library.move_playlist_items(id, &items(id, places), *to)?;
         }
         Deed::Session(queue, value) => {
             let queue: Option<Vec<(u64, TrackId)>> =
                 queue.as_ref().map(|songs| (1..).zip(of(songs)).collect());
-            assert!(library.save_session(queue.as_deref(), &[("session", value)]));
+            if !library.save_session(queue.as_deref(), &[("session", value)]) {
+                return Err(std::io::Error::other("not saved").into());
+            }
         }
-        Deed::Remove(names) => library.remove_tracks(&of(names)).unwrap(),
+        Deed::Remove(names) => library.remove_tracks(&of(names))?,
         Deed::RestoreRemoved => {
             library.restore_removed();
             assert!(library.wait_for_scan(TIMEOUT));
         }
-        Deed::Settings(n) => save_json_atomic(&place.settings(), &settings_of(*n)).unwrap(),
+        Deed::Settings(n) => save_json_atomic(&place.settings(), &settings_of(*n))?,
         Deed::Export => {
-            library.export_data(&place.exported(), &[]).unwrap();
+            library.export_data(&place.exported(), &[])?;
         }
         Deed::ExportList(at) => {
-            library
-                .export_m3u8(list(*at), &place.exported_list())
-                .unwrap();
+            library.export_m3u8(list(*at), &place.exported_list())?;
         }
         Deed::Rescan => {
             library.rescan();
@@ -526,6 +526,7 @@ fn carry_out(deed: &Deed, place: &Place, library: &Library, have: &Have) {
             }
         }
     }
+    Ok(())
 }
 
 /// The process that is killed (see the head of this file). Not a test by itself.
@@ -551,7 +552,7 @@ fn worker() {
     loop {
         let deed = next_deed(&mut dice, &have, files, last_play.as_ref());
         tell(serde_json::to_string(&deed).unwrap());
-        carry_out(&deed, &place, &library, &have);
+        carry_out(&deed, &place, &library, &have).unwrap();
         tell("done".to_string());
         match &deed {
             Deed::NewFile(_) => files += 1,
@@ -762,4 +763,122 @@ fn cover(library: &Library, art: &str) -> oneum::library::ArtImage {
         assert!(std::time::Instant::now() < until, "no cover {art}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Makes writes to some of the tables fail, as a full disk or a damaged page does:
+/// some of the kinds of write, to every row or to some, with what was written in the
+/// transaction before taken back by SQLite itself or not.
+fn refuse_writes(dice: &mut Dice, db: &rusqlite::Connection) -> Vec<String> {
+    let mut tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap();
+    let tables: Vec<String> = tables
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut made = Vec::new();
+    // (Most writes go to a few of the tables; now and then all of them refuse.)
+    let count = match dice.below(4) {
+        0 => tables.len(),
+        few => 4 * few,
+    };
+    for n in 0..count {
+        let table = &tables[dice.below(tables.len())];
+        let (kind, row) = [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")][dice.below(3)];
+        let which = ["1", "1", "ROW.rowid % 2 = 0", "ROW.rowid % 3 = 0"][dice.below(4)];
+        let how = ["ABORT", "ROLLBACK", "FAIL"][dice.below(3)];
+        let which = which.replace("ROW", row);
+        made.push(format!("{kind} of {table} where {which}: {how}"));
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse_{n} BEFORE {kind} ON {table} WHEN {which} \
+             BEGIN SELECT RAISE({how}, 'the disk is full'); END"
+        ))
+        .unwrap();
+    }
+    made
+}
+
+fn allow_writes(db: &rusqlite::Connection) {
+    for n in 0..60 {
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS refuse_{n}"))
+            .unwrap();
+    }
+}
+
+/// A write that the database refuses, in whatever part of whatever is done, is told,
+/// and then nothing has changed: not in what is shown and not in what is there at the
+/// next start.
+#[test]
+fn what_the_database_refuses_is_told_and_changes_nothing() {
+    let (mut told, mut done) = (0, 0);
+    for seed in seeds(1) {
+        let mut dice = Dice::new(seed);
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place(dir.path().join("one"));
+        let copy = Place(dir.path().join("two"));
+        for folder in ["music", "data", "cache", "out"] {
+            std::fs::create_dir_all(place.0.join(folder)).unwrap();
+            std::fs::create_dir_all(copy.0.join(folder)).unwrap();
+        }
+        let mut have = Have::default();
+        for name in 0..4 {
+            place.new_file(&name.to_string());
+            have.songs.insert(name.to_string(), Song::default());
+        }
+        let (library, _) = place.open();
+        library.add_folder(&place.music()).unwrap();
+        assert!(library.wait_for_scan(TIMEOUT));
+        let db = rusqlite::Connection::open(place.0.join("data/library.db")).unwrap();
+        db.busy_timeout(TIMEOUT).unwrap();
+        let mut files = 4;
+        let mut last_play = None;
+        for step in 0..40 {
+            let deed = next_deed(&mut dice, &have, files, last_play.as_ref());
+            let refused = match dice.below(3) {
+                0 => Vec::new(),
+                _ => refuse_writes(&mut dice, &db),
+            };
+            let result = carry_out(&deed, &place, &library, &have);
+            allow_writes(&db);
+            let at = || format!("seed {seed}, step {step}: {deed:?}, {refused:?}: {result:?}");
+            assert!(result.is_ok() || !refused.is_empty(), "{}", at());
+            if matches!(deed, Deed::NewFile(_) | Deed::RestoreRemoved | Deed::Rescan) {
+                // (Nobody is told of these: the next scan does what this one could not.)
+                library.rescan();
+                assert!(library.wait_for_scan(TIMEOUT));
+            }
+            if result.is_ok() {
+                match &deed {
+                    Deed::NewFile(_) => files += 1,
+                    Deed::Play(name, _) => last_play = Some(name.clone()),
+                    Deed::Remove(_) => last_play = None,
+                    _ => {}
+                }
+                have = have.after(&deed);
+                done += 1;
+            } else {
+                if matches!(deed, Deed::Play(..)) {
+                    last_play = None;
+                }
+                told += 1;
+            }
+            let shown = difference(&found(&place, &library, &have.removed), &sorted(&have));
+            assert!(shown.is_empty(), "{}: shown {shown}", at());
+            // The next start.
+            let next = copy.0.join("data/library.db");
+            for file in files_below(&copy.0.join("data")) {
+                std::fs::remove_file(file).unwrap();
+            }
+            if have.settings > 0 {
+                std::fs::copy(place.settings(), copy.settings()).unwrap();
+            }
+            db.execute("VACUUM INTO ?1", [next.to_str().unwrap()])
+                .unwrap();
+            let (again, _) = copy.open();
+            let kept = difference(&found(&copy, &again, &have.removed), &sorted(&have));
+            assert!(kept.is_empty(), "{}: kept {kept}", at());
+        }
+    }
+    eprintln!("{told} refused and told, {done} done");
 }

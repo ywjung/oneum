@@ -5226,6 +5226,45 @@ fn removed_songs_can_all_be_brought_back() {
     assert_eq!(library.removed_count(), 0);
 }
 
+/// A song that was brought back while the list of removed ones could not be written is
+/// in the library, and nothing else: not counted as removed after the next start, and
+/// what changes in its file is seen.
+#[test]
+fn a_song_brought_back_on_a_full_disk_is_not_removed_at_the_next_start() {
+    let env = TestEnv::new();
+    let file = env.music().join("one.wav");
+    write_tagged_wav(&file, 300, "One", "Artist", "Album");
+    write_tagged_wav(&env.music().join("two.wav"), 320, "Two", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    library
+        .remove_tracks(&[by_title(&library, "One").id])
+        .unwrap();
+    let other = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON removed_files \
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .unwrap();
+    library.restore_removed();
+    wait_scan(&library);
+    assert_eq!(titles(&library), ["One", "Two"]);
+    library.shutdown();
+    other.execute_batch("DROP TRIGGER refuse").unwrap();
+
+    let library = env.open();
+    assert_eq!(library.removed_count(), 0);
+    write_tagged_wav(&file, 300, "One, renamed", "Artist", "Album");
+    rescan(&library);
+    assert_eq!(titles(&library), ["One, renamed", "Two"]);
+    library.shutdown();
+    // Put right for good, not at every start.
+    let listed: i64 = other
+        .query_row("SELECT COUNT(*) FROM removed_files", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(listed, 0);
+}
+
 /// What was removed is forgotten with its folder (added again, the folder is taken in
 /// whole), and when the file itself is gone: a file that turns up under that name
 /// later is a new one.

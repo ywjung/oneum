@@ -1404,7 +1404,8 @@ impl Inner {
             return;
         }
         if let Err(err) = lock(&self.db).forget_removed_files(&forgotten) {
-            // They are off the list for this run; the next run has them on it again.
+            // They are off the list for this run; the next run has those on it again
+            // whose songs were not taken in until then (see `open_with_home`).
             tracing::warn!(%err, "the list of removed files could not be written");
         }
     }
@@ -2270,7 +2271,7 @@ impl Library {
             .and_then(|json| serde_json::from_str::<Vec<(String, SheetRecord)>>(&json).ok())
             .map(|records| records.into_iter().collect())
             .unwrap_or_default();
-        let removed: HashSet<PathBuf> = db
+        let mut removed: HashSet<PathBuf> = db
             .removed_files()
             .unwrap_or_else(|err| {
                 tracing::warn!(%err, "could not read the list of removed files");
@@ -2278,6 +2279,19 @@ impl Library {
             })
             .into_iter()
             .collect();
+        // A song that is in the library is not removed from it: its file was taken in
+        // again while the list could not be written (see `forget_removed`). Left on the
+        // list it would be counted as removed, and no scan would write what changes in
+        // its file.
+        let back: Vec<PathBuf> = match removed.is_empty() {
+            true => Vec::new(),
+            false => (state.tracks.values())
+                .filter_map(|entry| removed.take(&entry.track.path))
+                .collect(),
+        };
+        if let Err(err) = db.forget_removed_files(&back) {
+            tracing::warn!(%err, "the list of removed files could not be put right");
+        }
         let recent_plays = db.recent_plays(RECENT_PLAYS_KEPT).unwrap_or_else(|err| {
             tracing::warn!(%err, "could not read play history");
             Vec::new()
