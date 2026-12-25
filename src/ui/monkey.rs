@@ -97,7 +97,19 @@ struct Control {
 
 /// What panicked anywhere in the process (threads of the app catch their panics and go
 /// on, which is right for a listener and would hide them here).
-static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Each with the name of its thread.
+static PANICS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// What panicked since this was asked last, but for the thread of another test in this
+/// file: that one has failed by it already, and failed every test after it as well when
+/// it was told to them.
+fn panicked() -> Vec<(String, String)> {
+    let thread = std::thread::current();
+    let own = thread.name().unwrap_or("?");
+    let mut panics = std::mem::take(&mut *PANICS.lock().unwrap_or_else(|e| e.into_inner()));
+    panics.retain(|(name, _)| name == own || !name.starts_with("ui::monkey::"));
+    panics
+}
 
 fn watch_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -108,7 +120,7 @@ fn watch_panics() {
             PANICS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(format!("[{}] {info}", thread.name().unwrap_or("?")));
+                .push((thread.name().unwrap_or("?").into(), info.to_string()));
             before(info);
         }));
     });
@@ -192,6 +204,11 @@ struct Monkey {
     mood_left: usize,
     /// What is written on the screen, and where: a row of a list is no control.
     written: Vec<(Pos2, String)>,
+    /// Those words of it of which nothing is cut off.
+    whole: Vec<String>,
+    /// Whether the window is laid out as on Windows, wherever the test runs: the menus
+    /// are in it, and lines are higher.
+    as_windows: bool,
     /// A server that plays and one that keeps files, both of the test.
     media: net_support::FakeServer,
     files: net_support::HttpServer,
@@ -238,6 +255,8 @@ impl Monkey {
             mood_left: 0,
             least: vec2(760.0, 480.0),
             written: Vec::new(),
+            whole: Vec::new(),
+            as_windows: !phone && seed.is_multiple_of(2),
             media: media_server(),
             files: file_server(),
         };
@@ -264,12 +283,18 @@ impl Monkey {
             app.phone_mode = true;
             theme::install(&self.ctx, true);
         }
+        if self.as_windows {
+            app.window_menu = true;
+        }
         self.app = Some(app);
         self.device = Some(device);
         self.controls.clear();
         self.time = 1.0;
         self.say(format!("start in {lang:?}"));
         self.passes(3);
+        if self.as_windows {
+            self.raise_lines(1.33);
+        }
     }
 
     fn app(&mut self) -> &mut OneumApp {
@@ -293,6 +318,21 @@ impl Monkey {
             eprintln!("  {line}");
         }
         panic!("{what}");
+    }
+
+    /// Makes every line this many times as high as its letters are large, where they are
+    /// not that high already. (The letters grow with them.)
+    fn raise_lines(&mut self, to: f32) {
+        let font = egui::FontId::proportional(100.0);
+        let now = self.ctx.fonts_mut(|fonts| fonts.row_height(&font)) / 100.0;
+        let mut fonts = self.ctx.fonts(|fonts| fonts.definitions().clone());
+        for data in fonts.font_data.values_mut() {
+            Arc::make_mut(data).tweak.scale *= (to / now).max(1.0);
+        }
+        self.ctx.set_fonts(fonts);
+        self.passes(2);
+        let now = self.ctx.fonts_mut(|fonts| fonts.row_height(&font)) / 100.0;
+        assert!(now > to - 0.02, "{now}");
     }
 
     fn screen(&self) -> Rect {
@@ -352,6 +392,7 @@ impl Monkey {
             let update = output.platform_output.accesskit_update.take();
             self.look(update);
             self.written.clear();
+            self.whole.clear();
             let mut lines: Vec<Line> = Vec::new();
             for shape in &output.shapes {
                 let seen = shape.clip_rect.intersect(self.screen());
@@ -395,7 +436,7 @@ impl Monkey {
                 _ => {}
             }
         }
-        let panics = std::mem::take(&mut *PANICS.lock().unwrap_or_else(|e| e.into_inner()));
+        let panics = panicked();
         if !panics.is_empty() {
             self.fail(&format!("panicked: {panics:#?}"));
         }
@@ -588,6 +629,9 @@ impl Monkey {
                 let at = text.visual_bounding_rect().intersect(seen);
                 if at.width() > 3.0 && at.height() > 3.0 {
                     let start: String = written.chars().take(24).collect();
+                    if seen.contains_rect(text.visual_bounding_rect()) {
+                        self.whole.push(start.clone());
+                    }
                     self.written.push((at.center(), start));
                 }
                 for nonsense in [
@@ -1999,7 +2043,9 @@ fn an_open_window_is_in_place_when_the_screen_has_changed() {
 }
 
 /// The page of an album shows songs of it in the smallest window too, with the meters
-/// on and as high as they can be made, and with a panel beside it.
+/// on and as high as they can be made, and with a panel beside it: also where the menus
+/// are in the window, and with letters whose lines are as high as those of Windows (a
+/// third higher than the letters are; on a Mac it is a sixth).
 #[test]
 fn an_album_shows_its_songs_in_a_low_window() {
     let (_dir, mut monkey) = at_rest(false);
@@ -2013,14 +2059,26 @@ fn an_album_shows_its_songs_in_a_low_window() {
         .map(|&at| snapshot.tracks[at as usize].title.to_string())
         .collect();
     assert!(titles.len() > 1, "{titles:?}");
-    // (Beside a panel the buttons take two lines.)
-    for (panel, least) in [(RightPanel::Hidden, 2), (RightPanel::Queue, 1)] {
-        monkey.app().settings.right_panel = panel;
-        monkey.app().go(Nav::Album(album.key));
-        monkey.settle();
-        let shown = |(_, words): &&(Pos2, String)| titles.contains(words);
-        let rows = monkey.written.iter().filter(shown).count();
-        assert!(rows >= least, "{rows} of {titles:?}");
+    for high in [false, true] {
+        if high {
+            monkey.raise_lines(1.33);
+        }
+        for menu in [false, true] {
+            monkey.app().window_menu = menu;
+            // (Beside a panel the buttons take two lines.)
+            for (panel, least) in [(RightPanel::Hidden, 2), (RightPanel::Queue, 1)] {
+                monkey.app().settings.right_panel = panel;
+                monkey.app().go(Nav::Album(album.key));
+                monkey.settle();
+                let rows = (monkey.whole.iter())
+                    .filter(|words| titles.contains(words))
+                    .count();
+                assert!(
+                    rows >= least,
+                    "{rows} of {titles:?}, {panel:?}, menu {menu}, high {high}"
+                );
+            }
+        }
     }
 }
 

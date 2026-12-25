@@ -28,6 +28,9 @@ struct TableOptions {
     natural_order: bool,
     /// Row positions are playlist positions (false while a search filters the rows).
     reorderable: bool,
+    /// How many songs there are and how long they play stands above the list, and there
+    /// is no height to say it under the list again.
+    told_above: bool,
 }
 
 /// What the "listen again" view shows: ways back into the library that do not start
@@ -1465,25 +1468,30 @@ impl OneumApp {
         let accent = theme::accent(ui.visuals().dark_mode);
         let dim = theme::dim(ui);
 
-        // Footer first so the table can use the remaining height.
-        egui::Panel::bottom(("list-footer", nav.clone()))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let mut text = format!(
-                        "{} · {}",
-                        this.lang.song_count(state.rows.len()),
-                        this.lang.total_time(state.total_ms)
-                    );
-                    if state.selection.len() > 1 {
-                        text = format!(
-                            "{} · {text}",
-                            this.lang.selected_count(state.selection.len())
+        // Footer first so the table can use the remaining height. (Told above the list
+        // is what all of it is, not what a search left of it or what is selected.)
+        let told =
+            options.told_above && state.query.trim().is_empty() && state.selection.len() <= 1;
+        if !told {
+            egui::Panel::bottom(("list-footer", nav.clone()))
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut text = format!(
+                            "{} · {}",
+                            this.lang.song_count(state.rows.len()),
+                            this.lang.total_time(state.total_ms)
                         );
-                    }
-                    ui.label(RichText::new(text).small().color(dim));
+                        if state.selection.len() > 1 {
+                            text = format!(
+                                "{} · {text}",
+                                this.lang.selected_count(state.selection.len())
+                            );
+                        }
+                        ui.label(RichText::new(text).small().color(dim));
+                    });
                 });
-            });
+        }
 
         let ListState {
             rows,
@@ -2180,7 +2188,11 @@ impl OneumApp {
             return;
         };
         let dim = theme::dim(ui);
-        ui.add_space(6.0);
+        // (In a low window, above the meters, a cover of the usual size left no room for
+        // a single song. Under menus in the window, those of Windows, there was none for
+        // the space around it either, nor for the line under the list.)
+        let low = ui.available_height() < 346.0;
+        ui.add_space(if low { 2.0 } else { 6.0 });
         let buttons = |ui: &mut Ui, actions: &mut Vec<Action>| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             let tracks = || {
@@ -2205,9 +2217,6 @@ impl OneumApp {
         // (Beside a panel in a small window there is no room for them next to the
         // cover: the last of them ended out of sight. Under it they are then.)
         let below = ui.available_width() < 520.0;
-        // (In a low window, above the meters, a cover of the usual size left no room for
-        // a single song.)
-        let low = ui.available_height() < 340.0;
         ui.horizontal(|ui| {
             let side = if low { 56.0 } else { 132.0 };
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
@@ -2266,14 +2275,15 @@ impl OneumApp {
             });
         });
         if below {
-            ui.add_space(6.0);
+            ui.add_space(if low { 0.0 } else { 6.0 });
             ui.horizontal_wrapped(|ui| buttons(ui, actions));
         }
-        ui.add_space(8.0);
+        ui.add_space(if low { 2.0 } else { 8.0 });
         let options = TableOptions {
             track_no: true,
             hide_album: true,
             natural_order: true,
+            told_above: low,
             ..Default::default()
         };
         self.track_list(ui, nav, options, actions);
