@@ -1652,6 +1652,34 @@ fn a_file_opened_by_itself_and_moved_into_a_music_folder_keeps_its_plays() {
     assert!(found[0].favorite);
 }
 
+/// The same where the music folder has had a copy of the song for long: the file that
+/// has just come is the one that was moved, as for a file moved between music folders.
+/// Taken for one of two that could be it, the song was gone with all that was done with
+/// it.
+#[test]
+fn a_file_opened_by_itself_and_moved_beside_an_older_copy_keeps_its_plays() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let downloads = music.parent().unwrap().join("downloads");
+    write_tagged_wav(&music.join("old.wav"), 900, "Song X", "Artist", "Album");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::copy(music.join("old.wav"), downloads.join("x.wav")).unwrap();
+    write_tagged_wav(&downloads.join("y.wav"), 700, "Song Y", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    let opened = library.import_files(&[downloads.join("x.wav")])[0];
+    library.record_play(opened);
+    library.record_play(opened);
+    library.debug_forget_recently_added();
+
+    fs::rename(downloads.join("x.wav"), music.join("new.wav")).unwrap();
+    rescan(&library);
+    let song = library.track(opened).expect("the song is still there");
+    assert_eq!(song.path, music.join("new.wav"));
+    assert!(song.available);
+    assert_eq!(song.play_count, 2);
+    assert_eq!(library.snapshot().len(), 2, "it, and the older copy");
+}
+
 /// A folder renamed only in the case of its letters, on a disk that does not tell the
 /// cases apart: the files answer to both spellings, the walk meets them under the new
 /// one. Each stays one song, with what the listener did with it. (Where the disk does

@@ -3582,61 +3582,21 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
 ///
 /// Whatever its folder shows: the file moved may have been the last one in it (the
 /// folder lists nothing now, and the song would be kept, see `lists_something`), or
-/// its folder may have been moved whole. As for a music folder's songs, of which a
-/// plain copy elsewhere takes over what was done with the one that went
-/// (`relink_moved`), whether its folder is known to be there or not.
+/// its folder may have been moved whole. It is looked for as a music folder's songs are
+/// (`relink_moved`): among the files that have just come first, and only then among
+/// those that have been there for long. (Looked for among all of them at once, a file
+/// moved to where an older copy of it lay was in doubt between the two, and went with
+/// all that was done with it.)
 fn hand_loose_to_copies(
     inner: &Inner,
     gone: Vec<(TrackId, bool)>,
     cancel: &AtomicBool,
 ) -> Vec<(TrackId, bool)> {
-    let deleted: HashSet<TrackId> = gone.iter().map(|(id, _)| *id).collect();
-    if deleted.is_empty() {
+    if gone.is_empty() {
         return gone;
     }
-    let (leaving, staying) = {
-        let state = lock(&inner.state);
-        let leaving: Vec<Arc<Track>> = deleted
-            .iter()
-            .filter_map(|id| state.tracks.get(id).map(super::Entry::as_file))
-            .collect();
-        let staying: Vec<Arc<Track>> = state
-            .tracks
-            .values()
-            .map(super::Entry::as_file)
-            .filter(|track| track.available && !deleted.contains(&track.id))
-            .collect();
-        (leaving, staying)
-    };
-    let mut handed = HashSet::new();
-    let sounds = SoundCheck::new(inner, cancel);
-    // (Not to a copy that is gone itself, whatever the library still says of it.)
-    let pairs = match_relinks_unless(&leaving, &staying, |left, there| {
-        file_is_gone(&there.path) || sounds.differ(left, there)
-    });
-    sounds.keep_made(&[]);
-    let mut albums = HashSet::new();
-    for (left, keep) in pairs {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let mut db = lock(&inner.db);
-        match db.absorb_track(keep, left) {
-            Ok(Some(row)) => {
-                super::note_merged(inner, left, keep);
-                let mut state = lock(&inner.state);
-                let gone = state.remove(left);
-                let now = super::loudness::insert_merged(&mut state, row, &mut albums);
-                if let Some(gone) = gone {
-                    state.album_moved(gone.album_key, now);
-                }
-                handed.insert(left);
-            }
-            Ok(None) => {}
-            Err(err) => tracing::warn!(%err, "could not hand an opened file over to its copy"),
-        }
-    }
-    inner.forget_albums(&albums);
+    let ids: Vec<TrackId> = gone.iter().map(|(id, _)| *id).collect();
+    let handed = relink_all_moved(inner, &ids, &[], cancel).done;
     gone.into_iter()
         .filter(|(id, _)| !handed.contains(id))
         .collect()
