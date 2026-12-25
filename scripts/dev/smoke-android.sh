@@ -116,6 +116,9 @@ keyboard_away() { [ "$($ADB shell dumpsys input_method | grep -c 'mInputShown=tr
 echo "== generating test library"
 scripts/dev/gen-test-library.sh "$MUSIC" >/dev/null
 echo "== building and installing afresh"
+# (Without debug information: with it the app's library is close to 700 MB, and an
+# emulator with 1 GB free has no room to unpack it.)
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 APK=$(scripts/android-build.sh --automation | tail -1)
 $ADB shell am force-stop $PKG >/dev/null 2>&1 || true
 $ADB uninstall $PKG >/dev/null 2>&1 || true
