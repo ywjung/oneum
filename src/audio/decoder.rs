@@ -424,6 +424,28 @@ fn frames_sought_in(format: &dyn FormatReader, params: &AudioCodecParameters) ->
 /// no more than a few seconds in.
 const READ_TO_SECONDS: u64 = 30;
 
+/// A place no further in than this many frames is read to from the beginning, where
+/// the reader is there: that takes no longer than going to it. No frame of a FLAC file
+/// is longer.
+const NEAR_THE_START: u64 = 65_536;
+
+/// Whether a reader that was told to go to a place says that there is none.
+///
+/// The reader of FLAC files says "end of file" where it means that. It looks for the
+/// place by halves: it goes to the middle of the stretch the place is in and on to the
+/// next frame from there, until 16 kilobytes are left. Where the middle is in the
+/// file's last frame, or in what follows it (tags, zeros), no frame comes after it, and
+/// it gives up, though the place is before that middle or in that frame. So it does
+/// for every place in the last frame of a file whose frames are larger than half of
+/// that (music in high resolution), and for all of a file of a frame or two.
+fn found_nothing(error: &SymError) -> bool {
+    match error {
+        SymError::SeekError(SeekErrorKind::OutOfRange) => true,
+        SymError::IoError(e) => e.kind() == std::io::ErrorKind::UnexpectedEof,
+        _ => false,
+    }
+}
+
 /// The most times a reader is asked for an earlier place after it stopped later
 /// than the place it was asked for (see [`MediaDecoder::ask_earlier`]). Each time is
 /// twice as far back as the one before, from a second on: that is back to the
@@ -1477,6 +1499,14 @@ impl MediaDecoder {
                 Passed::Failed(error) => return self.could_not_seek(error),
             }
         };
+        // A place in the first moments is come to by reading on from the beginning,
+        // where the reader still is. (There may be no other way: see
+        // `found_nothing` for a FLAC file of one frame or two. The readers of Ogg
+        // files find every place.)
+        if self.at_start && !self.ogg && in_stream < NEAR_THE_START {
+            self.drop_until = Some(frame);
+            return Ok(());
+        }
         let mut answer = self.ask(time);
         // A reader that went to the place, or before it, is done: the rest is read up
         // to the frame below. One that did not is asked for places before it, where
@@ -1583,7 +1613,9 @@ impl MediaDecoder {
     /// an entry in the index), it goes to the right cluster, takes the cluster's time
     /// for zero, passes over every block of it as lying before the place, and stops
     /// at the first block of the cluster after it; in the last cluster it comes to
-    /// the end of the file and finds nothing.
+    /// the end of the file and finds nothing. The reader of FLAC files finds nothing
+    /// near the end either (see [`found_nothing`]), and does not always know where
+    /// that is: asked for a place a little before, it does find it.
     fn came_late(
         &self,
         answer: &symphonia::core::errors::Result<SeekedTo>,
@@ -1594,6 +1626,9 @@ impl MediaDecoder {
             Ok(sought) => sought.actual_ts.get() > time && !self.behind_ahead(sought),
             Err(SymError::SeekError(SeekErrorKind::OutOfRange)) => {
                 self.stream_frames.is_some_and(|length| in_stream < length)
+            }
+            Err(error) if found_nothing(error) => {
+                self.stream_frames.is_none_or(|length| in_stream < length)
             }
             Err(_) => false,
         }
@@ -1665,7 +1700,8 @@ impl MediaDecoder {
                     match self.ask(earlier) {
                         Ok(sought) if sought.actual_ts.get() <= time => return Ok(sought),
                         Ok(sought) if self.moves() == before => return Ok(sought),
-                        Ok(_) | Err(SymError::SeekError(SeekErrorKind::OutOfRange)) => goes = true,
+                        Ok(_) => goes = true,
+                        Err(error) if found_nothing(&error) => goes = true,
                         Err(error) => return Err(error),
                     }
                 }
@@ -1680,7 +1716,7 @@ impl MediaDecoder {
             match &last {
                 Ok(sought) if sought.actual_ts.get() <= time => return last,
                 Ok(_) => stopped = Some(earlier),
-                Err(SymError::SeekError(SeekErrorKind::OutOfRange)) => {
+                Err(error) if found_nothing(error) => {
                     let far_back = back >= second.saturating_mul(READ_TO_SECONDS as i64);
                     if stopped.is_none() && far_back {
                         break;

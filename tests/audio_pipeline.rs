@@ -365,6 +365,108 @@ fn a_place_in_an_adpcm_file_is_found() {
     }
 }
 
+/// A 24-bit stereo FLAC at 96 kHz of noise, in frames of `block` samples kept as they
+/// are (as an encoder keeps what does not compress), followed by `after` bytes of
+/// something else. What it holds, to compare with.
+fn write_flac_of_noise(path: &std::path::Path, blocks: u32, block: u16, after: usize) -> Vec<f32> {
+    let crc = |bytes: &[u8], bits: u32, poly: u32| {
+        let top = 1u32 << (bits - 1);
+        bytes.iter().fold(0u32, |crc, byte| {
+            (0..8).fold(crc ^ (u32::from(*byte) << (bits - 8)), |crc, _| {
+                let next = crc << 1;
+                let turned = if crc & top != 0 { next ^ poly } else { next };
+                turned & (top | (top - 1))
+            })
+        })
+    };
+    let mut bytes = b"fLaC\x80\0\0\x22".to_vec();
+    bytes.extend_from_slice(&block.to_be_bytes());
+    bytes.extend_from_slice(&block.to_be_bytes());
+    bytes.extend_from_slice(&[0; 6]);
+    // The rate (20 bits), the channels less one (3), the bits less one (5), the
+    // length (36); and no checksum of the sound.
+    let frames = u64::from(blocks) * u64::from(block);
+    let packed = (96_000u64 << 44) | (1 << 41) | (23 << 36) | frames;
+    bytes.extend_from_slice(&packed.to_be_bytes());
+    bytes.extend_from_slice(&[0; 16]);
+    let (mut state, mut pcm) = (0x9E37_79B9_7F4A_7C15u64, Vec::new());
+    for number in 0..blocks {
+        assert!(number < 128, "one byte holds the number");
+        let begins = bytes.len();
+        // A length of its own (16 bits), 96 kHz, left and right, 24 bits.
+        bytes.extend_from_slice(&[0xFF, 0xF8, 0x7B, 0x1C, number as u8]);
+        bytes.extend_from_slice(&(block - 1).to_be_bytes());
+        let check = crc(&bytes[begins..], 8, 0x07);
+        bytes.push(check as u8);
+        let mut sides = [Vec::new(), Vec::new()];
+        for side in &mut sides {
+            bytes.push(0x02);
+            for _ in 0..block {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let sample = (state as i32) >> 9;
+                bytes.extend_from_slice(&sample.to_be_bytes()[1..]);
+                side.push(sample as f32 / 8_388_608.0);
+            }
+        }
+        for (left, right) in sides[0].iter().zip(&sides[1]) {
+            pcm.extend_from_slice(&[*left, *right]);
+        }
+        let check = crc(&bytes[begins..], 16, 0x8005);
+        bytes.extend_from_slice(&(check as u16).to_be_bytes());
+    }
+    bytes.resize(bytes.len() + after, 0);
+    std::fs::write(path, bytes).expect("flac written");
+    pcm
+}
+
+/// Every place in a FLAC file is found, those in its last frame too. (The reader
+/// halves the file until it is near the place. Where a half began in the last frame,
+/// it found no frame after that and said the file had ended: the song ended there.
+/// That took the end of songs in high resolution, whose frames are large, all of a
+/// sound of one frame, and the more the longer what follows the music is.)
+#[test]
+fn a_place_in_the_last_frame_of_a_flac_file_is_found() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (blocks, block, after) in [
+        (1, 4_096, 0),
+        (2, 4_096, 0),
+        (40, 4_096, 0),
+        (40, 4_096, 300_000),
+        (3, 65_535, 0),
+    ] {
+        let what = format!("{blocks} frames of {block} and {after} bytes");
+        let path = dir.path().join("noise.flac");
+        let pcm = write_flac_of_noise(&path, blocks, block, after);
+        assert!(
+            decode_path(&path) == pcm,
+            "{what}: decodes to what it holds"
+        );
+        let frames = pcm.len() as u64 / 2;
+        let block = u64::from(block);
+        for frame in [
+            0,
+            1,
+            block - 1,
+            frames / 2,
+            frames.saturating_sub(3 * block),
+            frames.saturating_sub(block + 1),
+            frames - block,
+            frames - 1,
+        ] {
+            let rest = decode_from(&path, frame).expect("seeks");
+            assert_eq!(
+                rest.len() as u64 / 2,
+                frames - frame,
+                "{what}: what is left from {frame} of {frames}"
+            );
+            assert!(rest == pcm[frame as usize * 2..], "{what}: from {frame}");
+        }
+        assert_eq!(decode_from(&path, frames).expect("seeks"), [0f32; 0]);
+    }
+}
+
 /// Opus is always 48 kHz. What the file says about its start (the pre-skip) and its
 /// end is taken out: a second of tone is a second of tone, close to the original.
 #[test]
