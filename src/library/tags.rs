@@ -228,8 +228,26 @@ pub(crate) fn read_tags(path: &Path, want_picture: bool) -> Result<FileTags, Rea
 /// Reads what the audio itself says (codec, length, sample rate) and leaves the tags
 /// alone: for a file whose tags cannot be read (damaged, or stored in a way that is
 /// refused, such as a compressed ID3v2 frame). The song is then known by its file name.
+///
+/// Where the tag library makes nothing of the audio either, the decoder is asked: what
+/// it plays is a song (a WAV written to a pipe says that it is of the largest size
+/// there is, which the library refuses).
 pub(crate) fn read_without_tags(path: &Path) -> Result<FileTags, ReadError> {
-    read_file(path, false, false)
+    match read_file(path, false, false) {
+        Err(ReadError::Failed(reason)) => {
+            let container = match type_from_extension(path) {
+                Some(FileType::Mpeg) => "MP3",
+                Some(FileType::Flac) => "FLAC",
+                Some(FileType::Wav) => "WAV",
+                Some(FileType::Aiff) => "AIFF",
+                Some(FileType::Mp4) => "MP4",
+                Some(FileType::Vorbis | FileType::Opus) => "Ogg",
+                _ => return Err(ReadError::Failed(reason)),
+            };
+            read_by_decoder(path, container, false, true).map_err(|_| ReadError::Failed(reason))
+        }
+        read => read,
+    }
 }
 
 /// What the audio of a file is, apart from its tags.
@@ -239,6 +257,39 @@ struct Audio {
     duration_ms: u64,
     bit_depth: Option<u8>,
     bitrate_kbps: Option<u32>,
+}
+
+impl Audio {
+    /// Counts the sound of a file that does not say how long it is.
+    fn count_if_unknown(&mut self, path: &Path) {
+        use crate::audio::decoder::{TrackDecoder, count_packets};
+        if self.duration_ms > 0 {
+            return;
+        }
+        // (The decoder may know: it looks for the end of a WavPack file.)
+        let known = (TrackDecoder::open(path).ok())
+            .and_then(|decoder| decoder.info().total_frames)
+            .filter(|frames| *frames > 0);
+        match known {
+            Some(frames) => self.duration_ms = self.ms(frames),
+            None => self.take(count_packets(path)),
+        }
+    }
+
+    fn take(&mut self, counted: Option<crate::audio::decoder::Counted>) {
+        let Some(counted) = counted else {
+            return;
+        };
+        self.duration_ms = self.ms(counted.frames);
+        self.bitrate_kbps = (counted.bytes.saturating_mul(8))
+            .checked_div(self.duration_ms)
+            .and_then(|kbps| u32::try_from(kbps).ok())
+            .filter(|kbps| *kbps > 0);
+    }
+
+    fn ms(&self, frames: u64) -> u64 {
+        frames.saturating_mul(1_000) / u64::from(self.sample_rate.max(1))
+    }
 }
 
 /// A DSF or DSDIFF file: the header by `audio::dsd`, the tags from its ID3v2 tag, read
@@ -339,7 +390,7 @@ fn read_by_decoder(
         other => return Err(ReadError::Unsupported(format!("{container} with {other}"))),
     };
     let rate = info.sample_rate.max(1);
-    let audio = Audio {
+    let mut audio = Audio {
         sample_rate: info.sample_rate,
         channels: u8::try_from(info.channels).unwrap_or(u8::MAX),
         duration_ms: info
@@ -348,6 +399,7 @@ fn read_by_decoder(
         bit_depth: None,
         bitrate_kbps: None,
     };
+    audio.count_if_unknown(path);
     let found = if want_tags || want_picture {
         crate::audio::decoder::read_media_tags(path)
     } else {
@@ -627,15 +679,10 @@ fn read_file(path: &Path, want_picture: bool, want_tags: bool) -> Result<FileTag
     };
     // An MP3 in a variable bit rate that does not say how long it is: the tag library
     // takes all of it to be like its first frame.
-    if file_type == FileType::Mpeg
-        && let Some(count) = crate::audio::decoder::count_mpeg(path)
-    {
-        audio.duration_ms = count.frames.saturating_mul(1_000) / u64::from(sample_rate);
-        audio.bitrate_kbps = (count.bytes.saturating_mul(8))
-            .checked_div(audio.duration_ms)
-            .and_then(|kbps| u32::try_from(kbps).ok())
-            .filter(|kbps| *kbps > 0);
+    if file_type == FileType::Mpeg {
+        audio.take(crate::audio::decoder::count_mpeg(path));
     }
+    audio.count_if_unknown(path);
 
     let tags = in_order(&tagged);
     let mut read = file_tags(path, &tags, audio, codec, container, want_picture);
@@ -1318,6 +1365,67 @@ mod tests {
             assert!(off < 30, "{what}: {} ms", read.duration_ms);
             if what == "varied" {
                 assert_eq!(read.bitrate_kbps, Some(60), "of all its frames");
+            }
+        }
+    }
+
+    /// A file that was written without going back to its beginning cannot say there how
+    /// long it is (a recording handed from one program to the next, a download in
+    /// pieces). It is listed with the length it plays for, and the decoder says that or
+    /// nothing. (Such files were listed with no length, so that no place in them could
+    /// be gone to; the WAV was not listed at all, the WavPack file played nothing, and
+    /// the player took the first piece of the MP4 file for all of it.)
+    #[test]
+    fn a_file_that_does_not_say_how_long_it_is_is_counted() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixture = |name: &str| std::fs::read(fixtures.join(name)).expect("fixture");
+        let place = |bytes: &[u8], of: &[u8]| {
+            let found = bytes.windows(of.len()).position(|at| at == of);
+            found.expect("a place") + of.len()
+        };
+        let mut wav = fixture("gap_a.wav");
+        wav[4..8].fill(0xFF);
+        let data = place(&wav, b"data");
+        wav[data..data + 4].fill(0xFF);
+        // (The last 36 bits before the checksum.)
+        let mut flac = fixture("gap_a.flac");
+        flac[21] &= 0xF0;
+        flac[22..26].fill(0);
+        // Not known, as the format writes that, and as others do.
+        let mut wavpack = fixture("gap_a.wv");
+        wavpack[12..16].fill(0xFF);
+        let mut wavpack_of_none = wavpack.clone();
+        wavpack_of_none[12..16].fill(0);
+        // The length of a Matroska file becomes an empty element of the same size.
+        let mut matroska = fixture("clusters_48k.mka");
+        let length = place(&matroska, &[0x44, 0x89, 0x88]);
+        matroska[length - 3..length - 1].copy_from_slice(&[0xEC, 0x89]);
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes, seconds) in [
+            ("a.wav", wav, 1),
+            ("a.flac", flac, 1),
+            ("a.wv", wavpack, 1),
+            ("none.wv", wavpack_of_none, 1),
+            ("a.mka", matroska, 4),
+            ("pieces.m4a", fixture("gap_a.pieces.m4a"), 1),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            // (As a scan does.)
+            let read = read_tags(&path, false).or_else(|_| read_without_tags(&path));
+            let ms = read.expect(name).duration_ms;
+            assert!(ms.abs_diff(seconds * 1_000) < 60, "{name}: {ms} ms");
+            let mut decoder = crate::audio::decoder::TrackDecoder::open(&path).expect(name);
+            let info = decoder.info().clone();
+            let (mut frames, mut packet) = (0, Vec::new());
+            while decoder.next(&mut packet).expect(name) {
+                frames += packet.len() / info.channels;
+            }
+            let played = frames as u64 * 1_000 / u64::from(info.sample_rate);
+            assert!(ms.abs_diff(played) < 60, "{name}: plays {played} ms");
+            if let Some(total) = info.total_frames {
+                assert_eq!(total, frames as u64, "{name}: what the decoder says");
             }
         }
     }

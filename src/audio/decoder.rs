@@ -11,7 +11,7 @@ use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDe
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::well_known::{
-    FORMAT_ID_MP1, FORMAT_ID_MP2, FORMAT_ID_MP3, FORMAT_ID_OGG, FORMAT_ID_WAVE,
+    FORMAT_ID_ISOMP4, FORMAT_ID_MP1, FORMAT_ID_MP2, FORMAT_ID_MP3, FORMAT_ID_OGG, FORMAT_ID_WAVE,
 };
 use symphonia::core::formats::{
     FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo, TrackType,
@@ -474,9 +474,9 @@ fn states_its_length(head: &[u8]) -> bool {
     xing || after(b"VBRI").is_some()
 }
 
-/// How much sound an MPEG file holds (see [`count_mpeg`]).
-pub(crate) struct MpegCount {
-    /// In frames of sound (a sample of every channel).
+/// How much sound a file holds that does not say it (see [`count_packets`]).
+pub(crate) struct Counted {
+    /// In frames (a sample of every channel).
     pub frames: u64,
     /// The bytes it is in.
     pub bytes: u64,
@@ -494,7 +494,7 @@ pub(crate) struct MpegCount {
 /// file read through. That takes some hundredths of a second, and longer from a slow
 /// drive; few files are like this, since what writes a variable bit rate nearly always
 /// writes the number of frames too.
-pub(crate) fn count_mpeg(path: &Path) -> Option<MpegCount> {
+pub(crate) fn count_mpeg(path: &Path) -> Option<Counted> {
     use std::io::Seek;
     // (Not a file of a server: every place looked at there is asked for by itself.)
     if crate::model::http_address(path).is_some() {
@@ -515,21 +515,24 @@ pub(crate) fn count_mpeg(path: &Path) -> Option<MpegCount> {
     if decoder.guessed_end.is_some() && !decoder.has_other_mpeg_frames(&first.data)? {
         return None;
     }
-    let (mut end, mut bytes) = (first.pts, 0);
-    let mut next = Ok(Some(first.clone()));
-    // (Whatever is wrong at the end of the file, the music ends there.)
-    while let Ok(Some(packet)) = next {
-        end = packet.pts.checked_add(first.dur)?;
-        bytes += packet.data.len() as u64;
-        decoder
-            .since_audio
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        next = decoder.format.next_packet();
-    }
-    Some(MpegCount {
-        frames: u64::try_from(end.get()).ok()?,
-        bytes,
-    })
+    decoder.count_on(first)
+}
+
+/// How much sound the file `path` holds, counted one packet after the other: for one
+/// that does not say. What writes a file without going back to its beginning (a
+/// recorder, a program that hands it on to another, a download in pieces) cannot know
+/// there how long it is going to be. The whole file is read, and nothing of it decoded;
+/// so this is for the library, which does it once, and not for the player, which opens
+/// a file for every place that is gone to.
+pub(crate) fn count_packets(path: &Path) -> Option<Counted> {
+    let source: Box<dyn MediaSource> = Box::new(std::fs::File::open(path).ok()?);
+    let source = std::sync::Arc::new(std::sync::Mutex::new(after_leading_tags(source)));
+    let mut decoder = MediaDecoder::over(path, source, None, false, false).ok()?;
+    let first = match decoder.ahead.take() {
+        Some(read) => read,
+        None => next_of(decoder.format.as_mut(), decoder.track_id),
+    };
+    decoder.count_on(first.ok()??)
 }
 
 /// The most that is read through to come to a place the reader knows no way to
@@ -1402,9 +1405,13 @@ impl MediaDecoder {
             .ok_or_else(|| err(PlaybackErrorKind::Unsupported, "no audio track"))?;
         let track_id = track.id;
         let time_base = track.time_base;
-        let stated_frames = track.num_frames;
+        // An MP4 file written in pieces may say that it has no length at all, and its
+        // reader then gives that, or the length of the first piece.
+        let untold = format.format_info().format == FORMAT_ID_ISOMP4
+            && (format.media_info().duration).is_some_and(|length| length.get() == 0);
+        let stated_frames = track.num_frames.filter(|_| !untold);
         // The track's length in the time it is counted in (the units of `time_base`).
-        let stated_length = track.duration.map(|length| length.get());
+        let stated_length = (track.duration.filter(|_| !untold)).map(|length| length.get());
         let stated_delay = track.delay;
         // (Of an MP3 that says how many frames it holds and nothing of a lead-in, its
         // reader says that it has one of no length.)
@@ -1982,6 +1989,29 @@ impl MediaDecoder {
             self.info.total_frames = Some(frames);
         }
         Ok(())
+    }
+
+    /// Counts the sound in the packet `first` and all that follow it.
+    fn count_on(&mut self, first: Packet) -> Option<Counted> {
+        // (All frames of an MPEG file are as long as the first. What its reader takes
+        // for padding, see `guessed_end`, it does not count to their length.)
+        let each = is_mpeg(self.format.as_ref()).then_some(first.dur);
+        let (mut end, mut bytes) = (0, 0);
+        let mut next = Ok(Some(first));
+        // (Whatever is wrong at the end of the file, the music ends there.)
+        while let Ok(Some(packet)) = next {
+            let length = i64::try_from(each.unwrap_or(packet.dur).get()).unwrap_or(i64::MAX);
+            end = packet.pts.get().saturating_add(length);
+            bytes += packet.data.len() as u64;
+            self.since_audio
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            next = next_of(self.format.as_mut(), self.track_id);
+        }
+        let end = frame_at(self.time_base, self.info.sample_rate, end);
+        Some(Counted {
+            frames: u64::try_from(end).ok()?,
+            bytes,
+        })
     }
 
     /// Whether the length of the file may be a guess of its reader's: MPEG audio of

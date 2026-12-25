@@ -197,7 +197,9 @@ impl WavPack {
                 .ok_or_else(|| corrupt("WavPack: no audio block"))?
                 .map_err(|e| wv_refusal(&e))?;
             if header.block_samples > 0 {
-                break (header, header.total_samples);
+                // (No length at all, with samples there: written as if it were known
+                // by a program that did not know it.)
+                break (header, header.total_samples.filter(|total| *total > 0));
             }
             at += header.block_len() as u64;
         };
@@ -229,7 +231,7 @@ impl WavPack {
             dsd_rate: None,
             layout: None,
         };
-        Ok(WavPack {
+        let mut decoder = WavPack {
             reader,
             info,
             format,
@@ -243,7 +245,30 @@ impl WavPack {
             damaged: 0,
             damaged_in_a_row: 0,
             ended: false,
-        })
+        };
+        if total.is_none() {
+            decoder.info.total_frames = decoder.end_of_audio().map_err(|e| unreadable(&e))?;
+        }
+        Ok(decoder)
+    }
+
+    /// Where the last block of the file ends, in frames: how long a file is that does
+    /// not say it (one written to a pipe: its first block was gone when the length was
+    /// known). `None` where no block is found near the end of the file.
+    fn end_of_audio(&mut self) -> std::io::Result<Option<u64>> {
+        let from = self.file_len.saturating_sub(RESYNC_WINDOW);
+        let near = self.sync(from.max(self.first_block), self.file_len)?;
+        let Some((mut at, _)) = near else {
+            return Ok(None);
+        };
+        let mut end = None;
+        while let Some(header) = self.header_at(at)? {
+            if header.block_samples > 0 && self.agrees(&header) {
+                end = Some(header.block_index + u64::from(header.block_samples));
+            }
+            at += header.block_len() as u64;
+        }
+        Ok(end)
     }
 
     /// The format of a block, as far as its header tells (the rate may be elsewhere).

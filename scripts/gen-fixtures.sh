@@ -55,6 +55,11 @@ $FF -f lavfi -i "aevalsrc=0.4*sin(2*PI*(200+40*t)*t)|-0.4*sin(2*PI*(200+40*t)*t)
   -c:a flac -sample_fmt s16 -frame_size 4800 -cluster_time_limit 1000 \
   -fflags +bitexact -flags:a +bitexact clusters_48k.mka
 
+# An MP4 file in pieces, as streaming services keep them: nothing in it says how long
+# it is but the index in front of each piece, for that piece.
+$FF -i gap_a.wav -c:a aac -b:a 64k -movflags +dash+empty_moov -frag_duration 300000 \
+  -fflags +bitexact -flags:a +bitexact -f mp4 gap_a.pieces.m4a
+
 # 32 bits in two channels, with frames stored in each of the ways that hold the
 # difference between them (in the last part it takes 33 bits). ffmpeg would write 24.
 python3 - <<'PY'
