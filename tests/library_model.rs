@@ -1253,7 +1253,12 @@ impl Run {
                 let taken = before.tracks.iter().find(|(other, copy)| {
                     self.library.merged_into(**other) == Some(*id) && copy.path.is_file()
                 });
-                let file = taken.map_or(&was.path, |(_, copy)| &copy.path);
+                // (Or it was found again in a file, and the sheet of that one was read
+                // in the next folder.)
+                let found_in = into.and_then(|into| before.tracks.get(&into));
+                let file = (taken.map(|(_, copy)| &copy.path))
+                    .or(found_in.map(|file| &file.path))
+                    .unwrap_or(&was.path);
                 let sheet = file.with_extension("cue");
                 let sheet = self.disk.there(&sheet).unwrap_or(sheet);
                 let mut of_sheet: Vec<&Arc<Track>> = after

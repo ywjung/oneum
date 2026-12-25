@@ -52,7 +52,7 @@ use crate::storage::settings::write_chosen;
 use art::ArtCache;
 use scan::{Counters, FolderArt, ScanQueue, ScannedFile};
 use snapshot::TrackIndex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -4176,7 +4176,8 @@ impl Library {
     /// watcher). Folders that are in no music folder are ignored.
     #[doc(hidden)]
     pub fn debug_rescan_dirs(&self, dirs: &[PathBuf]) {
-        let mut by_root: HashMap<i64, std::collections::BTreeSet<PathBuf>> = HashMap::new();
+        // (In the order of the folders, so that a test does the same every time.)
+        let mut by_root = BTreeMap::<i64, BTreeSet<PathBuf>>::new();
         {
             let state = lock(&self.inner.state);
             for dir in dirs {
