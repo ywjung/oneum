@@ -5168,6 +5168,34 @@ fn a_sheet_track_past_the_end_is_not_read_again_and_again() {
     );
 }
 
+/// A removed song's file that is renamed is a new one, also where only the case of its
+/// letters is another: it is in the library, and removed no longer. (On a disk that does
+/// not tell the cases apart the old name still answers, and stayed on the list of
+/// removed files: another song put there under that name later was passed over, and
+/// played as the one that had been there.)
+#[test]
+fn a_removed_songs_file_renamed_in_its_letters_case_is_removed_no_longer() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("song.wav"), 300, "First", "Artist", "Album");
+    write_tagged_wav(&music.join("other.wav"), 340, "Other", "Artist", "Album");
+    let (library, _) = env.open_scanned();
+    library
+        .remove_tracks(&[by_title(&library, "First").id])
+        .unwrap();
+    assert_eq!(library.removed_count(), 1);
+
+    fs::rename(music.join("song.wav"), music.join("Song.wav")).unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["First", "Other"]);
+    assert_eq!(library.removed_count(), 0);
+
+    fs::remove_file(music.join("Song.wav")).unwrap();
+    write_tagged_wav(&music.join("song.wav"), 500, "Second", "Artist", "Album");
+    rescan(&library);
+    assert_eq!(titles(&library), ["Other", "Second"]);
+}
+
 /// A song removed from the library is not taken in again by the next scan of its
 /// folder (which runs at every start): the file is still there, but it is remembered
 /// as removed, also by the next run. (It used to be back as a new song.) Opening the

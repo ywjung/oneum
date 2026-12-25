@@ -675,7 +675,7 @@ impl Run {
         wait_scan(&self.library);
         self.roots.insert(id, (path.to_path_buf(), true));
         self.removed
-            .retain(|file| file.exists() || sheet_there(file));
+            .retain(|file| named_so(file) || sheet_there(file));
     }
 
     /// Whether a file lies in a music folder that is there.
@@ -1150,20 +1150,11 @@ impl Run {
             .filter(|(_, there)| !there)
             .map(|(root, _)| root.clone())
             .collect();
-        // What was removed is passed by for as long as its file is there.
-        let gone: Vec<PathBuf> = self
-            .removed
-            .iter()
-            .filter(|file| {
-                !file.exists()
-                    && !sheet_there(file)
-                    && !away.iter().any(|root| file.starts_with(root))
-            })
-            .cloned()
-            .collect();
-        for file in gone {
-            self.removed.remove(&file);
-        }
+        // What was removed is passed by for as long as its file is there, under that
+        // very name.
+        self.removed.retain(|file| {
+            named_so(file) || sheet_there(file) || away.iter().any(|root| file.starts_with(root))
+        });
         let mut expected = self.expected();
         expected.retain(|path, _| !self.removed.contains(path));
         let given = Given::of(&self.library);
@@ -1692,9 +1683,16 @@ impl Run {
     }
 }
 
+/// Whether the disk has a file of this very name (not one that merely answers to it,
+/// where the disk does not tell the letters' cases apart).
+fn named_so(file: &Path) -> bool {
+    fs::canonicalize(file).is_ok_and(|real| real == file)
+}
+
 /// Whether the sheet a song is of is there (`file`: the path such a song has).
 fn sheet_there(file: &Path) -> bool {
-    file.parent().is_some_and(Path::is_file)
+    file.parent()
+        .is_some_and(|sheet| sheet.is_file() && named_so(sheet))
 }
 
 fn random_change(dice: &mut Dice) -> Change {

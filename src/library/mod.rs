@@ -1429,6 +1429,37 @@ impl Inner {
         }
     }
 
+    /// Files that have come into the library (`came`) under another spelling of a name on
+    /// the list of removed ones (letters in the other case, a composed letter in its
+    /// other form), on a disk that does not tell the two apart: the file was renamed, and
+    /// is a new one as under any other name. The old name still answers there, so that
+    /// it would never be found gone; and a file put under it later was passed over, while
+    /// the song it had been went on as if it were that file.
+    fn forget_removed_respelled(&self, came: &[PathBuf]) {
+        if came.is_empty() {
+            return;
+        }
+        let removed = {
+            let removed = lock(&self.removed);
+            if removed.is_empty() {
+                return;
+            }
+            scan::Spellings::of(removed.iter().map(PathBuf::as_path))
+        };
+        let before: HashSet<&Path> = came
+            .iter()
+            .flat_map(|now| {
+                let file = cue::backing_file(now);
+                removed
+                    .others_of(now)
+                    .filter(move |old| scan::same_file(file, cue::backing_file(old)))
+            })
+            .collect();
+        if !before.is_empty() {
+            self.forget_removed(|path| before.contains(path));
+        }
+    }
+
     /// After a folder was scanned in full and shown to be the one the library knows
     /// (see `scan::finish_scan`): files that were removed from the library and are
     /// not on the disk any more are forgotten (a file that turns up under such a name
@@ -1551,6 +1582,7 @@ impl Inner {
 
         let mut state = lock(&self.state);
         let mut committed = Vec::with_capacity(ids.len());
+        let mut came = Vec::new();
         for (mut row, id) in rows.into_iter().zip(ids) {
             let track = &mut row.track;
             track.id = id;
@@ -1576,6 +1608,9 @@ impl Inner {
                 }
                 None => true,
             };
+            if is_new {
+                came.push(track.path.clone());
+            }
             self.scan.note_stored(&state, &track.path);
             // (With the file's compilation mark, by which a corrected album is told.)
             state.insert_stored(row);
@@ -1612,6 +1647,9 @@ impl Inner {
         if !committed.is_empty() || (touched && !touches.is_empty()) {
             self.prints_due.store(true, Ordering::Release);
         }
+        drop(state);
+        drop(db);
+        self.forget_removed_respelled(&came);
         Ok(committed)
     }
 
