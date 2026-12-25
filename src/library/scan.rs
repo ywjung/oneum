@@ -1776,7 +1776,7 @@ fn scan_root(
     let (out_tx, out_rx) = sync_channel::<Outcome>(CHANNEL_CAPACITY);
     let work_rx = Mutex::new(work_rx);
     let folder_art: FolderArt = Mutex::new(HashMap::new());
-    let mut new_ids: Vec<TrackId> = Vec::new();
+    let mut came = Came::default();
     // Whether everything the scan read is in the library (see `commit_batch`).
     let mut all_stored = true;
     // Every track with a higher id than this was added by this scan.
@@ -1866,7 +1866,7 @@ fn scan_root(
                     root_id,
                     std::mem::take(&mut batch),
                     cancel,
-                    &mut new_ids,
+                    &mut came,
                     &mut all_stored,
                 );
                 let interval =
@@ -1909,7 +1909,7 @@ fn scan_root(
                 full,
                 &known,
                 &walk,
-                &new_ids,
+                &came,
                 newest_before,
                 all_stored,
                 began,
@@ -2338,7 +2338,7 @@ fn commit_batch(
     root_id: i64,
     batch: Vec<Outcome>,
     cancel: &AtomicBool,
-    new_ids: &mut Vec<TrackId>,
+    came: &mut Came,
     all_stored: &mut bool,
 ) {
     let mut files = Vec::with_capacity(batch.len());
@@ -2359,6 +2359,7 @@ fn commit_batch(
             } => sheets.push((key, record, tracks)),
         }
     }
+    let replaced: HashSet<TrackId> = replaced_by(inner, &files).into_iter().collect();
     let committed = inner
         .try_commit_scanned(files, &touches, Some(root_id), Some(cancel))
         .unwrap_or_else(|super::NotStored| {
@@ -2371,9 +2372,12 @@ fn commit_batch(
     for (id, is_new) in committed {
         if is_new {
             added += 1;
-            new_ids.push(id);
+            came.new.push(id);
         } else {
             updated += 1;
+            if replaced.contains(&id) {
+                came.replaced.push(id);
+            }
         }
     }
     if added > 0 {
@@ -2388,7 +2392,7 @@ fn commit_batch(
                 break;
             }
         }
-        let fresh = &new_ids[new_ids.len().saturating_sub(added as usize)..];
+        let fresh = &came.new[came.new.len().saturating_sub(added as usize)..];
         recent.extend(fresh.iter().map(|id| (*id, now)));
     }
     let counters = &inner.counters;
@@ -2838,6 +2842,31 @@ fn refresh_folder_art(
     }
 }
 
+/// The tracks of the files that a scan read and took in, for finding again the songs
+/// that went ([`relink_moved`]).
+#[derive(Default)]
+struct Came {
+    /// Those of files the library did not know.
+    new: Vec<TrackId>,
+    /// Those of files it knew, and that are other files now (of another size or
+    /// time): one that went may have been moved over them.
+    replaced: Vec<TrackId>,
+}
+
+/// The tracks of the files among `files` that the library knows as they are no longer
+/// (see [`Came::replaced`]). Asked before the files are written to it.
+fn replaced_by(inner: &Inner, files: &[ScannedFile]) -> Vec<TrackId> {
+    let state = lock(&inner.state);
+    files
+        .iter()
+        .filter_map(|file| {
+            let id = state.id_of_path(&file.path)?;
+            let was = &state.tracks.get(&id)?.track;
+            (was.file_size != file.size || was.mtime_ns != file.mtime_ns).then_some(id)
+        })
+        .collect()
+}
+
 /// What [`relink_moved`] reconnected.
 #[derive(Default)]
 struct Relinked {
@@ -2857,19 +2886,20 @@ struct Relinked {
 /// currently unavailable; "found" are the tracks this scan added and those other scans
 /// added in the last couple of minutes. That covers a file moved to another music folder
 /// (whichever folder is scanned first) and a move the watcher reported in two parts.
-fn relink_moved(
-    inner: &Inner,
-    missing: &[TrackId],
-    new_ids: &[TrackId],
-    cancel: &AtomicBool,
-) -> Relinked {
+/// A file moved over one that the library knew is there under that one's row: see
+/// [`Came::replaced`].
+fn relink_moved(inner: &Inner, missing: &[TrackId], came: &Came, cancel: &AtomicBool) -> Relinked {
     let mut relinked = Relinked::default();
-    if missing.is_empty() && new_ids.is_empty() && lock(&inner.recently_added).is_empty() {
+    if missing.is_empty()
+        && came.new.is_empty()
+        && came.replaced.is_empty()
+        && lock(&inner.recently_added).is_empty()
+    {
         return relinked; // nothing was found that a missing track could have moved to
     }
-    let (gone, found, older) = {
+    let (gone, found, older, replaced, away) = {
         let state = lock(&inner.state);
-        let listed: HashSet<TrackId> = missing.iter().chain(new_ids).copied().collect();
+        let listed: HashSet<TrackId> = missing.iter().chain(&came.new).copied().collect();
         let track = |id: &TrackId| state.tracks.get(id).map(super::Entry::as_file);
         let mut gone: Vec<Arc<Track>> = missing.iter().filter_map(track).collect();
         gone.extend(
@@ -2880,7 +2910,7 @@ fn relink_moved(
                 .filter(|t| !t.available && !listed.contains(&t.id)),
         );
         let now = Instant::now();
-        let mut found_ids: Vec<TrackId> = new_ids.to_vec();
+        let mut found_ids: Vec<TrackId> = came.new.clone();
         for (id, at) in lock(&inner.recently_added).iter() {
             if now.duration_since(*at) <= RELINK_WINDOW && !listed.contains(id) {
                 found_ids.push(*id);
@@ -2908,13 +2938,25 @@ fn relink_moved(
                 .filter(|t| t.available && !recent.contains(&t.id) && !listed.contains(&t.id))
                 .collect()
         };
-        (gone, found, older)
+        let replaced: Vec<Arc<Track>> = came
+            .replaced
+            .iter()
+            .filter_map(track)
+            .filter(|t| t.available)
+            .collect();
+        let away: HashSet<i64> = state
+            .roots
+            .iter()
+            .filter(|root| !root.online)
+            .map(|root| root.id)
+            .collect();
+        (gone, found, older, replaced, away)
     };
-    if gone.is_empty() || (found.is_empty() && older.is_empty()) {
+    if gone.is_empty() || (found.is_empty() && older.is_empty() && replaced.is_empty()) {
         return relinked;
     }
     let confirmed: HashSet<TrackId> = missing.iter().copied().collect();
-    let came: HashSet<TrackId> = new_ids.iter().copied().collect();
+    let new: HashSet<TrackId> = came.new.iter().copied().collect();
     let paths: HashMap<TrackId, &Path> = gone.iter().map(|t| (t.id, t.path.as_path())).collect();
     // Tracks from elsewhere in the library are only taken if their file is really gone
     // (the "unavailable" flag may be stale); this scan's own were checked already.
@@ -2939,9 +2981,29 @@ fn relink_moved(
         .collect();
     // (There the file that is there keeps its row, which may be the song that is
     // playing, and takes over what was done with the one that went.)
-    let absorbed = match_relinks_unless(&unpaired, &older, |gone, there| {
+    let mut absorbed = match_relinks_unless(&unpaired, &older, |gone, there| {
         file_is_gone(&there.path) || sounds.differ(gone, there)
     });
+    // And the songs that are missing elsewhere among the files that were replaced: one
+    // moved over a file that is read after its own folder was scanned was looked for
+    // there while the library still had the old file in that place. (Not a song of a
+    // folder that is away: its file is there still, for all that is known.)
+    let missing_elsewhere: Vec<Arc<Track>> = gone
+        .iter()
+        .filter(|t| {
+            !replaced.is_empty()
+                && !confirmed.contains(&t.id)
+                && !paired.contains(&t.id)
+                && t.root_id.is_some_and(|root| !away.contains(&root))
+                && file_is_gone(&t.path)
+        })
+        .cloned()
+        .collect();
+    absorbed.extend(match_relinks_unless(
+        &missing_elsewhere,
+        &replaced,
+        |gone, there| file_is_gone(&there.path) || sounds.differ(gone, there),
+    ));
     let mut moved: Vec<(TrackId, TrackId)> = Vec::new();
     for chunk in pairs.chunks(SMALL_CHUNK) {
         let mut db = lock(&inner.db);
@@ -2956,7 +3018,7 @@ fn relink_moved(
                     state.remove(take);
                     state.insert_stored(row);
                     relinked.done.insert(keep);
-                    if confirmed.contains(&keep) && came.contains(&take) {
+                    if confirmed.contains(&keep) && new.contains(&take) {
                         relinked.found_here.push(keep);
                     }
                     moved.push((keep, take));
@@ -3003,7 +3065,7 @@ fn relink_moved(
 fn relink_all_moved(
     inner: &Inner,
     missing: &[TrackId],
-    new_ids: &[TrackId],
+    came: &Came,
     cancel: &AtomicBool,
 ) -> Relinked {
     let mut all = Relinked::default();
@@ -3013,7 +3075,7 @@ fn relink_all_moved(
             .copied()
             .filter(|id| !all.done.contains(id))
             .collect();
-        let again = relink_moved(inner, &left, new_ids, cancel);
+        let again = relink_moved(inner, &left, came, cancel);
         if again.done.is_empty() {
             return all;
         }
@@ -3101,7 +3163,7 @@ fn finish_scan(
     full: bool,
     known: &HashMap<PathBuf, Known>,
     walk: &WalkResult,
-    new_ids: &[TrackId],
+    came: &Came,
     newest_before: TrackId,
     all_stored: bool,
     began: i64,
@@ -3206,7 +3268,7 @@ fn finish_scan(
             let state = lock(&inner.state);
             Spellings::of(
                 walk.encountered.iter().map(PathBuf::as_path).chain(
-                    new_ids
+                    came.new
                         .iter()
                         .filter_map(|id| state.tracks.get(id))
                         .map(|entry| entry.track.path.as_path()),
@@ -3240,12 +3302,12 @@ fn finish_scan(
     let mut held = SoundsHeld::default();
     if root_present {
         let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
-        let again = relink_all_moved(inner, &ids, new_ids, cancel);
+        let again = relink_all_moved(inner, &ids, came, cancel);
         relinked = again.done.len();
         missing.retain(|(_, id)| !again.done.contains(id));
         found_here = again.found_here;
         let left: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
-        held = sounds_held(inner, &left, new_ids, cancel);
+        held = sounds_held(inner, &left, &came.new, cancel);
     }
 
     // Is this the folder we know? Evidence is a file that was already known and is still
@@ -3380,7 +3442,7 @@ fn finish_scan(
         // looked at here, and not by whichever scan comes next (or, once what was found
         // is no longer new, by none).
         let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
-        relinked += relink_all_moved(inner, &ids, new_ids, cancel).done.len();
+        relinked += relink_all_moved(inner, &ids, came, cancel).done.len();
     }
     if relinked + unavailable + removed + handed_over > 0 {
         tracing::info!(
@@ -3563,13 +3625,19 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
             },
         );
     }
+    let mut came = Came {
+        new: Vec::new(),
+        replaced: replaced_by(inner, &files),
+    };
     let committed = inner.commit_scanned(files, &back, None, Some(cancel));
+    came.replaced
+        .retain(|id| committed.iter().any(|(stored, _)| stored == id));
     record_sheets_read(inner, sheets_read);
     inner
         .counters
         .tracks_updated
         .fetch_add(committed.len() as u64, Ordering::Relaxed);
-    let gone = hand_loose_to_copies(inner, gone, cancel);
+    let gone = hand_loose_to_copies(inner, gone, &came, cancel);
     inner.retire_missing(&gone, cancel);
     inner.reload_playlists();
     inner.publish();
@@ -3591,17 +3659,19 @@ fn scan_loose(inner: &Inner, cancel: &AtomicBool) {
 /// (`relink_moved`): among the files that have just come first, and only then among
 /// those that have been there for long. (Looked for among all of them at once, a file
 /// moved to where an older copy of it lay was in doubt between the two, and went with
-/// all that was done with it.)
+/// all that was done with it.) The other way round, a music folder's song may have been
+/// moved over one of the files opened by themselves (`came`).
 fn hand_loose_to_copies(
     inner: &Inner,
     gone: Vec<(TrackId, bool)>,
+    came: &Came,
     cancel: &AtomicBool,
 ) -> Vec<(TrackId, bool)> {
-    if gone.is_empty() {
+    if gone.is_empty() && came.replaced.is_empty() {
         return gone;
     }
     let ids: Vec<TrackId> = gone.iter().map(|(id, _)| *id).collect();
-    let handed = relink_all_moved(inner, &ids, &[], cancel).done;
+    let handed = relink_all_moved(inner, &ids, came, cancel).done;
     gone.into_iter()
         .filter(|(id, _)| !handed.contains(id))
         .collect()
@@ -4342,7 +4412,7 @@ mod tests {
             true,
             &known,
             &walk,
-            &[],
+            &Came::default(),
             newest,
             true,
             unix_now() + 5,
@@ -4393,7 +4463,7 @@ mod tests {
                 true,
                 &known,
                 &walk,
-                &[],
+                &Came::default(),
                 newest,
                 true,
                 unix_now(),
@@ -4441,7 +4511,7 @@ mod tests {
                 true,
                 &known,
                 walk,
-                &[],
+                &Came::default(),
                 newest,
                 true,
                 unix_now(),

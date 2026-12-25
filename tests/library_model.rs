@@ -1390,6 +1390,7 @@ impl Run {
     /// is then what it is where only those other things were done.
     fn take_back(&mut self) {
         let (_dir, twin) = opened_anew(&self.env);
+        let songs_before: Vec<TrackId> = Given::of(&twin).tracks.into_keys().collect();
         enum Done {
             Corrected(Corrected),
             Linked(Box<Relinked>),
@@ -1532,6 +1533,23 @@ impl Run {
             }
             lines
         };
+        // (Songs that went, and the files they went to: a scan meanwhile may have joined
+        // some in the one library and not in the other. The one has two that were joined
+        // by hand as one song, which settles or hides what is a song and its file, or
+        // two alike and one file, in the other. Apart as was asked, the next scan has its
+        // say; no song is gone for it.)
+        let joined = |library: &Library| -> Vec<TrackId> {
+            let joined = |id: &TrackId| library.merged_into(*id).is_some();
+            songs_before.iter().copied().filter(joined).collect()
+        };
+        if matches!(done, Done::Linked(_)) && joined(&twin) != joined(&self.library) {
+            rescan(&self.library);
+            for id in songs_before {
+                let now = self.library.merged_into(id).unwrap_or(id);
+                assert!(self.library.track(now).is_some(), "song {id} is gone");
+            }
+            return self.same_when_opened_anew();
+        }
         if let Some(difference) = difference(&plain(&twin), &plain(&self.library)) {
             panic!("taken back, the library is not what it was (+):\n{difference}");
         }

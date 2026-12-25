@@ -5530,6 +5530,88 @@ fn a_missing_song_that_is_removed_leaves_its_name_to_the_next_file() {
     assert_eq!(titles(&library), ["Two Again"]);
 }
 
+/// A song of a music folder is moved over a file outside of it that the library knows
+/// from having been opened: one scan finds it there, with what was done with it. (The
+/// file it was moved to is read after the folder, and was still the old song when the
+/// song that went was looked for: it stood as missing until the next scan.)
+#[test]
+fn a_song_moved_over_an_opened_file_is_found_by_one_scan() {
+    let env = TestEnv::new();
+    let music = env.music();
+    let downloads = env.dir.path().canonicalize().unwrap().join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    write_tagged_wav(&music.join("one.wav"), 300, "One", "Artist", "Album");
+    write_tagged_wav(&music.join("two.wav"), 320, "Two", "Artist", "Album");
+    write_tagged_wav(&downloads.join("x.wav"), 700, "Old", "Other", "Else");
+    let (library, _) = env.open_scanned();
+    library.import_files(&[downloads.join("x.wav")]);
+    library
+        .set_favorite(&[by_title(&library, "One").id], true)
+        .unwrap();
+
+    fs::rename(music.join("one.wav"), downloads.join("x.wav")).unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["One", "Two"]);
+    let one = by_title(&library, "One");
+    assert!(one.available);
+    assert!(one.favorite);
+    assert_eq!(one.path, downloads.join("x.wav"));
+}
+
+/// The same between two music folders, whichever is scanned first; and a song that is
+/// missing because its folder is away stays the song it is, though a file that is like
+/// it takes the place of another.
+#[test]
+fn a_song_moved_over_a_file_of_another_folder_is_found_by_one_scan() {
+    for turned in [false, true] {
+        let env = TestEnv::new();
+        let first = env.music();
+        let second = env.dir.path().canonicalize().unwrap().join("second");
+        fs::create_dir_all(&second).unwrap();
+        let (from, to) = if turned {
+            (&second, &first)
+        } else {
+            (&first, &second)
+        };
+        write_tagged_wav(&from.join("one.wav"), 300, "One", "Artist", "Album");
+        write_tagged_wav(&from.join("two.wav"), 320, "Two", "Artist", "Album");
+        write_tagged_wav(&to.join("x.wav"), 700, "Old", "Other", "Else");
+        write_tagged_wav(&to.join("y.wav"), 720, "Kept", "Other", "Else");
+        let (library, _) = env.open_scanned();
+        library.add_folder(&second).unwrap();
+        wait_scan(&library);
+        for title in ["One", "Two"] {
+            library
+                .set_favorite(&[by_title(&library, title).id], true)
+                .unwrap();
+        }
+        fs::rename(from.join("one.wav"), to.join("x.wav")).unwrap();
+        rescan(&library);
+        assert_eq!(titles(&library), ["Kept", "One", "Two"], "turned: {turned}");
+        let one = by_title(&library, "One");
+        assert!(one.available && one.favorite, "turned: {turned}");
+        assert_eq!(one.path, to.join("x.wav"));
+
+        // (What came in the last minutes is a file that a song may have gone to
+        // wherever its folder is.)
+        library.debug_forget_recently_added();
+        let away = from.with_file_name("away");
+        fs::rename(from, &away).unwrap();
+        fs::copy(away.join("two.wav"), to.join("y.wav")).unwrap();
+        rescan(&library);
+        fs::rename(&away, from).unwrap();
+        rescan(&library);
+        assert_eq!(titles(&library), ["One", "Two", "Two"], "turned: {turned}");
+        let two = library.snapshot();
+        let two = two
+            .tracks
+            .iter()
+            .find(|t| t.path == from.join("two.wav"))
+            .unwrap();
+        assert!(two.available && two.favorite, "turned: {turned}");
+    }
+}
+
 /// A song removed from the library stays removed while its folder is merely away (a
 /// drive that left its mount point): that its file is not there says as little as it
 /// does of the folder's other songs, which are kept. (It was forgotten as removed, and
