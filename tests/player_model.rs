@@ -18,9 +18,11 @@ use oneum::audio::upsample::Filter;
 use oneum::audio::{Crossfeed, EqSettings, ReplayGainSettings};
 use oneum::model::{ReplayGainTags, TrackId};
 use oneum::playback::{
-    Command, PlayState, PlayableTrack, PlayerConfig, PlayerSnapshot, RepeatMode, Sound, Sounds,
+    Command, PlayState, PlayableTrack, PlayerConfig, PlayerSnapshot, RepeatMode, SectionRepeat,
+    Sound, Sounds,
 };
 use player_support::*;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -915,6 +917,33 @@ fn all_heard_whole(songs: &[(TrackId, u64)], told: &[(TrackId, u64)]) -> bool {
     whole && told.next().is_none()
 }
 
+/// [`wait_for`] for something that depends on the place in the song: that is told anew
+/// only now and then while nothing happens, so the player is made to tell it.
+fn wait_asking(
+    rig: &Rig,
+    up_to: Duration,
+    cond: impl Fn(&PlayerSnapshot) -> bool,
+) -> Result<PlayerSnapshot, Box<PlayerSnapshot>> {
+    let deadline = Instant::now() + up_to;
+    let mut mark = rig.player.snapshot().replaygain.preamp_db;
+    loop {
+        // (Changes nothing while no gain is applied.)
+        mark += 0.001;
+        rig.send(Command::SetReplayGain(ReplayGainSettings {
+            preamp_db: mark,
+            ..Default::default()
+        }));
+        let snap = wait_for(rig, up_to, |s| s.replaygain.preamp_db == mark)?;
+        if cond(&snap) {
+            return Ok(snap);
+        }
+        if Instant::now() >= deadline {
+            return Err(Box::new(snap));
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
 /// Waits until the player says so; what it says instead when it does not in time.
 fn wait_for(
     rig: &Rig,
@@ -1028,6 +1057,20 @@ fn an_output_that_ends_right_after_a_song_began_ends_in_that_song() {
 
 // ----- nothing that is set while songs play moves them --------------------------------------
 
+/// [`for_each_seed`] for a test that cannot tell anything of some of them, which must not
+/// be most of them: it would pass without having looked at anything.
+fn most_seeds_tell_something(default: u64, test: impl Fn(u64) -> bool + Sync) {
+    let (told, all) = (AtomicU64::new(0), AtomicU64::new(0));
+    for_each_seed(default, |seed| {
+        let tells = test(seed);
+        all.fetch_add(1, Ordering::Relaxed);
+        told.fetch_add(u64::from(tells), Ordering::Relaxed);
+    });
+    let (told, all) = (told.into_inner(), all.into_inner());
+    println!("{told} of {all} told something");
+    assert!(all < 8 || told * 3 >= all, "{told} of {all} told something");
+}
+
 /// A queue of coded songs, each of them once, as one line of frames: where each song
 /// begins on it when they are played one after the other by themselves.
 struct Line {
@@ -1111,10 +1154,11 @@ fn feeds_on(line: &Line, rig: &Rig, story: &dyn Fn() -> String) -> Vec<(u16, usi
 /// it goes on at the place the song was at when it was told.
 #[test]
 fn what_is_set_while_songs_play_moves_nothing() {
-    for_each_seed(16, nothing_moves);
+    most_seeds_tell_something(16, nothing_moves);
 }
 
-fn nothing_moves(seed: u64) {
+/// (Whether it tells anything: see `in_between`.)
+fn nothing_moves(seed: u64) -> bool {
     let world = World::get();
     let mut rng = fastrand::Rng::with_seed(seed.wrapping_mul(0x9E37_79B9) ^ 0x5a5a);
     let mut queue: Vec<TrackId> = (3..=10).chain(21..=24).collect();
@@ -1299,7 +1343,7 @@ fn nothing_moves(seed: u64) {
         line.song_at(at_most(t.before) - slack) != line.song_at(at_most(t.after) + 1_200)
     });
     if in_between {
-        return;
+        return false;
     }
     assert_eq!(rig.host.plays(), queue, "each a play, once\n  {}", story());
     let ran_dry = rig.ran_dry();
@@ -1354,4 +1398,342 @@ fn nothing_moves(seed: u64) {
         let end = start + *frames as i64;
         assert_eq!(end, line.total as i64, "the end ({feeds:?})\n  {}", story());
     }
+    true
+}
+
+// ----- how a song ends, with everything that has a say in it --------------------------------
+
+/// A stretch of one coded song in one feed, however often it was interrupted by another
+/// sound (two songs mixed): the output frame at which the song's first frame was or
+/// would have been, and the first and last frame of it that were heard as they are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stretch {
+    feed: usize,
+    code: u16,
+    begins: i64,
+    from: usize,
+    to: usize,
+}
+
+/// What was heard, as stretches; and how long each feed was.
+fn stretches(rig: &Rig) -> (Vec<Stretch>, Vec<usize>) {
+    let audio = rig.audio.lock().expect("lock").clone();
+    let mut heard: Vec<Stretch> = Vec::new();
+    for (feed, (_, pcm)) in audio.iter().enumerate() {
+        for run in runs_of(pcm) {
+            let begins = run.at as i64 - run.from as i64;
+            match heard.last_mut() {
+                Some(s) if (s.feed, s.code, s.begins) == (feed, run.code, begins) => {
+                    s.to = run.from + run.len;
+                }
+                _ => heard.push(Stretch {
+                    feed,
+                    code: run.code,
+                    begins,
+                    from: run.from,
+                    to: run.from + run.len,
+                }),
+            }
+        }
+    }
+    (heard, audio.iter().map(|(_, pcm)| pcm.len() / 2).collect())
+}
+
+/// A section of a song is repeated, and given up; playback is to stop after the song;
+/// songs are mixed or not, repeated or not, the radio is on or not, all in any order and
+/// at any time of the first song. Whatever of that is set, the song is heard to its end,
+/// the section from its beginning to its end every time, nothing of another song before,
+/// and then comes what has to come: the next song (mixed with it or not), the song
+/// again, or silence with the next one ready.
+#[test]
+fn a_song_ends_as_was_asked_whatever_else_is_set() {
+    most_seeds_tell_something(8, ends_as_asked);
+}
+
+/// (Whether it tells anything: on a busy machine something may be told too late.)
+fn ends_as_asked(seed: u64) -> bool {
+    let world = World::get();
+    let mut rng = fastrand::Rng::with_seed(seed.wrapping_mul(0x51_7C_C1) ^ 0xA_B);
+    let first: TrackId = [9, 10][rng.usize(..2)];
+    let mut others: Vec<TrackId> = vec![5, 6, 7, 8];
+    rng.shuffle(&mut others);
+    let queue = [first, others[0], others[1]];
+    let song = world.coded(first).expect("coded");
+    let crossfade = [0, 0, 1, 3][rng.usize(..4)];
+    let repeat = [RepeatMode::Off, RepeatMode::One, RepeatMode::All][rng.usize(..3)];
+    let (stop, section, radio) = (rng.bool(), rng.bool(), rng.bool());
+    let mut host = world.host();
+    host.radio_pool = vec![3, 4];
+    let lengths: HashMap<TrackId, u64> = host
+        .tracks
+        .iter()
+        .map(|(id, t)| (*id, t.duration_ms))
+        .collect();
+    let config = PlayerConfig {
+        default_volume: 1.0,
+        crossfade_secs: crossfade,
+        ..Default::default()
+    };
+    let rig = Rig::start_from(host, config, |_| {});
+    // (Some two and a half times as fast as a clock: between the end of a section and
+    // the end of its song there are 300 ms.)
+    rig.pace_ms.store(5, Ordering::Relaxed);
+    let mut said = vec![format!(
+        "{queue:?} crossfade {crossfade} {repeat:?} stop {stop} section {section} radio {radio}"
+    )];
+    rig.send(play(&queue, 0));
+    // How far the first song goes before the next is mixed into it (which begins the
+    // next song: marks are for the one that is current).
+    let mixed = |one: TrackId, other: TrackId| -> i64 {
+        let fade = (u64::from(crossfade) * 1000)
+            .min(lengths[&one] / 2)
+            .min(lengths[&other] / 2);
+        if fade < 500 {
+            0
+        } else {
+            fade as i64 * i64::from(RATE) / 1000
+        }
+    };
+    let last = lengths[&first] - mixed(first, queue[1]) as u64 * 1000 / u64::from(RATE);
+    // What is set, and at which place of the first song.
+    let mut plan: Vec<(u64, &str)> = Vec::new();
+    let early = |rng: &mut fastrand::Rng| rng.u64(..last - 350);
+    if repeat != RepeatMode::Off {
+        plan.push((early(&mut rng), "repeat"));
+    }
+    if stop {
+        plan.push((early(&mut rng), "stop"));
+    }
+    if radio {
+        plan.push((early(&mut rng), "radio"));
+    }
+    if section {
+        let a = rng.u64(..last - 900);
+        plan.push((a, "mark"));
+        plan.push((rng.u64(a + 20..last - 250), "mark"));
+    }
+    plan.sort();
+    let mut marked = None;
+    let place = Duration::from_secs(20);
+    // (On a busy machine the song may be over before it is told: then there is nothing
+    // to be said about this seed. A song that is repeated begins again.)
+    let over = |s: &PlayerSnapshot, seen: u64| {
+        Rig::track(s).is_some_and(|track| track != first) || s.position_ms < seen
+    };
+    let mut seen = 0;
+    for (at, what) in plan {
+        let reached = wait_asking(&rig, place, |s| {
+            // (Behind a section it does not come.)
+            let in_section = s.section.is_some_and(|m| m.to_ms.is_some());
+            in_section || over(s, seen) || (s.state == PlayState::Playing && s.position_ms >= at)
+        });
+        let s =
+            reached.unwrap_or_else(|s| panic!("{at} not reached: {s:?}\n  {}", said.join("\n  ")));
+        said.push(format!("{what} at {} for {at}", s.position_ms));
+        if marked.is_none_or(|m: SectionRepeat| m.to_ms.is_none()) {
+            if over(&s, seen) || s.position_ms + 200 > last {
+                return false;
+            }
+            seen = s.position_ms;
+        }
+        rig.send(match what {
+            "repeat" => Command::SetRepeat(repeat),
+            "stop" => Command::SetStopAfterCurrent(true),
+            "radio" => Command::SetRadio(true),
+            _ => Command::MarkSection,
+        });
+        if what == "mark" {
+            let before = marked.is_some();
+            let s = wait_for(&rig, place, |s| {
+                over(s, seen) || s.section.is_some_and(|m| m.to_ms.is_some() == before)
+            })
+            .unwrap_or_else(|s| panic!("not marked: {s:?}\n  {}", said.join("\n  ")));
+            if s.section.is_none() {
+                return false;
+            }
+            marked = s.section;
+        }
+    }
+    if let Some(marked) = marked {
+        said.push(format!("{marked:?}"));
+        // Some rounds of it.
+        let feeds = rig.audio.lock().expect("lock").len();
+        let rounds = rng.usize(1..4);
+        let deadline = Instant::now() + place;
+        while rig.audio.lock().expect("lock").len() < feeds + rounds {
+            assert!(
+                Instant::now() < deadline,
+                "no round\n  {}",
+                said.join("\n  ")
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(rng.u64(..200)));
+        rig.send(if rng.bool() {
+            Command::ClearSection
+        } else {
+            Command::MarkSection
+        });
+        wait_for(&rig, place, |s| s.section.is_none()).expect("given up");
+    }
+    // The song after which something is to happen: over.
+    let follows = if repeat == RepeatMode::One {
+        first
+    } else {
+        queue[1]
+    };
+    if stop {
+        let s = wait_for(&rig, place, |s| s.state == PlayState::Paused)
+            .unwrap_or_else(|s| panic!("does not stop: {s:?}\n  {}", said.join("\n  ")));
+        said.push(format!(
+            "stopped: {:?} {} {}",
+            Rig::track(&s),
+            s.position_ms,
+            s.stop_after_current
+        ));
+        assert_eq!(
+            (Rig::track(&s), s.position_ms),
+            (Some(follows), 0),
+            "{}",
+            said.join("\n  ")
+        );
+        assert!(!s.stop_after_current && s.sleep_at.is_none());
+        rig.send(Command::Play);
+    }
+    if repeat == RepeatMode::One {
+        // (Its second round: the place goes back.)
+        let furthest = AtomicU64::new(0);
+        let again = wait_asking(&rig, place, |s| {
+            stop || s.position_ms < furthest.fetch_max(s.position_ms, Ordering::Relaxed)
+        });
+        assert!(again.is_ok(), "not again\n  {}", said.join("\n  "));
+    } else {
+        let on = wait_for(&rig, place, |s| Rig::track(s) == Some(queue[1]));
+        assert!(on.is_ok(), "{on:?}\n  {}", said.join("\n  "));
+    }
+    rig.send(Command::SetRepeat(RepeatMode::Off));
+    rig.send(Command::SetRadio(false));
+    let over = wait_for(&rig, Duration::from_secs(40), |s| {
+        s.state == PlayState::Ended
+    });
+    let over = over.unwrap_or_else(|s| panic!("{s:?}\n  {}", said.join("\n  ")));
+
+    let (heard, feeds) = stretches(&rig);
+    let story = || format!("{heard:#?}\n{feeds:?}\n  {}", said.join("\n  "));
+    // The first song: as often as its section was gone through, then to its end. (The
+    // place at which a feed begins is told by how its frames lie: its first ones are
+    // faded in.)
+    let mut heard_now = heard.iter().copied().peekable();
+    let mut before = heard_now.next().expect("something");
+    assert_eq!(
+        (before.code, before.from, before.begins),
+        (song.code, 0, 0),
+        "{}",
+        story()
+    );
+    let frames = |ms: u64| ms as i64 * i64::from(RATE) / 1000;
+    while let Some(round) = heard_now.next_if(|s| {
+        // (Not the song again, which begins at its beginning.)
+        s.code == song.code && s.feed != before.feed && s.begins < 0
+    }) {
+        assert_eq!(
+            before.feed + 1,
+            round.feed,
+            "something in between\n{}",
+            story()
+        );
+        let left_at = feeds[before.feed] as i64 - before.begins;
+        let goes_back = marked.is_some_and(|marked| {
+            (-round.begins - frames(marked.from_ms)).abs() <= 45
+                && before.to as i64 >= frames(marked.to_ms.expect("marked")) - 45
+        });
+        // What follows was decided anew when the next song was mixed in already: the
+        // song goes on where it was in a new feed.
+        let goes_on = (left_at - 265 - 512 - 45..=left_at + 45).contains(&-round.begins);
+        assert!(
+            goes_back || goes_on,
+            "{before:?}, then {round:?}\n{}",
+            story()
+        );
+        before = round;
+    }
+    // Then each of what follows (with what the radio had added to it).
+    let queue: Vec<TrackId> = over.queue.iter().map(|item| item.track).collect();
+    let mut rest = vec![first, follows];
+    rest.extend(if repeat == RepeatMode::One {
+        &queue[1..]
+    } else {
+        &queue[2..]
+    });
+    let mut was = before;
+    for (n, pair) in rest.windows(2).enumerate() {
+        let [last, next] = [pair[0], pair[1]].map(|id| world.coded(id).expect("coded"));
+        let ends = was.begins + last.len() as i64;
+        if n == 0 && stop {
+            assert_eq!(
+                (was.to, feeds[was.feed] as i64),
+                (last.len(), ends),
+                "whole\n{}",
+                story()
+            );
+            was = heard_now
+                .next()
+                .unwrap_or_else(|| panic!("no {pair:?}\n{}", story()));
+            assert_eq!(
+                (was.code, was.begins, was.from),
+                (next.code, 0, 0),
+                "{}",
+                story()
+            );
+            continue;
+        }
+        let album = pair == [5, 6] || pair == [6, 5] || pair[0] == pair[1];
+        let mix = if album { 0 } else { mixed(pair[0], pair[1]) };
+        let mixed_out = rest.get(n + 2).map_or(0, |then| {
+            let album = [pair[1], *then] == [5, 6] || [pair[1], *then] == [6, 5];
+            if album { 0 } else { mixed(pair[1], *then) }
+        });
+        assert!(was.to as i64 >= last.len() as i64 - mix - 45, "{}", story());
+        // (A section given up when the song was decoded beyond where the next is mixed
+        // in already: it is mixed in from there on, for not quite as long.)
+        let later = match heard_now.peek() {
+            Some(now) if n == 0 && marked.is_some() && now.code == next.code => {
+                (now.begins - (ends - mix)).clamp(0, mix)
+            }
+            _ => 0,
+        };
+        let begins = ends - mix + later;
+        let mix = mix - later;
+        if mix + mixed_out + 45 >= next.len() as i64 {
+            // (Mixed from its beginning to its end: nothing is heard of it as it is.)
+            was = Stretch {
+                feed: was.feed,
+                code: next.code,
+                begins,
+                from: 0,
+                to: next.len(),
+            };
+        } else {
+            let now = heard_now
+                .next()
+                .unwrap_or_else(|| panic!("no {pair:?}\n{}", story()));
+            assert_eq!(
+                (now.feed, now.code, now.begins),
+                (was.feed, next.code, begins),
+                "mixed for {mix}\n{}",
+                story()
+            );
+            assert!(now.from as i64 <= mix + 45, "{}", story());
+            was = now;
+        }
+    }
+    assert_eq!(heard_now.next(), None, "{}", story());
+    let end = world.coded(rest[rest.len() - 1]).expect("coded").len() as i64;
+    assert_eq!(
+        feeds[was.feed] as i64,
+        was.begins + end,
+        "to its end\n{}",
+        story()
+    );
+    true
 }

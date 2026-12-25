@@ -234,9 +234,9 @@ pub struct Blocks {
 
 /// Stands in for the audio device: pulls from the renderer on its own thread, about six
 /// times faster than real time, and records what was consumed per feed.
-pub struct Rig {
+pub struct Rig<H: PlayerHost = TestHost> {
     pub player: PlayerHandle,
-    pub host: Arc<TestHost>,
+    pub host: Arc<H>,
     pub audio: HeardAudio,
     pub stop: Arc<AtomicBool>,
     /// Stands in for the error callback of the device stream.
@@ -283,7 +283,30 @@ impl Rig {
         config: PlayerConfig,
         configure: impl FnOnce(&mut Engine) + Send + 'static,
     ) -> Self {
-        let host = Arc::new(host);
+        Self::on(Arc::new(host), config, configure)
+    }
+
+    /// Waits for something that is not part of the snapshot (play counts, saves).
+    pub fn wait_host(&self, what: &str, cond: impl Fn(&TestHost) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !cond(&self.host) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn track(snap: &PlayerSnapshot) -> Option<TrackId> {
+        snap.current.map(|c| c.track_id)
+    }
+}
+
+impl<H: PlayerHost> Rig<H> {
+    /// A rig whose player asks and tells the given host.
+    pub fn on(
+        host: Arc<H>,
+        config: PlayerConfig,
+        configure: impl FnOnce(&mut Engine) + Send + 'static,
+    ) -> Self {
         let (renderer_tx, renderer_rx) =
             std::sync::mpsc::channel::<(Renderer, Arc<OutputSignals>)>();
         let (player, player_thread) =
@@ -399,15 +422,6 @@ impl Rig {
         }
     }
 
-    /// Waits for something that is not part of the snapshot (play counts, saves).
-    pub fn wait_host(&self, what: &str, cond: impl Fn(&TestHost) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(40);
-        while !cond(&self.host) {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
     /// How many frames the output has taken once it has come to rest after the player
     /// stopped it. What was under way at that moment is still taken, however late the
     /// pump thread gets to it on a busy machine: the block that was being rendered (512
@@ -453,10 +467,6 @@ impl Rig {
         self.output.underruns()
     }
 
-    pub fn track(snap: &PlayerSnapshot) -> Option<TrackId> {
-        snap.current.map(|c| c.track_id)
-    }
-
     /// Audio of the most recent feed.
     pub fn last_feed_audio(&self) -> Vec<f32> {
         self.audio
@@ -477,7 +487,7 @@ impl Rig {
     }
 }
 
-impl Drop for Rig {
+impl<H: PlayerHost> Drop for Rig<H> {
     fn drop(&mut self) {
         self.player.send(Command::Shutdown);
         self.stop.store(true, Ordering::Relaxed);
