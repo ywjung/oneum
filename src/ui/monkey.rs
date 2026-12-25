@@ -46,6 +46,12 @@ enum Mood {
     Info,
     Network,
     Lists,
+    /// What the menus of songs, albums and playlists do.
+    Songs,
+    /// Files that are chosen: what is brought in and written out.
+    Files,
+    /// A sound of the listener's own: the bands of a correction, a device's settings.
+    Tune,
 }
 
 /// What there is to choose in a dialog: the folder the test's files are in.
@@ -727,7 +733,7 @@ impl Monkey {
     /// Goes back to what it is after.
     fn follow_mood(&mut self) {
         if self.mood_left == 0 {
-            const MOODS: [Mood; 13] = [
+            const MOODS: [Mood; 17] = [
                 Mood::Anything,
                 Mood::Anything,
                 Mood::Anything,
@@ -741,6 +747,10 @@ impl Monkey {
                 Mood::Network,
                 Mood::Network,
                 Mood::Lists,
+                Mood::Songs,
+                Mood::Songs,
+                Mood::Files,
+                Mood::Tune,
             ];
             self.mood = MOODS[self.noise.below(MOODS.len())];
             self.mood_left = 30 + self.noise.below(60);
@@ -753,12 +763,22 @@ impl Monkey {
             }
         }
         self.mood_left -= 1;
+        self.answer();
+        match self.mood {
+            Mood::Songs if self.mood_left.is_multiple_of(3) => return self.songs(),
+            Mood::Files if self.mood_left.is_multiple_of(5) => return self.chosen_files(),
+            Mood::Correct | Mood::Duplicates if self.mood_left % 5 == 3 => {
+                return self.window_script();
+            }
+            _ => {}
+        }
         if !self.mood_left.is_multiple_of(10) {
             return;
         }
         let panel = self.app().settings.right_panel;
         let menu = match self.mood {
-            Mood::Anything => return,
+            Mood::Anything | Mood::Songs | Mood::Files => return,
+            Mood::Tune => return self.tune(),
             Mood::Relink => MenuAction::RelinkMissing,
             Mood::Duplicates => MenuAction::Duplicates,
             Mood::Correct => MenuAction::SongCorrect,
@@ -800,6 +820,164 @@ impl Monkey {
         self.say(format!("menu {menu:?}"));
         let dispatch = self.app().menu_dispatch.clone().expect("a menu");
         dispatch(menu);
+        self.passes(3);
+    }
+
+    /// A question that is asked is answered now and then, and what a notice offers is
+    /// taken: by chance alone neither would often be pressed.
+    fn answer(&mut self) {
+        if self.noise.below(6) != 0 {
+            return;
+        }
+        if self.app().dialog.is_some() {
+            self.say("Return in the question".into());
+            self.key(Key::Enter, Modifiers::default());
+            return;
+        }
+        let offer = |toast: &Toast| toast.action.as_ref().map(|(name, _)| name.to_string());
+        let Some(name) = self.app().toast.as_ref().and_then(offer) else {
+            return;
+        };
+        if let Some(button) = self.controls.iter().find(|c| c.label == name).cloned() {
+            self.say(format!("what the notice offers: {name:?}"));
+            self.click(
+                button.at.center(),
+                PointerButton::Primary,
+                Modifiers::default(),
+                1,
+            );
+        }
+    }
+
+    /// One of the things the menus of songs, albums and playlists do.
+    fn songs(&mut self) {
+        let library = self.app().core.library.clone();
+        let snap = library.snapshot();
+        if snap.tracks.is_empty() {
+            return;
+        }
+        let some: Vec<TrackId> = (0..1 + self.noise.below(4))
+            .map(|_| snap.tracks[self.noise.below(snap.tracks.len())].id)
+            .collect();
+        let one = some[0];
+        let lists = library.playlists();
+        let list = lists
+            .get(self.noise.below(lists.len().max(1)))
+            .map(|p| p.id);
+        let smart = self.app().settings.smart_playlists.first();
+        let smart = smart.map(|s| s.name.clone());
+        let entries: Vec<i64> = list
+            .map(|id| library.playlist_items(id))
+            .map(|items| items.iter().map(|item| item.item_id).collect())
+            .unwrap_or_default();
+        let to = self.noise.below(entries.len() + 1);
+        let entries: Vec<i64> = entries
+            .into_iter()
+            .filter(|_| self.noise.below(2) == 0)
+            .collect();
+        let key = snap.tracks[self.noise.below(snap.tracks.len())].album_key;
+        let action = match (self.noise.below(20), list, smart) {
+            (0, ..) => Action::PlayTracks(some, 0),
+            (1, ..) => Action::PlaySimilar(one),
+            (2, ..) => Action::PlayNext(some),
+            (3, ..) => Action::Enqueue(some),
+            (4 | 5, Some(list), _) => Action::AddToPlaylist(list, some),
+            (6, ..) => Action::NewPlaylistWith(some),
+            (7, ..) => Action::SetFavorite(some, self.noise.below(3) != 0),
+            (8, ..) => Action::SetRating(some, self.noise.below(6) as u8),
+            (9, ..) => Action::ShowInfo(one),
+            (10, Some(list), _) => Action::RemoveFromPlaylist(list, entries),
+            (11, Some(list), _) => Action::MovePlaylistItems(list, entries, to),
+            (12, ..) => Action::RemoveFromLibrary(some),
+            (13, Some(list), _) => Action::Go(Nav::Playlist(list)),
+            (14, _, Some(name)) => Action::RenameSmart(name),
+            (15, _, Some(name)) => Action::DeleteSmart(name),
+            (16, _, Some(name)) => Action::EditSmart(name),
+            (17, ..) => Action::ShowDuplicates(Some(one)),
+            (18, ..) => Action::CorrectSongs(some),
+            (_, Some(list), _) if self.noise.below(2) == 0 => {
+                Action::TogglePin(Pin::Playlist(list))
+            }
+            _ => Action::TogglePin(Pin::Album(key)),
+        };
+        self.say(format!("as a menu does: {}", told(&action)));
+        self.app().apply(action);
+        self.passes(2);
+    }
+
+    /// Something is chosen in a file dialog.
+    fn chosen_files(&mut self) {
+        let list = self.app().core.library.playlists().first().map(|p| p.id);
+        let (files, saved) = (self.root.join("files"), self.root.join("saved"));
+        let (purpose, path) = match self.noise.below(12) {
+            0 | 1 => (PickFor::ExportData, saved.join("data.json")),
+            2 | 3 => (PickFor::ImportData, saved.join("data.json")),
+            4 => (PickFor::ImportData, files.join("data.json")),
+            5 => (PickFor::Playlist, files.join("songs.m3u8")),
+            6 => (PickFor::Playlist, saved.join("list.m3u8")),
+            7 => match list {
+                Some(list) => (PickFor::ExportPlaylist(list), saved.join("list.m3u8")),
+                None => (PickFor::MusicFolder, self.root.join("more")),
+            },
+            8 => (PickFor::AppleLibrary, files.join("Library.xml")),
+            9 => (PickFor::SaveLog, saved.join("log.txt")),
+            10 => (PickFor::Open, self.root.join("more/loose.wav")),
+            _ => (PickFor::MusicFolder, self.root.join("music/B")),
+        };
+        let name = path.file_name().unwrap_or_default().to_os_string();
+        self.say(format!("chosen {name:?}"));
+        self.app().picked(purpose, vec![path]);
+        self.passes(3);
+    }
+
+    /// The window of the mood is used as somebody uses it who knows what they want.
+    fn window_script(&mut self) {
+        let n = self.noise.below(3);
+        let command = if self.mood == Mood::Correct {
+            const FIELDS: [&str; 5] = ["album", "album_artist", "genre", "year", "title"];
+            let field = FIELDS[self.noise.below(FIELDS.len())];
+            let text = ["", "First", "1984", "둘째", "Who; Whom"][self.noise.below(5)];
+            match self.noise.below(8) {
+                0 => "first_album".to_string(),
+                1..=3 => format!("set {field} {text}"),
+                4 => format!("file {field}"),
+                5 => format!("keep {field}"),
+                _ => "apply".into(),
+            }
+        } else {
+            match self.noise.below(6) {
+                0 | 1 => format!("choose {n}"),
+                2 | 3 => format!("remove {n}"),
+                4 => "confirm".into(),
+                _ => "back".into(),
+            }
+        };
+        self.say(format!("in the window: {command}"));
+        match self.mood {
+            Mood::Correct => self.app().correct_script(&command),
+            _ => self.app().duplicates_script(&command),
+        }
+        self.passes(3);
+    }
+
+    /// A correction of the listener's own is made, a device gets its own sound.
+    fn tune(&mut self) {
+        let what = self.noise.below(4);
+        self.say(format!("sound of one's own: {what}"));
+        let app = self.app();
+        app.settings_open = true;
+        app.settings_tab = settings_window::Tab::Playback;
+        match what {
+            0 => app.peq_edit_begin(false),
+            1 => app.peq_edit_begin(true),
+            _ => {
+                app.sound_device = Some(SoundDevice {
+                    id: format!("device-{what}"),
+                    name: "Headphones".into(),
+                });
+                app.set_device_own_sound(!app.device_has_own_sound());
+            }
+        }
         self.passes(3);
     }
 
@@ -1146,10 +1324,14 @@ impl Monkey {
     fn restart(&mut self) {
         self.say("quit and start".into());
         self.settle();
-        let (settings, library) = {
+        let (mut settings, library) = {
             let app = self.app();
             (app.settings.clone(), app.core.library.clone())
         };
+        // (Kept where they belong when they are written: the sound in force with its
+        // device, two pinned albums that have become one as one pin.)
+        settings.keep_sound();
+        restate_pins(&mut settings.pinned, Pin::clone);
         self.app().shutdown();
         // (After the player's last word: a play that was going on is counted then.)
         let mut songs = summary(&library);
@@ -1237,6 +1419,37 @@ impl Monkey {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+/// An action by its name (it may hold hundreds of songs).
+fn told(action: &Action) -> String {
+    let (name, about) = match action {
+        Action::PlayTracks(..) => ("play", String::new()),
+        Action::PlaySimilar(id) => ("play similar songs", format!("{id}")),
+        Action::PlayNext(ids) => ("play next", format!("{ids:?}")),
+        Action::Enqueue(ids) => ("add to the queue", format!("{ids:?}")),
+        Action::AddToPlaylist(list, ids) => ("add to playlist", format!("{list} {ids:?}")),
+        Action::NewPlaylistWith(ids) => ("a new playlist with", format!("{ids:?}")),
+        Action::SetFavorite(ids, on) => ("favourites", format!("{ids:?} {on}")),
+        Action::SetRating(ids, stars) => ("stars", format!("{ids:?} {stars}")),
+        Action::ShowInfo(id) => ("song info", format!("{id}")),
+        Action::RemoveFromPlaylist(list, items) => {
+            ("remove from playlist", format!("{list} {items:?}"))
+        }
+        Action::MovePlaylistItems(list, items, to) => {
+            ("move in playlist", format!("{list} {items:?} to {to}"))
+        }
+        Action::RemoveFromLibrary(ids) => ("remove from the library", format!("{ids:?}")),
+        Action::Go(nav) => ("go to", format!("{nav:?}")),
+        Action::RenameSmart(name) => ("rename smart playlist", name.clone()),
+        Action::DeleteSmart(name) => ("delete smart playlist", name.clone()),
+        Action::EditSmart(name) => ("edit smart playlist", name.clone()),
+        Action::ShowDuplicates(id) => ("duplicates of", format!("{id:?}")),
+        Action::CorrectSongs(ids) => ("correct", format!("{ids:?}")),
+        Action::TogglePin(pin) => ("pin", format!("{pin:?}")),
+        _ => ("something else", String::new()),
+    };
+    format!("{name} {about}")
 }
 
 /// What the library holds, line by line.
