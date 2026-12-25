@@ -3,7 +3,7 @@
 //! the try fails. The password typed here goes to the system's store for passwords
 //! and into no other place (see `platform::secrets`).
 use super::network::Why;
-use super::{OneumApp, theme};
+use super::{OneumApp, theme, widgets};
 use crate::net::folders::{self, Folder};
 use crate::net::tls;
 use crate::platform::secrets::Secret;
@@ -284,7 +284,7 @@ impl OneumApp {
                     Status::Trying => {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            super::widgets::working(ui, 18.0);
+                            widgets::working(ui, 18.0);
                             ui.label(RichText::new(s.folder_trying).color(dim));
                         });
                     }
@@ -343,28 +343,24 @@ impl OneumApp {
                     connect = true;
                 }
                 ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The server showed a certificate nobody vouches for: the button that
+                // goes on says what going on means.
+                let untrusted = match &form.status {
+                    Status::Failed(Why::Untrusted(fingerprint)) => Some(fingerprint.clone()),
+                    _ => None,
+                };
+                let label = if untrusted.is_some() {
+                    s.folder_trust
+                } else {
+                    s.folder_connect
+                };
+                let (layout, size) = widgets::answers(ui, touch, [label, s.cancel]);
+                ui.with_layout(layout, |ui| {
                     let dark = ui.visuals().dark_mode;
                     let ink = if dark {
                         egui::Color32::from_rgb(0x14, 0x14, 0x18)
                     } else {
                         egui::Color32::WHITE
-                    };
-                    let size = if touch {
-                        egui::vec2((ui.available_width() - 8.0) / 2.0, 46.0)
-                    } else {
-                        egui::vec2(76.0, 28.0)
-                    };
-                    // The server showed a certificate nobody vouches for: the button that
-                    // goes on says what going on means.
-                    let untrusted = match &form.status {
-                        Status::Failed(Why::Untrusted(fingerprint)) => Some(fingerprint.clone()),
-                        _ => None,
-                    };
-                    let label = if untrusted.is_some() {
-                        s.folder_trust
-                    } else {
-                        s.folder_connect
                     };
                     let go = egui::Button::new(RichText::new(label).strong().color(ink))
                         .fill(theme::accent(dark))

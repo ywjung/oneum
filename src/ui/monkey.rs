@@ -561,7 +561,12 @@ impl Monkey {
                     self.ctx.zoom_factor()
                 ));
             }
-            for Line { at: other, words: over, .. } in &lines[n + 1..] {
+            for Line {
+                at: other,
+                words: over,
+                ..
+            } in &lines[n + 1..]
+            {
                 let both = at.intersect(*other);
                 if both.width() > 3.0 && both.height() > 3.0 {
                     self.fail(&format!(
@@ -1991,6 +1996,40 @@ fn an_open_window_is_in_place_when_the_screen_has_changed() {
     let field = |c: &&Control| c.role == Role::TextInput;
     let field = monkey.controls.iter().find(field).expect("its fields").at;
     assert!((field.center().x - 160.0).abs() < 60.0, "{field:?}");
+}
+
+/// The two buttons of a question are inside it on every phone, in either language.
+#[test]
+fn the_buttons_of_a_question_are_inside_it() {
+    for lang in [Lang::Ko, Lang::En] {
+        let (_dir, mut monkey) = at_rest(true);
+        monkey.app().lang = lang;
+        let song = monkey.app().snapshot.tracks[0].id;
+        let s = lang.strings();
+        for width in [320.0, 360.0, 375.0, 393.0, 440.0] {
+            monkey.size = vec2(width, 700.0);
+            let removes = Dialog::RemoveTracks {
+                tracks: vec![song],
+                own_copies: true,
+            };
+            for (dialog, goes_on) in [
+                (removes, s.remove_from_library),
+                (Dialog::RemoveFolder(1, "/music".into()), s.remove_folder),
+                (Dialog::DeletePlaylist(1, "Late".into()), s.delete),
+                (Dialog::new_playlist("Late", vec![song]), s.ok),
+            ] {
+                monkey.app().dialog = Some(dialog);
+                monkey.settle();
+                for name in [goes_on, s.cancel] {
+                    let named = |c: &&Control| c.role == Role::Button && c.label == name;
+                    let at = monkey.controls.iter().find(named).expect(name).at;
+                    let inside = at.left() > 27.0 && at.right() < width - 27.0;
+                    assert!(inside, "{name:?} {at:?} in {width}");
+                    assert!(at.height() > 44.0, "high enough for a finger: {at:?}");
+                }
+            }
+        }
+    }
 }
 
 /// The words at the top of the queue have room beside its buttons in either language,

@@ -29,6 +29,30 @@ pub fn working(ui: &mut Ui, size: f32) -> Response {
     response
 }
 
+/// How the two buttons that end a window lie, and how large each is: side by side, on a
+/// phone half as wide as the window and high enough for a finger. Where one of `labels`
+/// does not fit into its half they lie one over the other: beside each other the wider
+/// one pushed the other out of the window.
+pub fn answers(ui: &Ui, touch: bool, labels: [&str; 2]) -> (Layout, Vec2) {
+    let beside = Layout::right_to_left(Align::Center);
+    if !touch {
+        return (beside, Vec2::new(76.0, 28.0));
+    }
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let wide = |label: &str| {
+        let text = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+        text.size().x + 2.0 * ui.spacing().button_padding.x
+    };
+    let half = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+    if labels.into_iter().any(|label| wide(label) > half) {
+        let whole = Vec2::new(ui.available_width(), 46.0);
+        return (Layout::top_down(Align::Center), whole);
+    }
+    (beside, Vec2::new(half, 46.0))
+}
+
 /// An icon-only button. `label` is used for the tooltip and for VoiceOver.
 pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, size: f32, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());

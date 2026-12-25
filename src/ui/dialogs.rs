@@ -1,6 +1,6 @@
 //! Modal dialogs. Only destructive actions and name entry use a modal (docs/UX.md).
 use super::keys::KeyPresses;
-use super::{AppEvent, Nav, OneumApp};
+use super::{AppEvent, Nav, OneumApp, widgets};
 use crate::model::TrackId;
 use eframe::egui::{self, RichText};
 
@@ -280,7 +280,8 @@ impl OneumApp {
                 }
             }
             ui.add_space(12.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (layout, button_size) = widgets::answers(ui, touch, [confirm, s.cancel]);
+            ui.with_layout(layout, |ui| {
                 // The button that acts is filled: red when it takes something away.
                 let dark = ui.visuals().dark_mode;
                 let destructive = !matches!(
@@ -302,11 +303,6 @@ impl OneumApp {
                     )
                 } else {
                     (super::theme::accent(dark), egui::Color32::WHITE)
-                };
-                let button_size = if touch {
-                    egui::vec2((ui.available_width() - 8.0) / 2.0, 46.0)
-                } else {
-                    egui::vec2(76.0, 28.0)
                 };
                 let confirm_button = egui::Button::new(RichText::new(confirm).strong().color(ink))
                     .fill(fill)

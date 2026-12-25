@@ -2044,7 +2044,9 @@ impl OneumApp {
         let count = self.lang.song_count(queue.len());
         let wide = |text: &str, font: egui::FontId| {
             let text = text.to_string();
-            let laid = ui.painter().layout_no_wrap(text, font, egui::Color32::WHITE);
+            let laid = ui
+                .painter()
+                .layout_no_wrap(text, font, egui::Color32::WHITE);
             laid.size().x
         };
         let (small, spacing) = (egui::TextStyle::Small.resolve(ui.style()), ui.spacing());

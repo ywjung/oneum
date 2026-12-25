@@ -2,7 +2,7 @@
 //! instead of typed (`library::smart` reads a search into the conditions shown here
 //! and writes them back). The same window on a desk and on a phone; on a phone it
 //! stands in the upper part of the screen and scrolls above the keyboard.
-use super::{ListState, Nav, OneumApp, theme};
+use super::{ListState, Nav, OneumApp, theme, widgets};
 use crate::app::settings::{
     MAX_SMART_NAME_CHARS, MAX_SMART_PLAYLISTS, MAX_SMART_QUERY_CHARS, Pin, Settings, SmartPlaylist,
     kept_search, tidy_text,
@@ -743,17 +743,13 @@ impl OneumApp {
             let can_save =
                 !editor.name.trim().is_empty() && !query.is_empty() && !too_long && !full && !taken;
             ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (layout, size) = widgets::answers(ui, touch, [s.queue_save, s.cancel]);
+            ui.with_layout(layout, |ui| {
                 let dark = ui.visuals().dark_mode;
                 let ink = if dark {
                     egui::Color32::from_rgb(0x14, 0x14, 0x18)
                 } else {
                     egui::Color32::WHITE
-                };
-                let size = if touch {
-                    egui::vec2((ui.available_width() - 8.0) / 2.0, 46.0)
-                } else {
-                    egui::vec2(76.0, 28.0)
                 };
                 let keep = egui::Button::new(RichText::new(s.queue_save).strong().color(ink))
                     .fill(theme::accent(dark))
