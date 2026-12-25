@@ -62,15 +62,6 @@ impl TextDecodingError {
 		self.valid_up_to
 	}
 
-	fn utf16_bad_bom() -> Self {
-		Self {
-			encoding: TextEncoding::UTF16,
-			valid_up_to: Some(0),
-			message: Some("UTF-16 string has an invalid byte order mark"),
-			source: None,
-		}
-	}
-
 	pub(crate) fn utf16_missing_bom() -> Self {
 		Self {
 			encoding: TextEncoding::UTF16,
@@ -89,14 +80,6 @@ impl TextDecodingError {
 		}
 	}
 
-	fn utf16_odd_length() -> Self {
-		Self {
-			encoding: TextEncoding::UTF16,
-			valid_up_to: Some(0),
-			message: Some("UTF-16 string has an odd length"),
-			source: None,
-		}
-	}
 }
 
 impl core::fmt::Display for TextDecodingError {
@@ -361,10 +344,6 @@ where
 				return Err(TextDecodingError::utf16_bad_length());
 			}
 
-			if raw_bytes.len() % 2 != 0 {
-				return Err(TextDecodingError::utf16_odd_length());
-			}
-
 			if options.bom == [0, 0] {
 				bom = [raw_bytes[0], raw_bytes[1]];
 			} else {
@@ -374,11 +353,20 @@ where
 			match bom {
 				[0xFE, 0xFF] => utf16_decode_bytes(&raw_bytes, u16::from_be_bytes)?,
 				[0xFF, 0xFE] => utf16_decode_bytes(&raw_bytes, u16::from_le_bytes)?,
-				_ => return Err(TextDecodingError::utf16_bad_bom()),
+				// OnEum: upstream fails without a byte order mark. (It also failed with a byte
+				// too many, which `utf16_decode_bytes` leaves alone.)
+				_ if utf16_begins_with_the_high_byte(&raw_bytes) => {
+					bom = [0xFE, 0xFF];
+					utf16_decode_bytes(&raw_bytes, u16::from_be_bytes)?
+				},
+				_ => {
+					bom = [0xFF, 0xFE];
+					utf16_decode_bytes(&raw_bytes, u16::from_le_bytes)?
+				},
 			}
 		},
 		TextEncoding::UTF16BE => utf16_decode_bytes(raw_bytes.as_slice(), u16::from_be_bytes)?,
-		TextEncoding::UTF8 => utf8_decode(raw_bytes)?,
+		TextEncoding::UTF8 => utf8_or_latin1_decode(raw_bytes),
 	};
 
 	Ok(DecodeTextResult {
@@ -386,6 +374,40 @@ where
 		bytes_read,
 		bom,
 	})
+}
+
+/// OnEum: the byte order of UTF-16 text that does not say it. The higher byte of the
+/// letters, digits and spaces of ASCII is zero; where neither byte is zero more often,
+/// it is the order of Windows.
+fn utf16_begins_with_the_high_byte(bytes: &[u8]) -> bool {
+	let zeros = |at: usize| bytes.iter().skip(at).step_by(2).filter(|b| **b == 0).count();
+	zeros(0) > zeros(1)
+}
+
+/// OnEum: text that ought to be UTF-8 and is not is in the code page of the computer it
+/// was written on. It is given byte for byte, as Latin-1 is, for the application to
+/// read it by what it knows of such code pages.
+///
+/// Not so UTF-8 that is cut within a letter or damaged: it is known by a letter of three
+/// bytes before that place, or by any letter outside ASCII where only the end is missing.
+pub(crate) fn utf8_or_latin1_decode(bytes: Vec<u8>) -> String {
+	let mut text = match String::from_utf8(bytes) {
+		Ok(text) => text,
+		Err(e) => {
+			let whole_until = e.utf8_error().valid_up_to();
+			let only_cut = e.utf8_error().error_len().is_none();
+			let read = String::from_utf8_lossy(e.as_bytes());
+			let is_utf8 = read[..whole_until]
+				.chars()
+				.any(|c| c >= '\u{800}' || (only_cut && !c.is_ascii()));
+			if !is_utf8 {
+				return latin1_decode(e.as_bytes());
+			}
+			read.trim_end_matches('\u{FFFD}').to_string()
+		},
+	};
+	trim_end_nulls(&mut text);
+	text
 }
 
 pub(crate) fn read_to_terminator<R>(reader: &mut R, encoding: TextEncoding) -> (Vec<u8>, usize)

@@ -5,7 +5,7 @@ use crate::ogg::tag::error::VorbisCommentsParseError;
 use crate::picture::error::PictureParseError;
 use crate::picture::{MimeType, Picture, PictureInformation, PictureType};
 use crate::tag::Accessor;
-use crate::util::text::{utf8_decode, utf8_decode_str, utf16_decode};
+use crate::util::text::{utf8_decode, utf8_decode_str, utf8_or_latin1_decode, utf16_decode};
 
 use std::borrow::Cow;
 use std::error::Error;
@@ -230,8 +230,9 @@ where
 							return Err(e.into());
 						}
 
-						log::warn!("Non UTF-8 value found, discarding field {key:?}");
-						continue;
+						// OnEum: given byte for byte, where upstream discards the field.
+						log::warn!("Non UTF-8 value found in field {key:?}");
+						tag.items.push((key, utf8_or_latin1_decode(value.to_vec())));
 					},
 				}
 			},

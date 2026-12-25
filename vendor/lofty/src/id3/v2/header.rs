@@ -1,7 +1,7 @@
 use crate::error::FakeTagError;
 use crate::id3::v2::error::{Id3v2HeaderError, Id3v2ParseError};
 use crate::id3::v2::restrictions::TagRestrictions;
-use crate::id3::v2::util::synchsafe::{SynchsafeInteger, UnsynchronizedStream};
+use crate::id3::v2::util::synchsafe::SynchsafeInteger;
 
 use std::fmt::Display;
 use std::io::Read;
@@ -150,26 +150,9 @@ impl Id3v2Header {
 			(version == Id3v2Version::V4 || version == Id3v2Version::V3) && flags & 0x40 == 0x40;
 
 		if extended_header {
-			match version {
-				// In ID3v2.3, the extended header is considered separate from the frame header, and
-				// thus subject to unsynchronization
-				Id3v2Version::V3 => {
-					if flags_parsed.unsynchronisation {
-						let mut reader = UnsynchronizedStream::new(bytes);
-						extended_size = reader.read_u32::<BigEndian>()?;
-						read_extended_header(&mut reader, &mut flags_parsed, extended_size)?;
-					} else {
-						extended_size = bytes.read_u32::<BigEndian>()?;
-						read_extended_header(bytes, &mut flags_parsed, extended_size)?;
-					}
-				},
-				// In ID3v2.4, they seem to be considered one big header (?) so no flags apply to it
-				Id3v2Version::V4 => {
-					extended_size = bytes.read_u32::<BigEndian>()?.unsynch();
-					read_extended_header(bytes, &mut flags_parsed, extended_size)?;
-				},
-				_ => unreachable!(),
-			}
+			// OnEum: upstream reads the ID3v2.3 header by the rules of ID3v2.4, and not to its
+			// end: the frames behind it were not found.
+			extended_size = read_extended_header(bytes, version, &mut flags_parsed, size)?;
 		}
 
 		if extended_size > 0 && extended_size >= size {
@@ -190,36 +173,73 @@ impl Id3v2Header {
 	}
 }
 
+/// Reads the whole extended header, and returns the size it has in the file.
 fn read_extended_header<R: Read>(
 	reader: &mut R,
+	version: Id3v2Version,
 	flags: &mut Id3v2TagFlags,
-	header_size: u32,
-) -> Result<(), Id3v2ParseError> {
-	if header_size < 6 {
-		return Err(Id3v2HeaderError::BadExtendedHeaderSize.into());
+	tag_size: u32,
+) -> Result<u32, Id3v2ParseError> {
+	// In ID3v2.3, the extended header is considered separate from the frame header, and
+	// thus subject to unsynchronization. In ID3v2.4, they seem to be considered one big
+	// header (?) so no flags apply to it.
+	//
+	// It is read byte by byte, as an `UnsynchronizedStream` reads ahead of what it is asked for.
+	let unsynchronized = flags.unsynchronisation && version == Id3v2Version::V3;
+	let mut size_in_file = 0u32;
+	let mut after_ff = false;
+	let mut next = || -> Result<u8, Id3v2ParseError> {
+		loop {
+			let byte = reader.read_u8()?;
+			size_in_file += 1;
+			if unsynchronized && core::mem::replace(&mut after_ff, byte == 0xFF) && byte == 0 {
+				continue;
+			}
+			return Ok(byte);
+		}
+	};
+
+	let size = u32::from_be_bytes([next()?, next()?, next()?, next()?]);
+	// How much follows: in ID3v2.4 the size is synchsafe and counts itself.
+	let remaining = match version {
+		Id3v2Version::V4 => size.unsynch().checked_sub(4),
+		_ => Some(size),
+	};
+	let content = match remaining {
+		Some(remaining) if remaining >= 2 && remaining < tag_size => {
+			let mut content = Vec::new();
+			for _ in 0..remaining {
+				content.push(next()?);
+			}
+			content
+		},
+		_ => return Err(Id3v2HeaderError::BadExtendedHeaderSize.into()),
+	};
+
+	if version == Id3v2Version::V3 {
+		// Two bytes of flags, the size of the padding, and the CRC
+		flags.crc = content[0] & 0x80 == 0x80;
+		return Ok(size_in_file);
 	}
 
-	// Useless byte since there's only 1 byte for flags
-	let _num_flag_bytes = reader.read_u8()?;
-
-	let extended_flags = reader.read_u8()?;
+	// The number of flag bytes (always 1), the flags, and for each flag that is set the
+	// length of its data and the data
+	let extended_flags = content[1];
+	let mut data = content.iter().copied().skip(2);
+	let mut data_of = |flag: u8| {
+		if extended_flags & flag == 0 {
+			return None;
+		}
+		let length = data.next().unwrap_or(0);
+		Some(data.by_ref().take(usize::from(length)).collect::<Vec<u8>>())
+	};
 
 	// The only flags we care about here are the CRC and restrictions
+	let _is_an_update = data_of(0x40);
+	flags.crc = data_of(0x20).is_some();
+	flags.restrictions = data_of(0x10)
+		.and_then(|data| data.first().copied())
+		.map(TagRestrictions::from_byte);
 
-	if extended_flags & 0x20 == 0x20 {
-		flags.crc = true;
-
-		// We don't care about the existing CRC (5) or its length byte (1)
-		let mut crc = [0; 6];
-		reader.read_exact(&mut crc)?;
-	}
-
-	if extended_flags & 0x10 == 0x10 {
-		// We don't care about the length byte, it is always 1
-		let _data_length = reader.read_u8()?;
-
-		flags.restrictions = Some(TagRestrictions::from_byte(reader.read_u8()?));
-	}
-
-	Ok(())
+	Ok(size_in_file)
 }

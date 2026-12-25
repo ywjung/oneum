@@ -1,9 +1,9 @@
 use super::frame::read::ParsedFrame;
 use super::header::Id3v2Header;
 use super::tag::Id3v2Tag;
-use crate::config::ParseOptions;
+use crate::config::{ParseOptions, ParsingMode};
 use crate::id3::v2::error::{FrameParseError, Id3v2ParseError};
-use crate::id3::v2::util::synchsafe::UnsynchronizedStream;
+use crate::id3::v2::util::synchsafe::{SynchsafeInteger, UnsynchronizedStream};
 use crate::id3::v2::{Frame, FrameId, FrameList, Id3v2TagFlags, Id3v2Version, TimestampFrame};
 use crate::tag::items::Timestamp;
 
@@ -38,6 +38,14 @@ where
 
 		// Get the `Take` back from the `UnsynchronizedStream`
 		tag_bytes = unsynchronized_reader.into_inner();
+	} else if header.version == Id3v2Version::V4 && header.size <= LARGEST_MENDED_TAG {
+		// OnEum: see `mend_plain_sizes`
+		let mut content = Vec::new();
+		tag_bytes.read_to_end(&mut content)?;
+		if parse_options.parsing_mode != ParsingMode::Strict {
+			mend_plain_sizes(&mut content);
+		}
+		ret = read_all_frames_into_tag(&mut &content[..], header, parse_options)?;
 	} else {
 		ret = read_all_frames_into_tag(&mut tag_bytes, header, parse_options)?;
 	}
@@ -51,6 +59,55 @@ where
 	}
 
 	Ok(ret)
+}
+
+/// OnEum: the largest ID3v2.4 tag that is looked at as a whole (see `mend_plain_sizes`).
+const LARGEST_MENDED_TAG: u32 = 32 * 1024 * 1024;
+
+/// OnEum: the frames of an ID3v2.4 tag, followed by their sizes: how many there are, and
+/// if they lead to the end of the tag or to its padding.
+fn follow_frames(tag: &[u8], size_of: fn([u8; 4]) -> Option<u32>) -> (Vec<usize>, bool) {
+	let mut frames = Vec::new();
+	let mut at = 0;
+	loop {
+		let Some(header) = tag.get(at..).and_then(|rest| rest.first_chunk::<10>()) else {
+			return (frames, at <= tag.len());
+		};
+		if header[0] == 0 {
+			return (frames, true);
+		}
+		let [a, b, c, d, size @ .., _, _] = *header;
+		let is_an_id = [a, b, c, d]
+			.iter()
+			.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+		let Some(size) = size_of(size).filter(|_| is_an_id) else {
+			return (frames, false);
+		};
+		frames.push(at);
+		at = at.saturating_add(10).saturating_add(size as usize);
+	}
+}
+
+/// OnEum: iTunes wrote the sizes of ID3v2.4 frames as plain numbers, as ID3v2.3 has them,
+/// for years. They are made synchsafe where the frames can be followed only that way.
+fn mend_plain_sizes(tag: &mut [u8]) {
+	let (found, whole) = follow_frames(tag, |size| {
+		(size.iter().all(|byte| *byte < 0x80)).then(|| u32::from_be_bytes(size).unsynch())
+	});
+	if whole {
+		return;
+	}
+	let (frames, whole) = follow_frames(tag, |size| Some(u32::from_be_bytes(size)));
+	if !whole && frames.len() <= found.len() {
+		return;
+	}
+	log::warn!("ID3v2.4 tag with sizes that are not synchsafe");
+	for at in frames {
+		let size = &mut tag[at + 4..at + 8];
+		let plain = u32::from_be_bytes([size[0], size[1], size[2], size[3]]);
+		// (A size that cannot be written leads out of the tag.)
+		size.copy_from_slice(&plain.synch().unwrap_or(0x7F7F_7F7F).to_be_bytes());
+	}
 }
 
 fn construct_tdrc_from_v3(tag: &mut Id3v2Tag) {
@@ -71,6 +128,8 @@ fn construct_tdrc_from_v3(tag: &mut Id3v2Tag) {
 
 	// This is not a TYER frame
 	if year_frame.timestamp.month.is_some() {
+		// OnEum: it is a TYER frame with a whole date in it. Upstream loses it here.
+		tag.insert(Frame::Timestamp(year_frame));
 		return;
 	}
 

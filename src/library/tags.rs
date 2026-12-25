@@ -783,6 +783,7 @@ fn file_tags(
     } else {
         None
     };
+    let track = first_parsed(&tags, ItemKey::TrackNumber, track_and_disc);
 
     FileTags {
         title,
@@ -790,8 +791,9 @@ fn file_tags(
         album_artist: joined_text(&tags, ItemKey::AlbumArtist),
         album: first_text(&tags, ItemKey::AlbumTitle),
         compilation,
-        disc_no: first_parsed(&tags, ItemKey::DiscNumber, leading_number),
-        track_no: first_parsed(&tags, ItemKey::TrackNumber, leading_number),
+        disc_no: first_parsed(&tags, ItemKey::DiscNumber, leading_number)
+            .or(track.and_then(|(_, disc)| disc)),
+        track_no: track.map(|(number, _)| number),
         year: [
             ItemKey::RecordingDate,
             ItemKey::Year,
@@ -874,11 +876,34 @@ fn clean(text: &str) -> String {
     text[..cut].replace('\0', " ").trim().to_string()
 }
 
+/// How many bytes an ID3v1 tag has for a name.
+const ID3V1_NAME: usize = 30;
+
+/// The values of `key` in `tag` as the library keeps them.
+///
+/// An ID3v1 tag cuts a longer name at its thirty bytes, also between the two of a Korean
+/// letter: the half that is left would keep the name from being read as Korean.
+fn values_of(tag: &Tag, key: ItemKey) -> impl Iterator<Item = String> {
+    let cuts_names = tag.tag_type() == TagType::Id3v1;
+    tag.get_strings(key).map(move |text| {
+        let repaired = super::legacy::repair;
+        let mut before = text.chars();
+        if cuts_names
+            && text.chars().count() == ID3V1_NAME
+            && before.next_back().is_some_and(|half| !half.is_ascii())
+            && repaired(text).is_none()
+            && let Some(korean) = repaired(before.as_str())
+        {
+            return clean(&korean);
+        }
+        clean(text)
+    })
+}
+
 /// First non-empty value of `key` across the tags.
 fn first_text(tags: &[&Tag], key: ItemKey) -> String {
     tags.iter()
-        .flat_map(|tag| tag.get_strings(key))
-        .map(clean)
+        .flat_map(|tag| values_of(tag, key))
         .find(|value| !value.is_empty())
         .unwrap_or_default()
 }
@@ -904,7 +929,7 @@ pub(super) fn in_order(file: &TaggedFile) -> Vec<&Tag> {
 fn all_values(tags: &[&Tag], key: ItemKey) -> Vec<String> {
     for tag in tags {
         let mut values: Vec<String> = Vec::new();
-        for value in tag.get_strings(key).map(clean) {
+        for value in values_of(tag, key) {
             if !value.is_empty() && !values.contains(&value) {
                 values.push(value);
             }
@@ -956,33 +981,52 @@ fn pick_picture(tags: &[&Tag]) -> Option<Vec<u8>> {
 
 /// Parses the leading integer of values such as "3", "03" or "3/12". Zero means "unset".
 fn leading_number(text: &str) -> Option<u32> {
-    let digits: String = text
-        .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let text = text.trim();
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(text, |end| &text[..end]);
     digits.parse::<u32>().ok().filter(|&n| n > 0)
 }
 
-/// Finds a four-digit year in values such as "2017", "2017-04-21" or "21.04.2017".
+/// The track number of values such as "3", "03/12" or "12 of 20", and the disc number
+/// that stands before it in "1-05".
+fn track_and_disc(text: &str) -> Option<(u32, Option<u32>)> {
+    let joined = text.split_once('-').and_then(|(disc, track)| {
+        let disc = disc.trim_start();
+        let digits = |text: &str| text.starts_with(|c: char| c.is_ascii_digit());
+        // ("1 - 5" may as well be the first of five.)
+        (digits(disc) && disc.bytes().all(|b| b.is_ascii_digit()) && digits(track))
+            .then(|| Some((leading_number(track)?, leading_number(disc))))
+    });
+    joined.unwrap_or_else(|| Some((leading_number(text)?, None)))
+}
+
+/// Finds the year in values such as "2017", "2017-04-21", "21.04.2017" or "April 2017": a
+/// number of four digits, or a date written without separators ("20170421", "201704").
 fn parse_year(text: &str) -> Option<i32> {
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    while start < bytes.len() {
-        if !bytes[start].is_ascii_digit() {
-            start += 1;
-            continue;
-        }
-        let mut end = start;
-        while end < bytes.len() && bytes[end].is_ascii_digit() {
-            end += 1;
-        }
-        if end - start == 4 {
-            return text[start..end].parse::<i32>().ok().filter(|&y| y > 0);
-        }
-        start = end;
+    let numbers = || {
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter(|digits| !digits.is_empty())
+    };
+    if let Some(year) = numbers().find(|digits| digits.len() == 4) {
+        return year.parse::<i32>().ok().filter(|&y| y > 0);
     }
-    None
+    numbers().find_map(|digits| {
+        let part = |from: usize, to: usize| digits.get(from..to)?.parse::<i32>().ok();
+        let year = |from: usize| part(from, from + 4).filter(|y| (1000..3000).contains(y));
+        let month = |from: usize| part(from, from + 2).is_some_and(|m| (1..=12).contains(&m));
+        let day = |from: usize| part(from, from + 2).is_some_and(|d| (1..=31).contains(&d));
+        match digits.len() {
+            6 => year(0).filter(|_| month(4)),
+            // A date, with the time of the day or without it; or one that ends with the
+            // year.
+            8 | 12 | 14 => year(0).filter(|_| month(4) && day(6)).or_else(|| {
+                let ends = digits.len() == 8 && (day(0) && month(2) || month(0) && day(2));
+                year(4).filter(|_| ends)
+            }),
+            _ => None,
+        }
+    })
 }
 
 /// Parses a ReplayGain gain such as "-6.54 dB", "+1.2dB" or "-6,54".
@@ -1251,10 +1295,20 @@ mod tests {
         assert_eq!(leading_number(""), None);
         assert_eq!(leading_number("99999999999999"), None);
 
+        assert_eq!(track_and_disc("03/12"), Some((3, None)));
+        assert_eq!(track_and_disc("1-05"), Some((5, Some(1))));
+        assert_eq!(track_and_disc("0-05"), Some((5, None)));
+        assert_eq!(track_and_disc("1-"), Some((1, None)));
+        assert_eq!(track_and_disc("1 - 12"), Some((1, None)));
+        assert_eq!(track_and_disc("-5"), None);
+
         assert_eq!(parse_year("2017"), Some(2017));
         assert_eq!(parse_year("2017-04-21"), Some(2017));
         assert_eq!(parse_year("21.04.2017"), Some(2017));
-        assert_eq!(parse_year("20170421"), None);
+        assert_eq!(parse_year("20170421"), Some(2017));
+        assert_eq!(parse_year("20170421100000"), Some(2017));
+        assert_eq!(parse_year("201713"), None);
+        assert_eq!(parse_year("880210122450"), None);
         assert_eq!(parse_year("0000"), None);
         assert_eq!(parse_year("n/a"), None);
     }

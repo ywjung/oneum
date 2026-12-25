@@ -137,8 +137,8 @@ strip = "debuginfo"
 [profile.dev.package."*"]
 opt-level = 2
 
-# lofty 0.25.5 with the two imports it lacks to build without its default feature
-# (vendor/lofty/README-ONEUM.md). Remove together with the folder once upstream builds.
+# lofty 0.25.5, mended to build without its default feature and to read tags as other
+# programs really wrote them (vendor/lofty/README-ONEUM.md, which says when it can go).
 [patch.crates-io]
 lofty = { path = "vendor/lofty" }
 # winit 0.30.13 without the two calls into macOS that are not public API; the Mac App

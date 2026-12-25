@@ -25,6 +25,8 @@ mod loudness;
 pub mod lyrics;
 mod m3u;
 pub mod names;
+#[cfg(test)]
+mod odd_tags;
 pub mod online_lyrics;
 pub mod radio;
 pub mod relink;

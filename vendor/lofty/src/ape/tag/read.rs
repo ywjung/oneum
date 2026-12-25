@@ -8,7 +8,7 @@ use crate::config::ParseOptions;
 use crate::error::SizeMismatchError;
 use crate::macros::try_vec;
 use crate::tag::ItemValue;
-use crate::util::text::utf8_decode;
+use crate::util::text::{utf8_decode, utf8_or_latin1_decode};
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -47,15 +47,11 @@ where
 		}
 
 		let parsed_value = match item_type {
-			0 => ItemValue::Text(match utf8_decode(value) {
-				Ok(val) => val,
-				Err(e) => return Err(ApeTagItemParseError::from((key, e))),
-			}),
+			// OnEum: text that is not UTF-8 is given byte for byte, where upstream gives up the
+			// whole tag.
+			0 => ItemValue::Text(utf8_or_latin1_decode(value)),
 			1 => ItemValue::Binary(value),
-			2 => ItemValue::Locator(match utf8_decode(value) {
-				Ok(val) => val,
-				Err(e) => return Err(ApeTagItemParseError::from((key, e))),
-			}),
+			2 => ItemValue::Locator(utf8_or_latin1_decode(value)),
 			_ => return Err(ApeTagItemParseError::illegal_item_type(key)),
 		};
 

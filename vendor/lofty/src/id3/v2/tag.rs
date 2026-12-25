@@ -664,19 +664,31 @@ fn handle_tag_split(tag: &mut Tag, frame: &mut Frame<'_>) -> bool {
 			header: FrameHeader { id, .. },
 			value: content,
 			..
-		}) if id.as_str() == "TRCK"
-			&& split_pair(content, tag, ItemKey::TrackNumber, ItemKey::TrackTotal).is_some() =>
-		{
-			return FRAME_CONSUMED
+		}) if id.as_str() == "TRCK" => {
+			if split_pair(content, tag, ItemKey::TrackNumber, ItemKey::TrackTotal).is_none() {
+				// OnEum: no plain number ("12 of 20", "A1"). It is given as it is written, as
+				// upstream does for Vorbis Comments, for the application to deal with.
+				tag.items.push(TagItem::new(
+					ItemKey::TrackNumber,
+					ItemValue::Text(content.to_string()),
+				));
+			}
+			return FRAME_CONSUMED;
 		},
 		Frame::Text(TextInformationFrame {
 			header: FrameHeader { id, .. },
 			value: content,
 			..
-		}) if id.as_str() == "TPOS"
-			&& split_pair(content, tag, ItemKey::DiscNumber, ItemKey::DiscTotal).is_some() =>
-		{
-			return FRAME_CONSUMED
+		}) if id.as_str() == "TPOS" => {
+			if split_pair(content, tag, ItemKey::DiscNumber, ItemKey::DiscTotal).is_none() {
+				// OnEum: no plain number ("12 of 20", "A1"). It is given as it is written, as
+				// upstream does for Vorbis Comments, for the application to deal with.
+				tag.items.push(TagItem::new(
+					ItemKey::DiscNumber,
+					ItemValue::Text(content.to_string()),
+				));
+			}
+			return FRAME_CONSUMED;
 		},
 		Frame::Text(TextInformationFrame {
 			header: FrameHeader { id, .. },

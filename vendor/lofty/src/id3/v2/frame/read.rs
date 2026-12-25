@@ -38,7 +38,7 @@ impl ParsedFrame<'static> {
 			Id3v2Version::V3 => parse_header(reader, &mut size, false, parse_options),
 			Id3v2Version::V4 => parse_header(reader, &mut size, true, parse_options),
 		};
-		let (id, mut flags) = match parse_header_result {
+		let (id, flags) = match parse_header_result {
 			Ok(None) => {
 				// Stop reading
 				return Ok(Self::Eof);
@@ -58,6 +58,44 @@ impl ParsedFrame<'static> {
 			},
 		};
 
+		// OnEum: upstream gives up the whole tag when the content of one frame cannot be read.
+		// The content is read through its own reader, so that whatever comes of it, the next
+		// frame is found where this one ends.
+		let mut content = Read::take(&mut *reader, u64::from(size));
+		let parsed = Self::read_content(
+			&mut content,
+			size,
+			id,
+			flags,
+			version,
+			tag_flags,
+			parse_options,
+		);
+		if let Err(e) = std::io::copy(&mut content, &mut std::io::sink()) {
+			return Err(FrameParseError::io(None, e));
+		}
+
+		match parsed {
+			Err(err) if parse_options.parsing_mode != ParsingMode::Strict => {
+				log::warn!("Failed to read frame content, skipping: {err}");
+				Ok(Self::Skip)
+			},
+			parsed => parsed,
+		}
+	}
+
+	fn read_content<R>(
+		reader: &mut R,
+		mut size: u32,
+		id: FrameId<'static>,
+		mut flags: FrameFlags,
+		version: Id3v2Version,
+		tag_flags: Id3v2TagFlags,
+		parse_options: ParseOptions,
+	) -> Result<Self, FrameParseError>
+	where
+		R: Read,
+	{
 		if !parse_options.read_cover_art && id == ATTACHED_PICTURE_ID {
 			skip_frame(Some(id), reader, size)?;
 			return Ok(Self::Skip);

@@ -36,7 +36,7 @@
 ## 1. 준비
 - `Cargo.toml`의 `version`을 올리고 `CHANGELOG.md`를 갱신합니다. 빌드 번호는 git 커밋 수에서 자동으로 정해집니다.
 - 의존성이 바뀌었으면 `python3 scripts/gen-notices.py`로 `THIRD_PARTY_NOTICES.md`를 다시 만듭니다. 라이선스 전문(`THIRD_PARTY_LICENSES.txt`)은 패키징 스크립트가 만듭니다.
-- `vendor/lofty`는 lofty 0.25.5에서 한 곳을 고친 사본입니다(`vendor/lofty/README-ONEUM.md`). lofty를 올릴 때, 새 버전이 `id3v2_compression_support` 없이 빌드되면 폴더와 `Cargo.toml`의 `[patch.crates-io]`를 지웁니다.
+- `vendor/lofty`는 lofty 0.25.5를 고친 사본입니다. 고친 곳은 `vendor/lofty/README-ONEUM.md`에 적혀 있습니다. lofty를 올릴 때, 새 버전이 `id3v2_compression_support` 없이 빌드되고 `src/library/odd_tags.rs`의 시험을 통과하면 폴더와 `Cargo.toml`의 `[patch.crates-io]`를 지웁니다.
 - 아이콘을 바꿨으면 `scripts/gen-icon.sh`.
 
 ## 2. 검사

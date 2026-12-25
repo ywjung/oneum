@@ -2,7 +2,7 @@ use super::RiffInfoList;
 use crate::config::ParsingMode;
 use crate::iff::chunk::{Chunks, valid_fourcc};
 use crate::iff::wav::tag::error::RiffInfoListParseError;
-use crate::util::text::utf8_decode_str;
+use crate::util::text::{utf8_decode_str, utf8_or_latin1_decode};
 
 use std::io::{Read, Seek};
 
@@ -24,24 +24,14 @@ where
 		}
 
 		let key = key_str.to_owned();
-		let value;
-		match chunk.read_string(None) {
-			Ok(cstr) => value = cstr,
-			Err(e) => {
-				if parse_mode == ParsingMode::Strict {
-					return Err(e.into());
-				}
-
-				// RIFF INFO tags have no standard text encoding, so they will occasionally default
-				// to the system encoding, which isn't always UTF-8. In reality, if one item fails
-				// they likely all will, but we'll keep trying.
-				if e.is_text_decoding_error() {
-					continue;
-				}
-
-				return Err(e.into());
-			},
-		}
+		// RIFF INFO tags have no standard text encoding, so they will occasionally default
+		// to the system encoding, which isn't always UTF-8.
+		// OnEum: such a value is given byte for byte, where upstream leaves it out.
+		let value = if parse_mode == ParsingMode::Strict {
+			chunk.read_string(None)?
+		} else {
+			utf8_or_latin1_decode(chunk.content()?)
+		};
 
 		tag.items.push((key, value));
 	}

@@ -932,7 +932,11 @@ fn home_dir() -> Option<PathBuf> {
 /// 3: The separate names of a tag with several artists, the composers, the conductor
 /// and the work are kept (`model::Credits`), and full names in an APEv2 tag come before
 /// those an ID3v1 tag cuts at 30 characters.
-pub(super) const TEXT_RULES: &str = "3";
+///
+/// 4: One value of a tag that cannot be read no longer takes the others with it, and
+/// dates, numbers and old text are found in more of the forms programs wrote them in
+/// (`library::odd_tags`); and the length of a file that does not say it is counted.
+pub(super) const TEXT_RULES: &str = "4";
 
 /// The `kv` keys of the rules the library's text was last gone through by, and of the
 /// list of the tracks still to be read again for them (their ids, as JSON).

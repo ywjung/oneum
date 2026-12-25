@@ -1,4 +1,4 @@
-use crate::config::ParseOptions;
+use crate::config::{ParseOptions, ParsingMode};
 use crate::id3::v2::error::FrameParseError;
 use crate::id3::v2::header::Id3v2Version;
 use crate::id3::v2::items::{
@@ -55,9 +55,24 @@ pub(super) fn parse_content<R: Read>(
 			.transpose()?
 			.map(Frame::Private),
 		"TDEN" | "TDOR" | "TDRC" | "TDRL" | "TDTG" => {
-			TimestampFrame::parse(reader, id, flags, parse_options.parsing_mode)
-				.transpose()?
-				.map(Frame::Timestamp)
+			// OnEum: a date that is no timestamp ("21/04/2017", "April 2017") is kept as the
+			// text it is, where upstream fails or drops it.
+			let mut content = Vec::new();
+			if let Err(e) = reader.read_to_end(&mut content) {
+				return Some(Err(FrameParseError::io(Some(id), e)));
+			}
+			match TimestampFrame::parse(
+				&mut &content[..],
+				id.clone(),
+				flags,
+				parse_options.parsing_mode,
+			) {
+				Ok(Some(frame)) if frame.timestamp.verify().is_ok() => Ok(Frame::Timestamp(frame)),
+				Err(e) if parse_options.parsing_mode == ParsingMode::Strict => Err(e),
+				_ => TextInformationFrame::parse(&mut &content[..], id, flags, version)
+					.transpose()?
+					.map(Frame::Text),
+			}
 		},
 		i if i.starts_with('T') => TextInformationFrame::parse(reader, id, flags, version)
 			.transpose()?
