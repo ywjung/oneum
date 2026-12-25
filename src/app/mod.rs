@@ -9,6 +9,8 @@ pub mod panics;
 pub mod paths;
 pub mod relaunch;
 pub mod settings;
+#[cfg(test)]
+mod settings_model;
 
 use crate::i18n::Lang;
 use crate::library::{Library, LibraryPaths, OpenReport};
