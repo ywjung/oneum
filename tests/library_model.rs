@@ -24,7 +24,6 @@
 //! More sequences for a longer search, and one of them again:
 //! `ONEUM_MODEL_SEEDS=2000 cargo test --test library_model`,
 //! `ONEUM_MODEL_FIRST=17 ONEUM_MODEL_SEEDS=1 …`.
-#![cfg(unix)]
 
 #[path = "library_support.rs"]
 mod support;
@@ -278,7 +277,11 @@ impl Disk {
             .cloned()
     }
 
+    /// Writes a file, over the one that is there under this name in any spelling. (A Mac
+    /// takes the two Unicode forms of a name for one, Windows for two: two files whose
+    /// names look the same are not among what is tried here.)
     fn write(&mut self, path: &Path, content: Content) -> PathBuf {
+        let path = &self.there(path).unwrap_or_else(|| path.to_path_buf());
         match &content {
             Content::Song(song) => song.write(path),
             Content::Sheet(file, tracks) => {
@@ -294,7 +297,7 @@ impl Disk {
             }
         }
         // (The name the disk has: that of a file that was there, in a folder that was.)
-        let path = fs::canonicalize(path).unwrap();
+        let path = resolved(path);
         self.0.insert(path.clone(), content);
         path
     }
@@ -308,11 +311,11 @@ impl Disk {
     /// another way).
     fn rename(&mut self, from: &Path, to: &Path) {
         fs::create_dir_all(to.parent().unwrap()).unwrap();
-        let from = fs::canonicalize(from).unwrap();
-        fs::rename(&from, to).unwrap();
+        let from = resolved(from);
+        move_to(&from, to);
         // (A name that differs in its Unicode form only may be kept as it was, and the
         // folder it is in may be spelled otherwise.)
-        let there = fs::canonicalize(to).unwrap();
+        let there = resolved(to);
         for (path, content) in std::mem::take(&mut self.0) {
             let path = match path.strip_prefix(&from) {
                 Ok(rest) if rest.as_os_str().is_empty() => there.clone(),
@@ -587,11 +590,13 @@ impl Given {
 // ---- the run -----------------------------------------------------------------------------
 
 struct Run {
+    // (Before `env`, whose folder cannot be removed on Windows while the database in it
+    // is open.)
+    library: Arc<Library>,
     env: TestEnv,
     /// The folder of `env` by its plain path, which files that are opened by
     /// themselves are known by.
     base: PathBuf,
-    library: Arc<Library>,
     dice: Dice,
     disk: Disk,
     /// The music folders of the library, with whether each is there now.
@@ -622,7 +627,7 @@ impl Drop for Run {
 impl Run {
     fn new(seed: u64) -> Self {
         let env = TestEnv::new();
-        let base = env.dir.path().canonicalize().unwrap();
+        let base = resolved(env.dir.path());
         let mut disk = Disk::default();
         // (A file that nothing happens to: a folder none of whose known files is found
         // comes into doubt, and keeps all of its songs.)
@@ -665,8 +670,10 @@ impl Run {
         self.log.push(what.into());
     }
 
+    /// The folder of this name ("music/Sub"), as text also in the system's own form: the
+    /// library goes by the text of a path, and "/" would be another one on Windows.
     fn dir(&self, name: &str) -> PathBuf {
-        self.base.join(name)
+        self.base.join(name).components().collect()
     }
 
     fn add_root(&mut self, path: &Path) {
@@ -1082,9 +1089,8 @@ impl Run {
         let roots: Vec<PathBuf> = self.roots.values().map(|(root, _)| root.clone()).collect();
         let snapshot = self.library.snapshot();
         let known: HashSet<String> = snapshot.tracks.iter().map(|t| same_name(&t.path)).collect();
-        let disk = &self.disk;
         self.loose.retain(|file| {
-            (disk.there(file).is_some() || known.contains(&same_name(file)))
+            (file.is_file() || known.contains(&same_name(file)))
                 && !roots.iter().any(|root| file.starts_with(root))
         });
     }
@@ -1137,7 +1143,10 @@ impl Run {
             }
         }
         for file in &self.loose {
-            if let Some(file) = self.disk.there(file)
+            // (A name in the other Unicode form still names the file on a Mac's disk, and
+            // not on that of Windows, where the file is another one from then on.)
+            if file.is_file()
+                && let Some(file) = self.disk.there(file)
                 && let Some(Content::Song(song)) = self.disk.0.get(&file)
                 && !self.in_library(&file)
             {
@@ -1650,7 +1659,7 @@ impl Run {
             // The drive is back.
             let root = self.roots[&id].0.clone();
             self.told(format!("{} is back", self.short(&root)));
-            fs::rename(root.with_extension("away"), &root).unwrap();
+            move_to(root.with_extension("away"), &root);
             for (path, there) in self.roots.values_mut() {
                 *there |= path.starts_with(&root);
             }
@@ -1669,7 +1678,7 @@ impl Run {
                 let folder = self.dice.pick(&[music, other]).cloned().unwrap();
                 if has(self, &folder).is_some() {
                     self.told(format!("{} is away", self.short(&folder)));
-                    fs::rename(&folder, folder.with_extension("away")).unwrap();
+                    move_to(&folder, folder.with_extension("away"));
                     for (path, there) in self.roots.values_mut() {
                         *there &= !path.starts_with(&folder);
                     }
@@ -1737,7 +1746,7 @@ impl Run {
 /// Whether the disk has a file of this very name (not one that merely answers to it,
 /// where the disk does not tell the letters' cases apart).
 fn named_so(file: &Path) -> bool {
-    fs::canonicalize(file).is_ok_and(|real| real == file)
+    try_resolved(file).is_ok_and(|real| real == file)
 }
 
 /// Whether the sheet a song is of is there (`file`: the path such a song has).
@@ -1806,7 +1815,8 @@ impl Carried {
             let track = given.tracks.get(id)?;
             roots.iter().find_map(|(root, name)| {
                 let below = track.path.strip_prefix(root).ok()?;
-                Some(format!("{name}/{}", same_name(below)))
+                let below = same_name(below).replace(std::path::MAIN_SEPARATOR, "/");
+                Some(format!("{name}/{below}"))
             })
         };
         let songs = given.tracks.iter().filter_map(|(id, track)| {
@@ -1888,7 +1898,7 @@ fn what_the_listener_gave_goes_to_another_library_and_stays_as_it_was() {
         run.library.remove_tracks(&not_there).unwrap();
         wait_scan(&run.library);
         run.library.export_data(&file, &[]).unwrap();
-        let elsewhere = run.env.dir.path().canonicalize().unwrap().join("elsewhere");
+        let elsewhere = resolved(run.env.dir.path()).join("elsewhere");
         for (place, renamed) in [(None, false), (Some("same"), false), (Some("other"), true)] {
             run.told(format!("the data goes to another library: {place:?}"));
             let env = TestEnv::new();

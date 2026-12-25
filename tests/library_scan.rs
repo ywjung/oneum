@@ -1,15 +1,11 @@
 //! Scanning real files in real temporary directories: formats, incremental rescans,
 //! offline folders, moved/missing files, symlinks, broken files, artwork, watching.
-// Unix only: many of these tests build their folders with symbolic links and
-// permission bits, and compare paths in their Unix form.
-#![cfg(unix)]
 #[path = "library_support.rs"]
 mod support;
 
 use oneum::library::{Library, LibraryError};
 use oneum::model::Track;
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -777,7 +773,7 @@ fn offline_folder_keeps_its_tracks() {
 
     // "Unplug the drive": the folder is gone. Nothing is deleted from the library.
     let away = env.dir.path().join("music-unplugged");
-    fs::rename(&music, &away).unwrap();
+    move_to(&music, &away);
     rescan(&library);
     let snapshot = library.snapshot();
     assert_eq!(snapshot.len(), 2);
@@ -797,7 +793,7 @@ fn offline_folder_keeps_its_tracks() {
     assert!(library.snapshot().tracks.iter().all(|t| !t.available));
 
     // "Plug it back in": same rows, available again, and no file is read again.
-    fs::rename(&away, &music).unwrap();
+    move_to(&away, &music);
     rescan(&library);
     let snapshot = library.snapshot();
     assert!(library.roots()[0].online);
@@ -833,14 +829,14 @@ fn a_folder_that_comes_and_goes_changes_the_library() {
 
     let away = env.dir.path().join("music-unplugged");
     let before = library.generation();
-    fs::rename(&music, &away).unwrap();
+    move_to(&music, &away);
     rescan(&library);
     assert!(!library.roots()[0].online);
     assert!(missing(&library).is_empty());
     assert_ne!(library.generation(), before, "the folder went");
 
     let before = library.generation();
-    fs::rename(&away, &music).unwrap();
+    move_to(&away, &music);
     rescan(&library);
     assert!(library.roots()[0].online);
     assert_eq!(missing(&library), [a.id]);
@@ -856,12 +852,12 @@ fn emptied_mount_point_does_not_wipe_the_library() {
     write_tagged_wav(&music.join("a/one.wav"), 300, "One", "Artist", "Album");
     let (library, _) = env.open_scanned();
     let away = env.dir.path().join("elsewhere");
-    fs::rename(music.join("a"), &away).unwrap();
+    move_to(music.join("a"), &away);
     assert_eq!(fs::read_dir(&music).unwrap().count(), 0);
     rescan(&library);
     let track = by_title(&library, "One");
     assert!(!track.available);
-    fs::rename(&away, music.join("a")).unwrap();
+    move_to(&away, music.join("a"));
     rescan(&library);
     assert!(by_title(&library, "One").available);
 }
@@ -893,7 +889,7 @@ fn a_copy_elsewhere_does_not_let_the_songs_of_a_folder_that_is_away_go() {
     library.record_play(three.id);
 
     let away = env.dir.path().join("elsewhere");
-    fs::rename(music.join("a"), &away).unwrap();
+    move_to(music.join("a"), &away);
     assert_eq!(fs::read_dir(&music).unwrap().count(), 0);
     rescan(&library);
     for (id, title) in [(two.id, "Two"), (three.id, "Three")] {
@@ -906,7 +902,7 @@ fn a_copy_elsewhere_does_not_let_the_songs_of_a_folder_that_is_away_go() {
     rescan(&library);
     assert!(library.track(two.id).is_some());
 
-    fs::rename(&away, music.join("a")).unwrap();
+    move_to(&away, music.join("a"));
     rescan(&library);
     assert!(library.track(two.id).unwrap().available);
     let back = library.track(three.id).unwrap();
@@ -934,7 +930,7 @@ fn a_song_found_in_another_folder_does_not_let_the_others_of_its_folder_go() {
     let away = env.dir.path().join("elsewhere");
     fs::create_dir_all(&other).unwrap();
     fs::copy(music.join("a/one.wav"), other.join("one.wav")).unwrap();
-    fs::rename(music.join("a"), &away).unwrap();
+    move_to(music.join("a"), &away);
     let other_root = library.add_folder(&other).unwrap();
     wait_scan(&library);
     rescan(&library);
@@ -948,7 +944,7 @@ fn a_song_found_in_another_folder_does_not_let_the_others_of_its_folder_go() {
         .expect("not found: kept, its folder is away");
     assert!(!kept.available);
 
-    fs::rename(&away, music.join("a")).unwrap();
+    move_to(&away, music.join("a"));
     rescan(&library);
     assert!(library.track(two.id).unwrap().available);
 }
@@ -966,7 +962,7 @@ fn a_newer_file_renamed_in_a_folder_in_doubt_does_not_end_the_doubt() {
     let old = by_title(&library, "Old");
     let real = env.dir.path().join("the drive");
     fs::create_dir_all(&real).unwrap();
-    fs::rename(music.join("old.wav"), real.join("old.wav")).unwrap();
+    move_to(music.join("old.wav"), real.join("old.wav"));
     write_tagged_wav(&music.join("new1.wav"), 1100, "New One", "Band", "Now");
     write_tagged_wav(&music.join("new2.wav"), 1200, "New Two", "Band", "Now");
     rescan(&library);
@@ -975,7 +971,7 @@ fn a_newer_file_renamed_in_a_folder_in_doubt_does_not_end_the_doubt() {
     let new2 = by_title(&library, "New Two");
     library.debug_forget_recently_added();
 
-    fs::rename(music.join("new1.wav"), music.join("renamed.wav")).unwrap();
+    move_to(music.join("new1.wav"), music.join("renamed.wav"));
     fs::remove_file(music.join("new2.wav")).unwrap();
     rescan(&library);
     let renamed = library.track(new1.id).expect("the renamed file's row");
@@ -988,7 +984,7 @@ fn a_newer_file_renamed_in_a_folder_in_doubt_does_not_end_the_doubt() {
     assert!(!kept.available);
 
     // The drive is back: the song from before is there as it was.
-    fs::rename(real.join("old.wav"), music.join("old.wav")).unwrap();
+    move_to(real.join("old.wav"), music.join("old.wav"));
     rescan(&library);
     assert!(library.track(old.id).unwrap().available);
 }
@@ -1026,12 +1022,11 @@ fn moved_file_is_relinked() {
 
     // Rename and move one tagged file, rename the untagged one.
     fs::create_dir_all(music.join("y")).unwrap();
-    fs::rename(music.join("x/song a.wav"), music.join("y/renamed a.wav")).unwrap();
-    fs::rename(
+    move_to(music.join("x/song a.wav"), music.join("y/renamed a.wav"));
+    move_to(
         music.join("x/untagged take.wav"),
         music.join("x/final take.wav"),
-    )
-    .unwrap();
+    );
     rescan(&library);
 
     assert_eq!(library.snapshot().len(), 3);
@@ -1377,14 +1372,9 @@ fn a_file_changed_in_place_and_moved_keeps_its_plays() {
     let bytes = fs::read(&other).unwrap();
     assert_eq!(bytes.len() as u64, fs::metadata(&path).unwrap().len());
     fs::write(&path, bytes).unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(time)
-        .unwrap();
+    set_modified(&path, time);
     fs::create_dir_all(music.join("y")).unwrap();
-    fs::rename(&path, music.join("y/song.wav")).unwrap();
+    move_to(&path, music.join("y/song.wav"));
     rescan(&library);
 
     let moved = library.track(old.id).expect("the song is kept");
@@ -1637,7 +1627,7 @@ fn a_file_opened_by_itself_and_moved_into_a_music_folder_keeps_its_plays() {
     fs::create_dir_all(&music).unwrap();
     library.add_folder(&music).unwrap();
     wait_scan(&library);
-    fs::rename(downloads.join("x.wav"), music.join("x.wav")).unwrap();
+    move_to(downloads.join("x.wav"), music.join("x.wav"));
     rescan(&library);
 
     let snapshot = library.snapshot();
@@ -1671,7 +1661,7 @@ fn a_file_opened_by_itself_and_moved_beside_an_older_copy_keeps_its_plays() {
     library.record_play(opened);
     library.debug_forget_recently_added();
 
-    fs::rename(downloads.join("x.wav"), music.join("new.wav")).unwrap();
+    move_to(downloads.join("x.wav"), music.join("new.wav"));
     rescan(&library);
     let song = library.track(opened).expect("the song is still there");
     assert_eq!(song.path, music.join("new.wav"));
@@ -1697,7 +1687,7 @@ fn a_folder_renamed_only_in_its_letters_case_does_not_double_its_songs() {
     let playlist = library.create_playlist("mix").unwrap();
     library.add_to_playlist(playlist, &[a.id]).unwrap();
 
-    fs::rename(music.join("iu"), music.join("IU")).unwrap();
+    move_to(music.join("iu"), music.join("IU"));
     rescan(&library);
     assert_eq!(library.snapshot().len(), 2, "no song is there twice");
     let after = library.track(a.id).expect("the row is the one it was");
@@ -1738,7 +1728,7 @@ fn a_sheets_folder_renamed_only_in_its_letters_case_does_not_double_its_tracks()
     let playlist = library.create_playlist("mix").unwrap();
     library.add_to_playlist(playlist, &[first.id]).unwrap();
 
-    fs::rename(music.join("live"), music.join("LIVE")).unwrap();
+    move_to(music.join("live"), music.join("LIVE"));
     rescan(&library);
     assert_eq!(
         titles(&library),
@@ -1774,7 +1764,7 @@ fn a_file_renamed_in_its_letters_case_gives_way_to_its_new_sheet() {
     let whole = by_title(&library, "Whole");
     library.set_favorite(&[whole.id], true).unwrap();
 
-    fs::rename(music.join("live/image.wav"), music.join("live/Image.wav")).unwrap();
+    move_to(music.join("live/image.wav"), music.join("live/Image.wav"));
     if !music.join("live/image.wav").exists() {
         // (Another file's name on this disk: a song that went, and one that came.)
         return;
@@ -1806,7 +1796,7 @@ fn a_folder_renamed_in_its_letters_case_while_watched_does_not_double_its_songs(
     let a = by_title(&library, "Song A");
     library.record_play(a.id);
 
-    fs::rename(music.join("iu"), music.join("IU")).unwrap();
+    move_to(music.join("iu"), music.join("IU"));
     library.debug_rescan_dirs(&[music.join("iu"), music.join("IU")]);
     wait_scan(&library);
     assert_eq!(library.snapshot().len(), 2, "no song is there twice");
@@ -1842,7 +1832,7 @@ fn a_file_opened_under_another_spelling_is_the_song_the_library_has() {
     let second = by_title(&library, "Second");
     let reads = library.debug_tag_reads();
 
-    fs::rename(music.join("iu"), music.join("IU")).unwrap();
+    move_to(music.join("iu"), music.join("IU"));
     if !music.join("iu/song a.wav").exists() {
         // A disk that tells the cases apart: the files are given both names.
         fs::create_dir(music.join("iu")).unwrap();
@@ -2007,7 +1997,7 @@ fn what_was_done_with_two_copies_goes_to_the_one_that_is_left() {
             left
         } else {
             let left = music.join("three.wav");
-            fs::rename(music.join("a/one.wav"), &left).unwrap();
+            move_to(music.join("a/one.wav"), &left);
             fs::remove_file(music.join("b/two.wav")).unwrap();
             rescan(&library);
             left
@@ -2071,12 +2061,7 @@ fn two_takes_of_one_time_are_told_apart_by_their_prints() {
     write_wav_of(&new.join("take.wav"), 12_000, 20, &tags);
     let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     for path in [old.join("take.wav"), new.join("take.wav")] {
-        fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(time)
-            .unwrap();
+        set_modified(&path, time);
     }
     let library = env.open();
     let old_root = library.add_folder(&old).unwrap();
@@ -2128,7 +2113,7 @@ fn sound_prints_are_made_for_a_folder_that_comes_back() {
         .execute("DELETE FROM prints", [])
         .unwrap();
     let away = env.dir.path().join("music-unplugged");
-    fs::rename(&music, &away).unwrap();
+    move_to(&music, &away);
     let library = env.open();
     rescan(&library);
     assert!(library.snapshot().tracks.iter().all(|t| !t.available));
@@ -2144,7 +2129,7 @@ fn sound_prints_are_made_for_a_folder_that_comes_back() {
     };
     assert_eq!(prints(), 0);
 
-    fs::rename(&away, &music).unwrap();
+    move_to(&away, &music);
     rescan(&library);
     assert!(library.snapshot().tracks.iter().all(|t| t.available));
     assert_eq!(library.debug_tag_reads(), 0, "no file was read again");
@@ -2163,6 +2148,12 @@ fn a_take_that_leaves_without_a_print_is_read_for_its_sound() {
     let tags = [("INAM", "Take"), ("IART", "Artist"), ("IPRD", "Album")];
     write_wav_of(&old.join("take.wav"), 12_000, 40, &tags);
     write_wav_of(&new.join("take.wav"), 12_000, 20, &tags);
+    // (Written within one tick of the disk's clock, as Windows has them, two files of
+    // one name, size and time are one file and its copy to the library.)
+    set_modified(
+        &new.join("take.wav"),
+        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    );
     let library = env.open();
     let old_root = library.add_folder(&old).unwrap();
     wait_scan(&library);
@@ -2360,8 +2351,8 @@ fn a_link_to_music_that_is_scanned_anyway_adds_nothing_twice() {
     let other = env.dir.path().join("other-music");
     write_tagged_wav(&other.join("b.wav"), 300, "Song B", "Artist", "Album");
     fs::create_dir_all(music.join("Favourites")).unwrap();
-    symlink(music.join("Artist/Album"), music.join("Favourites/Best")).unwrap();
-    symlink(&other, music.join("Favourites/Other")).unwrap();
+    link_to_folder(music.join("Artist/Album"), music.join("Favourites/Best"));
+    link_to_folder(&other, music.join("Favourites/Other"));
     let (library, _) = env.open_scanned();
     library.add_folder(&other).unwrap();
     wait_scan(&library);
@@ -2401,8 +2392,8 @@ fn a_link_that_is_not_followed_is_not_followed_when_scanned_alone() {
     assert_eq!(titles(&library), ["Song A", "Song B"]);
 
     fs::create_dir_all(music.join("Favourites")).unwrap();
-    symlink(music.join("Artist/Album"), music.join("Favourites/Best")).unwrap();
-    symlink(env.dir.path(), music.join("Favourites/Up")).unwrap();
+    link_to_folder(music.join("Artist/Album"), music.join("Favourites/Best"));
+    link_to_folder(env.dir.path(), music.join("Favourites/Up"));
     library.debug_rescan_dirs(&[music.join("Favourites/Best"), music.join("Favourites/Up")]);
     wait_scan(&library);
     assert_eq!(titles(&library), ["Song A", "Song B"]);
@@ -2431,7 +2422,7 @@ fn a_followed_link_scanned_alone_is_still_known() {
     write_tagged_wav(&music.join("here.wav"), 300, "Here", "A", "B");
     let external = env.dir.path().join("external");
     write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
-    symlink(&external, music.join("ext")).unwrap();
+    link_to_folder(&external, music.join("ext"));
     let (library, _) = env.open_scanned();
     let far = by_title(&library, "Far");
     assert_eq!(far.path, music.join("ext/far.wav"));
@@ -2445,7 +2436,7 @@ fn a_followed_link_scanned_alone_is_still_known() {
 
     // A link that is no link any more (a folder in its place) is forgotten: what is
     // opened where it led is a file of its own.
-    fs::remove_file(music.join("ext")).unwrap();
+    remove_link(music.join("ext"));
     write_tagged_wav(&music.join("ext/far.wav"), 320, "Far", "A", "B");
     write_tagged_wav(&music.join("ext/new.wav"), 340, "New", "A", "B");
     library.debug_rescan_dirs(&[music.join("ext")]);
@@ -2469,7 +2460,7 @@ fn a_followed_link_is_known_from_the_start_of_the_next_run() {
     write_tagged_wav(&music.join("here.wav"), 300, "Here", "A", "B");
     let external = env.dir.path().join("external");
     write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
-    symlink(&external, music.join("ext")).unwrap();
+    link_to_folder(&external, music.join("ext"));
     let (library, _) = env.open_scanned();
     let far = by_title(&library, "Far");
     assert_eq!(far.path, music.join("ext/far.wav"));
@@ -2493,29 +2484,29 @@ fn a_followed_link_whose_drive_is_away_stays_known() {
     let external = env.dir.path().join("external");
     let away = env.dir.path().join("away");
     write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
-    symlink(&external, music.join("ext")).unwrap();
+    link_to_folder(&external, music.join("ext"));
     let (library, _) = env.open_scanned();
     let far = by_title(&library, "Far");
 
-    fs::rename(&external, &away).unwrap();
+    move_to(&external, &away);
     rescan(&library);
     assert!(
         library.track(far.id).is_some_and(|t| !t.available),
         "away with its drive"
     );
-    fs::rename(&away, &external).unwrap();
+    move_to(&away, &external);
     assert_eq!(library.import_files(&[external.join("far.wav")]), [far.id]);
     assert!(library.track(far.id).is_some_and(|t| t.available));
     assert_eq!(titles(&library), ["Far", "Here"]);
 
     // The same when the app was closed and opened meanwhile.
-    fs::rename(&external, &away).unwrap();
+    move_to(&external, &away);
     rescan(&library);
     drop(library);
     let library = env.open();
     rescan(&library);
     assert!(library.track(far.id).is_some_and(|t| !t.available));
-    fs::rename(&away, &external).unwrap();
+    move_to(&away, &external);
     assert_eq!(library.import_files(&[external.join("far.wav")]), [far.id]);
     assert_eq!(titles(&library), ["Far", "Here"]);
 }
@@ -2533,12 +2524,12 @@ fn a_linked_drive_that_comes_back_is_noticed() {
     let external = env.dir.path().join("external");
     let away = env.dir.path().join("away");
     write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
-    symlink(&external, music.join("ext")).unwrap();
+    link_to_folder(&external, music.join("ext"));
     let (library, _) = env.open_scanned();
     let far = by_title(&library, "Far");
     drop(library);
 
-    fs::rename(&external, &away).unwrap();
+    move_to(&external, &away);
     let library = env.open();
     rescan(&library);
     assert!(library.track(far.id).is_some_and(|t| !t.available));
@@ -2548,11 +2539,11 @@ fn a_linked_drive_that_comes_back_is_noticed() {
     std::thread::sleep(Duration::from_secs(7));
     assert!(library.track(far.id).is_some_and(|t| !t.available));
 
-    fs::rename(&away, &external).unwrap();
+    move_to(&away, &external);
     wait_until("the songs behind the link to be back", TIMEOUT, || {
         library.track(far.id).is_some_and(|t| t.available)
     });
-    fs::rename(&external, &away).unwrap();
+    move_to(&external, &away);
     wait_until("the songs behind the link to be away", TIMEOUT, || {
         library.track(far.id).is_some_and(|t| !t.available)
     });
@@ -2571,21 +2562,21 @@ fn a_recorded_link_that_is_not_that_link_any_more_is_not_trusted() {
         write_tagged_wav(&music.join("here.wav"), 300, "Here", "A", "B");
         let external = env.dir.path().join("external");
         write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
-        symlink(&external, music.join("ext")).unwrap();
+        link_to_folder(&external, music.join("ext"));
         let (library, _) = env.open_scanned();
         let far = by_title(&library, "Far");
         drop(library);
 
         match change {
             "a folder in its place" => {
-                fs::remove_file(music.join("ext")).unwrap();
+                remove_link(music.join("ext"));
                 write_tagged_wav(&music.join("ext/far.wav"), 320, "Far", "A", "B");
             }
             "leads elsewhere" => {
                 let other = env.dir.path().join("other");
                 write_tagged_wav(&other.join("far.wav"), 320, "Far", "A", "B");
-                fs::remove_file(music.join("ext")).unwrap();
-                symlink(&other, music.join("ext")).unwrap();
+                remove_link(music.join("ext"));
+                link_to_folder(&other, music.join("ext"));
             }
             _ => {
                 let database =
@@ -2625,15 +2616,14 @@ fn a_recorded_link_that_is_not_that_link_any_more_is_not_trusted() {
 /// does not change the file's time, and the song stayed out until the app restarted.
 #[test]
 fn a_file_that_could_not_be_read_is_tried_again_by_a_rescan() {
-    use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new();
     let music = env.music();
     write_tagged_wav(&music.join("a.wav"), 300, "Song A", "Artist", "Album");
     write_tagged_wav(&music.join("locked.wav"), 300, "Locked", "Artist", "Album");
-    fs::set_permissions(music.join("locked.wav"), fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = Unreadable::new(&music.join("locked.wav"));
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["Song A"]);
-    fs::set_permissions(music.join("locked.wav"), fs::Permissions::from_mode(0o644)).unwrap();
+    drop(locked);
     rescan(&library);
     assert_eq!(titles(&library), ["Locked", "Song A"]);
 }
@@ -2641,6 +2631,9 @@ fn a_file_that_could_not_be_read_is_tried_again_by_a_rescan() {
 /// Tags edited by a tool that keeps the file's time as it was (as some taggers can)
 /// leave the file the same size with the same time: a rescan the listener asks for
 /// still reads it again, by the time its entry last changed on the disk.
+/// (Not on Windows, where the standard library does not tell that time and the app
+/// goes by size and time alone.)
+#[cfg(unix)]
 #[test]
 fn a_rescan_reads_tags_edited_without_a_new_file_time() {
     let env = TestEnv::new();
@@ -2655,12 +2648,7 @@ fn a_rescan_reads_tags_edited_without_a_new_file_time() {
     // (The times are compared in whole seconds.)
     std::thread::sleep(std::time::Duration::from_millis(1100));
     write_tagged_wav(&music.join("a.wav"), 300, "Song Z", "Artist", "Album");
-    fs::File::options()
-        .write(true)
-        .open(music.join("a.wav"))
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
+    set_modified(&music.join("a.wav"), modified);
     rescan(&library);
     assert_eq!(titles(&library), ["Song Z"]);
 }
@@ -2686,12 +2674,10 @@ fn a_scan_whose_readings_could_not_be_written_is_not_recorded() {
     // (The times are compared in whole seconds.)
     std::thread::sleep(std::time::Duration::from_millis(1100));
     write_tagged_wav(&music.join("a.wav"), 300, "Song Z", "Artist", "Album");
-    fs::File::options()
-        .write(true)
-        .open(music.join("a.wav"))
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
+    // (Windows does not tell an edit that kept the time: there the file gets a new one.)
+    if cfg!(unix) {
+        set_modified(&music.join("a.wav"), modified);
+    }
 
     // The database refuses to change a track for a while.
     let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
@@ -2827,7 +2813,7 @@ fn an_album_that_a_scan_finds_to_be_another_is_told() {
     // some scans ago.
     write("one/c.wav", 322, "C", "Leftovers");
     // And the folder of the second is called something else.
-    fs::rename(music.join("two"), music.join("two (1999)")).unwrap();
+    move_to(music.join("two"), music.join("two (1999)"));
     rescan(&library);
     assert_ne!(key("D"), second);
     let mut told = albums_gone(&library);
@@ -2918,13 +2904,13 @@ fn text_made_korean_by_mistake_is_read_again_when_its_drive_is_back() {
     let external = env.dir.path().join("external");
     let away = env.dir.path().join("away");
     write_tagged_wav(&external.join("far.wav"), 320, "CORAÇÃO", "Artist", "Album");
-    symlink(&external, music.join("ext")).unwrap();
+    link_to_folder(&external, music.join("ext"));
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["CORAÇÃO", "Here"]);
     drop(library);
     as_an_earlier_version_left_it(&env);
 
-    fs::rename(&external, &away).unwrap();
+    move_to(&external, &away);
     let library = env.open();
     rescan(&library);
     rescan(&library);
@@ -2933,7 +2919,7 @@ fn text_made_korean_by_mistake_is_read_again_when_its_drive_is_back() {
     drop(library);
     let library = env.open();
     rescan(&library);
-    fs::rename(&away, &external).unwrap();
+    move_to(&away, &external);
     rescan(&library);
     assert_eq!(titles(&library), ["CORAÇÃO", "Here"]);
     assert_eq!(library.debug_tag_reads(), 1);
@@ -2994,6 +2980,8 @@ fn text_made_korean_by_mistake_is_read_again_until_it_is_in_the_library() {
 /// file, is found by the next scan: a scan is recorded as of when it began. (It was
 /// recorded as of when it ended, and whatever changed between the look at a file and
 /// the end of the scan, minutes for a large library, was taken for seen.)
+/// (Not on Windows: see `a_rescan_reads_tags_edited_without_a_new_file_time`.)
+#[cfg(unix)]
 #[test]
 fn a_rescan_reads_tags_edited_while_the_scan_before_was_under_way() {
     let env = TestEnv::new();
@@ -3029,12 +3017,7 @@ fn a_rescan_reads_tags_edited_while_the_scan_before_was_under_way() {
     // (The times are compared in whole seconds.)
     std::thread::sleep(Duration::from_millis(1100));
     write_tagged_wav(&song, 300, "Song Z", "Artist", "Album");
-    fs::File::options()
-        .write(true)
-        .open(&song)
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
+    set_modified(&song, modified);
     assert!(library.scan_status().running, "the scan is still under way");
     other.execute_batch("ROLLBACK").unwrap();
     wait_scan(&library);
@@ -3054,6 +3037,8 @@ fn a_rescan_reads_tags_edited_while_the_scan_before_was_under_way() {
 /// after that reading, its time kept, is. (All of them were read again, for having
 /// changed since the last whole scan, whenever a second or more lay between: always,
 /// but in a test.)
+/// (Not on Windows: see `a_rescan_reads_tags_edited_without_a_new_file_time`.)
+#[cfg(unix)]
 #[test]
 fn a_whole_scan_does_not_read_again_what_was_read_since_the_one_before() {
     let env = TestEnv::new();
@@ -3076,12 +3061,7 @@ fn a_whole_scan_does_not_read_again_what_was_read_since_the_one_before() {
     let edited = music.join("b.wav");
     let modified = fs::metadata(&edited).unwrap().modified().unwrap();
     write_tagged_wav(&edited, 320, "Song Q", "Artist", "Album");
-    fs::File::options()
-        .write(true)
-        .open(&edited)
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
+    set_modified(&edited, modified);
 
     let reads = library.debug_tag_reads();
     rescan(&library);
@@ -3110,10 +3090,10 @@ fn symlinks_are_followed_and_loops_terminate() {
     );
     // A link to a directory outside the folder, a link back to an ancestor (a loop), a
     // link to itself, and a dangling link.
-    symlink(&external, music.join("linked")).unwrap();
-    symlink(&music, music.join("a/loop")).unwrap();
-    symlink(music.join("self"), music.join("self")).unwrap();
-    symlink(env.dir.path().join("nowhere"), music.join("dangling")).unwrap();
+    link_to_folder(&external, music.join("linked"));
+    link_to_folder(&music, music.join("a/loop"));
+    link_to_folder(music.join("self"), music.join("self"));
+    link_to_folder(env.dir.path().join("nowhere"), music.join("dangling"));
 
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["Inside", "Outside"]);
@@ -3123,13 +3103,13 @@ fn symlinks_are_followed_and_loops_terminate() {
     // The link's target disappears (drive unplugged): although nothing refers to the
     // track, it is kept as unavailable rather than removed.
     let unplugged = env.dir.path().join("external-unplugged");
-    fs::rename(&external, &unplugged).unwrap();
+    move_to(&external, &unplugged);
     rescan(&library);
     assert_eq!(titles(&library), ["Inside", "Outside"]);
     assert!(!library.track(outside.id).unwrap().available);
     assert!(by_title(&library, "Inside").available);
 
-    fs::rename(&unplugged, &external).unwrap();
+    move_to(&unplugged, &external);
     rescan(&library);
     assert!(library.track(outside.id).unwrap().available);
 }
@@ -3469,9 +3449,16 @@ fn folders_cannot_overlap() {
         }
         other => panic!("unexpected: {other:?}"),
     }
+    // So is the path the system resolves it to (another one wherever the temporary
+    // directory is reached through a link, as on macOS, or by a short name, and on
+    // Windows in the verbatim form).
+    assert!(matches!(
+        library.add_folder(&fs::canonicalize(music.join("sub")).unwrap()),
+        Err(LibraryError::AlreadyAdded)
+    ));
     // Reaching an existing folder through a symbolic link is the same folder.
     let alias = env.dir.path().join("alias");
-    symlink(music.join("sub"), &alias).unwrap();
+    link_to_folder(music.join("sub"), &alias);
     assert!(matches!(
         library.add_folder(&alias),
         Err(LibraryError::AlreadyAdded)
@@ -3602,7 +3589,7 @@ fn a_file_opened_by_itself_is_kept_while_its_folder_lists_nothing() {
 
     // The drive goes: its mount point stays, empty.
     let away = env.dir.path().join("away");
-    fs::rename(&drive, &away).unwrap();
+    move_to(&drive, &away);
     fs::create_dir(&drive).unwrap();
     fs::remove_file(downloads.join("deleted.wav")).unwrap();
     rescan(&library);
@@ -3619,7 +3606,7 @@ fn a_file_opened_by_itself_is_kept_while_its_folder_lists_nothing() {
 
     // The drive is back.
     fs::remove_dir(&drive).unwrap();
-    fs::rename(&away, &drive).unwrap();
+    move_to(&away, &drive);
     rescan(&library);
     assert!(library.track(ids[0]).is_some_and(|t| t.available));
     assert!(library.track(ids[1]).is_some_and(|t| t.available));
@@ -3647,7 +3634,7 @@ fn watcher_picks_up_changes_and_folder_availability() {
     assert_eq!(library.debug_tag_reads(), reads + 1);
 
     // Rename: the row is relinked.
-    fs::rename(music.join("new/fresh.wav"), music.join("new/moved.wav")).unwrap();
+    move_to(music.join("new/fresh.wav"), music.join("new/moved.wav"));
     wait_until("rename to be relinked", TIMEOUT, || {
         library
             .track(fresh.id)
@@ -3667,12 +3654,12 @@ fn watcher_picks_up_changes_and_folder_availability() {
 
     // The folder disappears and comes back: noticed by the periodic check.
     let away = env.dir.path().join("music-away");
-    fs::rename(&music, &away).unwrap();
+    move_to(&music, &away);
     wait_until("folder to go offline", TIMEOUT, || {
         !library.roots()[0].online && library.snapshot().tracks.iter().all(|t| !t.available)
     });
     assert_eq!(library.snapshot().len(), 1);
-    fs::rename(&away, &music).unwrap();
+    move_to(&away, &music);
     wait_until("folder to come back", TIMEOUT, || {
         library.roots()[0].online && library.snapshot().tracks.iter().all(|t| t.available)
     });
@@ -3766,8 +3753,10 @@ fn files_on_disk_are_never_modified() {
 
 /// Restores directory permissions when dropped, so that a failing test still lets the
 /// temporary directory be cleaned up.
+#[cfg(unix)]
 struct RestorePermissions(Vec<std::path::PathBuf>);
 
+#[cfg(unix)]
 impl Drop for RestorePermissions {
     fn drop(&mut self) {
         use std::os::unix::fs::PermissionsExt;
@@ -3783,6 +3772,7 @@ impl Drop for RestorePermissions {
 /// such directory made the whole scan count for nothing. With one that is closed for
 /// good, as some of the system's own are at the top of every drive, nothing that was
 /// deleted ever left the library, and the folder was never recorded as scanned.)
+#[cfg(unix)]
 #[test]
 fn directories_that_may_not_be_read_are_passed_by_and_never_concluded_from() {
     use std::os::unix::fs::PermissionsExt;
@@ -3794,7 +3784,7 @@ fn directories_that_may_not_be_read_are_passed_by_and_never_concluded_from() {
     // A directory outside the folder, reached through a symbolic link.
     let external = env.dir.path().join("external");
     write_tagged_wav(&external.join("album/linked.wav"), 330, "Linked", "A", "B");
-    symlink(&external, music.join("link")).unwrap();
+    link_to_folder(&external, music.join("link"));
 
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["Doomed", "Free", "Inside", "Linked"]);
@@ -3865,6 +3855,7 @@ fn directories_that_may_not_be_read_are_passed_by_and_never_concluded_from() {
 /// (the system's own at the top of a drive, another app's on a phone), one of them
 /// behind a link: the folder is scanned to its end all the same. What was deleted
 /// leaves the library, and the scan is recorded. (Neither ever happened.)
+#[cfg(unix)]
 #[test]
 fn closed_directories_with_nothing_of_the_library_do_not_hold_a_scan_up() {
     use std::os::unix::fs::PermissionsExt;
@@ -3877,7 +3868,7 @@ fn closed_directories_with_nothing_of_the_library_do_not_hold_a_scan_up() {
     fs::write(system.join("IndexerVolumeGuid"), b"{}").unwrap();
     let elsewhere = env.dir.path().join("not for us");
     fs::create_dir_all(&elsewhere).unwrap();
-    symlink(&elsewhere, music.join("open/link")).unwrap();
+    link_to_folder(&elsewhere, music.join("open/link"));
     let locked = vec![system, elsewhere];
     let _restore = RestorePermissions(locked.clone());
     for dir in &locked {
@@ -3904,6 +3895,7 @@ fn closed_directories_with_nothing_of_the_library_do_not_hold_a_scan_up() {
 /// A music folder that may not be read at all (the system took the permission back):
 /// nothing is concluded about any of its songs, which stay as they are, and the scan
 /// is not recorded.
+#[cfg(unix)]
 #[test]
 fn a_music_folder_that_may_not_be_read_keeps_its_songs_as_they_are() {
     use std::os::unix::fs::PermissionsExt;
@@ -3940,6 +3932,28 @@ fn a_music_folder_that_may_not_be_read_keeps_its_songs_as_they_are() {
     assert!(library.roots()[0].last_scan_at > first_scan);
 }
 
+/// Links that lead in a circle (one to itself, two to each other) lead nowhere, too: the
+/// folder is scanned to its end, what was deleted leaves the library, and the scan is
+/// recorded. (On Windows, which has an error of its own for them, no scan of a folder
+/// with such a junction in it came to an end.)
+#[test]
+fn links_that_lead_in_a_circle_do_not_hold_a_scan_up() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("a/free.wav"), 300, "Free", "A", "B");
+    write_tagged_wav(&music.join("a/doomed.wav"), 310, "Doomed", "A", "B");
+    link_to_folder(music.join("a/itself"), music.join("a/itself"));
+    link_to_folder(music.join("there"), music.join("back"));
+    link_to_folder(music.join("back"), music.join("there"));
+    let (library, _) = env.open_scanned();
+    assert_eq!(titles(&library), ["Doomed", "Free"]);
+    assert!(library.roots()[0].last_scan_at.is_some(), "recorded");
+
+    fs::remove_file(music.join("a/doomed.wav")).unwrap();
+    rescan(&library);
+    assert_eq!(titles(&library), ["Free"], "the deleted file left");
+}
+
 /// A link that leads through a file ("not a directory": a link whose target was a
 /// folder once and has a file on the way now) leads nowhere, like one whose target is
 /// gone: the folder is scanned to its end all the same. What was deleted leaves the
@@ -3951,8 +3965,8 @@ fn a_link_that_leads_through_a_file_does_not_hold_a_scan_up() {
     let music = env.music();
     write_tagged_wav(&music.join("a/free.wav"), 300, "Free", "A", "B");
     write_tagged_wav(&music.join("a/doomed.wav"), 310, "Doomed", "A", "B");
-    symlink("free.wav/inside", music.join("a/through")).unwrap();
-    symlink("../a/free.wav/inside/deeper", music.join("top")).unwrap();
+    link_to_folder(music.join("a/free.wav/inside"), music.join("a/through"));
+    link_to_folder(music.join("a/free.wav/inside/deeper"), music.join("top"));
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["Doomed", "Free"]);
     let first_scan = library.roots()[0].last_scan_at;
@@ -4025,6 +4039,7 @@ fn a_scan_that_could_not_read_part_of_the_folder_concludes_nothing() {
     assert!(library.roots()[0].last_scan_at > first_scan);
 }
 
+#[cfg(unix)]
 #[test]
 fn unreadable_individually_added_file_is_not_treated_as_deleted() {
     use std::os::unix::fs::PermissionsExt;
@@ -4066,7 +4081,7 @@ fn folder_replaced_by_unrelated_content_does_not_wipe_its_tracks() {
     // The folder's path now leads somewhere else: a non-empty directory with none of
     // the known files (a stale mount point with leftovers, a recreated folder).
     let real = env.dir.path().join("music-real");
-    fs::rename(&music, &real).unwrap();
+    move_to(&music, &real);
     fs::create_dir_all(music.join("other")).unwrap();
     fs::write(music.join(".DS_Store"), b"finder").unwrap();
     fs::write(
@@ -4104,7 +4119,7 @@ fn folder_replaced_by_unrelated_content_does_not_wipe_its_tracks() {
     // The original content returns: the same rows are available again, without being
     // read again, and the leftover of the impostor folder is handled normally.
     fs::remove_dir_all(&music).unwrap();
-    fs::rename(&real, &music).unwrap();
+    move_to(&real, &music);
     rescan(&library);
     assert_eq!(titles(&library), ["One", "Three", "Two"]);
     for id in &ids {
@@ -4140,12 +4155,9 @@ fn importing_another_spelling_of_a_known_file_reuses_its_row() {
     let song = by_title(&library, "Song");
     assert_eq!(library.debug_tag_reads(), 1);
 
-    // Through a symbolic link to the folder.
-    let alias = env.dir.path().join("alias");
-    symlink(music.join("Album"), &alias).unwrap();
-    assert_eq!(library.import_files(&[alias.join("Song.wav")]), [song.id]);
     // Through the fully resolved path (differs from the folder's spelling wherever a
-    // parent directory is a symbolic link, as the temporary directory is on macOS).
+    // parent directory is a symbolic link, as the temporary directory is on macOS, and
+    // on Windows, which gives the verbatim form).
     let resolved = fs::canonicalize(music.join("Album/Song.wav")).unwrap();
     assert_eq!(library.import_files(&[resolved]), [song.id]);
     // Through a different letter case, where the volume ignores case.
@@ -4169,8 +4181,37 @@ fn importing_another_spelling_of_a_known_file_reuses_its_row() {
     assert_eq!(library.snapshot().len(), 1);
     assert!(library.track(song.id).unwrap().available);
 
-    // A file that is new to the library, named through the alias: it is stored under
+    // A file that is new to the library, named by its resolved path: it is stored under
     // the folder's own spelling, so the scan recognises it instead of adding it again.
+    write_tagged_wav(&music.join("Album/Second.wav"), 310, "Second", "A", "B");
+    let resolved = fs::canonicalize(music.join("Album/Second.wav")).unwrap();
+    let ids = library.import_files(&[resolved]);
+    assert_eq!(ids.len(), 1);
+    let second = library.track(ids[0]).unwrap();
+    assert_eq!(second.path, music.join("Album/Second.wav"));
+    assert_eq!(second.root_id, Some(root));
+    let reads = library.debug_tag_reads();
+    rescan(&library);
+    assert_eq!(library.snapshot().len(), 2);
+    assert_eq!(library.debug_tag_reads(), reads);
+    assert!(library.track(ids[0]).unwrap().available);
+}
+
+/// The same for a file that is reached through a symbolic link.
+#[test]
+fn importing_a_known_file_through_a_link_reuses_its_row() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_tagged_wav(&music.join("Album/Song.wav"), 300, "Song", "A", "B");
+    let (library, root) = env.open_scanned();
+    let song = by_title(&library, "Song");
+    let alias = env.dir.path().join("alias");
+    link_to_folder(music.join("Album"), &alias);
+    assert_eq!(library.import_files(&[alias.join("Song.wav")]), [song.id]);
+    assert_eq!(library.snapshot().len(), 1);
+    assert_eq!(library.debug_tag_reads(), 1, "not read again");
+
+    // A file that is new to the library, named through the alias.
     write_tagged_wav(&music.join("Album/Second.wav"), 310, "Second", "A", "B");
     let ids = library.import_files(&[alias.join("Second.wav")]);
     assert_eq!(ids.len(), 1);
@@ -4187,7 +4228,7 @@ fn importing_another_spelling_of_a_known_file_reuses_its_row() {
     // real location.
     let external = env.dir.path().join("external");
     write_tagged_wav(&external.join("far.wav"), 320, "Far", "A", "B");
-    symlink(&external, music.join("ext")).unwrap();
+    link_to_folder(&external, music.join("ext"));
     rescan(&library);
     let far = by_title(&library, "Far");
     assert_eq!(far.path, music.join("ext/far.wav"));
@@ -4251,7 +4292,7 @@ fn file_moved_between_music_folders_keeps_its_row() {
     // First folder -> second folder. The first folder is scanned first: the track is
     // found missing there (and kept, being a favourite) before the file turns up.
     fs::create_dir_all(second.join("moved")).unwrap();
-    fs::rename(first.join("a/song.wav"), second.join("moved/song.wav")).unwrap();
+    move_to(first.join("a/song.wav"), second.join("moved/song.wav"));
     rescan(&library);
     let moved = library.track(song.id).expect("the row follows the file");
     assert_eq!(moved.path, second.join("moved/song.wav"));
@@ -4268,7 +4309,7 @@ fn file_moved_between_music_folders_keeps_its_row() {
     // Second folder -> first folder. Now the file turns up (first folder) before it is
     // found missing (second folder).
     fs::create_dir_all(first.join("b")).unwrap();
-    fs::rename(second.join("moved/song.wav"), first.join("b/song.wav")).unwrap();
+    move_to(second.join("moved/song.wav"), first.join("b/song.wav"));
     rescan(&library);
     let back = library
         .track(song.id)
@@ -4281,7 +4322,7 @@ fn file_moved_between_music_folders_keeps_its_row() {
     assert_eq!(library.playlist_items(playlist).len(), 1);
 
     // In that order even a track nothing refers to keeps its row and play count.
-    fs::rename(second.join("plain.wav"), first.join("b/plain.wav")).unwrap();
+    move_to(second.join("plain.wav"), first.join("b/plain.wav"));
     rescan(&library);
     let plain_moved = library
         .track(plain.id)
@@ -4308,7 +4349,7 @@ fn file_missing_in_one_scan_and_found_in_a_later_one_is_relinked() {
     // The file leaves the library's sight for a while …
     let limbo = env.dir.path().join("limbo");
     fs::create_dir_all(&limbo).unwrap();
-    fs::rename(music.join("a/song.wav"), limbo.join("song.wav")).unwrap();
+    move_to(music.join("a/song.wav"), limbo.join("song.wav"));
     rescan(&library);
     assert!(!library.track(song.id).unwrap().available);
     assert_eq!(library.snapshot().len(), 2);
@@ -4318,7 +4359,7 @@ fn file_missing_in_one_scan_and_found_in_a_later_one_is_relinked() {
     drop(library);
     let library = env.open();
     fs::create_dir_all(music.join("c")).unwrap();
-    fs::rename(limbo.join("song.wav"), music.join("c/song renamed.wav")).unwrap();
+    move_to(limbo.join("song.wav"), music.join("c/song renamed.wav"));
     rescan(&library);
     let found = library
         .track(song.id)
@@ -4549,7 +4590,7 @@ fn covers_made_before_pictures_were_turned_are_made_again_when_shown() {
     image::RgbImage::from_pixel(300, 200, image::Rgb([200, 30, 30]))
         .save(before(&side))
         .unwrap();
-    fs::rename(library.art_path(&plain), before(&plain)).unwrap();
+    move_to(library.art_path(&plain), before(&plain));
     fs::create_dir_all(before(server).parent().unwrap()).unwrap();
     image::RgbImage::from_pixel(80, 50, image::Rgb([30, 200, 30]))
         .save(before(server))
@@ -4606,9 +4647,9 @@ fn covers_made_before_pictures_were_turned_are_made_again_when_shown() {
     assert_eq!(size(&side), Some((200, 300)));
 
     // The same while the disk of a cover's songs is away …
-    fs::rename(library.art_path(&plain), before(&plain)).unwrap();
+    move_to(library.art_path(&plain), before(&plain));
     let away = env.dir.path().join("music-unplugged");
-    fs::rename(&music, &away).unwrap();
+    move_to(&music, &away);
     rescan(&library);
     assert!(!by_title(&library, "Plain").available);
     let generation = library.art_generation();
@@ -4619,7 +4660,7 @@ fn covers_made_before_pictures_were_turned_are_made_again_when_shown() {
     assert_eq!(size(&plain), Some((60, 40)));
     assert!(before(&plain).is_file());
     // … and once it is back, the cover is made again like the others.
-    fs::rename(&away, &music).unwrap();
+    move_to(&away, &music);
     rescan(&library);
     let generation = library.art_generation();
     assert_eq!(size(&plain), None);
@@ -4698,12 +4739,13 @@ fn links_that_lead_above_the_music_folder_are_not_followed() {
         "A",
         "B",
     );
-    symlink(env.dir.path(), music.join("a/up")).unwrap();
-    symlink("/", music.join("a/everything")).unwrap();
+    link_to_folder(env.dir.path(), music.join("a/up"));
+    let top = env.dir.path().ancestors().last().unwrap();
+    link_to_folder(top, music.join("a/everything"));
     // A link to a folder beside it is the ordinary case and still followed.
     let beside = env.dir.path().join("more-music");
     write_tagged_wav(&beside.join("linked.wav"), 300, "Linked", "A", "B");
-    symlink(&beside, music.join("more")).unwrap();
+    link_to_folder(&beside, music.join("more"));
 
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["Inside", "Linked"]);
@@ -4711,7 +4753,7 @@ fn links_that_lead_above_the_music_folder_are_not_followed() {
 
 /// An MP3 as Korean Windows software of the 2000s tagged it: ID3v2.3 text frames that
 /// say "Latin-1" and hold the system code page (CP949). The library shows what was meant.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn korean_tags_in_the_old_code_page_are_read_as_korean() {
     let env = TestEnv::new();
@@ -4992,7 +5034,11 @@ fn cue_sheet_tracks_take_the_place_of_their_audio_file() {
     assert_eq!((status.files_found, status.files_done), (4, 4));
 
     // The sheet is edited: its tracks are read again and keep their identity.
+    // (With a time of its own: it is as long as before, and the clock of a Windows disk
+    // may not have moved on since.)
     fs::write(&sheet_path, sheet("Opening")).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(1);
+    set_modified(&sheet_path, later);
     rescan(&library);
     assert_eq!(library.debug_tag_reads(), reads + 2);
     let opening = by_title(&library, "Opening");
@@ -5029,10 +5075,6 @@ fn cue_sheet_tracks_take_the_place_of_their_audio_file() {
 /// stays in the library as it was.
 #[test]
 fn cue_sheet_trouble_keeps_the_tracks_that_are_there() {
-    use std::os::unix::fs::PermissionsExt;
-    let set_mode = |path: &Path, mode: u32| {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    };
     let env = TestEnv::new();
     let music = env.music();
     let image = music.join("Live/image.wav");
@@ -5047,10 +5089,10 @@ fn cue_sheet_trouble_keeps_the_tracks_that_are_there() {
 
     // The file cannot be read when its sheet appears: no tracks come of the sheet, and
     // the file stays (it is not taken as replaced).
-    set_mode(&image, 0o000);
+    let locked = Unreadable::new(&image);
     fs::write(&sheet_path, sheet).unwrap();
     rescan(&library);
-    set_mode(&image, 0o644);
+    drop(locked);
     assert_eq!(titles(&library), ["Whole Concert"]);
     assert_eq!(by_title(&library, "Whole Concert").id, whole.id);
     // Readable again: now the sheet's tracks take its place.
@@ -5060,10 +5102,10 @@ fn cue_sheet_trouble_keeps_the_tracks_that_are_there() {
 
     // The sheet cannot be read for a while: its tracks are kept as they are, and its
     // file is not taken in alone meanwhile (known by the size the tracks recorded).
-    set_mode(&sheet_path, 0o000);
+    let locked = Unreadable::new(&sheet_path);
     let unreadable = fs::read(&sheet_path).is_err();
     rescan(&library);
-    set_mode(&sheet_path, 0o644);
+    drop(locked);
     if unreadable {
         assert_eq!(titles(&library), ["One", "Two"], "not the file alone");
         assert_eq!(by_title(&library, "One").id, one.id);
@@ -5185,7 +5227,7 @@ fn a_removed_songs_file_renamed_in_its_letters_case_is_removed_no_longer() {
         .unwrap();
     assert_eq!(library.removed_count(), 1);
 
-    fs::rename(music.join("song.wav"), music.join("Song.wav")).unwrap();
+    move_to(music.join("song.wav"), music.join("Song.wav"));
     rescan(&library);
     assert_eq!(titles(&library), ["First", "Other"]);
     assert_eq!(library.removed_count(), 0);
@@ -5264,6 +5306,9 @@ fn a_removed_song_stays_out_until_its_file_is_opened_again() {
 /// app's container gets another path (an iPhone app that is updated), the album stays
 /// one album: also with a song that is put into its folder afterwards. What was kept
 /// under the album's key (a pin) is told which key it has now.
+/// (Only the systems that hand a folder over by a bookmark, or move an app's own, need
+/// this, and their paths are told apart by "/".)
+#[cfg(unix)]
 #[test]
 fn an_album_told_by_its_folder_stays_one_when_the_container_moves() {
     use oneum::library::LibraryPaths;
@@ -5287,7 +5332,7 @@ fn an_album_told_by_its_folder_stays_one_when_the_container_moves() {
     };
 
     let after = dir.path().join("Application/B");
-    fs::rename(&before, &after).unwrap();
+    move_to(&before, &after);
     let (library, report) = Library::open_in_home(paths(&after), &after).unwrap();
     let key_after = by_title(&library, "One").album_key;
     assert_ne!(key_after, key_before, "the folder's path is in the key");
@@ -5328,6 +5373,9 @@ fn an_album_told_by_its_folder_stays_one_when_the_container_moves() {
 /// An iPhone app's container moves when the app is updated: what was removed from the
 /// library is still removed in the new place (it is known by its path, which moves
 /// with the tracks'), and can still be brought back.
+/// (Only the systems that hand a folder over by a bookmark, or move an app's own, need
+/// this, and their paths are told apart by "/".)
+#[cfg(unix)]
 #[test]
 fn removed_songs_stay_out_when_the_apps_container_moves() {
     use oneum::library::LibraryPaths;
@@ -5364,7 +5412,7 @@ fn removed_songs_stay_out_when_the_apps_container_moves() {
     }
 
     let after = dir.path().join("Application/B");
-    fs::rename(&before, &after).unwrap();
+    move_to(&before, &after);
     let (library, _) = Library::open_in_home(paths(&after), &after).unwrap();
     assert_eq!(library.removed_count(), 2);
     rescan(&library);
@@ -5517,7 +5565,7 @@ fn a_missing_song_that_is_removed_leaves_its_name_to_the_next_file() {
     // The same while the drive with the folder is away.
     let one = by_title(&library, "One").id;
     let away = music.with_file_name("away");
-    fs::rename(&music, &away).unwrap();
+    move_to(&music, &away);
     fs::create_dir(&music).unwrap();
     rescan(&library);
     assert!(!library.track(one).unwrap().available);
@@ -5525,7 +5573,7 @@ fn a_missing_song_that_is_removed_leaves_its_name_to_the_next_file() {
     wait_scan(&library);
     assert_eq!(library.removed_count(), 1);
     fs::remove_dir(&music).unwrap();
-    fs::rename(&away, &music).unwrap();
+    move_to(&away, &music);
     rescan(&library);
     assert_eq!(titles(&library), ["Two Again"]);
 }
@@ -5538,7 +5586,7 @@ fn a_missing_song_that_is_removed_leaves_its_name_to_the_next_file() {
 fn a_song_moved_over_an_opened_file_is_found_by_one_scan() {
     let env = TestEnv::new();
     let music = env.music();
-    let downloads = env.dir.path().canonicalize().unwrap().join("downloads");
+    let downloads = resolved(env.dir.path()).join("downloads");
     fs::create_dir_all(&downloads).unwrap();
     write_tagged_wav(&music.join("one.wav"), 300, "One", "Artist", "Album");
     write_tagged_wav(&music.join("two.wav"), 320, "Two", "Artist", "Album");
@@ -5549,7 +5597,7 @@ fn a_song_moved_over_an_opened_file_is_found_by_one_scan() {
         .set_favorite(&[by_title(&library, "One").id], true)
         .unwrap();
 
-    fs::rename(music.join("one.wav"), downloads.join("x.wav")).unwrap();
+    move_to(music.join("one.wav"), downloads.join("x.wav"));
     rescan(&library);
     assert_eq!(titles(&library), ["One", "Two"]);
     let one = by_title(&library, "One");
@@ -5566,7 +5614,7 @@ fn a_song_moved_over_a_file_of_another_folder_is_found_by_one_scan() {
     for turned in [false, true] {
         let env = TestEnv::new();
         let first = env.music();
-        let second = env.dir.path().canonicalize().unwrap().join("second");
+        let second = resolved(env.dir.path()).join("second");
         fs::create_dir_all(&second).unwrap();
         let (from, to) = if turned {
             (&second, &first)
@@ -5585,7 +5633,7 @@ fn a_song_moved_over_a_file_of_another_folder_is_found_by_one_scan() {
                 .set_favorite(&[by_title(&library, title).id], true)
                 .unwrap();
         }
-        fs::rename(from.join("one.wav"), to.join("x.wav")).unwrap();
+        move_to(from.join("one.wav"), to.join("x.wav"));
         rescan(&library);
         assert_eq!(titles(&library), ["Kept", "One", "Two"], "turned: {turned}");
         let one = by_title(&library, "One");
@@ -5596,10 +5644,10 @@ fn a_song_moved_over_a_file_of_another_folder_is_found_by_one_scan() {
         // wherever its folder is.)
         library.debug_forget_recently_added();
         let away = from.with_file_name("away");
-        fs::rename(from, &away).unwrap();
+        move_to(from, &away);
         fs::copy(away.join("two.wav"), to.join("y.wav")).unwrap();
         rescan(&library);
-        fs::rename(&away, from).unwrap();
+        move_to(&away, from);
         rescan(&library);
         assert_eq!(titles(&library), ["One", "Two", "Two"], "turned: {turned}");
         let two = library.snapshot();
@@ -5631,10 +5679,10 @@ fn removed_songs_are_not_forgotten_while_their_folder_is_away() {
     assert_eq!(library.removed_count(), 1);
 
     let away = env.dir.path().join("elsewhere");
-    fs::rename(music.join("a"), &away).unwrap();
+    move_to(music.join("a"), &away);
     rescan(&library);
     assert_eq!(library.removed_count(), 1, "still known as removed");
-    fs::rename(&away, music.join("a")).unwrap();
+    move_to(&away, music.join("a"));
     rescan(&library);
     assert_eq!(
         titles(&library),
@@ -5663,10 +5711,10 @@ fn removed_songs_of_a_folder_with_no_other_song_are_not_forgotten_while_it_is_aw
     assert_eq!(library.removed_count(), 2);
 
     let away = env.dir.path().join("elsewhere");
-    fs::rename(music.join("a"), &away).unwrap();
+    move_to(music.join("a"), &away);
     rescan(&library);
     assert_eq!(library.removed_count(), 2, "still known as removed");
-    fs::rename(&away, music.join("a")).unwrap();
+    move_to(&away, music.join("a"));
     rescan(&library);
     assert!(
         titles(&library).is_empty(),
@@ -5700,7 +5748,7 @@ fn missing_songs_that_are_removed_stay_out_when_their_drive_returns() {
     let (library, _) = env.open_scanned();
     let songs = [by_title(&library, "One").id, by_title(&library, "Two").id];
     let away = music.with_file_name("away");
-    fs::rename(&music, &away).unwrap();
+    move_to(&music, &away);
     fs::create_dir(&music).unwrap();
     write_tagged_wav(&music.join("stray.wav"), 340, "Stray", "Other", "Else");
     rescan(&library);
@@ -5716,7 +5764,7 @@ fn missing_songs_that_are_removed_stay_out_when_their_drive_returns() {
         assert_eq!(library.removed_count(), 2, "still known as removed");
     }
     fs::remove_dir_all(&music).unwrap();
-    fs::rename(&away, &music).unwrap();
+    move_to(&away, &music);
     rescan(&library);
     let available: Vec<String> = (library.snapshot().tracks.iter())
         .filter(|track| track.available)
@@ -5736,7 +5784,7 @@ fn removed_songs_behind_a_link_are_not_forgotten_while_its_drive_is_away() {
     let external = env.dir.path().join("external-drive");
     write_tagged_wav(&external.join("far.wav"), 320, "Far", "Artist", "Album");
     write_tagged_wav(&external.join("near.wav"), 340, "Near", "Artist", "Album");
-    symlink(&external, music.join("linked")).unwrap();
+    link_to_folder(&external, music.join("linked"));
     let (library, _) = env.open_scanned();
     assert_eq!(titles(&library), ["Far", "Here", "Near"]);
     library
@@ -5746,10 +5794,10 @@ fn removed_songs_behind_a_link_are_not_forgotten_while_its_drive_is_away() {
     assert_eq!(library.removed_count(), 1);
 
     let unplugged = env.dir.path().join("external-unplugged");
-    fs::rename(&external, &unplugged).unwrap();
+    move_to(&external, &unplugged);
     rescan(&library);
     assert_eq!(library.removed_count(), 1, "still known as removed");
-    fs::rename(&unplugged, &external).unwrap();
+    move_to(&unplugged, &external);
     rescan(&library);
     assert_eq!(titles(&library), ["Here", "Near"], "and still out");
 }
@@ -5773,10 +5821,10 @@ fn a_sheet_is_not_read_again_after_its_folder_was_away() {
     let reads = library.debug_tag_reads();
 
     let away = env.dir.path().join("elsewhere");
-    fs::rename(music.join("Live"), &away).unwrap();
+    move_to(music.join("Live"), &away);
     rescan(&library);
     assert!(library.snapshot().tracks.iter().all(|t| !t.available));
-    fs::rename(&away, music.join("Live")).unwrap();
+    move_to(&away, music.join("Live"));
     rescan(&library);
     assert!(library.snapshot().tracks.iter().all(|t| t.available));
     assert_eq!(library.debug_tag_reads(), reads, "nothing is read again");
@@ -6049,9 +6097,9 @@ fn write_model_sheet(path: &Path, album: usize, sheet: &ModelSheet, spelling: us
 /// until its file is opened by hand or is gone. And a scan right after it has to find
 /// nothing to read.
 ///
-/// All the while the music folder holds a directory the scan is not let into, with
-/// nothing of the library in it, and links that lead nowhere: that changes none of
-/// the above.
+/// All the while the music folder holds links that lead nowhere, and (but on Windows) a
+/// directory the scan is not let into, with nothing of the library in it: that changes
+/// none of the above.
 #[test]
 fn random_changes_to_sheets_and_files_leave_the_library_right() {
     // More seeds for a longer search: ONEUM_MODEL_SEEDS=2000 cargo test … random_changes
@@ -6065,7 +6113,6 @@ fn random_changes_to_sheets_and_files_leave_the_library_right() {
 }
 
 fn sheet_model_run(seed: u64, steps: usize) {
-    use std::os::unix::fs::PermissionsExt;
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut roll = move |n: u64| {
         state ^= state << 13;
@@ -6082,15 +6129,21 @@ fn sheet_model_run(seed: u64, steps: usize) {
     // Nor by a link that cannot be followed: one that leads nowhere is passed by too.)
     let locked_dir = music.join("locked");
     fs::create_dir_all(&locked_dir).unwrap();
-    // A directory that is closed to the scan from beginning to end, and links that
-    // lead nowhere: to nothing, and through a file.
-    let closed_dir = music.join("closed");
-    fs::create_dir_all(&closed_dir).unwrap();
-    fs::write(closed_dir.join("not ours"), b"x").unwrap();
-    let _reopen = RestorePermissions(vec![closed_dir.clone()]);
-    fs::set_permissions(&closed_dir, fs::Permissions::from_mode(0o000)).unwrap();
-    symlink("nothing/there", music.join("dangling")).unwrap();
-    symlink("anchor.wav/nowhere", music.join("through a file")).unwrap();
+    // Links that lead nowhere: to nothing, and through a file. And a directory that is
+    // closed to the scan from beginning to end.
+    #[cfg(unix)]
+    let _reopen = {
+        let closed_dir = music.join("closed");
+        fs::create_dir_all(&closed_dir).unwrap();
+        fs::write(closed_dir.join("not ours"), b"x").unwrap();
+        set_mode(&closed_dir, 0o000);
+        RestorePermissions(vec![closed_dir])
+    };
+    link_to_folder(music.join("nothing/there"), music.join("dangling"));
+    link_to_folder(
+        music.join("anchor.wav/nowhere"),
+        music.join("through a file"),
+    );
     let (library, _) = env.open_scanned();
     let lock_dir = |on: bool| library.debug_fail_reading(&locked_dir, on);
     let playlist = library.create_playlist("Mix").unwrap();
@@ -6103,7 +6156,7 @@ fn sheet_model_run(seed: u64, steps: usize) {
     ];
     let mut locked = false;
     // Albums whose first sheet cannot be read for now: nothing of them changes then.
-    let mut unreadable = [false; 2];
+    let mut unreadable: [Option<Unreadable>; 2] = [None, None];
     // Whether the scan before this step could finish (the library is what it should be).
     let mut settled = true;
     // Whether only a scan of the whole music folder can bring the library up to date
@@ -6134,7 +6187,7 @@ fn sheet_model_run(seed: u64, steps: usize) {
         let image = dir.join("image.wav");
         let sheet_paths = [dir.join("image.cue"), dir.join("zz.cue")];
         let op = roll(16);
-        if unreadable[a] && op <= 7 {
+        if unreadable[a].is_some() && op <= 7 {
             continue;
         }
         // Changes to an album's files are followed by a scan of its folder alone, as the
@@ -6171,6 +6224,12 @@ fn sheet_model_run(seed: u64, steps: usize) {
                     }
                 };
                 write_model_sheet(&sheet_paths[which], a, &sheet, roll(6) as usize);
+                if sheet != ModelSheet::None {
+                    // (Each with a time of its own: a sheet is known by it, and the clock
+                    // of a Windows disk stands still for as long as a scan or two take.)
+                    let at = Duration::from_secs(1_700_000_000 + step as u64);
+                    set_modified(&sheet_paths[which], std::time::SystemTime::UNIX_EPOCH + at);
+                }
                 log.push(format!("{step}: A{a} sheet {which} {sheet:?}"));
                 albums[a].sheets[which] = sheet;
             }
@@ -6181,7 +6240,7 @@ fn sheet_model_run(seed: u64, steps: usize) {
                 if albums[a].sheets[from] != ModelSheet::None
                     && albums[a].sheets[to] == ModelSheet::None
                 {
-                    fs::rename(&sheet_paths[from], &sheet_paths[to]).unwrap();
+                    move_to(&sheet_paths[from], &sheet_paths[to]);
                     albums[a].sheets[to] =
                         std::mem::replace(&mut albums[a].sheets[from], ModelSheet::None);
                     log.push(format!("{step}: A{a} sheet {from} renamed to {to}"));
@@ -6252,12 +6311,17 @@ fn sheet_model_run(seed: u64, steps: usize) {
                 // a settled library: what an unfinished scan left open (a file not yet
                 // handed over to its sheet's tracks) waits for the sheet to be readable.
                 if matches!(albums[a].sheets[0], ModelSheet::Tracks(..))
-                    && (settled || unreadable[a])
+                    && (settled || unreadable[a].is_some())
                 {
-                    let mode = if unreadable[a] { 0o644 } else { 0o000 };
-                    fs::set_permissions(&sheet_paths[0], fs::Permissions::from_mode(mode)).unwrap();
-                    unreadable[a] = !unreadable[a] && fs::read(&sheet_paths[0]).is_err();
-                    log.push(format!("{step}: A{a} sheet unreadable {}", unreadable[a]));
+                    if unreadable[a].take().is_none() {
+                        let locked = Unreadable::new(&sheet_paths[0]);
+                        // (Not for one who may read everything.)
+                        if fs::read(&sheet_paths[0]).is_err() {
+                            unreadable[a] = Some(locked);
+                        }
+                    }
+                    let now = unreadable[a].is_some();
+                    log.push(format!("{step}: A{a} sheet unreadable {now}"));
                 }
             }
             op => {
@@ -6275,7 +6339,8 @@ fn sheet_model_run(seed: u64, steps: usize) {
                     // back in until the sheet can.)
                     12 if track.title != "Anchor"
                         && !(0..2).any(|a| {
-                            unreadable[a] && track.path.starts_with(music.join(format!("A{a}")))
+                            unreadable[a].is_some()
+                                && track.path.starts_with(music.join(format!("A{a}")))
                         }) =>
                     {
                         library.remove_tracks(&[track.id]).unwrap();
@@ -6330,8 +6395,9 @@ fn sheet_model_run(seed: u64, steps: usize) {
             for track in &snapshot.tracks {
                 // (What is kept of a sheet that cannot be read stays until it can be:
                 // nothing is concluded about its tracks meanwhile.)
-                let waits = (0..2)
-                    .any(|a| unreadable[a] && track.path.starts_with(music.join(format!("A{a}"))));
+                let waits = (0..2).any(|a| {
+                    unreadable[a].is_some() && track.path.starts_with(music.join(format!("A{a}")))
+                });
                 if track.available {
                     available.push((track.title.clone(), track.duration_ms));
                 } else if !track.favorite && !in_playlist.contains(&track.id) && !waits {
@@ -6342,13 +6408,7 @@ fn sheet_model_run(seed: u64, steps: usize) {
             (available, orphans)
         };
         let (available, orphans) = look(&library);
-        let context = || {
-            for a in 0..2 {
-                let sheet = music.join(format!("A{a}/image.cue"));
-                let _ = fs::set_permissions(sheet, fs::Permissions::from_mode(0o644));
-            }
-            format!("seed {seed}, after:\n  {}", log.join("\n  "))
-        };
+        let context = || format!("seed {seed}, after:\n  {}", log.join("\n  "));
         assert_eq!(available, expected, "{}", context());
         assert!(
             orphans.is_empty(),
@@ -6365,10 +6425,6 @@ fn sheet_model_run(seed: u64, steps: usize) {
         );
         assert_eq!(look(&library).0, expected, "second scan: {}", context());
         forget_what_is_gone(&mut removed);
-    }
-    for a in 0..2 {
-        let sheet = music.join(format!("A{a}/image.cue"));
-        let _ = fs::set_permissions(sheet, fs::Permissions::from_mode(0o644));
     }
 }
 
@@ -6447,11 +6503,11 @@ fn an_opened_sheet_file_is_its_tracks() {
     // Tracks kept while their file was away (they are in that playlist) are available
     // again when the file is opened, as a known file opened again is.
     let away = env.dir.path().join("image.wav");
-    fs::rename(&image, &away).unwrap();
+    move_to(&image, &away);
     rescan(&library);
     assert!(!by_title(&library, "One").available);
     assert!(!by_title(&library, "Two").available);
-    fs::rename(&away, &image).unwrap();
+    move_to(&away, &image);
     assert_eq!(library.import_files(std::slice::from_ref(&image)), tracks);
     for id in tracks {
         assert!(library.track(id).expect("kept").available);
@@ -6713,10 +6769,10 @@ fn a_playlist_with_sheet_tracks_is_read_into_an_empty_library() {
     assert_eq!(titles(&library), ["One", "Second"]);
     assert_eq!(by_title(&library, "One").id, one.id);
     let away = other.dir.path().join("image.cue");
-    fs::rename(&sheet, &away).unwrap();
+    move_to(&sheet, &away);
     rescan(&library);
     assert!(library.snapshot().tracks.iter().all(|t| !t.available));
-    fs::rename(&away, &sheet).unwrap();
+    move_to(&away, &sheet);
     rescan(&library);
     assert!(library.snapshot().tracks.iter().all(|t| t.available));
 
@@ -6802,16 +6858,11 @@ fn a_sheets_folder_cover_is_regenerated() {
     let path = library.art_path(&art_id);
     assert!(path.is_file());
     for sheet_readable in [true, false] {
-        if !sheet_readable {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&sheet_path, fs::Permissions::from_mode(0o000)).unwrap();
-        }
+        let _locked = (!sheet_readable).then(|| Unreadable::new(&sheet_path));
         fs::remove_file(&path).unwrap();
         assert!(library.load_art_rgba(&art_id, 96).is_none());
         wait_until("artwork regeneration", TIMEOUT, || path.is_file());
     }
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&sheet_path, fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 /// What was found out about a sheet's tracks (the file check here; the loudness
@@ -6877,6 +6928,9 @@ fn a_sheet_edit_keeps_what_was_measured_of_unmoved_tracks() {
 /// from a backup, and the music in it moves with it. The library follows: the same
 /// songs, with what is known about them, at the paths they have now; nothing is read
 /// again, and what lies outside the container is left where it is.
+/// (Only the systems that hand a folder over by a bookmark, or move an app's own, need
+/// this, and their paths are told apart by "/".)
+#[cfg(unix)]
 #[test]
 fn a_library_follows_its_folder_when_that_moves() {
     use oneum::library::LibraryPaths;
@@ -6920,7 +6974,7 @@ fn a_library_follows_its_folder_when_that_moves() {
     };
 
     let after = dir.path().join("Application/B");
-    fs::rename(&before, &after).unwrap();
+    move_to(&before, &after);
     let (library, _) = Library::open_in_home(paths(&after), &after).unwrap();
     // As it is opened, before anything is scanned: the songs are where the files are.
     let snapshot = library.snapshot();
@@ -6966,6 +7020,9 @@ fn a_library_follows_its_folder_when_that_moves() {
 /// where it is, and keeps the songs with what is known about them. Nothing is read
 /// again. A folder that is not one of the library's is not followed, and one whose new
 /// place is a music folder already is left as it was.
+/// (Only the systems that hand a folder over by a bookmark, or move an app's own, need
+/// this, and their paths are told apart by "/".)
+#[cfg(unix)]
 #[test]
 fn a_library_follows_a_music_folder_that_was_moved() {
     use oneum::library::LibraryPaths;
@@ -7003,7 +7060,7 @@ fn a_library_follows_a_music_folder_that_was_moved() {
     };
 
     let renamed = dir.path().join("Drive/Records");
-    fs::rename(&linked, &renamed).unwrap();
+    move_to(&linked, &renamed);
     // A folder the library does not know is not followed (and does no harm).
     let moves = [
         (linked.clone(), renamed.clone()),
@@ -7039,7 +7096,7 @@ fn a_library_follows_a_music_folder_that_was_moved() {
     library.remove_tracks(&[three]).unwrap();
     assert_eq!(titles(&library), ["One", "Two"]);
     let again = dir.path().join("Drive/Sounds");
-    fs::rename(&renamed, &again).unwrap();
+    move_to(&renamed, &again);
     rescan(&library);
     assert!(!library.snapshot().get(ids[1]).unwrap().available);
     // Not a folder of the library, nothing there, or another folder's place.
@@ -7097,6 +7154,7 @@ fn a_library_follows_a_music_folder_that_was_moved() {
 }
 
 /// The music folder of a drive, renamed while the library is open.
+#[cfg(unix)]
 fn a_renamed_folder(env: &TestEnv) -> (PathBuf, PathBuf) {
     let (linked, renamed) = (
         env.dir.path().join("Drive/Music"),
@@ -7114,6 +7172,9 @@ fn a_renamed_folder(env: &TestEnv) -> (PathBuf, PathBuf) {
 /// the same, and the two are one song, with what was done with either. (The database
 /// has one row for a file: the folder could not be followed, was added as another one,
 /// and what the listener had removed from it was back.)
+/// (Only the systems that hand a folder over by a bookmark, or move an app's own, need
+/// this, and their paths are told apart by "/".)
+#[cfg(unix)]
 #[test]
 fn a_moved_folder_is_followed_though_a_song_was_opened_at_its_new_place() {
     let env = TestEnv::new();
@@ -7125,7 +7186,7 @@ fn a_moved_folder_is_followed_though_a_song_was_opened_at_its_new_place() {
     library.set_favorite(&ids, true).unwrap();
     library.remove_tracks(&ids[1..]).unwrap();
 
-    fs::rename(&linked, &renamed).unwrap();
+    move_to(&linked, &renamed);
     // (On a Mac the folder of the test is spelled otherwise than the system does it:
     // the opened song has the system's spelling.)
     let opened = library.import_files(&[renamed.join("Live/0.wav")]);
@@ -7160,6 +7221,9 @@ fn a_moved_folder_is_followed_though_a_song_was_opened_at_its_new_place() {
 /// what is shown, and can be followed once the database takes it. (The paths stayed
 /// written when the albums' keys could not be: the library looked for the songs where
 /// they were, and could not add the folder where they are.)
+/// (Only the systems that hand a folder over by a bookmark, or move an app's own, need
+/// this, and their paths are told apart by "/".)
+#[cfg(unix)]
 #[test]
 fn a_moved_folder_is_followed_as_a_whole_or_not_at_all() {
     let env = TestEnv::new();
@@ -7168,7 +7232,7 @@ fn a_moved_folder_is_followed_as_a_whole_or_not_at_all() {
     library.add_folder(&linked).unwrap();
     wait_scan(&library);
     let id = by_title(&library, "One").id;
-    fs::rename(&linked, &renamed).unwrap();
+    move_to(&linked, &renamed);
 
     let database = rusqlite::Connection::open(env.paths().data_dir.join("library.db")).unwrap();
     database
@@ -7242,6 +7306,9 @@ fn a_file_that_could_not_be_stored_is_not_taken_for_one_that_is_no_music() {
 /// the sandbox, which finds its linked folders by their bookmarks as a phone does).
 /// (It was not told of them there: the folder was added a second time, and every file
 /// read again.)
+/// (Only the systems that hand a folder over by a bookmark, or move an app's own, need
+/// this, and their paths are told apart by "/".)
+#[cfg(unix)]
 #[test]
 fn a_moved_folder_is_followed_as_the_library_is_opened() {
     let env = TestEnv::new();
@@ -7252,7 +7319,7 @@ fn a_moved_folder_is_followed_as_the_library_is_opened() {
     let id = by_title(&library, "One").id;
     library.set_favorite(&[id], true).unwrap();
     library.shutdown();
-    fs::rename(&linked, &renamed).unwrap();
+    move_to(&linked, &renamed);
 
     let moved = [(linked, renamed.clone())];
     let (library, report) = Library::open_following(env.paths(), None, &moved).unwrap();

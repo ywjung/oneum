@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 /// Generous upper bound for anything that waits on background work.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The number of Windows' error for a file that another program has open and does not
+/// share.
+const SHARING_VIOLATION: i32 = 32;
+
 /// A temporary directory with a music folder and the library's data/cache directories.
 pub struct TestEnv {
     pub dir: tempfile::TempDir,
@@ -72,6 +76,149 @@ pub fn wait_scan(library: &Library) {
 pub fn rescan(library: &Library) {
     library.rescan();
     wait_scan(library);
+}
+
+/// Moves a file or a folder, or gives it another name. On Windows a folder cannot be
+/// moved while a file in it is open, and the library reads files in the background
+/// after a scan (their sound prints): tried again for a while.
+pub fn move_to(from: impl AsRef<Path>, to: impl AsRef<Path>) {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    tried_again(
+        &format!("move {} to {}", from.display(), to.display()),
+        |error| {
+            error.kind() == std::io::ErrorKind::PermissionDenied
+                || cfg!(windows) && error.raw_os_error() == Some(SHARING_VIOLATION)
+        },
+        || std::fs::rename(from, to),
+    );
+}
+
+/// Makes `link` lead to the folder `target` (which need not be there): a symbolic link;
+/// on Windows a junction, which anyone may make there and is what one meets in a music
+/// folder. (A symbolic link takes a right there that few have.)
+pub fn link_to_folder(target: impl AsRef<Path>, link: impl AsRef<Path>) {
+    let (target, link) = (target.as_ref(), link.as_ref());
+    assert!(target.is_absolute(), "a junction knows no other target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        // (With "\\" throughout: `mklink` takes "/" for the beginning of an option.)
+        let plain = |path: &Path| std::path::absolute(path).unwrap();
+        let output = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([plain(link), plain(target)])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run mklink");
+        assert!(
+            output.status.success(),
+            "no junction {} to {}: {}",
+            link.display(),
+            target.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Takes such a link away, and leaves what it leads to.
+pub fn remove_link(link: impl AsRef<Path>) {
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+}
+
+/// Does `work`, and does it again for ten seconds where it fails by an error that
+/// `may_pass`. Panics with `what` where it fails otherwise or for good.
+fn tried_again<T>(
+    what: &str,
+    may_pass: impl Fn(&std::io::Error) -> bool,
+    mut work: impl FnMut() -> std::io::Result<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match work() {
+            Ok(done) => return done,
+            Err(error) if may_pass(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => panic!("could not {what}: {error}"),
+        }
+    }
+}
+
+/// Gives the file the time `modified`.
+pub fn set_modified(path: &Path, modified: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+/// A file that is there and cannot be read, until this is dropped: the right to read it
+/// is taken away. Windows knows no such bit; there it is held open by a program that
+/// shares it with nobody, which is how a file cannot be read there.
+pub struct Unreadable {
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(windows)]
+    _held: std::fs::File,
+}
+
+impl Unreadable {
+    pub fn new(path: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            set_mode(path, 0o000);
+            Unreadable {
+                path: path.to_path_buf(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // (The library may be reading it just now, as for `move_to`.)
+            let held = tried_again(
+                &format!("hold {}", path.display()),
+                |error| error.raw_os_error() == Some(SHARING_VIOLATION),
+                || std::fs::File::options().read(true).share_mode(0).open(path),
+            );
+            Unreadable { _held: held }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        set_mode(&self.path, 0o644);
+    }
+}
+
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// `path` as the system resolves it, in the form the app gives such a path: links
+/// followed, in the disk's spelling, and on Windows not in the verbatim form.
+pub fn try_resolved(path: &Path) -> std::io::Result<PathBuf> {
+    let real = path.canonicalize()?;
+    Ok(
+        match real.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+            Some(plain) => PathBuf::from(plain),
+            None => real,
+        },
+    )
+}
+
+/// [`try_resolved`] for a path that is there.
+pub fn resolved(path: &Path) -> PathBuf {
+    try_resolved(path).unwrap()
 }
 
 /// Polls `condition` until it holds; panics with `what` after `timeout`.

@@ -53,9 +53,12 @@ const CHANNEL_CAPACITY: usize = 256;
 const MAX_TAG_READERS: usize = 4;
 /// Relinks (and artwork updates) written per database lock hold.
 const SMALL_CHUNK: usize = 50;
-/// `errno` for "too many levels of symbolic links" (`std::io::ErrorKind` has no stable
-/// name for it): 40 on Linux, 62 on macOS and the BSDs.
-const ELOOP: i32 = if cfg!(any(target_os = "linux", target_os = "android")) {
+/// The system's error for a link that leads in a circle (`std::io::ErrorKind` has no
+/// stable name for it): "too many levels of symbolic links", 40 on Linux, 62 on macOS
+/// and the BSDs; on Windows, for junctions as well, `ERROR_CANT_RESOLVE_FILENAME`.
+const ELOOP: i32 = if cfg!(windows) {
+    1921
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
     40
 } else {
     62
