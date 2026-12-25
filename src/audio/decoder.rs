@@ -23,12 +23,16 @@ use symphonia::core::units::{Duration, TimeBase, Timestamp};
 
 /// The codecs a file's audio may be in: those of the decoding library, and Opus from a
 /// crate of its own (the library reads Opus out of Ogg, Matroska and MP4 files but
-/// does not decode it).
+/// does not decode it). FLAC goes to the library's decoder but for the files that one
+/// makes noise of.
 fn codecs() -> &'static symphonia::core::codecs::registry::CodecRegistry {
     use symphonia::core::codecs::registry::CodecRegistry;
     static CODECS: std::sync::LazyLock<CodecRegistry> = std::sync::LazyLock::new(|| {
         let mut codecs = CodecRegistry::new();
         symphonia::default::register_enabled_codecs(&mut codecs);
+        codecs.register_audio_decoder_at_tier::<super::flac_wide::WideFlac>(
+            symphonia::core::common::Tier::Preferred,
+        );
         // Below the library's own tier: should it bring an Opus decoder one day, that
         // one is used.
         codecs.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(

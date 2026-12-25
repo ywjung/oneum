@@ -467,6 +467,29 @@ fn a_place_in_the_last_frame_of_a_flac_file_is_found() {
     }
 }
 
+/// A FLAC of two channels in 32 bits is decoded to the last bit, as the checksum in it
+/// proves, however its frames store the two. (Where they store the difference, which
+/// takes a bit more, the decoder it was given to made noise of it.)
+#[test]
+fn a_flac_in_32_bits_is_decoded_to_the_last_bit() {
+    let path = fixture("tone_32bit.flac");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let check = oneum::audio::check::check_file(&path, &cancel)
+        .expect("checks")
+        .expect("a result");
+    assert_eq!(check.verdict, oneum::model::CheckVerdict::Verified);
+    let whole = decode_path(&path);
+    assert_eq!(whole.len(), 4_096 * 2);
+    // Its last quarter: a loud sound, and the same upside down.
+    for frame in &whole.as_chunks::<2>().0[3_072..] {
+        assert!(frame[0].abs() > 0.99 && frame[0] == -frame[1], "{frame:?}");
+    }
+    for frame in [1, 511, 512, 3_000, 4_095] {
+        let rest = decode_from(&path, frame).expect("seeks");
+        assert!(rest == whole[frame as usize * 2..], "from {frame}");
+    }
+}
+
 /// Opus is always 48 kHz. What the file says about its start (the pre-skip) and its
 /// end is taken out: a second of tone is a second of tone, close to the original.
 #[test]

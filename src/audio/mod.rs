@@ -11,6 +11,7 @@ pub mod dsp;
 pub mod engine;
 pub mod eq;
 pub mod feed;
+mod flac_wide;
 #[cfg(test)]
 mod hostile;
 pub mod limiter;

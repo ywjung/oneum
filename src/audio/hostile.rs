@@ -16,8 +16,8 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// One file of every format that is played, damaged 150 different ways each: opened,
-/// decoded, sought in and measured. The good files hold 44,100 frames (the one at
-/// 96 kHz 96,000, the Monkey's Audio file 183,456, the Matroska file 192,000), and
+/// decoded, sought in and measured. The good files hold 44,100 frames (the ones at
+/// 96 kHz 96,000 and 4,096, the Monkey's Audio file 183,456, the Matroska file 192,000), and
 /// the two files of several streams one after the other, which are gone through
 /// from stream to stream to be measured and sought in, three times that.
 #[test]
@@ -27,6 +27,7 @@ fn damaged_music_files_are_decoded_or_refused_and_give_numbers_only() {
     let mut played = 0;
     let fixtures = [
         "gap_a.flac",
+        "tone_32bit.flac",
         "gap_a.mp3",
         "gap_a.aac.m4a",
         "gap_a.alac.m4a",

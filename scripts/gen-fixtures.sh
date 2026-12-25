@@ -55,6 +55,35 @@ $FF -f lavfi -i "aevalsrc=0.4*sin(2*PI*(200+40*t)*t)|-0.4*sin(2*PI*(200+40*t)*t)
   -c:a flac -sample_fmt s16 -frame_size 4800 -cluster_time_limit 1000 \
   -fflags +bitexact -flags:a +bitexact clusters_48k.mka
 
+# 32 bits in two channels, with frames stored in each of the ways that hold the
+# difference between them (in the last part it takes 33 bits). ffmpeg would write 24.
+python3 - <<'PY'
+import math, random, struct
+random.seed(7)
+FRAMES, samples = 4096, []
+for i in range(FRAMES):
+    t, part = i / 96000, i * 4 // FRAMES
+    tone = 0.6 * math.sin(2 * math.pi * 997 * t) + 0.35 * math.sin(2 * math.pi * 3001 * t)
+    noise = lambda peak: random.uniform(-peak, peak)
+    if part == 0:
+        left, right = tone + noise(1e-5), tone + noise(1e-5)
+    elif part == 1:
+        left, right = tone, tone + noise(1e-3)
+    elif part == 2:
+        left, right = tone + noise(1e-3), tone
+    else:
+        left = (1 if (i // 40) % 2 else -1) * 0.99999 + noise(1e-6)
+        right = -left
+    samples += [max(-2**31, min(2**31 - 1, round(v * 2**31))) for v in (left, right)]
+data = struct.pack("<%di" % len(samples), *samples)
+head = struct.pack("<HHIIHH", 1, 2, 96000, 96000 * 8, 8, 32)
+open("tone_32bit.wav", "wb").write(
+    b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<I", 16) + head
+    + b"data" + struct.pack("<I", len(data)) + data)
+PY
+flac -f -s -8 -b 512 --no-padding -o tone_32bit.flac tone_32bit.wav
+rm tone_32bit.wav
+
 # Monkey's Audio: there is no encoder to make a file of music with here, so this one is
 # put together by hand, of frames the format marks as silent (which carry no coded
 # audio): three frames, 183,456 samples of silence in stereo at 44.1 kHz. It shows
