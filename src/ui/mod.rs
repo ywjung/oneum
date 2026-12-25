@@ -1359,21 +1359,37 @@ impl OneumApp {
 
     // ----- state synchronisation ------------------------------------------------------
 
+    /// The songs of the library as they are now, with the pages of albums that are
+    /// others now. (Whoever acts on what a change of the library made of them asks for
+    /// this first: the word that it is made may come before the next pass.)
+    fn sync_songs(&mut self) {
+        let generation = self.core.library.generation();
+        if generation == self.lib_generation {
+            return;
+        }
+        self.lib_generation = generation;
+        let gone;
+        (self.snapshot, gone) = self.core.library.take_snapshot();
+        for album in gone {
+            let moved = (album.before, album.now);
+            // The pins of what the listener corrected follow in `corrected`, which
+            // notes how they were.
+            if !album.corrected {
+                // (The changed settings are saved as any other change of them.)
+                self.settings.follow_album_keys(&[moved]);
+            }
+            self.album_pages_follow(moved);
+        }
+        // (The songs whose file is gone are listed when the window that links
+        // them asks: see `missing_songs`.)
+        self.art.library_changed();
+    }
+
     /// Everything that must keep working while the window is hidden or covered:
     /// library and player state, results of background work, Finder and menu requests,
     /// and the close button. Called for every pass, with or without a UI.
     fn sync(&mut self, ctx: &egui::Context) {
-        let generation = self.core.library.generation();
-        if generation != self.lib_generation {
-            self.lib_generation = generation;
-            self.snapshot = self.core.library.snapshot();
-            for gone in self.core.library.take_albums_gone() {
-                self.album_is_another(gone);
-            }
-            // (The songs whose file is gone are listed when the window that links
-            // them asks: see `missing_songs`.)
-            self.art.library_changed();
-        }
+        self.sync_songs();
         let remote_generation = self.core.library.remote_generation();
         if remote_generation != self.remote_generation {
             self.remote_generation = remote_generation;
@@ -2145,14 +2161,6 @@ impl OneumApp {
         self.nav = nav;
     }
 
-    /// An album is another one now (`moved`: its key before, and now): a pin of it
-    /// follows, and so do its pages.
-    fn album_is_another(&mut self, moved: (u64, u64)) {
-        // (The changed settings are saved as any other change of them.)
-        self.settings.follow_album_keys(&[moved]);
-        self.album_pages_follow(moved);
-    }
-
     /// The pages of an album that is another one now (`moved`: its key before, and now)
     /// are the pages of that one, where they are: the one that is open, and those that
     /// Back leads to. No page is opened by it: a scan in the background finds such
@@ -2380,7 +2388,7 @@ impl OneumApp {
     /// when the app starts (see `app::run`): one that cannot be followed is at least
     /// read at its new place. (On the edit thread: the drive was plugged in just now,
     /// and a scan may hold the database. The albums that are others by it are told by
-    /// the library, see `album_is_another`.)
+    /// the library, see `sync_songs`.)
     fn follow_folders(&self, moved: Vec<(PathBuf, PathBuf)>) {
         self.edit(move |library| {
             follow_folders(library, &moved);

@@ -204,6 +204,7 @@ impl Library {
             }
             let albums: HashSet<u64> = moved.iter().flat_map(|(a, b)| [*a, *b]).collect();
             let changed = albums_followed(&state, moved);
+            state.corrected_albums.extend(&changed);
             drop(state);
             loudness::forget_albums(&mut db, &self.inner.state, &albums);
             changed

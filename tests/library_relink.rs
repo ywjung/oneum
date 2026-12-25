@@ -921,10 +921,10 @@ fn an_album_taken_into_another_song_by_song_is_told_as_that_one() {
             false => library.fold_copy(old[nth].id, new[nth].id).unwrap(),
         };
         take(0);
-        assert_eq!(library.take_albums_gone(), [], "a song of it is left");
+        assert_eq!(albums_gone(&library), [], "a song of it is left");
         take(1);
         assert_eq!(
-            library.take_albums_gone(),
+            albums_gone(&library),
             [(old[0].album_key, new[0].album_key)]
         );
     }

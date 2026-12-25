@@ -2024,6 +2024,66 @@ fn an_album_shows_its_songs_in_a_low_window() {
     }
 }
 
+/// The page of an album is that of the corrected one from the moment the library shows
+/// it, however long the word that the songs were corrected takes: a picture made in
+/// between has no album to show under the old key, and led to the list of all albums,
+/// Back forgotten. The same when it is taken back; and a word that comes before the
+/// next look at the library finds the page's album there.
+#[test]
+fn an_albums_page_stays_open_while_its_songs_are_corrected() {
+    for phone in [false, true] {
+        let (_dir, mut monkey) = at_rest(phone);
+        let library = monkey.app().core.library.clone();
+        let snapshot = library.snapshot();
+        let old = snapshot.albums()[0].key;
+        let songs: Vec<TrackId> = (snapshot.albums()[0].tracks.iter())
+            .map(|&at| snapshot.tracks[at as usize].id)
+            .collect();
+        let named = |name: &str| crate::library::correct::Change {
+            album: crate::library::correct::FieldChange::Set(name.into()),
+            ..Default::default()
+        };
+        monkey.app().settings.pinned = vec![Pin::Album(old)];
+        monkey.app().go(Nav::Album(old));
+        monkey.settle();
+        let page = |monkey: &mut Monkey| {
+            let app = monkey.app();
+            let Nav::Album(open) = app.nav else {
+                panic!("phone {phone}: {:?} is open", app.nav);
+            };
+            if phone {
+                assert!(app.phone.shows(&Nav::Album(open)), "its page");
+            }
+            assert!(app.snapshot.album_index(open).is_some(), "an album");
+            open
+        };
+
+        let done = library.correct(&songs, &named("Right")).unwrap();
+        let now = done.album_key.unwrap();
+        assert_ne!(old, now);
+        monkey.passes(2);
+        assert_eq!(page(&mut monkey), now);
+        monkey.app().corrected(done);
+        assert_eq!(monkey.app().settings.pinned, [Pin::Album(now)]);
+        let Some(ToastAction::UndoCorrection(done)) = (monkey.app().toast.take())
+            .and_then(|toast| toast.action)
+            .map(|(_, action)| action)
+        else {
+            panic!("a way back");
+        };
+        let changed = library.restore_corrections(&done.corrected).unwrap();
+        monkey.passes(2);
+        assert_eq!(page(&mut monkey), old);
+        monkey.app().correction_undone(done, Ok(changed));
+        assert_eq!(monkey.app().settings.pinned, [Pin::Album(old)]);
+
+        let done = library.correct(&songs, &named("Other")).unwrap();
+        let other = done.album_key.unwrap();
+        monkey.app().corrected(done);
+        assert_eq!(page(&mut monkey), other);
+    }
+}
+
 /// The two buttons of a question are inside it on every phone, in either language.
 #[test]
 fn the_buttons_of_a_question_are_inside_it() {

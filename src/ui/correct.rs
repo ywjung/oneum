@@ -144,7 +144,7 @@ struct Line {
 
 /// A correction that was made, for the notice that takes it back.
 pub(super) struct Done {
-    corrected: Corrected,
+    pub(super) corrected: Corrected,
     /// The pins as they were and as they became, where a pinned album is another one
     /// by the correction.
     pins: Option<(Vec<Pin>, Vec<Pin>)>,
@@ -399,9 +399,7 @@ impl OneumApp {
         // The pages of an album that is gone by it are those of the one its songs are on
         // now. One that is still there (some of its songs went) stays where Back leads:
         // the page the window was opened from is followed by that of the songs.
-        for &moved in &done.album_keys_changed {
-            self.album_pages_follow(moved);
-        }
+        self.sync_songs();
         if let (Some(old), Some(now)) = (from_album, done.album_key)
             && old != now
             && self.nav == Nav::Album(old)
@@ -446,10 +444,8 @@ impl OneumApp {
     ) {
         match result {
             Ok(changed) => {
+                self.sync_songs();
                 done.pins_undone(&changed, &mut self.settings);
-                for moved in changed {
-                    self.album_pages_follow(moved);
-                }
                 self.info_toast(self.s().correct_undone);
             }
             Err(error) => {

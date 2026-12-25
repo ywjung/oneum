@@ -146,6 +146,17 @@ pub struct OpenReport {
     pub album_keys_changed: Vec<(u64, u64)>,
 }
 
+/// An album that no song is on any more, and the one its songs are on now (their keys):
+/// see [`Library::take_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlbumGone {
+    pub before: u64,
+    pub now: u64,
+    /// It is so because its songs were corrected (`Corrected::album_keys_changed` and
+    /// `Library::restore_corrections` tell of it as well, to who asked for that).
+    pub corrected: bool,
+}
+
 #[derive(Debug)]
 pub enum LibraryError {
     /// The folder is already a music folder.
@@ -538,6 +549,9 @@ pub(crate) struct State {
     /// The songs that a scan found on another album than the one they were on (the
     /// albums' keys, before and after), since the scan before (see `albums_gone`).
     moved_albums: Vec<(u64, u64)>,
+    /// The albums that are gone because their songs were corrected, each with the one
+    /// it is now, until the songs are published as corrected.
+    corrected_albums: Vec<(u64, u64)>,
 }
 
 impl State {
@@ -549,13 +563,23 @@ impl State {
     }
 
     /// The albums that no song is on any more because a scan found all of them on other
-    /// albums, each with the one it is now. (An album's songs are taken in over several
-    /// batches: it is told once the last one went.)
-    fn albums_gone(&mut self) -> Vec<(u64, u64)> {
-        let gone = correct::albums_followed(self, self.moved_albums.clone());
+    /// albums, or because they were corrected, each with the one it is now. (An album's
+    /// songs are taken in over several batches: it is told once the last one went.)
+    fn albums_gone(&mut self) -> Vec<AlbumGone> {
+        let found = correct::albums_followed(self, self.moved_albums.clone());
         self.moved_albums
-            .retain(|(before, _)| !gone.iter().any(|(old, _)| old == before));
-        gone
+            .retain(|(before, _)| !found.iter().any(|(old, _)| old == before));
+        let told = |corrected| {
+            move |(before, now)| AlbumGone {
+                before,
+                now,
+                corrected,
+            }
+        };
+        let corrected = std::mem::take(&mut self.corrected_albums);
+        (found.into_iter().map(told(false)))
+            .chain(corrected.into_iter().map(told(true)))
+            .collect()
     }
 
     pub(crate) fn root(&self, id: i64) -> Option<&RootState> {
@@ -853,8 +877,9 @@ pub(crate) struct Inner {
     /// the mark when it next has nothing else to do.
     prints_due: AtomicBool,
     /// Albums that are others now, for the app to follow (see
-    /// `Library::take_albums_gone`).
-    albums_gone: Mutex<Vec<(u64, u64)>>,
+    /// `Library::take_snapshot`). Locked after `snapshot`, so that what is told goes
+    /// with the snapshot in which it is so.
+    albums_gone: Mutex<Vec<AlbumGone>>,
     /// Makes the next folder scan panic (tests of the scan thread's containment).
     #[cfg(test)]
     panic_in_next_scan: AtomicBool,
@@ -1263,8 +1288,14 @@ impl Inner {
         Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn replace_snapshot(&self, snapshot: LibrarySnapshot) {
-        *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snapshot);
+    /// `gone`: the albums that are others now in this snapshot.
+    fn replace_snapshot(&self, snapshot: LibrarySnapshot, gone: Vec<AlbumGone>) {
+        let snapshot = Arc::new(snapshot);
+        {
+            let mut current = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+            lock(&self.albums_gone).extend(gone);
+            *current = snapshot;
+        }
         self.generation.fetch_add(1, Ordering::Release);
     }
 
@@ -1278,21 +1309,17 @@ impl Inner {
                 if *published == Some(state.revision) {
                     (state.revision, None)
                 } else {
-                    // (There before the songs that say so are published.)
                     let gone = state.albums_gone();
-                    if !gone.is_empty() {
-                        lock(&self.albums_gone).extend(gone);
-                    }
                     let entries: Vec<_> = state
                         .tracks
                         .values()
                         .map(|e| (Arc::clone(&e.track), Arc::clone(&e.index)))
                         .collect();
-                    (state.revision, Some(entries))
+                    (state.revision, Some((entries, gone)))
                 }
             };
-            if let Some(entries) = entries {
-                self.replace_snapshot(LibrarySnapshot::build(entries));
+            if let Some((entries, gone)) = entries {
+                self.replace_snapshot(LibrarySnapshot::build(entries), gone);
                 *published = Some(revision);
             }
         }
@@ -1357,7 +1384,7 @@ impl Inner {
             if patched.is_empty() {
                 return;
             }
-            self.replace_snapshot(snapshot.with_replaced(&patched));
+            self.replace_snapshot(snapshot.with_replaced(&patched), Vec::new());
         }
         self.notify();
     }
@@ -2460,15 +2487,20 @@ impl Library {
         self.inner.generation.load(Ordering::Acquire)
     }
 
-    /// The albums that are gone because a scan found their songs on others (new tags, a
-    /// folder with another name), because their music folder was moved
-    /// ([`Library::follow_folder`]), or because the listener linked or folded their songs
-    /// into those of others, each with the one most of its songs are on now (their
-    /// keys, old and new), in the order in which it was found; told once. As
-    /// `OpenReport::album_keys_changed` for what is kept elsewhere under an album's key
-    /// (a pin), but while the app runs.
-    pub fn take_albums_gone(&self) -> Vec<(u64, u64)> {
-        std::mem::take(&mut lock(&self.inner.albums_gone))
+    /// The current snapshot, and the albums that are others in it: those that are gone
+    /// because a scan found their songs on others (new tags, a folder with another
+    /// name), because their music folder was moved ([`Library::follow_folder`]), or
+    /// because the listener corrected their songs or linked or folded them into those
+    /// of others, each with the one most of its songs are on now, in the order in which
+    /// it was found; told once. As `OpenReport::album_keys_changed` for what is kept
+    /// elsewhere under an album's key (a pin, an open page), but while the app runs.
+    ///
+    /// The two are of one moment: the page of an album that is gone is never without
+    /// the album it is now.
+    pub fn take_snapshot(&self) -> (Arc<LibrarySnapshot>, Vec<AlbumGone>) {
+        let snapshot = (self.inner.snapshot.read()).unwrap_or_else(|e| e.into_inner());
+        let gone = std::mem::take(&mut *lock(&self.inner.albums_gone));
+        (Arc::clone(&snapshot), gone)
     }
 
     /// Increases on any change to playlists or their items.

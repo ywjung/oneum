@@ -2814,14 +2814,14 @@ fn an_album_that_a_scan_finds_to_be_another_is_told() {
     let (library, _) = env.open_scanned();
     let key = |title: &str| by_title(&library, title).album_key;
     let (first, second) = (key("A"), key("D"));
-    assert_eq!(library.take_albums_gone(), [], "albums that came are none");
+    assert_eq!(albums_gone(&library), [], "albums that came are none");
 
     // Two of the first album's songs go to another: it is still there with the third.
     write("one/a.wav", 302, "A", "First (Remastered)");
     write("one/b.wav", 312, "B", "First (Remastered)");
     rescan(&library);
     assert_ne!(key("A"), first);
-    assert_eq!(library.take_albums_gone(), []);
+    assert_eq!(albums_gone(&library), []);
 
     // The third goes elsewhere: the album is where it went, not where songs had gone
     // some scans ago.
@@ -2830,13 +2830,13 @@ fn an_album_that_a_scan_finds_to_be_another_is_told() {
     fs::rename(music.join("two"), music.join("two (1999)")).unwrap();
     rescan(&library);
     assert_ne!(key("D"), second);
-    let mut told = library.take_albums_gone();
+    let mut told = albums_gone(&library);
     told.sort_unstable();
     let mut expected = [(first, key("C")), (second, key("D"))];
     expected.sort_unstable();
     assert_eq!(told, expected);
     rescan(&library);
-    assert_eq!(library.take_albums_gone(), [], "once");
+    assert_eq!(albums_gone(&library), [], "once");
 }
 
 /// Makes the library (closed) what the version before left: the title "CORAÇÃO" as
@@ -6936,11 +6936,11 @@ fn a_library_follows_a_music_folder_that_was_moved() {
     // (An album without an album artist is told by its folder: its key is another one
     // now, and what is pinned by it has to be told.)
     let before = library.snapshot().get(ids[1]).unwrap().album_key;
-    assert_eq!(library.take_albums_gone(), []);
+    assert_eq!(albums_gone(&library), []);
     library.follow_folder(&renamed, &again).unwrap();
     let now = library.snapshot().get(ids[1]).unwrap().album_key;
     assert_ne!(before, now);
-    assert_eq!(library.take_albums_gone(), [(before, now)]);
+    assert_eq!(albums_gone(&library), [(before, now)]);
     wait_scan(&library);
     let two = library
         .snapshot()
@@ -7071,7 +7071,7 @@ fn a_moved_folder_is_followed_as_a_whole_or_not_at_all() {
             .path
             .starts_with(&linked)
     );
-    assert_eq!(library.take_albums_gone(), []);
+    assert_eq!(albums_gone(&library), []);
 
     database.execute_batch("DROP TRIGGER fail_keys").unwrap();
     library.follow_folder(&linked, &renamed).unwrap();
@@ -7085,7 +7085,7 @@ fn a_moved_folder_is_followed_as_a_whole_or_not_at_all() {
             .starts_with(&renamed)
     );
     assert!(library.snapshot().get(id).unwrap().available);
-    assert_eq!(library.take_albums_gone().len(), 1);
+    assert_eq!(albums_gone(&library).len(), 1);
 }
 
 /// Of the files that were opened, those that are no music are told apart from those

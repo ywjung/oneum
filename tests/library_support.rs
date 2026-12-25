@@ -56,6 +56,12 @@ impl TestEnv {
     }
 }
 
+/// The albums that are others now (their keys, before and now), told once.
+pub fn albums_gone(library: &Library) -> Vec<(u64, u64)> {
+    let (_, gone) = library.take_snapshot();
+    gone.iter().map(|album| (album.before, album.now)).collect()
+}
+
 pub fn wait_scan(library: &Library) {
     assert!(
         library.wait_for_scan(TIMEOUT),

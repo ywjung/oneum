@@ -27,7 +27,7 @@ impl Library {
     /// Follows the music folder `before`, which has been moved or renamed, to `now`:
     /// its songs keep what the listener did with them, and are read where they are.
     /// Albums that have another key by it (one without an album artist is told by its
-    /// folder) are told by [`Library::take_albums_gone`]. Blocking.
+    /// folder) are told by [`Library::take_snapshot`]. Blocking.
     ///
     /// Nothing is changed if this fails: where `before` is no music folder, where
     /// nothing is at `now`, where the library knows that place already (by itself, or
