@@ -1901,6 +1901,41 @@ fn files_copied_to_another_folder_take_over_when_the_old_ones_go() {
     assert_eq!(items, [copy.id]);
 }
 
+/// A file without tags that has a heart goes while two new copies of it are there: it
+/// is not told which of them it is, and stays missing. Once one of the two is deleted,
+/// the other is plainly it, in the very scan that finds that out. (That scan looked for
+/// the file first and let the deleted copy go afterwards. The heart came back with the
+/// next scan of any folder, if one came within two minutes, and else never.)
+#[test]
+fn a_doubt_about_a_missing_file_ends_with_the_copy_that_made_it() {
+    let env = TestEnv::new();
+    let music = env.music();
+    write_wav(&music.join("take.wav"), 300, &[]);
+    write_wav(&music.join("stays.wav"), 400, &[]);
+    let (library, _) = env.open_scanned();
+    let song = by_title(&library, "take").id;
+    library.set_favorite(&[song], true).unwrap();
+    library.record_play(song);
+
+    fs::copy(music.join("take.wav"), music.join("copy.wav")).unwrap();
+    fs::copy(music.join("take.wav"), music.join("spare.wav")).unwrap();
+    fs::remove_file(music.join("take.wav")).unwrap();
+    rescan(&library);
+    assert_eq!(
+        library.missing_tracks().len(),
+        1,
+        "it may be either of them"
+    );
+
+    fs::remove_file(music.join("copy.wav")).unwrap();
+    rescan(&library);
+    assert!(library.missing_tracks().is_empty());
+    let now = library.track(song).unwrap();
+    assert_eq!(now.path, music.join("spare.wav"));
+    assert_eq!((now.favorite, now.play_count), (true, 1));
+    assert_eq!(library.snapshot().len(), 2);
+}
+
 /// Two copies of one song in the library, each with something done with it, and one of
 /// the file left: another name in the same folder (one copy moved, one deleted), or a
 /// copy in the folder that stays when theirs is taken out of the library. What was done

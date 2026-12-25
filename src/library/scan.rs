@@ -2996,6 +2996,32 @@ fn relink_moved(
     relinked
 }
 
+/// [`relink_moved`] for as long as songs find files: of several copies of a song that
+/// went while one came, the first takes that file, and the others are then copies of a
+/// song that is there; and one that has its file again may have been what another was in
+/// doubt with.
+fn relink_all_moved(
+    inner: &Inner,
+    missing: &[TrackId],
+    new_ids: &[TrackId],
+    cancel: &AtomicBool,
+) -> Relinked {
+    let mut all = Relinked::default();
+    loop {
+        let left: Vec<TrackId> = missing
+            .iter()
+            .copied()
+            .filter(|id| !all.done.contains(id))
+            .collect();
+        let again = relink_moved(inner, &left, new_ids, cancel);
+        if again.done.is_empty() {
+            return all;
+        }
+        all.done.extend(again.done);
+        all.found_here.extend(again.found_here);
+    }
+}
+
 /// True if some track of the folder outside the scanned area — one that was in the
 /// library before this scan and that `counts` as evidence — still has its file.
 fn other_tracks_exist(
@@ -3213,19 +3239,11 @@ fn finish_scan(
     let mut found_here: Vec<TrackId> = Vec::new();
     let mut held = SoundsHeld::default();
     if root_present {
-        // Again for as long as songs find files: of several copies of a song that went
-        // while one came, the first takes that file, and the others are then copies of
-        // a song that is there.
-        loop {
-            let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
-            let again = relink_moved(inner, &ids, new_ids, cancel);
-            relinked += again.done.len();
-            missing.retain(|(_, id)| !again.done.contains(id));
-            found_here.extend(again.found_here);
-            if again.done.is_empty() || missing.is_empty() {
-                break;
-            }
-        }
+        let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
+        let again = relink_all_moved(inner, &ids, new_ids, cancel);
+        relinked = again.done.len();
+        missing.retain(|(_, id)| !again.done.contains(id));
+        found_here = again.found_here;
         let left: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
         held = sounds_held(inner, &left, new_ids, cancel);
     }
@@ -3352,6 +3370,13 @@ fn finish_scan(
         })
         .collect();
     let (unavailable, removed) = inner.retire_missing(&candidates, cancel);
+    if root_present && removed > 0 {
+        // A song that was in doubt with one that has left the library now may be plain:
+        // looked at here, and not by whichever scan comes next (or, once what was found
+        // is no longer new, by none).
+        let ids: Vec<TrackId> = missing.iter().map(|(_, id)| *id).collect();
+        relinked += relink_all_moved(inner, &ids, new_ids, cancel).done.len();
+    }
     if relinked + unavailable + removed + handed_over > 0 {
         tracing::info!(
             relinked,
