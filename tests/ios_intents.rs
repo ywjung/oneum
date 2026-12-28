@@ -140,3 +140,19 @@ fn siri_knows_the_app_by_its_korean_name() {
     let (names, _) = names.split_once("</array>").expect("a list");
     assert!(names.contains("<key>INAlternativeAppName</key><string>온음</string>"));
 }
+
+/// `invalidatableContent()` on what a widget's button shows takes the press away from the
+/// button: the system finds no button under the finger and opens the app instead. (Seen
+/// on iOS 27.0 on 2026-12-29. No test presses a widget: this is what stands guard.)
+#[test]
+fn nothing_in_a_widgets_button_takes_the_press_away() {
+    let swift = read("ios/Widget/OnEumWidget.swift");
+    let mut buttons = 0;
+    for part in swift.split("Button(intent:").skip(1) {
+        // Up to the end of the view the button stands in.
+        let button = &part[..part.find("\n}\n").expect("the view ends")];
+        assert!(!button.contains(".invalidatableContent()"), "{button}");
+        buttons += 1;
+    }
+    assert!(buttons > 0, "the widgets have no buttons any more?");
+}

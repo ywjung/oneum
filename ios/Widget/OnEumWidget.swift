@@ -186,7 +186,11 @@ struct PlayingView: View {
     }
 }
 
-/// A button that has the app do something. It dims while the app is at it.
+/// A button that has the app do something.
+///
+/// Nothing in it may be `invalidatableContent()`: that takes the press away from the
+/// button, and the system opens the app instead (iOS 27.0). The words beside the buttons
+/// dim while the app is at it (`words`).
 @available(iOSApplicationExtension 17.0, *)
 struct ActionButton<Action: AppIntent>: View {
     let action: Action
@@ -202,7 +206,6 @@ struct ActionButton<Action: AppIntent>: View {
                 .frame(width: 40, height: 40)
                 .background(Circle().fill(prominent ? accent : Color.white.opacity(0.12)))
                 .contentShape(Circle())
-                .invalidatableContent()
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
@@ -335,6 +338,7 @@ struct SongView: View {
             Text(title).font(titleFont).foregroundColor(.white).lineLimit(lines)
             Text(artist).font(.caption).foregroundColor(.white.opacity(0.7)).lineLimit(1)
         }
+        .dimmedWhileAsked()
     }
 }
 
@@ -361,6 +365,19 @@ struct NowPlayingWidget: Widget {
             .systemSmall, .systemMedium, .accessoryRectangular, .accessoryInline, .accessoryCircular,
         ])
         .contentMarginsDisabledIfPossible()
+    }
+}
+
+extension View {
+    /// Dims from the press of a button until the app has done what it was asked for and
+    /// the widget is drawn again. Not for a button itself (see `ActionButton`).
+    @ViewBuilder
+    func dimmedWhileAsked() -> some View {
+        if #available(iOSApplicationExtension 17.0, *) {
+            self.invalidatableContent()
+        } else {
+            self
+        }
     }
 }
 
