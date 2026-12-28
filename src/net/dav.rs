@@ -139,7 +139,7 @@ fn natural_key(name: &str) -> Vec<(u8, u64, String)> {
 
 /// `%41` and the like in one segment of a path, as the bytes they stand for (what is
 /// no valid escape stays as written; what is no UTF-8 afterwards is replaced).
-fn decoded(segment: &str) -> String {
+pub(crate) fn decoded(segment: &str) -> String {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

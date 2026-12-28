@@ -4,6 +4,7 @@ pub(crate) mod headless;
 pub mod host;
 #[cfg(test)]
 mod hostile;
+pub mod keep;
 pub mod logging;
 pub mod panics;
 pub mod paths;

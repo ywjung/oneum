@@ -479,6 +479,11 @@ pub(crate) fn cover_priority(path: &Path) -> Option<usize> {
         .position(|known| stem.eq_ignore_ascii_case(known))
 }
 
+/// Whether a file has the name of an album's cover (see [`cover_priority`]).
+pub fn cover_file(path: &Path) -> bool {
+    cover_priority(path).is_some()
+}
+
 /// Finds `cover|folder|front|album.(jpg|jpeg|png)` in `dir`, ignoring case.
 pub(crate) fn find_folder_image(dir: &Path) -> Option<PathBuf> {
     let files = fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path());

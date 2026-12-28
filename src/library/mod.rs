@@ -28,6 +28,7 @@ pub mod names;
 #[cfg(test)]
 mod odd_tags;
 pub mod online_lyrics;
+mod own;
 pub mod radio;
 pub mod relink;
 pub mod remote;
@@ -40,7 +41,7 @@ pub mod stats;
 mod tags;
 mod watch;
 
-pub use art::ArtImage;
+pub use art::{ArtImage, cover_file};
 pub use check::CheckStatus;
 pub use ident::{album_key, disc_of, fnv1a64};
 pub use loudness::{LoudnessStatus, songs_to_measure};

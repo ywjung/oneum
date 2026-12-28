@@ -15,6 +15,7 @@ pub mod clock;
 pub mod device_backup;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod dialogs;
+pub mod disk;
 mod menu_action;
 pub mod multicast;
 #[cfg(not(target_os = "macos"))]
