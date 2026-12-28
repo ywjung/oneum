@@ -493,7 +493,7 @@ echo "  ok   the app describes seven actions to the system, its widgets the thre
 SONGS_OF_LIST=$(find "$(container)/Documents" -name '0[12]*.*' -not -name '*.lrc' | sort | head -2)
 printf '#EXTM3U\n%s\n' "$SONGS_OF_LIST" > "$PROFILE/저녁.m3u8"
 ui "open $PROFILE/저녁.m3u8" 'wait 1500' "intent types $TYPES" 'intent types 5OnEum4NopeV' \
-  'intent playlists' 'wait 500' 'dump in1.json' \
+  'intent playlists' 'intent texts' 'wait 500' 'dump in1.json' \
   'intent play_playlist 저녁' 'wait 1500' 'dump in2.json' 'intent toggle' 'wait 900' 'dump in3.json' \
   'intent next' 'wait 900' 'intent toggle' 'wait 900' 'dump in4.json' 'intent next' 'wait 900' 'dump in5.json'
 check in1.json 'sorted(said for asked, said in d["intents"] if asked.startswith("types ")) == ["all there", "missing: 5OnEum4NopeV"]' "…and every type that is named there is in the program"
@@ -502,6 +502,9 @@ check in1.json 'sorted(said for asked, said in d["intents"] if asked.startswith(
   && echo "  ok   a widget's button acts in the app, and may start sound unseen" \
   || { echo "  FAIL the actions of the widgets' buttons are not for the app to do"; exit 1; }
 check in1.json 'all(name in dict(d["intents"])["playlists"] for name in ("저녁", "하나"))' "the playlists of the library are offered by name"
+# (The Shortcuts app does not find them in the app's tables, and showed a Korean listener
+# the English ones. On a simulator in English this check cannot fail.)
+check in1.json 'dict(d["intents"])["texts"] == "all as they are read"' "what is said to the listener is handed over in their language"
 check in2.json 'd["intents"][-1] == ["play_playlist 저녁", "done"] and d["state"] == "Playing" and d["queue_len"] == 2 and d["queue_index"] == 0 and d["volume"] == 0' "a playlist is played by its name, from its first song"
 check in3.json 'd["intents"][-1] == ["toggle", "done"] and d["state"] == "Paused" and d["widgets"]["song"]["playing_until"] is None and d["widgets"]["song"]["can_play"]' "Play/Pause pauses it, and the widgets are told"
 check in4.json '[i[1] for i in d["intents"][-2:]] == ["done", "done"] and d["state"] == "Playing" and d["queue_index"] == 1 and d["widgets"]["song"]["title"] == d["current"]' "Next Song goes on to the second song, Play/Pause plays it"

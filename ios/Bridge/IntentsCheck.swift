@@ -54,6 +54,11 @@ private func carryOut(_ words: String) async throws -> String {
         // the system finds them in the program by these.
         let missing = rest.split(separator: " ").map(String.init).filter { _typeByName($0) == nil }
         return missing.isEmpty ? "all there" : "missing: \(missing.joined(separator: " "))"
+    case "texts":
+        // Those handed to the system that it would have to look up in the app's tables.
+        let texts = (1...11).compactMap { OneumProblem(rawValue: $0)?.localizedStringResource }
+        let left = (texts + [whichPlaylist]).filter { $0.key != String(localized: $0) }
+        return left.isEmpty ? "all as they are read" : left.map(\.key).joined(separator: " ")
     default: return "unknown"
     }
     return "done"

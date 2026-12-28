@@ -34,6 +34,14 @@ public func oneumIntentsInstall(_ ask: @escaping OneumAsk) {
     OneumProgram.ask = ask
 }
 
+/// `words` as they are handed to the system while the app runs: already in the language
+/// the app is in. Handed over as they are written here they would be looked up in the
+/// app's tables by the program that shows them, and the Shortcuts app does not find them
+/// there: it showed a Korean listener the English ones (iOS 27.0).
+func inAppLanguage(_ words: LocalizedStringResource) -> LocalizedStringResource {
+    LocalizedStringResource(stringLiteral: String(localized: words))
+}
+
 /// Why something was not done, in the words the listener is told. The numbers are those
 /// of `Refusal` in src/app/intents.rs.
 enum OneumProblem: Int32, Error, CustomLocalizedStringResourceConvertible {
@@ -49,7 +57,9 @@ enum OneumProblem: Int32, Error, CustomLocalizedStringResourceConvertible {
     case noOutput = 10
     case stillLoading = 11
 
-    var localizedStringResource: LocalizedStringResource {
+    var localizedStringResource: LocalizedStringResource { inAppLanguage(words) }
+
+    private var words: LocalizedStringResource {
         switch self {
         case .notReady: return "OnEum is not ready. Open the app and try again."
         case .nothingToPlay: return "There is nothing to play. Choose a song in OnEum first."

@@ -73,6 +73,8 @@ struct PlaylistQuery: EntityStringQuery {
     }
 }
 
+let whichPlaylist = inAppLanguage("Which playlist?")
+
 struct PlayPlaylistIntent: AppIntent {
     static var title: LocalizedStringResource { "Play Playlist" }
     static var description: IntentDescription? {
@@ -80,7 +82,7 @@ struct PlayPlaylistIntent: AppIntent {
     }
     static var parameterSummary: some ParameterSummary { Summary("Play \(\.$playlist)") }
 
-    @Parameter(title: "Playlist", requestValueDialog: "Which playlist?")
+    @Parameter(title: "Playlist", requestValueDialog: IntentDialog(whichPlaylist))
     var playlist: PlaylistEntity
 
     func perform() async throws -> some IntentResult {
