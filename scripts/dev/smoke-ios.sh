@@ -20,7 +20,8 @@ DLNA_PID=
 . scripts/dev/smoke-webdav.sh
 . scripts/dev/smoke-lyrics.sh
 . scripts/dev/smoke-room.sh
-trap '[ -z "$DLNA_PID" ] || kill "$DLNA_PID" 2>/dev/null || true; for p in $DAV_PIDS; do kill "$p" 2>/dev/null || true; done; xcrun simctl terminate "$DEVICE" "$BUNDLE" >/dev/null 2>&1 || true; xcrun simctl uninstall "$DEVICE" "$BUNDLE" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+UNSEEN_ENV=
+trap '[ -z "$UNSEEN_ENV" ] || stop_unseen; [ -z "$DLNA_PID" ] || kill "$DLNA_PID" 2>/dev/null || true; for p in $DAV_PIDS; do kill "$p" 2>/dev/null || true; done; xcrun simctl terminate "$DEVICE" "$BUNDLE" >/dev/null 2>&1 || true; xcrun simctl uninstall "$DEVICE" "$BUNDLE" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 export ONEUM_NO_MEDIA_SESSION=1
 
 ui() { # ui <command>…: sends commands and waits for the files of any shot/dump
@@ -47,7 +48,7 @@ ok = bool(eval(sys.argv[2], {"d": d, "p": d.get("phone", {})}))
 print(("  ok   " if ok else "  FAIL ") + sys.argv[3])
 if not ok:
     print("       phone:", d.get("phone"))
-    print("       state:", {k: d.get(k) for k in ("state", "current", "position_ms", "queue_len", "queue_index", "library_tracks", "albums", "volume", "underruns", "dialog_open", "scan_running")})
+    print("       state:", {k: d.get(k) for k in ("state", "current", "position_ms", "queue_len", "queue_index", "library_tracks", "albums", "volume", "underruns", "dialog_open", "scan_running", "intents")})
     sys.exit(1)
 PY
 }
@@ -60,6 +61,14 @@ start() { # (re)starts the installed app with the verification channel
   sleep 5
 }
 container() { xcrun simctl get_app_container "$DEVICE" "$BUNDLE" data; }
+stop_unseen() { # takes back what start_unseen left in the simulator
+  UNSEEN_ENV=
+  for name in ONEUM_SCRIPT ONEUM_INTENT ONEUM_NO_MEDIA_SESSION; do
+    xcrun simctl spawn "$DEVICE" launchctl unsetenv "$name" || true
+  done
+  helper=$(xcrun simctl spawn "$DEVICE" launchctl list | awk '/oneshot.*[.]OnEum$/ { print $1 }')
+  [ -z "$helper" ] || kill $helper 2>/dev/null || true
+}
 
 echo "== generating test library"
 scripts/dev/gen-test-library.sh "$MUSIC" >/dev/null
@@ -454,6 +463,95 @@ fi
 [ -d "$(xcrun simctl get_app_container "$DEVICE" "$BUNDLE" app)/PlugIns/OnEumWidget.appex" ] \
   && echo "  ok   the widget extension is inside the installed app" \
   || { echo "  FAIL the installed app has no widget extension"; exit 1; }
+
+echo "== Siri, Shortcuts and the buttons of the widgets"
+# What the system finds the actions by: a description in the app and in its widgets
+# (Xcode writes it, from ios/Intents), and in the running program the types it names.
+# That the system offers them and that a finger on a widget's button reaches them is
+# seen by hand: docs/TESTING.md.
+APPDIR=$(xcrun simctl get_app_container "$DEVICE" "$BUNDLE" app)
+TYPES=$(python3 - "$APPDIR" <<'PY'
+import json, sys
+app, widgets = (json.load(open(f"{sys.argv[1]}/{part}Metadata.appintents/extract.actionsdata"))
+                for part in ("", "PlugIns/OnEumWidget.appex/"))
+buttons = {"PlayPauseIntent", "NextSongIntent", "PreviousSongIntent"}
+rest = {"PlayIntent", "PauseIntent", "ShuffleFavoritesIntent", "PlayPlaylistIntent"}
+assert set(widgets["actions"]) == buttons, set(widgets["actions"])
+assert set(app["actions"]) == buttons | rest, set(app["actions"])
+assert {s["actionIdentifier"] for s in app["autoShortcuts"]} == buttons | rest
+for name, action in app["actions"].items():
+    # (Sound may be started while the app is not on screen; and the app is not opened.)
+    assert any("AudioStarting" in p for p in action["systemProtocols"]), name
+    assert not action["openAppWhenRun"], name
+named = [app["autoShortcutProviderMangledName"]]
+for kind in ("actions", "entities", "queries"):
+    named += [one["mangledTypeName"] for one in app[kind].values()]
+print(" ".join(named))
+PY
+) || { echo "  FAIL the app or its widgets do not describe their actions to the system"; exit 1; }
+echo "  ok   the app describes seven actions to the system, its widgets the three of their buttons"
+SONGS_OF_LIST=$(find "$(container)/Documents" -name '0[12]*.*' -not -name '*.lrc' | sort | head -2)
+printf '#EXTM3U\n%s\n' "$SONGS_OF_LIST" > "$PROFILE/저녁.m3u8"
+ui "open $PROFILE/저녁.m3u8" 'wait 1500' "intent types $TYPES" 'intent types 5OnEum4NopeV' \
+  'intent playlists' 'wait 500' 'dump in1.json' \
+  'intent play_playlist 저녁' 'wait 1500' 'dump in2.json' 'intent toggle' 'wait 900' 'dump in3.json' \
+  'intent next' 'wait 900' 'intent toggle' 'wait 900' 'dump in4.json' 'intent next' 'wait 900' 'dump in5.json'
+check in1.json 'sorted(said for asked, said in d["intents"] if asked.startswith("types ")) == ["all there", "missing: 5OnEum4NopeV"]' "…and every type that is named there is in the program"
+# (By this protocol of iOS 17 the system has the app do it, and not the extension.)
+[ "$(nm "$APPDIR/OnEum" | xcrun swift-demangle | grep -E -c 'protocol conformance descriptor for OnEum[.](PlayPause|NextSong|PreviousSong)Intent : AppIntents[.]AudioPlaybackIntent')" = 3 ] \
+  && echo "  ok   a widget's button acts in the app, and may start sound unseen" \
+  || { echo "  FAIL the actions of the widgets' buttons are not for the app to do"; exit 1; }
+check in1.json 'all(name in dict(d["intents"])["playlists"] for name in ("저녁", "하나"))' "the playlists of the library are offered by name"
+check in2.json 'd["intents"][-1] == ["play_playlist 저녁", "done"] and d["state"] == "Playing" and d["queue_len"] == 2 and d["queue_index"] == 0 and d["volume"] == 0' "a playlist is played by its name, from its first song"
+check in3.json 'd["intents"][-1] == ["toggle", "done"] and d["state"] == "Paused" and d["widgets"]["song"]["playing_until"] is None and d["widgets"]["song"]["can_play"]' "Play/Pause pauses it, and the widgets are told"
+check in4.json '[i[1] for i in d["intents"][-2:]] == ["done", "done"] and d["state"] == "Playing" and d["queue_index"] == 1 and d["widgets"]["song"]["title"] == d["current"]' "Next Song goes on to the second song, Play/Pause plays it"
+check in5.json 'd["state"] == "Ended" and d["intents"][-1][1] in ("다음 곡이 없어 재생을 마쳤습니다.", "There is no next song. Playback has ended.")' "after the last song that there is no next one is said, and not that it was done"
+ui 'intent shuffle_favorites' 'wait 900' 'dump in6.json' 'intent play_gone_playlist' 'wait 500' 'dump in7.json' \
+  'intent play' 'wait 900' 'menu song_toggle_favorite' 'wait 500' 'intent shuffle_favorites' 'wait 900' 'dump in8.json' \
+  'menu song_toggle_favorite' 'intent pause' 'wait 900' 'dump in9.json'
+check in6.json 'd["state"] == "Ended" and d["intents"][-1][1] in ("즐겨찾기한 곡이 없습니다.", "No favorites yet.")' "without favorites that is said, and nothing plays"
+check in7.json 'd["state"] == "Ended" and d["intents"][-1][1] in ("이 플레이리스트는 이제 OnEum에 없습니다.", "This playlist is no longer in OnEum.")' "a playlist that was deleted is told as such"
+check in8.json 'd["intents"][-1] == ["shuffle_favorites", "done"] and d["state"] == "Playing" and d["queue_len"] == 1 and d["shuffle"]' "Shuffle Favorites plays the favorites and nothing else"
+check in9.json 'd["intents"][-1] == ["pause", "done"] and d["state"] == "Paused"' "Pause pauses"
+# Asked for as the program starts: there is no library, no player and no window yet.
+xcrun simctl terminate "$DEVICE" "$BUNDLE" >/dev/null 2>&1 || true
+sleep 1
+: > "$PROFILE/script.txt"
+SIMCTL_CHILD_ONEUM_SCRIPT="$PROFILE/script.txt" SIMCTL_CHILD_ONEUM_NO_MEDIA_SESSION=1 \
+  SIMCTL_CHILD_ONEUM_INTENT='play_playlist 저녁' xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null
+sleep 5
+ui 'dump in10.json'
+check in10.json 'd["intents"] == [["play_playlist 저녁", "done"]] and d["state"] == "Playing" and d["queue_len"] == 2 and d["volume"] == 0' "asked for while the app is starting, a playlist plays once the library is there"
+# And with no window at all, as when Siri is asked while the app is not running. The
+# system does start the app like that by itself, to ask it for the names of its
+# playlists, when it is told that they changed. A second copy of the program, with a
+# folder of its own, tells it that; the app it starts is given a request through the
+# environment. Its window comes when the app is opened, and shows what plays.
+xcrun simctl terminate "$DEVICE" "$BUNDLE" >/dev/null 2>&1 || true
+sleep 1
+mkdir -p "$WORK/home"
+: > "$PROFILE/script.txt"
+UNSEEN_ENV=1
+xcrun simctl spawn "$DEVICE" launchctl setenv ONEUM_SCRIPT "$PROFILE/script.txt"
+xcrun simctl spawn "$DEVICE" launchctl setenv ONEUM_INTENT play
+xcrun simctl spawn "$DEVICE" launchctl setenv ONEUM_NO_MEDIA_SESSION 1
+LOG="$(container)/Library/Logs/OnEum/oneum.log"
+SEEN=$(grep -c 'asked by the system: play$' "$LOG" || true)
+WINDOWS=$(grep -c 'the window is drawn' "$LOG" || true)
+SIMCTL_CHILD_HOME="$WORK/home" SIMCTL_CHILD_CFFIXED_USER_HOME="$WORK/home" \
+  xcrun simctl spawn "$DEVICE" "$APPDIR/OnEum" >/dev/null 2>&1 &
+i=0
+while [ "$(grep -c 'asked by the system: play$' "$LOG" || true)" = "$SEEN" ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i + 1)); done
+stop_unseen
+sleep 1
+[ "$(grep -c 'asked by the system: play$' "$LOG" || true)" != "$SEEN" ] \
+  && [ "$(grep -c 'the window is drawn' "$LOG" || true)" = "$WINDOWS" ] \
+  && echo "  ok   the system started the app unseen, and it did what it was asked" \
+  || { echo "  FAIL the app that the system starts unseen does nothing"; exit 1; }
+xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null
+sleep 3
+ui 'dump in11.json'
+check in11.json 'd["intents"] == [["play", "done"]] and d["state"] == "Playing" and d["position_ms"] > 2500 and d["queue_len"] == 2 and d["volume"] == 0' "it had been playing since, before there was a window"
 
 echo "== restart"
 ui 'wait 300' 'dump r0.json'

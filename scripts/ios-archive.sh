@@ -151,6 +151,36 @@ check_app() {
   [ -n "$(value "$APP/Info.plist" ITSAppUsesNonExemptEncryption)" ] \
     || bad "the app does not say whether it uses encryption that has to be declared"
 
+  # What Siri, the Shortcuts app and the widgets' buttons can ask for: the system reads
+  # it from a description that Xcode wrote into both bundles, and finds in the program
+  # what is named there (ios/Intents; build.rs links it in).
+  for bundle in "$APP" "$WIDGET"; do
+    [ -s "$bundle/Metadata.appintents/extract.actionsdata" ] \
+      || bad "$(basename "$bundle") does not describe its actions (Metadata.appintents)"
+  done
+  INTENTS=0
+  for name in $(grep -o '"mangledTypeName" *: *"[^"]*"' "$APP/Metadata.appintents/extract.actionsdata" 2>/dev/null \
+    | sed -e 's/"$//' -e 's/.*"//' | sort -u); do
+    INTENTS=$((INTENTS + 1))
+    # (5OnEum10PlayIntentV: the module, then the type with the length of its name.)
+    case "$name" in
+      5OnEum*) ;;
+      *) bad "the type $name is not in the module that build.rs links in (OnEum)" ;;
+    esac
+    TYPE=$(printf '%s' "$name" | sed -E 's/^5OnEum[0-9]+(.*)V$/\1/')
+    grep -a -q "$TYPE" "$APP/$(value "$APP/Info.plist" CFBundleExecutable)" 2>/dev/null \
+      || bad "the program does not have $TYPE, which the system looks for in it"
+  done
+  if [ "$INTENTS" -ge 9 ]; then
+    good "$INTENTS types for Siri, Shortcuts and the widgets' buttons, described and in the program"
+  else
+    bad "only $INTENTS types for Siri and Shortcuts are described"
+  fi
+  for file in ko.lproj/Localizable.strings en.lproj/Localizable.strings \
+    ko.lproj/AppShortcuts.strings en.lproj/AppShortcuts.strings; do
+    [ -f "$APP/$file" ] || bad "$file is not in the app"
+  done
+
   for bundle in "$APP" "$WIDGET"; do
     EXECUTABLE=$bundle/$(value "$bundle/Info.plist" CFBundleExecutable)
     if [ ! -f "$EXECUTABLE" ]; then

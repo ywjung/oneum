@@ -52,6 +52,9 @@ pub(super) enum AppStep {
     RestoreRemoved,
     /// `copy report`: what the "Copy the Record" button of the About page does.
     CopyReport,
+    /// `intent <words>`: what Siri, Shortcuts or a widget's button asks of the iPhone
+    /// app (ios/Bridge/IntentsCheck.swift says which words); the answers are in the dump.
+    Intent(String),
     /// `fail device`: takes the graphics device away, as a driver does that loses it.
     /// `fail device untold` does so without the app being told, which is how the app
     /// ended on a phone before it looked out for this.
@@ -377,6 +380,7 @@ impl Automation {
             Some("restore") if words.get(1) == Some(&"removed") => {
                 self.steps.push_back(Step::App(AppStep::RestoreRemoved));
             }
+            Some("intent") => self.steps.push_back(Step::App(AppStep::Intent(rest(1)))),
             Some("copy") if words.get(1) == Some(&"report") => {
                 self.steps.push_back(Step::App(AppStep::CopyReport));
             }

@@ -4423,6 +4423,11 @@ impl OneumApp {
                     let report = self.error_report();
                     self.copy_text(ctx, report);
                 }
+                automation::AppStep::Intent(words) => {
+                    #[cfg(all(target_os = "ios", any(debug_assertions, feature = "automation")))]
+                    crate::platform::ios::intents::testing::perform(&words);
+                    let _ = words;
+                }
                 automation::AppStep::LoseDevice { told } => renderer::lose_device(told),
                 automation::AppStep::Activate => window::show_main_window(),
                 automation::AppStep::Front => window::order_front_without_activating(),
@@ -4732,6 +4737,7 @@ impl OneumApp {
                 }),
                 None => serde_json::Value::Null,
             };
+            state["intents"] = serde_json::json!(crate::platform::ios::intents::testing::answers());
         }
         state["crossfeed"] = serde_json::json!(format!("{:?}", p.crossfeed));
         state["rediscover"] = serde_json::json!(format!("{:?}", self.rediscover));
