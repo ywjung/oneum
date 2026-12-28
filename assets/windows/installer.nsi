@@ -89,8 +89,8 @@ LangString NeedsWindows10 ${LANG_ENGLISH} "OnEum needs Windows 10 or later."
 LangString NeedsWindows10 ${LANG_KOREAN} "OnEum은 Windows 10 이상에서 실행됩니다."
 LangString StillRunning ${LANG_ENGLISH} "OnEum is running. Close it, then choose Retry."
 LangString StillRunning ${LANG_KOREAN} "OnEum이 실행 중입니다. 닫은 뒤 다시 시도를 누르세요."
-LangString RemoveData ${LANG_ENGLISH} "Also remove the library and the settings of OnEum (favorites, play counts, playlists)?$\r$\n$\r$\nYour music files are never touched."
-LangString RemoveData ${LANG_KOREAN} "OnEum의 라이브러리와 설정(즐겨찾기, 재생 횟수, 플레이리스트)도 지울까요?$\r$\n$\r$\n음악 파일은 건드리지 않습니다."
+LangString RemoveData ${LANG_ENGLISH} "Also remove the library and the settings of OnEum (favorites, play counts, playlists), their automatic backups, and the copies of music kept from network folders?$\r$\n$\r$\nThe files in your music folders are never touched."
+LangString RemoveData ${LANG_KOREAN} "OnEum의 라이브러리와 설정(즐겨찾기, 재생 횟수, 플레이리스트), 자동 백업, 네트워크 폴더에서 받아 둔 음악의 사본도 지울까요?$\r$\n$\r$\n음악 폴더의 파일은 건드리지 않습니다."
 
 ; ----- installing ----------------------------------------------------------------------
 
