@@ -73,7 +73,7 @@ Windows에서 다른 점(창 안 메뉴 막대, Ctrl 단축키, 지원하지 않
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)의 "플랫폼", [docs/TESTING.md](docs/TESTING.md)의 "Windows"에 있습니다.
 
 ## iPhone
-iPhone 앱은 App Store에서 받습니다(무료, iOS 16 이상, 지금 0.4.0): **[App Store의 OnEum](https://apps.apple.com/app/id6838073525)**. 프랑스, 중국 본토, EU 회원국의 App Store에는 없습니다.
+iPhone 앱은 App Store에서 받습니다(무료, iOS 16 이상, 지금 0.5.0): **[App Store의 OnEum](https://apps.apple.com/app/id6838073525)**. 프랑스, 중국 본토, EU 회원국의 App Store에는 없습니다.
 
 소스에서 빌드해 실행하려면:
 ```bash

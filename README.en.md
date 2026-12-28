@@ -74,7 +74,7 @@ What differs there (a menu bar inside the window, Ctrl shortcuts, features that 
 
 ## iPhone
 
-The iPhone app is on the App Store (free, iOS 16 or later, now 0.4.0): **[OnEum on the App Store](https://apps.apple.com/app/id6838073525)**. It is not on the App Store of France, mainland China and the member states of the EU.
+The iPhone app is on the App Store (free, iOS 16 or later, now 0.5.0): **[OnEum on the App Store](https://apps.apple.com/app/id6838073525)**. It is not on the App Store of France, mainland China and the member states of the EU.
 
 To build and run it from source:
 
