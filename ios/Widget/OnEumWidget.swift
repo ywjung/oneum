@@ -1,12 +1,16 @@
 // The home and lock screen widgets: the song that plays, or the one that was on last,
-// and whether it plays.
+// and whether it plays. From iOS 17 those of the home screen have buttons: play and
+// pause on the small one, and the songs before and after too on the medium one.
 //
 // A widget is drawn by this extension, a process of its own that the system starts
 // when it wants a widget drawn. It cannot ask the app anything: the app leaves the
 // song (title, artist, a small copy of the cover) in a group of keychain items that
 // both may read, and tells the system when that changed
 // (src/platform/ios/widget.rs, which says why the keychain). A tap on a widget opens
-// the app.
+// the app; one on a button does not: the system has the app do it, starting it unseen
+// where it is not running, and draws the widget again once it is done
+// (ios/Intents/PlayerIntents.swift).
+import AppIntents
 import ImageIO
 import Security
 import SwiftUI
@@ -55,6 +59,9 @@ struct Song {
     /// `paused`: it said the song is paused.
     let playingUntil: Date?
     let paused: Bool
+    /// The app has it in its queue: the buttons have something to do. (An earlier
+    /// version of the app did not say; its song was in the queue.)
+    let canPlay: Bool
 
     static func load() -> Song? {
         guard let data = Left.read("song"),
@@ -70,7 +77,7 @@ struct Song {
         let paused = until == nil && told.keys.contains("playing_until")
         return Song(
             title: title, artist: told["artist"] as? String ?? "", cover: cover,
-            playingUntil: until, paused: paused)
+            playingUntil: until, paused: paused, canPlay: told["can_play"] as? Bool ?? true)
     }
 
     /// Whether it plays at `date`.
@@ -131,6 +138,11 @@ private let korean = Locale.preferredLanguages.first?.hasPrefix("ko") ?? false
 private let nothing = korean ? "재생 중인 곡 없음" : "Nothing playing"
 private let playingWord = korean ? "재생 중" : "Playing"
 private let pausedWord = korean ? "일시정지" : "Paused"
+private let playButton = korean ? "재생" : "Play"
+private let pauseButton = korean ? "일시정지" : "Pause"
+private let playPauseButton = korean ? "재생/일시정지" : "Play/Pause"
+private let nextButton = korean ? "다음 곡" : "Next"
+private let previousButton = korean ? "이전 곡" : "Previous"
 /// The app's accent on its dark ground (src/ui/theme.rs).
 private let accent = Color(red: 0.604, green: 0.592, blue: 0.961)
 
@@ -170,6 +182,65 @@ struct PlayingView: View {
             .foregroundColor(playing == .playing ? accent : .white.opacity(0.6))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(word)
+        }
+    }
+}
+
+/// A button that has the app do something. It dims while the app is at it.
+@available(iOSApplicationExtension 17.0, *)
+struct ActionButton<Action: AppIntent>: View {
+    let action: Action
+    let symbol: String
+    let label: String
+    var prominent = false
+
+    var body: some View {
+        Button(intent: action) {
+            Image(systemName: symbol)
+                .font(.system(size: prominent ? 18 : 15, weight: .semibold))
+                .foregroundColor(prominent ? ground : .white)
+                .frame(width: 40, height: 40)
+                .background(Circle().fill(prominent ? accent : Color.white.opacity(0.12)))
+                .contentShape(Circle())
+                .invalidatableContent()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Pause while it plays, play while it is paused. Where the widget does not know, the
+/// button says that it is either; the app knows.
+@available(iOSApplicationExtension 17.0, *)
+struct PlayPauseButton: View {
+    let playing: Playing
+
+    var body: some View {
+        switch playing {
+        case .playing:
+            ActionButton(
+                action: PlayPauseIntent(), symbol: "pause.fill", label: pauseButton, prominent: true)
+        case .paused:
+            ActionButton(
+                action: PlayPauseIntent(), symbol: "play.fill", label: playButton, prominent: true)
+        case .unknown:
+            ActionButton(
+                action: PlayPauseIntent(), symbol: "playpause.fill", label: playPauseButton,
+                prominent: true)
+        }
+    }
+}
+
+@available(iOSApplicationExtension 17.0, *)
+struct AllButtons: View {
+    let playing: Playing
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ActionButton(
+                action: PreviousSongIntent(), symbol: "backward.fill", label: previousButton)
+            PlayPauseButton(playing: playing)
+            ActionButton(action: NextSongIntent(), symbol: "forward.fill", label: nextButton)
         }
     }
 }
@@ -229,7 +300,11 @@ struct SongView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 VStack(alignment: .leading, spacing: 8) {
                     words(titleFont: .headline, lines: 2)
-                    PlayingView(playing: entry.playing)
+                    if #available(iOSApplicationExtension 17.0, *), entry.song?.canPlay == true {
+                        AllButtons(playing: entry.playing)
+                    } else {
+                        PlayingView(playing: entry.playing)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -242,7 +317,11 @@ struct SongView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     Spacer(minLength: 4)
                     // (Beside the cover: below the words there is no room for it.)
-                    PlayingView(playing: entry.playing, worded: false)
+                    if #available(iOSApplicationExtension 17.0, *), entry.song?.canPlay == true {
+                        PlayPauseButton(playing: entry.playing)
+                    } else {
+                        PlayingView(playing: entry.playing, worded: false)
+                    }
                 }
                 words(titleFont: .subheadline.weight(.semibold), lines: 1)
             }
