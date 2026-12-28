@@ -255,6 +255,9 @@ pub enum Command {
     /// The library calls the song that plays something else now (its details were
     /// corrected, its file read again): whoever shows it is told.
     CurrentSongChanged,
+    /// Comes back as [`PlayerSnapshot::ticket`] once every command sent before it has
+    /// been carried out: for whoever has to say what came of a command.
+    Ticket(u64),
     Shutdown,
 }
 
@@ -391,6 +394,8 @@ pub struct PlayerSnapshot {
     /// Time from the most recent start request (play a track, seek) until its audio
     /// reached the output callback, in milliseconds.
     pub last_start_latency_ms: Option<u32>,
+    /// The last [`Command::Ticket`] (0: none yet).
+    pub ticket: u64,
 }
 
 impl PlayerSnapshot {
@@ -432,6 +437,7 @@ impl PlayerSnapshot {
             speed_percent: 100,
             peak_limited_frames: 0,
             last_start_latency_ms: None,
+            ticket: 0,
         }
     }
 
@@ -892,6 +898,7 @@ struct Player<H: PlayerHost> {
     running: bool,
     start_requested_at: Option<Instant>,
     last_start_latency_ms: Option<u32>,
+    ticket: u64,
 }
 
 impl<H: PlayerHost> Player<H> {
@@ -1005,6 +1012,7 @@ impl<H: PlayerHost> Player<H> {
             running: true,
             start_requested_at: None,
             last_start_latency_ms: None,
+            ticket: 0,
         }
     }
 
@@ -2150,6 +2158,10 @@ impl<H: PlayerHost> Player<H> {
             }
             Command::SaveSession => self.save_session(false),
             Command::CurrentSongChanged => self.dirty = true,
+            Command::Ticket(number) => {
+                self.ticket = number;
+                self.dirty = true;
+            }
             Command::LibraryChanged => {
                 // A track taken into another stays in the queue as that one (the
                 // song that plays, found moved during a scan, plays on).
@@ -2947,6 +2959,7 @@ impl<H: PlayerHost> Player<H> {
             speed_percent: self.speed_percent,
             peak_limited_frames: self.peak_limited_frames(),
             last_start_latency_ms: self.last_start_latency_ms,
+            ticket: self.ticket,
         };
         match self.shared.lock() {
             Ok(mut shared) => *shared = snapshot,

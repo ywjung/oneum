@@ -3386,3 +3386,32 @@ fn settings_given_to_the_device_that_plays_apply_at_once() {
     });
     assert!(!snap.output_settings.exclusive && !snap.eq.enabled);
 }
+
+/// Whoever sends a command and then a ticket finds the ticket in the first snapshot
+/// that was made after the command was carried out: what that snapshot says is what
+/// came of it, and not how things stood before.
+#[test]
+fn a_ticket_comes_back_once_what_was_sent_before_it_is_done() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rig = Rig::start(long_host(&dir));
+    assert_eq!(rig.player.snapshot().ticket, 0);
+    // (Nothing in the queue: "play" changes nothing, and that is the answer.)
+    rig.send(Command::Play);
+    rig.send(Command::Ticket(1));
+    let snap = rig.wait("the first ticket", |s| s.ticket == 1);
+    assert_eq!(snap.state, PlayState::Idle);
+
+    for number in 2..12 {
+        rig.send(play(&[LONG], 0));
+        rig.send(Command::Ticket(2 * number));
+        let snap = rig.wait("the ticket after a start", |s| s.ticket == 2 * number);
+        assert!(
+            matches!(snap.state, PlayState::Loading | PlayState::Playing),
+            "{snap:?}"
+        );
+        rig.send(Command::Pause);
+        rig.send(Command::Ticket(2 * number + 1));
+        let snap = rig.wait("the ticket after a pause", |s| s.ticket == 2 * number + 1);
+        assert_eq!(snap.state, PlayState::Paused);
+    }
+}
