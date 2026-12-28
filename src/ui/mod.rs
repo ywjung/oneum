@@ -4178,6 +4178,14 @@ impl OneumApp {
                         self.import_library_data(PathBuf::from(path));
                         continue;
                     }
+                    // A playlist by its name, as a click in the sidebar opens it.
+                    if let Some(name) = id.strip_prefix("open_playlist ") {
+                        let found = self.playlists.iter().find(|p| p.name == name);
+                        if let Some(playlist) = found.map(|p| p.id) {
+                            self.go(Nav::Playlist(playlist));
+                        }
+                        continue;
+                    }
                     // A copy of the library now, and the newest one taken in.
                     if id == "backup_make" {
                         let searches = self.searches_to_write();

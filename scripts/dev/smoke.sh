@@ -738,7 +738,7 @@ backup_button() { # backup_button <state> <which>
 x, y, w, h = json.load(open(sys.argv[1]))["backups"]["shown"][int(sys.argv[2])]
 print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/$1" "$2"
 }
-ui 'menu backup_make' 'wait 900' 'menu go_playlist From Elsewhere' 'wait 300' 'menu playlist_delete' 'wait 500' 'key Enter' 'wait 600' 'dump bk1.json' \
+ui 'menu backup_make' 'wait 900' 'menu open_playlist From Elsewhere' 'wait 300' 'menu playlist_delete' 'wait 500' 'key Enter' 'wait 600' 'dump bk1.json' \
    'menu settings' 'wait 600' 'click 380 166' 'wait 400' 'scroll 550 500 -6000' 'wait 700' 'dump bk2.json'
 ui "$(backup_button bk2.json 0)" 'wait 500' 'scroll 550 500 -6000' 'wait 600' 'dump bk3.json'
 ui "$(backup_button bk3.json 1)" 'wait 1200' 'dump bk4.json' 'key Escape' 'wait 300'
