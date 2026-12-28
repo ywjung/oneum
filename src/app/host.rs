@@ -193,6 +193,22 @@ impl LibraryHost {
         write_one(&self.library, job, &mut Pending::default());
     }
 
+    /// The places remembered, with those that came into the library since with library
+    /// data (an import, a copy taken in): of two in one song the one saved later.
+    fn places(&self) -> MutexGuard<'_, HashMap<TrackId, Place>> {
+        let mut resume = held(&self.resume);
+        for (id, position_ms, saved_at) in self.library.take_places_brought() {
+            if resume.get(&id).is_none_or(|own| own.saved_at < saved_at) {
+                let place = Place {
+                    position_ms,
+                    saved_at,
+                };
+                resume.insert(id, place);
+            }
+        }
+        resume
+    }
+
     /// The track a track is now: itself, or the one its row was taken into in this
     /// run (and is no longer there under its own id).
     fn as_it_is_now(&self, id: TrackId) -> TrackId {
@@ -456,7 +472,7 @@ impl PlayerHost for LibraryHost {
 
     fn resume_point(&self, id: TrackId) -> Option<u64> {
         let id = self.as_it_is_now(id);
-        let resume = held(&self.resume);
+        let resume = self.places();
         // (The places were read once: one of a track that was taken into this one
         // since is still under that track here. The database has handed it over
         // unless the track's own was saved later, or at the same moment.)
@@ -482,7 +498,7 @@ impl PlayerHost for LibraryHost {
         let id = self.as_it_is_now(id);
         let at = crate::library::unix_now();
         {
-            let mut resume = held(&self.resume);
+            let mut resume = self.places();
             resume.retain(|was, _| self.library.merged_into(*was) != Some(id));
             match position_ms {
                 Some(position_ms) => {
@@ -711,6 +727,39 @@ mod tests {
         assert_eq!(loaded.queue.items.len(), 2);
         assert_eq!(library.resume_point(ids[0]), Some(90_000));
         assert_eq!(library.track(ids[0]).unwrap().play_count, 1);
+    }
+
+    /// A place that came into the library with library data is known to the player at
+    /// once, not at the next start; one that it left off later itself stays.
+    #[test]
+    fn a_place_that_came_with_library_data_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LibraryPaths {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+        };
+        let files = [dir.path().join("a.wav"), dir.path().join("b.wav")];
+        for file in &files {
+            write_wav(file);
+        }
+        let library = Library::open(paths).unwrap().0;
+        let ids = library.import_files(&files);
+        for id in &ids {
+            library.try_set_resume_point(*id, Some(1), 2_000).unwrap();
+        }
+        let backup = library.back_up(3_000, &[]).unwrap();
+        library.set_resume_point(ids[0], None);
+        library.set_resume_point(ids[1], None);
+        let host = LibraryHost::new(library.clone(), || {});
+        assert_eq!(host.resume_point(ids[0]), None);
+        host.set_resume_point(ids[1], Some(0));
+        host.flush();
+        library.bring_back(&backup).unwrap();
+        assert_eq!(host.resume_point(ids[0]), Some(1));
+        assert_eq!(host.resume_point(ids[1]), Some(0));
+        // Heard to its end after that: it is not there again.
+        host.set_resume_point(ids[0], None);
+        assert_eq!(host.resume_point(ids[0]), None);
     }
 
     /// What is kept of songs while the database cannot be written: the latest of what

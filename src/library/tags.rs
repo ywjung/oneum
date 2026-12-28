@@ -868,7 +868,12 @@ pub(crate) fn would_read_differently(text: &str) -> bool {
 fn clean(text: &str) -> String {
     // Korean from an old code page, declared as Latin-1 by the tag.
     let repaired = super::legacy::repair(text);
-    let text = repaired.as_deref().unwrap_or(text);
+    kept_text(repaired.as_deref().unwrap_or(text))
+}
+
+/// A text of a song's details as the library keeps it: not longer than
+/// [`MAX_TAG_CHARS`], and without space around it.
+pub(super) fn kept_text(text: &str) -> String {
     let cut = text
         .char_indices()
         .nth(MAX_TAG_CHARS)

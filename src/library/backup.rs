@@ -1,19 +1,25 @@
 //! The app's own library data as one file, to keep or to take to another device: what
 //! was listened to (play counts, last plays, the plays the statistics go by), dates
-//! added, favourites, ratings, playlists and saved searches.
+//! added, favourites, ratings, what was corrected of songs' details, where long songs
+//! were left off, playlists and saved searches.
 //!
 //! The file names a song by the end of its path, from its music folder's own name on
 //! ("Music/Artist/Album/01 Song.flac"), not by where that folder lies: it fits a copy
 //! of the music on another computer or on a phone, and nothing in it tells of a place
 //! on the device it was written on. Taking a file in merges, as the Apple Music import
 //! does: the higher count, the later play, the earlier date added, a rating where the
-//! song has none here; twice changes nothing more. Music files are neither read nor changed by any of this.
+//! song has none here, a correction of what is not corrected here, the place saved
+//! later; twice changes nothing more. Music files are neither read nor changed by any
+//! of this.
+//!
+//! The app's own copies of its database are taken in the same way (see `restore`).
 use super::{Library, LibraryError, ListIn, Place, apple, lock};
-use crate::model::TrackId;
-use crate::storage::db::MAX_LISTENED_MS;
+use crate::model::{Correction, Play, Track, TrackId};
+use crate::storage::db::{Brought, MAX_LISTENED_MS, PlaceRow};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 /// A file larger than this is not library data. (What the app writes for a hundred
@@ -106,6 +112,71 @@ pub struct Song {
     /// 1 to 5 stars; 0 (left out): none.
     #[serde(default, skip_serializing_if = "is_no_rating")]
     pub rating: u8,
+    /// What the listener corrected of its details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrected: Option<Corrected>,
+    /// Where it was left off, in milliseconds, and when that was (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_off: Option<(u64, i64)>,
+}
+
+/// What the listener corrected of a song's details (`model::Correction`), as the file
+/// has it: only the fields that are corrected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Corrected {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    /// 0: corrected to no year (so the two numbers below).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<u32>,
+}
+
+impl Corrected {
+    /// `None` for a correction of nothing.
+    fn of(correction: &Correction) -> Option<Self> {
+        (!correction.is_empty()).then(|| Self {
+            title: correction.title.clone(),
+            artist: correction.artist.clone(),
+            album: correction.album.clone(),
+            album_artist: correction.album_artist.clone(),
+            genre: correction.genre.clone(),
+            year: (correction.year)
+                .map(|year| year.and_then(|year| u32::try_from(year).ok()).unwrap_or(0)),
+            disc: correction.disc.map(Option::unwrap_or_default),
+            track: correction.track.map(Option::unwrap_or_default),
+        })
+    }
+
+    /// The correction, without what nobody can have typed (a damaged file's: a title
+    /// of nothing, a year of six digits). Texts are cut where those of files are.
+    fn correction(&self) -> Correction {
+        let text = |text: &Option<String>| text.as_deref().map(super::tags::kept_text);
+        let number = |number: Option<u32>, most: u32| {
+            (number.filter(|number| *number <= most)).map(|number| Some(number).filter(|n| *n > 0))
+        };
+        Correction {
+            title: text(&self.title).filter(|title| !title.is_empty()),
+            artist: text(&self.artist),
+            album: text(&self.album),
+            album_artist: text(&self.album_artist),
+            genre: text(&self.genre),
+            year: number(self.year, 9999).map(|year| year.map(u32::cast_signed)),
+            disc: number(self.disc, 999),
+            track: number(self.track, 999),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -168,6 +239,13 @@ pub struct DataImport {
     pub playlists: usize,
     /// Playlists of the file none of whose songs is in the library: not made.
     pub playlists_without_songs: usize,
+    /// Songs whose details were corrected by it.
+    pub corrected: usize,
+    /// Songs of which it is known by it where they were left off.
+    pub places: usize,
+    /// The albums that are gone by the corrections, each with the one its songs are
+    /// on now (see `Corrected::album_keys_changed` of `library::correct`).
+    pub album_keys_changed: Vec<(u64, u64)>,
     /// The file's saved searches: the settings keep those, so they are for the caller
     /// to take in.
     pub searches: Vec<Search>,
@@ -208,14 +286,103 @@ fn song_name(root: Option<&Path>, path: &Path) -> (String, bool) {
     (all[all.len().saturating_sub(kept)..].join("/"), with_folder)
 }
 
-/// A song of the library as the file names it.
-struct Named {
-    id: TrackId,
+/// A song of a library as the file names it.
+pub(super) struct Named {
+    pub(super) id: TrackId,
     /// See [`song_key`].
     key: String,
     /// Whether the name begins with its music folder's own name (see `song_name`).
     with_folder: bool,
-    track: std::sync::Arc<crate::model::Track>,
+    pub(super) track: Arc<Track>,
+}
+
+/// Every song of `tracks` with the name the file gives it ([`song_key`]), in the order
+/// of those names. `roots`: the music folders, by their ids.
+pub(super) fn named<'a>(
+    roots: &HashMap<i64, &Path>,
+    tracks: impl Iterator<Item = &'a Arc<Track>>,
+) -> Vec<Named> {
+    let mut songs: Vec<Named> = tracks
+        .filter(|track| crate::model::http_address(&track.path).is_none())
+        .map(|track| {
+            let root = track.root_id.and_then(|id| roots.get(&id).copied());
+            let (key, with_folder) = song_name(root, &track.path);
+            Named {
+                id: track.id,
+                key,
+                with_folder,
+                track: Arc::clone(track),
+            }
+        })
+        .collect();
+    songs.sort_by(|a, b| a.key.cmp(&b.key));
+    songs
+}
+
+/// What a library knows of its songs, by their ids: this one, or a copy of its
+/// database.
+pub(super) struct Known {
+    pub(super) corrections: HashMap<TrackId, Correction>,
+    pub(super) places: HashMap<TrackId, (u64, i64)>,
+    pub(super) plays: Vec<Play>,
+    pub(super) playlists: Vec<(String, Vec<TrackId>)>,
+}
+
+/// Library data as the file holds it: `ours` are the library's songs, `known` what it
+/// knows of them, `searches` the saved searches.
+pub(super) fn data_of(ours: &[Named], known: Known, searches: &[Search]) -> LibraryData {
+    let index: HashMap<TrackId, u32> = ours
+        .iter()
+        .enumerate()
+        .map(|(at, song)| (song.id, at as u32))
+        .collect();
+    let songs: Vec<Song> = ours
+        .iter()
+        .map(|song| Song {
+            file: song.key.clone(),
+            without_folder: !song.with_folder,
+            title: song.track.title.clone(),
+            plays: song.track.play_count,
+            last_played: song.track.last_played_at,
+            added: Some(song.track.added_at),
+            favorite: song.track.favorite,
+            rating: song.track.rating,
+            corrected: known.corrections.get(&song.id).and_then(Corrected::of),
+            left_off: known.places.get(&song.id).copied(),
+        })
+        .collect();
+    let (plays, mut listened): (Vec<(u32, i64)>, Vec<Option<u64>>) = known
+        .plays
+        .into_iter()
+        .filter_map(|(id, at, listened)| Some(((*index.get(&id)?, at), listened)))
+        .unzip();
+    if listened.iter().all(Option::is_none) {
+        listened.clear();
+    }
+    // A list of songs the file does not hold (those of a media server) is left out:
+    // in the file it would be a list that was empty, and come back as one.
+    let playlists: Vec<Playlist> = known
+        .playlists
+        .into_iter()
+        .filter_map(|(name, items)| {
+            let songs: Vec<u32> = items
+                .iter()
+                .filter_map(|id| index.get(id).copied())
+                .collect();
+            (!songs.is_empty() || items.is_empty()).then_some(Playlist { name, songs })
+        })
+        .collect();
+    LibraryData {
+        format: FORMAT.into(),
+        version: VERSION,
+        written_at: super::unix_now(),
+        folders_told: true,
+        songs,
+        plays,
+        listened,
+        playlists,
+        searches: searches.to_vec(),
+    }
 }
 
 /// Finds the songs of a file among the songs here that go by other names: the same
@@ -435,6 +602,7 @@ pub fn parse(bytes: &[u8]) -> Result<LibraryData, Unreadable> {
         if song.plays > MAX_PLAY_COUNT {
             song.plays = 0;
         }
+        song.left_off = (song.left_off).filter(|(_, at)| plausible_moment(*at, now));
     }
     let songs = data.songs.len();
     let known = |index: &u32| (*index as usize) < songs;
@@ -510,8 +678,7 @@ fn composed(text: &str) -> String {
 }
 
 impl Library {
-    /// Every song of the library with the name the file gives it ([`song_key`]), in
-    /// the order of those names.
+    /// Every song of the library as the file names it (see [`named`]).
     fn songs_by_key(&self) -> Vec<Named> {
         let state = lock(&self.inner.state);
         let roots: HashMap<i64, &Path> = state
@@ -519,24 +686,7 @@ impl Library {
             .iter()
             .map(|root| (root.id, root.path.as_path()))
             .collect();
-        let mut songs: Vec<_> = state
-            .tracks
-            .values()
-            .filter(|entry| crate::model::http_address(&entry.track.path).is_none())
-            .map(|entry| {
-                let track = &entry.track;
-                let root = track.root_id.and_then(|id| roots.get(&id).copied());
-                let (key, with_folder) = song_name(root, &track.path);
-                Named {
-                    id: track.id,
-                    key,
-                    with_folder,
-                    track: std::sync::Arc::clone(track),
-                }
-            })
-            .collect();
-        songs.sort_by(|a, b| a.key.cmp(&b.key));
-        songs
+        named(&roots, state.tracks.values().map(|entry| &entry.track))
     }
 
     /// Writes the library's own data to `dest` (see the module). `searches` are the
@@ -547,66 +697,27 @@ impl Library {
         searches: &[Search],
     ) -> Result<DataExport, LibraryError> {
         let ours = self.songs_by_key();
-        let index: HashMap<TrackId, u32> = ours
-            .iter()
-            .enumerate()
-            .map(|(at, song)| (song.id, at as u32))
+        let corrections = (lock(&self.inner.state).corrections.iter())
+            .map(|(id, (correction, _))| (*id, correction.clone()))
             .collect();
-        let songs: Vec<Song> = ours
+        let (places, plays) = {
+            let db = lock(&self.inner.db);
+            (db.resume_points_dated()?, db.plays_since(i64::MIN)?)
+        };
+        let playlists = lock(&self.inner.playlists)
             .iter()
-            .map(
-                |Named {
-                     key,
-                     with_folder,
-                     track,
-                     ..
-                 }| Song {
-                    file: key.clone(),
-                    without_folder: !with_folder,
-                    title: track.title.clone(),
-                    plays: track.play_count,
-                    last_played: track.last_played_at,
-                    added: Some(track.added_at),
-                    favorite: track.favorite,
-                    rating: track.rating,
-                },
-            )
-            .collect();
-        let (plays, mut listened): (Vec<(u32, i64)>, Vec<Option<u64>>) = lock(&self.inner.db)
-            .plays_since(i64::MIN)?
-            .into_iter()
-            .filter_map(|(id, at, listened)| Some(((*index.get(&id)?, at), listened)))
-            .unzip();
-        if listened.iter().all(Option::is_none) {
-            listened.clear();
-        }
-        // A list of songs the file does not hold (those of a media server) is left out:
-        // in the file it would be a list that was empty, and come back as one.
-        let playlists: Vec<Playlist> = lock(&self.inner.playlists)
-            .iter()
-            .filter_map(|playlist| {
-                let songs: Vec<u32> = playlist
-                    .items
-                    .iter()
-                    .filter_map(|item| index.get(&item.track_id).copied())
-                    .collect();
-                (!songs.is_empty() || playlist.items.is_empty()).then(|| Playlist {
-                    name: playlist.name.clone(),
-                    songs,
-                })
+            .map(|playlist| {
+                let items = playlist.items.iter().map(|item| item.track_id).collect();
+                (playlist.name.clone(), items)
             })
             .collect();
-        let data = LibraryData {
-            format: FORMAT.into(),
-            version: VERSION,
-            written_at: super::unix_now(),
-            folders_told: true,
-            songs,
+        let known = Known {
+            corrections,
+            places: places.into_iter().collect(),
             plays,
-            listened,
             playlists,
-            searches: searches.to_vec(),
         };
+        let data = data_of(&ours, known, searches);
         let bytes = serde_json::to_vec(&data)
             .map_err(|error| LibraryError::Io(std::io::Error::other(error)))?;
         super::write_chosen(dest, &bytes)?;
@@ -636,7 +747,16 @@ impl Library {
             .ok_or_else(|| unreadable(Unreadable::NotData))?;
         let data = parse(&bytes).map_err(unreadable)?;
         drop(bytes);
+        self.take_in(data, HashMap::new())
+    }
 
+    /// Merges library data into the library (see [`Self::import_data`]). `same`: songs
+    /// of it (their indexes) that are known to be songs here, and which.
+    pub(super) fn take_in(
+        &self,
+        data: LibraryData,
+        same: HashMap<u32, TrackId>,
+    ) -> Result<DataImport, LibraryError> {
         let ours = self.songs_by_key();
         // A name that two songs answer to, here or in the file, finds none of them.
         let mut by_key: HashMap<String, Option<TrackId>> = HashMap::new();
@@ -651,11 +771,15 @@ impl Library {
         for key in &keys {
             *in_file.entry(key).or_default() += 1;
         }
-        let mut found: HashMap<u32, TrackId> = HashMap::new();
+        let mut found = same;
+        let known: HashSet<TrackId> = found.values().copied().collect();
         let mut doubtful: HashSet<u32> = HashSet::new();
         for (at, key) in keys.iter().enumerate() {
+            if found.contains_key(&(at as u32)) {
+                continue;
+            }
             match by_key.get(key) {
-                Some(Some(id)) if in_file[key.as_str()] == 1 => {
+                Some(Some(id)) if in_file[key.as_str()] == 1 && !known.contains(id) => {
                     found.insert(at as u32, *id);
                 }
                 Some(_) => {
@@ -755,22 +879,55 @@ impl Library {
                 Some((*found.get(song)?, *at, listened))
             })
             .collect();
+        let (mut corrections, mut places) = (Vec::new(), Vec::new());
+        let lengths: HashMap<TrackId, u64> = ours
+            .iter()
+            .map(|song| (song.id, song.track.duration_ms))
+            .collect();
+        for (at, song) in data.songs.iter().enumerate() {
+            let Some(&id) = found.get(&(at as u32)) else {
+                continue;
+            };
+            if let Some(corrected) = &song.corrected {
+                corrections.push((id, corrected.correction()));
+            }
+            // (A place beyond the song's end is none: another file of the name.)
+            if let Some((position_ms, saved_at)) = song.left_off
+                && lengths.get(&id).is_some_and(|length| position_ms < *length)
+            {
+                places.push((id, position_ms, saved_at) as PlaceRow);
+            }
+        }
         // All of it at once, or none of it (see `Library::take_over`).
-        let made = self.take_over(&rows, &playlists, MARK, &plays)?;
+        let taken = self.take_over(
+            Brought {
+                rows: &rows,
+                plays: &plays,
+                corrections: &corrections,
+                places: &places,
+            },
+            &playlists,
+            MARK,
+        )?;
 
         let (matched, ambiguous) = (found.len(), doubtful.len());
         tracing::info!(
             matched,
             ambiguous,
-            playlists = made,
+            playlists = taken.playlists,
+            corrected = taken.corrected,
+            places = taken.places,
             "library data taken in"
         );
         Ok(DataImport {
             matched,
             unmatched: data.songs.len() - matched - ambiguous,
             ambiguous,
-            playlists: made,
+            playlists: taken.playlists,
             playlists_without_songs,
+            corrected: taken.corrected,
+            places: taken.places,
+            album_keys_changed: taken.album_keys_changed,
             searches: data.searches,
         })
     }
@@ -1076,6 +1233,13 @@ mod tests {
                     added: Some(1_600_000_000),
                     favorite: true,
                     rating: 4,
+                    corrected: Some(Corrected {
+                        title: Some("하나".into()),
+                        year: Some(0),
+                        track: Some(3),
+                        ..Corrected::default()
+                    }),
+                    left_off: Some((61_000, 1_700_000_100)),
                 },
                 Song {
                     file: "Music/A/B/2.flac".into(),
@@ -1175,6 +1339,49 @@ mod tests {
         // Nothing of a song that has nothing to tell but its name.
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains(r#"{"file":"Music/A/B/2.flac"}"#), "{text}");
+        // Only the fields that are corrected are named.
+        let corrected = r#""corrected":{"title":"하나","year":0,"track":3}"#;
+        assert!(text.contains(corrected), "{text}");
+    }
+
+    /// A correction goes into the file and comes back as it was: a field that is
+    /// corrected to nothing is not one that is not corrected.
+    #[test]
+    fn a_correction_goes_through_the_file_as_it_was() {
+        assert_eq!(Corrected::of(&Correction::default()), None);
+        let correction = Correction {
+            title: Some("제목".into()),
+            album_artist: Some(String::new()),
+            year: Some(None),
+            disc: Some(Some(2)),
+            ..Correction::default()
+        };
+        let written = Corrected::of(&correction).unwrap();
+        assert_eq!(written.correction(), correction);
+    }
+
+    /// What nobody can have typed (a damaged file's) is no correction.
+    #[test]
+    fn what_nobody_can_have_typed_is_no_correction() {
+        let damaged = Corrected {
+            title: Some("  ".into()),
+            artist: Some("가".repeat(5_000)),
+            genre: Some(" Jazz\0".into()),
+            year: Some(123_456),
+            disc: Some(1_000),
+            track: Some(u32::MAX),
+            ..Corrected::default()
+        };
+        let read = damaged.correction();
+        assert_eq!(read.title, None);
+        assert_eq!(read.artist.unwrap().chars().count(), 1_000);
+        assert_eq!(read.genre.as_deref(), Some("Jazz"));
+        assert_eq!((read.year, read.disc, read.track), (None, None, None));
+
+        let mut data = sample();
+        data.songs[0].left_off = Some((5, 12));
+        let read = parse(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(read.songs[0].left_off, None);
     }
 
     #[test]

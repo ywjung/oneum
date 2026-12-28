@@ -170,6 +170,34 @@ CREATE TABLE loudness (
 /// (times in Unix seconds).
 pub type ListeningRow = (TrackId, u32, Option<i64>, Option<i64>, bool, u8);
 
+/// A place left off in a song that another record brings: the song, the place in
+/// milliseconds, and when it was saved (Unix seconds).
+pub type PlaceRow = (TrackId, u64, i64);
+
+/// What another record brings (see [`Db::take_over`]), beside its playlists.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Brought<'a> {
+    pub rows: &'a [ListeningRow],
+    pub plays: &'a [Play],
+    /// What is corrected of a song after it (not only what the record adds).
+    pub corrections: &'a [(TrackId, Correction)],
+    pub places: &'a [PlaceRow],
+}
+
+/// What [`Db::take_over`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TakenOver {
+    /// How many playlists were made.
+    pub playlists: usize,
+    /// How many plays were added.
+    pub plays: usize,
+    /// For each of the corrections the compilation flag of the song's file; `None`:
+    /// the song is not there (see [`Db::set_corrections`]).
+    pub compilations: Vec<Option<bool>>,
+    /// The places that were taken; not those the library knows better.
+    pub places: Vec<PlaceRow>,
+}
+
 const KV_UPSERT_SQL: &str = "INSERT INTO kv (key, value) VALUES (?1, ?2) \
                              ON CONFLICT(key) DO UPDATE SET value = excluded.value";
 
@@ -689,6 +717,9 @@ pub struct Opened {
     pub db: Db,
     /// Where an unusable database file was moved to, if that happened.
     pub recovered_corrupt_db: Option<PathBuf>,
+    /// The copy that took the place of the unusable file, if there was a sound one:
+    /// when it was made (Unix seconds; see `storage::backups`).
+    pub restored_from: Option<i64>,
     /// Schema version the existing database was upgraded from, if it was upgraded.
     pub migrated_from: Option<u32>,
 }
@@ -736,6 +767,7 @@ impl Db {
         }
 
         let mut recovered_corrupt_db = None;
+        let mut restored_from = None;
         let conn = if path.exists() {
             match open_checked(path) {
                 Ok(conn) => conn,
@@ -744,7 +776,17 @@ impl Db {
                 // data: the file is left exactly as it is and the error is reported.
                 Err(err) if is_corruption(&err) => {
                     tracing::warn!(error = %err, "library database is corrupt; moving it aside");
+                    // The newest sound copy of it takes its place, where there is one
+                    // (got ready before the damaged file goes: a run that ends in
+                    // between must not find the place empty and begin a new library).
+                    let latest = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
+                    let ready = super::backups::ready_to_take_the_place(path, latest);
                     recovered_corrupt_db = Some(move_aside(path)?);
+                    if let Some((ready, made_at)) = ready {
+                        fs::rename(&ready, path)?;
+                        restored_from = Some(made_at);
+                        tracing::warn!(made_at, "a copy of the library took its place");
+                    }
                     open_checked(path)?
                 }
                 Err(err) => return Err(DbError::Sqlite(err)),
@@ -833,6 +875,7 @@ impl Db {
                 merges: Vec::new(),
             },
             recovered_corrupt_db,
+            restored_from,
             migrated_from,
         })
     }
@@ -986,21 +1029,7 @@ impl Db {
         corrections: &[(TrackId, Correction)],
     ) -> SqlResult<Vec<Option<bool>>> {
         let tx = self.conn.transaction()?;
-        let mut flags = Vec::with_capacity(corrections.len());
-        for (id, correction) in corrections {
-            let flag: Option<bool> = tx
-                .query_row(
-                    "SELECT compilation FROM tracks WHERE id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if flag.is_some() {
-                write_correction(&tx, *id, correction)?;
-                tx.execute(&SETTLE_CORRECTIONS_SQL, params![id])?;
-            }
-            flags.push(flag);
-        }
+        let flags = set_corrections_in(&tx, corrections)?;
         tx.commit()?;
         Ok(flags)
     }
@@ -1949,22 +1978,24 @@ impl Db {
     }
 
     /// Takes in what another record brings (a library export of another player, the
-    /// app's own library data), all of it in one transaction: the listening rows
-    /// ([`Self::merge_listening`]), then the playlists, then the plays
-    /// ([`Self::merge_plays`]). If any of it fails, none of it is in, and the same
-    /// record can be taken in again as if it had never been tried. `lists` is given
-    /// the playlists the database holds (`(name, tracks)`, as read inside the
+    /// app's own library data), all of it in one transaction: the places left off, the
+    /// listening rows ([`Self::merge_listening`]), the corrections, then the playlists,
+    /// then the plays ([`Self::merge_plays`]). If any of it fails, none of it is in, and
+    /// the same record can be taken in again as if it had never been tried. `lists` is
+    /// given the playlists the database holds (`(name, tracks)`, as read inside the
     /// transaction, not as some earlier moment remembers them) and says which to make.
-    /// Returns how many playlists were made and how many plays were added.
     pub fn take_over(
         &mut self,
-        rows: &[ListeningRow],
-        plays: &[Play],
+        brought: Brought<'_>,
         unix_secs: i64,
         lists: impl FnOnce(Vec<(String, Vec<TrackId>)>) -> Vec<(String, Vec<TrackId>)>,
-    ) -> SqlResult<(usize, usize)> {
+    ) -> SqlResult<TakenOver> {
         let tx = self.conn.transaction()?;
-        merge_listening_in(&tx, rows)?;
+        // (Before the plays: whether a song was heard here since is told by the plays
+        // that are here.)
+        let places = merge_places_in(&tx, brought.places)?;
+        merge_listening_in(&tx, brought.rows)?;
+        let compilations = set_corrections_in(&tx, brought.corrections)?;
         let existing: Vec<(String, Vec<TrackId>)> = {
             let mut held: Vec<(i64, String, Vec<TrackId>)> = playlists_in(&tx)?
                 .into_iter()
@@ -1988,13 +2019,18 @@ impl Db {
         for (name, tracks) in &wanted {
             create_playlist_in(&tx, name, unix_secs, tracks)?;
         }
-        let added = if plays.is_empty() {
+        let plays = if brought.plays.is_empty() {
             0
         } else {
-            merge_plays_in(&tx, plays)?
+            merge_plays_in(&tx, brought.plays)?
         };
         tx.commit()?;
-        Ok((wanted.len(), added))
+        Ok(TakenOver {
+            playlists: wanted.len(),
+            plays,
+            compilations,
+            places,
+        })
     }
 
     /// Every play at or after `since`, oldest first.
@@ -2686,6 +2722,31 @@ fn merge_listening_in(tx: &rusqlite::Transaction<'_>, rows: &[ListeningRow]) -> 
     Ok(())
 }
 
+/// Takes in places left off elsewhere: of two in one song the one saved later stays;
+/// one from before the song was last played here, where no place is remembered any
+/// more, is not brought back (the song was heard to its end since). Returns those that
+/// were taken.
+fn merge_places_in(
+    tx: &rusqlite::Transaction<'_>,
+    places: &[PlaceRow],
+) -> SqlResult<Vec<PlaceRow>> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO resume_points (track_id, position_ms, saved_at) \
+         SELECT id, ?2, ?3 FROM tracks WHERE id = ?1 AND ( \
+             last_played_at IS NULL OR last_played_at <= ?3 \
+             OR EXISTS (SELECT 1 FROM resume_points WHERE track_id = ?1)) \
+         ON CONFLICT(track_id) DO UPDATE SET position_ms = excluded.position_ms, \
+         saved_at = excluded.saved_at WHERE excluded.saved_at > saved_at",
+    )?;
+    let mut taken = Vec::new();
+    for &(id, position_ms, saved_at) in places {
+        if stmt.execute(params![id, to_i64(position_ms), saved_at])? > 0 {
+            taken.push((id, position_ms, saved_at));
+        }
+    }
+    Ok(taken)
+}
+
 /// A row of the history as a play: `track_id, played_at, listened_ms`.
 fn play_of_row(row: &Row<'_>) -> SqlResult<Play> {
     Ok((row.get(0)?, row.get(1)?, known_listened(row.get(2)?)))
@@ -2844,9 +2905,6 @@ fn append_items(tx: &rusqlite::Transaction<'_>, id: i64, tracks: &[TrackId]) -> 
 fn open_checked(path: &Path) -> SqlResult<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    let quick_check = |conn: &Connection| -> SqlResult<String> {
-        conn.query_row("PRAGMA quick_check", [], |r| r.get(0))
-    };
     let mut check = quick_check(&conn)?;
     if !check.eq_ignore_ascii_case("ok") {
         // Only the indexes may be wrong (they are made from the tables): made anew,
@@ -2872,6 +2930,11 @@ fn open_checked(path: &Path) -> SqlResult<Connection> {
     conn.pragma_update(None, "checkpoint_fullfsync", true)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
+}
+
+/// What SQLite says of the whole of a database: "ok", or what is wrong with it.
+pub(super) fn quick_check(conn: &Connection) -> SqlResult<String> {
+    conn.query_row("PRAGMA quick_check", [], |r| r.get(0))
 }
 
 /// True for SQLITE_CORRUPT and SQLITE_NOTADB (and a failed `quick_check`, which
@@ -3016,7 +3079,7 @@ fn prune_backups(path: &Path) {
     }
 }
 
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
@@ -3167,6 +3230,29 @@ fn write_correction(conn: &Connection, id: TrackId, correction: &Correction) -> 
         ],
     )?;
     Ok(())
+}
+
+/// See [`Db::set_corrections`].
+fn set_corrections_in(
+    tx: &rusqlite::Transaction<'_>,
+    corrections: &[(TrackId, Correction)],
+) -> SqlResult<Vec<Option<bool>>> {
+    let mut flags = Vec::with_capacity(corrections.len());
+    for (id, correction) in corrections {
+        let flag: Option<bool> = tx
+            .query_row(
+                "SELECT compilation FROM tracks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if flag.is_some() {
+            write_correction(tx, *id, correction)?;
+            tx.execute(&SETTLE_CORRECTIONS_SQL, params![id])?;
+        }
+        flags.push(flag);
+    }
+    Ok(flags)
 }
 
 /// What is corrected of a song, from the columns [`FIX_COLS`] names, the first of them

@@ -5,6 +5,7 @@
 //! say (`model::Correction`): no music file is ever written to.
 use super::{Library, LibraryError, State, lock, loudness};
 use crate::model::{Correction, FileText, TrackId};
+use crate::storage::db::Db;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -190,27 +191,39 @@ impl Library {
         let changed = {
             let mut db = lock(&self.inner.db);
             let flags = db.set_corrections(rows)?;
-            let mut state = lock(&self.inner.state);
-            let mut moved: Vec<(u64, u64)> = Vec::new();
-            for ((id, correction), flag) in rows.iter().zip(flags) {
-                let before = state.tracks.get(id).map(|entry| entry.track.album_key);
-                if flag.is_some()
-                    && let Some(before) = before
-                    && let Some(now) = state.set_correction(*id, Some(correction.clone()), flag)
-                    && before != now.album_key
-                {
-                    moved.push((before, now.album_key));
-                }
-            }
-            let albums: HashSet<u64> = moved.iter().flat_map(|(a, b)| [*a, *b]).collect();
-            let changed = albums_followed(&state, moved);
-            state.corrected_albums.extend(&changed);
-            drop(state);
-            loudness::forget_albums(&mut db, &self.inner.state, &albums);
-            changed
+            self.lay_corrections(&mut db, rows, &flags)
         };
         self.inner.publish();
         Ok(changed)
+    }
+
+    /// Lays corrections that `db`, which is held, has just taken over the songs in
+    /// memory (`flags`: what it says of the songs, see `Db::set_corrections`). Tells
+    /// which albums are gone, as [`Self::write_corrections`].
+    pub(super) fn lay_corrections(
+        &self,
+        db: &mut Db,
+        rows: &[(TrackId, Correction)],
+        flags: &[Option<bool>],
+    ) -> Vec<(u64, u64)> {
+        let mut state = lock(&self.inner.state);
+        let mut moved: Vec<(u64, u64)> = Vec::new();
+        for ((id, correction), &flag) in rows.iter().zip(flags) {
+            let before = state.tracks.get(id).map(|entry| entry.track.album_key);
+            if flag.is_some()
+                && let Some(before) = before
+                && let Some(now) = state.set_correction(*id, Some(correction.clone()), flag)
+                && before != now.album_key
+            {
+                moved.push((before, now.album_key));
+            }
+        }
+        let albums: HashSet<u64> = moved.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        let changed = albums_followed(&state, moved);
+        state.corrected_albums.extend(&changed);
+        drop(state);
+        loudness::forget_albums(db, &self.inner.state, &albums);
+        changed
     }
 }
 

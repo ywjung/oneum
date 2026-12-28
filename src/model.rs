@@ -72,6 +72,21 @@ impl Correction {
         }
     }
 
+    /// The correction, and where it says nothing of a field what `other` says of it.
+    pub(crate) fn or(&self, other: &Correction) -> Correction {
+        let text = |own: &Option<String>, other: &Option<String>| own.clone().or(other.clone());
+        Correction {
+            title: text(&self.title, &other.title),
+            artist: text(&self.artist, &other.artist),
+            album: text(&self.album, &other.album),
+            album_artist: text(&self.album_artist, &other.album_artist),
+            genre: text(&self.genre, &other.genre),
+            year: self.year.or(other.year),
+            disc: self.disc.or(other.disc),
+            track: self.track.or(other.track),
+        }
+    }
+
     /// Whether two files say the same of everything that is corrected here: what is
     /// corrected of the one is then as wrong in the other.
     pub(crate) fn corrects_alike(&self, one: &FileText, other: &FileText) -> bool {

@@ -1797,7 +1797,7 @@ fn whatever_happens_the_library_is_what_its_files_and_its_listener_say() {
 // ---- to another library, and back ----------------------------------------------------------
 
 /// What the library's data file carries of one song.
-type Marks = (bool, u8, u32, Option<i64>, i64);
+type Marks = (bool, u8, u32, Option<i64>, i64, Correction, Option<u64>);
 
 /// Of every song in one of `roots` (each with the name it is told by), by that name and
 /// its place below: what a data file carries, the plays and the lists too.
@@ -1826,6 +1826,8 @@ impl Carried {
                 track.play_count,
                 track.last_played_at,
                 track.added_at,
+                library.correction(*id).unwrap_or_default(),
+                place_in(library, track),
             );
             Some((name(id)?, marks))
         });
@@ -1849,6 +1851,12 @@ impl Carried {
     }
 }
 
+/// Where a song was left off; not a place beyond its end, which is not carried (the
+/// steps of a run leave songs off anywhere).
+fn place_in(library: &Library, track: &Track) -> Option<u64> {
+    (library.resume_point(track.id)).filter(|at| *at < track.duration_ms)
+}
+
 fn copy_folder(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap().flatten() {
@@ -1858,6 +1866,94 @@ fn copy_folder(from: &Path, to: &Path) {
         } else {
             fs::copy(entry.path(), target).unwrap();
         }
+    }
+}
+
+/// A copy of the database (see `library::restore`): taken in at once it changes nothing;
+/// after everything the listener gave was taken back, and files were moved, it brings
+/// all of it back, to the same songs.
+#[test]
+fn a_copy_of_the_library_brings_back_what_the_listener_gave() {
+    for seed in seeds(2) {
+        let mut run = Run::new(seed.wrapping_add(2 << 32));
+        for _ in 0..25 {
+            run.step();
+        }
+        run.scan_all();
+        let library = run.library.clone();
+        let ids: Vec<TrackId> = library.snapshot().tracks.iter().map(|t| t.id).collect();
+        for (nth, id) in ids.iter().enumerate().filter(|(nth, _)| nth % 3 == 0) {
+            let at = 1_600_000_000 + nth as i64;
+            library.try_set_resume_point(*id, Some(3), at).unwrap();
+        }
+        let backup = library.back_up(1_790_000_000, &[]).unwrap();
+        let before = picture(&library);
+        library.bring_back(&backup).unwrap();
+        if let Some(difference) = difference(&before, &picture(&library)) {
+            panic!("a copy that was just made changes the library (+):\n{difference}");
+        }
+
+        type Kept = (bool, u8, u32, Option<i64>, i64, String, Option<u64>);
+        let kept = || -> BTreeMap<TrackId, Kept> {
+            let snapshot = library.snapshot();
+            let of = |t: &Arc<Track>| {
+                (
+                    t.favorite,
+                    t.rating,
+                    t.play_count,
+                    t.last_played_at,
+                    t.added_at,
+                    format!("{:?}", library.correction(t.id)),
+                    place_in(&library, t),
+                )
+            };
+            snapshot.tracks.iter().map(|t| (t.id, of(t))).collect()
+        };
+        let lists = || -> Vec<(String, Vec<TrackId>)> {
+            let items = |id| library.playlist_items(id);
+            let mut lists: Vec<_> = (library.playlists().iter())
+                .map(|list| {
+                    let songs = items(list.id).iter().map(|item| item.track_id).collect();
+                    (list.name.clone(), songs)
+                })
+                .collect();
+            lists.sort();
+            lists.dedup();
+            lists
+        };
+        let (was, lists_were) = (kept(), lists());
+        let places = library.resume_points_dated();
+        library.set_favorite(&ids, false).unwrap();
+        library.set_rating(&ids, 0).unwrap();
+        for id in &ids {
+            library.set_resume_point(*id, None);
+            let given = library.correction(*id).unwrap_or_default();
+            let back = Corrected {
+                before: vec![(*id, Correction::default())],
+                album_key: None,
+                album_keys_changed: Vec::new(),
+            };
+            if !given.is_empty() {
+                library.restore_corrections(&back).unwrap();
+            }
+        }
+        for list in library.playlists() {
+            library.delete_playlist(list.id).unwrap();
+        }
+        let result = library.bring_back(&backup).unwrap();
+        assert_eq!((result.unmatched, result.ambiguous), (0, 0));
+        // (A place from before the song was last played is not brought back: it was
+        // heard since, as far as can be told.)
+        let mut expected = was.clone();
+        for (id, kept) in &mut expected {
+            let saved = places.get(id).map(|(_, saved_at)| *saved_at);
+            if kept.3.zip(saved).is_some_and(|(played, saved)| played > saved) {
+                kept.6 = None;
+            }
+        }
+        assert_eq!(kept(), expected);
+        assert_eq!(lists(), lists_were);
+        run.told("all of it came back");
     }
 }
 

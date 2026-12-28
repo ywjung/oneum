@@ -31,6 +31,7 @@ pub mod online_lyrics;
 pub mod radio;
 pub mod relink;
 pub mod remote;
+pub mod restore;
 mod scan;
 mod search;
 pub mod smart;
@@ -47,7 +48,7 @@ pub use search::{PreparedQuery, has_hangul, normalize, typed_keys};
 pub use snapshot::{Album, Artist, LibrarySnapshot, SortKey};
 
 use crate::model::{Correction, FileText, Track, TrackId};
-use crate::storage::db::{CorrectedAlbum, DB_FILE_NAME, Db, DbError, StoredTrack};
+use crate::storage::db::{Brought, CorrectedAlbum, DB_FILE_NAME, Db, DbError, StoredTrack};
 use crate::storage::settings::write_chosen;
 use art::ArtCache;
 use scan::{Counters, FolderArt, ScanQueue, ScannedFile};
@@ -153,6 +154,9 @@ pub struct LibraryPaths {
 pub struct OpenReport {
     /// The database was unusable and was moved to this path; a new one was created.
     pub recovered_corrupt_db: Option<PathBuf>,
+    /// What took its place is not new but the app's own copy of that moment (Unix
+    /// seconds; see `storage::backups`).
+    pub restored_from: Option<i64>,
     /// The database was upgraded from this schema version.
     pub migrated_from: Option<u32>,
     /// Albums that have another key than they had (old, new): those that are told
@@ -328,6 +332,19 @@ impl ListIn<'_> {
             }
         }) && items.next().is_none()
     }
+}
+
+/// What [`Library::take_over`] did.
+#[derive(Debug, Clone, Default)]
+struct TakenIn {
+    /// Playlists made.
+    playlists: usize,
+    /// Songs whose details were corrected by it.
+    corrected: usize,
+    /// Places left off that were taken.
+    places: usize,
+    /// As `Corrected::album_keys_changed`.
+    album_keys_changed: Vec<(u64, u64)>,
 }
 
 /// What an Apple Music library import did.
@@ -856,6 +873,8 @@ type Notifier = Arc<dyn Fn() + Send + Sync>;
 type StepIn = Box<dyn FnOnce() + Send>;
 
 pub(crate) struct Inner {
+    /// Where the database lies.
+    db_path: PathBuf,
     db: Mutex<Db>,
     state: Mutex<State>,
     snapshot: RwLock<Arc<LibrarySnapshot>>,
@@ -899,6 +918,9 @@ pub(crate) struct Inner {
     /// Tracks taken into others in this run (a file found moved; the same file as
     /// another track): the queue keeps them as the one they went into.
     pub(crate) merged: Mutex<HashMap<TrackId, TrackId>>,
+    /// Places left off in songs that came in with another record, for the player's
+    /// host, which keeps the places itself (see [`Library::take_places_brought`]).
+    places_brought: Mutex<Vec<crate::storage::db::PlaceRow>>,
     /// Files whose songs the user removed from the library while the files stayed on
     /// disk (a CUE sheet's track under its track path). A scan passes them by: without
     /// this a removed song was back as a new one when its folder was scanned again,
@@ -2338,6 +2360,7 @@ impl Library {
         };
         let mut report = OpenReport {
             recovered_corrupt_db: opened.recovered_corrupt_db,
+            restored_from: opened.restored_from,
             migrated_from: opened.migrated_from,
             album_keys_changed,
         };
@@ -2486,6 +2509,7 @@ impl Library {
             Vec::new()
         }));
         let inner = Arc::new(Inner {
+            db_path: paths.data_dir.join(DB_FILE_NAME),
             db: Mutex::new(db),
             state: Mutex::new(state),
             snapshot: RwLock::new(LibrarySnapshot::empty()),
@@ -2509,6 +2533,7 @@ impl Library {
             recent_plays: Mutex::new(recent_plays),
             counted_plays: Mutex::new(HashMap::new()),
             merged: Mutex::new(HashMap::new()),
+            places_brought: Mutex::new(Vec::new()),
             removed: Mutex::new(removed),
             sheets_read: Mutex::new(sheets_read),
             sheets_dirty: AtomicBool::new(false),
@@ -3906,7 +3931,16 @@ impl Library {
                 empty_there: false,
             })
             .collect();
-        let made = self.take_over(&rows, &playlists, "Apple Music", &[])?;
+        let made = self
+            .take_over(
+                Brought {
+                    rows: &rows,
+                    ..Brought::default()
+                },
+                &playlists,
+                "Apple Music",
+            )?
+            .playlists;
         let matched = found.len();
         tracing::info!(matched, playlists = made, "Apple Music library imported");
         Ok(AppleImport {
@@ -3929,11 +3963,10 @@ impl Library {
     /// remembers one by one (`Db::merge_plays`). Returns how many playlists were made.
     fn take_over(
         &self,
-        rows: &[crate::storage::db::ListeningRow],
+        brought: Brought<'_>,
         playlists: &[ListIn<'_>],
         mark: &str,
-        plays: &[crate::model::Play],
-    ) -> Result<usize, LibraryError> {
+    ) -> Result<TakenIn, LibraryError> {
         let lists = |mut existing: Vec<(String, Vec<TrackId>)>| {
             let known = existing.len();
             // (This runs while the database is held, for a record that may be a
@@ -3992,12 +4025,33 @@ impl Library {
             }
             existing.split_off(known)
         };
-        let (made, changed): (usize, Vec<TrackId>) = {
+        let taken = {
             let mut db = lock(&self.inner.db);
-            let (made, plays_added) = db.take_over(rows, plays, unix_now(), lists)?;
+            // What is corrected of the songs here stays; the record fills up what is
+            // not. (Read while the database is held: nobody corrects a song between
+            // this and the writing.)
+            let corrections: Vec<(TrackId, Correction)> = {
+                let state = lock(&self.inner.state);
+                (brought.corrections.iter())
+                    .filter_map(|(id, theirs)| {
+                        let file = state.tracks.get(id)?.as_file();
+                        let before = state.correction(*id).cloned().unwrap_or_default();
+                        let after = before.or(theirs).beyond(&FileText::of(&file));
+                        (before != after).then_some((*id, after))
+                    })
+                    .collect()
+            };
+            let done = db.take_over(
+                Brought {
+                    corrections: &corrections,
+                    ..brought
+                },
+                unix_now(),
+                lists,
+            )?;
             // It is in the database: now what the app shows follows.
             let mut state = lock(&self.inner.state);
-            for &(id, plays, last, added, loved, rating) in rows {
+            for &(id, plays, last, added, loved, rating) in brought.rows {
                 state.update(id, |t| {
                     if t.rating == 0 {
                         t.rating = rating.min(5);
@@ -4017,16 +4071,36 @@ impl Library {
                 });
             }
             drop(state);
-            if plays_added > 0 {
+            let album_keys_changed =
+                self.lay_corrections(&mut db, &corrections, &done.compilations);
+            if done.plays > 0 {
                 self.inner.reload_recent_plays(&db);
             }
-            (made, rows.iter().map(|r| r.0).collect())
+            lock(&self.inner.places_brought).extend(&done.places);
+            TakenIn {
+                playlists: done.playlists,
+                corrected: corrections.len(),
+                places: done.places.len(),
+                album_keys_changed,
+            }
         };
-        self.inner.publish_patch(&changed);
-        if made > 0 {
+        if taken.corrected > 0 {
+            self.inner.publish();
+        } else {
+            let changed: Vec<TrackId> = brought.rows.iter().map(|r| r.0).collect();
+            self.inner.publish_patch(&changed);
+        }
+        if taken.playlists > 0 {
             self.playlists_changed();
         }
-        Ok(made)
+        Ok(taken)
+    }
+
+    /// The places left off in songs that came in with library data since this was last
+    /// asked: they are in the database, and the player's host, which reads the places
+    /// from there once, is told of them this way.
+    pub fn take_places_brought(&self) -> Vec<crate::storage::db::PlaceRow> {
+        std::mem::take(&mut *lock(&self.inner.places_brought))
     }
 
     // ---- session persistence for the playback module -------------------------------
