@@ -107,6 +107,8 @@ enum Deed {
     /// Written beside the library, where nothing of the model changes.
     Export,
     ExportList(usize),
+    /// A copy of the database, at this time.
+    BackUp(i64),
     Rescan,
 }
 
@@ -194,7 +196,7 @@ impl Have {
                 }
             }
             Deed::Settings(n) => have.settings = n,
-            Deed::Export | Deed::ExportList(_) | Deed::Rescan => {}
+            Deed::Export | Deed::ExportList(_) | Deed::BackUp(_) | Deed::Rescan => {}
         }
         have
     }
@@ -396,7 +398,7 @@ fn next_deed(dice: &mut Dice, have: &Have, files: usize, last_play: Option<&Stri
         };
     }
     loop {
-        let deed = match dice.below(24) {
+        let deed = match dice.below(25) {
             0 | 1 if files < 60 => Deed::NewFile(files.to_string()),
             2 => Deed::Rate(dice.some(&songs, 5), dice.below(6) as u8),
             3 => Deed::Favorite(dice.some(&songs, 5), dice.below(2) == 0),
@@ -435,6 +437,7 @@ fn next_deed(dice: &mut Dice, have: &Have, files: usize, last_play: Option<&Stri
             21 => Deed::Export,
             22 if !have.lists.is_empty() => Deed::ExportList(list),
             23 => Deed::Rescan,
+            24 => Deed::BackUp(1_700_000_000 + number as i64),
             _ => continue,
         };
         return deed;
@@ -519,6 +522,10 @@ fn carry_out(
         Deed::ExportList(at) => {
             library.export_m3u8(list(*at), &place.exported_list())?;
         }
+        Deed::BackUp(now) => {
+            let made = library.back_up(*now, &[])?;
+            assert!(library.backups().contains(&made), "it is among the copies");
+        }
         Deed::Rescan => {
             library.rescan();
             library.measure_loudness();
@@ -597,7 +604,7 @@ fn half_made(place: &Place) -> Vec<PathBuf> {
 
 #[test]
 fn a_process_killed_at_any_moment_loses_nothing_that_was_done() {
-    let (mut kills, mut halves, mut left) = (0, 0, 0);
+    let (mut kills, mut halves, mut left, mut copies) = (0, 0, 0, 0);
     for seed in seeds(1) {
         let mut dice = Dice::new(seed);
         let dir = tempfile::tempdir().unwrap();
@@ -671,11 +678,7 @@ fn a_process_killed_at_any_moment_loses_nothing_that_was_done() {
             kills += 1;
 
             // The next start.
-            let db = rusqlite::Connection::open(place.0.join("data/library.db"));
-            let whole: String = db
-                .unwrap()
-                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-                .unwrap();
+            let whole = sound(&place.0.join("data/library.db"));
             assert_eq!(whole, "ok", "{}", at(doing.as_ref()));
             let (library, report) = place.open();
             assert!(report.recovered_corrupt_db.is_none());
@@ -724,6 +727,10 @@ fn a_process_killed_at_any_moment_loses_nothing_that_was_done() {
             if let Ok(text) = std::fs::read_to_string(place.exported_list()) {
                 assert!(text.starts_with("#EXTM3U") && text.ends_with('\n'));
             }
+            for backup in library.backups() {
+                copies += 1;
+                assert_eq!(sound(&backup.path), "ok", "{}", at(doing.as_ref()));
+            }
             library.shutdown();
             drop(library);
 
@@ -738,8 +745,9 @@ fn a_process_killed_at_any_moment_loses_nothing_that_was_done() {
             let (library, _) = place.open();
             load_json::<Settings>(&place.settings());
             // (Beside a file the listener chose the place of, that is when the next is
-            // written there.)
+            // written there. Of a copy of the database, when the next is made.)
             library.export_data(&place.exported(), &[]).unwrap();
+            library.back_up(1_700_000_000, &[]).unwrap();
             if let Some(list) = library.playlists().first() {
                 library
                     .export_m3u8(list.id, &place.exported_list())
@@ -754,7 +762,17 @@ fn a_process_killed_at_any_moment_loses_nothing_that_was_done() {
             );
         }
     }
-    eprintln!("{kills} kills, {halves} in the middle of something, {left} files half made");
+    eprintln!(
+        "{kills} kills, {halves} in the middle of something, {left} files half made, \
+         {copies} copies of the database looked at"
+    );
+}
+
+/// What SQLite says of the database at `path`: "ok", or what is wrong with it.
+fn sound(path: &Path) -> String {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap()
 }
 
 fn cover(library: &Library, art: &str) -> oneum::library::ArtImage {
