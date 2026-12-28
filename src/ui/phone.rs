@@ -4125,6 +4125,7 @@ impl OneumApp {
                             );
                         });
                         widgets::section_note(ui, s.phone_data_hint);
+                        self.backups_card(ui, s.phone_backup_hint);
                         // Songs whose file is gone, and the way to link them to
                         // files: shown while there are any (the last of the page, so
                         // that nothing above it moves).

@@ -33,7 +33,9 @@ fn library(env: &TestEnv) -> (Arc<Library>, Vec<TrackId>) {
         );
     }
     let (library, _) = env.open_scanned();
-    let ids = (1..=5).map(|i| by_title(&library, &format!("T{i}"))).collect();
+    let ids = (1..=5)
+        .map(|i| by_title(&library, &format!("T{i}")))
+        .collect();
     (library, ids)
 }
 
@@ -166,7 +168,11 @@ fn a_copy_that_is_taken_in_brings_back_what_is_gone() {
     assert_eq!((result.playlists, result.corrected), (1, 1));
     assert_eq!(result.places, 1);
     assert_eq!(result.searches, [saved("Loved")]);
-    assert!(ids[..2].iter().all(|id| library.track(*id).unwrap().favorite));
+    assert!(
+        ids[..2]
+            .iter()
+            .all(|id| library.track(*id).unwrap().favorite)
+    );
     assert_eq!(library.track(ids[1]).unwrap().rating, 4);
     assert_eq!(library.track(ids[2]).unwrap().play_count, 1);
     assert_eq!(library.track(ids[3]).unwrap().title, "고친 제목");
@@ -250,10 +256,7 @@ fn what_went_with_a_removed_folder_comes_back() {
     // one that comes back.)
     let list = lists(&library).pop().unwrap();
     assert_eq!(list.0, "드라이브 (2)");
-    assert_eq!(
-        list.1,
-        [by_title(&library, "T2"), by_title(&library, "T1")]
-    );
+    assert_eq!(list.1, [by_title(&library, "T2"), by_title(&library, "T1")]);
     library.shutdown();
 }
 

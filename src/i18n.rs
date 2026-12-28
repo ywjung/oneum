@@ -698,11 +698,18 @@ strings! {
     dialog_filter_apple: "Apple Music 보관함", "Apple Music library";
     data_title: "라이브러리 데이터", "Library Data";
     data_export_row: "파일로 내보내기", "Export to a File";
-    data_export_desc: "재생 횟수·재생 기록·추가한 날짜·즐겨찾기·플레이리스트·저장한 검색", "Play counts, plays, dates added, favorites, playlists, saved searches";
+    data_export_desc: "즐겨찾기·별점·재생 기록·고친 곡 정보·이어 들을 위치·플레이리스트·저장한 검색", "Favorites, ratings, plays, corrected details, where you left off, playlists, saved searches";
     data_export_button: "내보내기…", "Export…";
     data_import_row: "파일에서 가져오기", "Import from a File";
     data_import_desc: "다른 기기에서 내보낸 파일을 이 라이브러리에 합칩니다", "Merges a file exported on another device into this library";
-    data_hint: "다른 기기로 옮기거나 보관해 둘 수 있습니다. 파일은 곡을 음악 폴더 아래의 폴더와 파일 이름으로 적으므로, 같은 음악을 그대로 복사해 둔 기기에서 곡을 찾습니다. 가져올 때 재생 횟수는 더하지 않고 큰 쪽을 남기며, 두 번 가져와도 달라지지 않습니다. 화면·출력 같은 설정과 고정한 항목은 들어가지 않습니다. 음악 파일은 바꾸지 않습니다.", "To take to another device, or to keep. The file names songs by their folders and file names below the music folder, so songs are found on a device that holds a copy of the same music. On import, play counts are not added up, the higher one is kept; importing twice changes nothing more. Settings such as appearance and output, and what is pinned, are not part of it. Music files are not changed.";
+    data_hint: "다른 기기로 옮기거나 보관해 둘 수 있습니다. 파일은 곡을 음악 폴더 아래의 폴더와 파일 이름으로 적으므로, 같은 음악을 그대로 복사해 둔 기기에서 곡을 찾습니다. 가져올 때 재생 횟수는 더하지 않고 큰 쪽을 남기고, 여기서 고친 곡 정보는 그대로 두며, 두 번 가져와도 달라지지 않습니다. 화면·출력 같은 설정과 고정한 항목은 들어가지 않습니다. 음악 파일은 바꾸지 않습니다.", "To take to another device, or to keep. The file names songs by their folders and file names below the music folder, so songs are found on a device that holds a copy of the same music. On import, play counts are not added up, the higher one is kept, and details corrected here stay; importing twice changes nothing more. Settings such as appearance and output, and what is pinned, are not part of it. Music files are not changed.";
+    backup_row: "자동 백업", "Automatic Backups";
+    backup_open: "백업 보기", "Show Backups";
+    backup_close: "접기", "Hide";
+    backup_restore: "되살리기", "Bring Back";
+    backup_hint: "앱을 쓰는 동안 하루에 한 번쯤 라이브러리 데이터를 이 기기 안에 복사해 둡니다. 되살리면 그때의 즐겨찾기·별점·재생 기록·고친 곡 정보·플레이리스트를 지금 것에 합치고, 지금 있는 것은 지우지 않습니다. 데이터가 손상되면 가장 최근 백업으로 저절로 엽니다. 음악 파일은 백업하지 않습니다.", "About once a day while the app is in use, the library data is copied within this device. Bringing a copy back merges its favorites, ratings, plays, corrected details and playlists into what is there now, and removes nothing. If the data is ever damaged, the app opens the latest copy by itself. Music files are not backed up.";
+    phone_backup_hint: "앱을 쓰는 동안 하루에 한 번쯤 보관함 데이터를 이 휴대폰 안에 복사해 둡니다. 되살리면 그때의 즐겨찾기·별점·재생 기록·고친 곡 정보·플레이리스트를 지금 것에 합치고, 지금 있는 것은 지우지 않습니다. 앱을 지우면 백업도 함께 사라지므로, 오래 두려면 파일로 내보내세요. 음악 파일은 백업하지 않습니다.", "About once a day while the app is in use, the library data is copied within this phone. Bringing a copy back merges its favorites, ratings, plays, corrected details and playlists into what is there now, and removes nothing. Deleting the app deletes its backups too: to keep the data for good, export it to a file. Music files are not backed up.";
+    notice_backup_failed: "백업을 읽지 못했습니다. 다른 날의 백업을 골라 보세요.", "Could not read the backup. Try one of another day.";
     dialog_filter_data: "OnEum 라이브러리 데이터", "OnEum library data";
     data_file_name: "OnEum 라이브러리 데이터.json", "OnEum Library Data.json";
     notice_data_export_failed: "라이브러리 데이터를 내보내지 못했습니다. 저장 위치를 확인하세요.", "Could not export the library data. Check the destination.";
@@ -897,7 +904,7 @@ strings! {
     phone_library: "보관함", "Library";
     phone_data_title: "보관함 데이터", "Library Data";
     phone_data_import_desc: "다른 기기에서 내보낸 파일을 이 보관함에 합칩니다", "Merges a file exported on another device into this library";
-    phone_data_hint: "다른 기기로 옮기거나 보관해 둘 수 있습니다. 파일은 곡을 음악 폴더 아래의 폴더와 파일 이름으로 적으므로, 같은 음악을 그대로 복사해 둔 기기에서 곡을 찾습니다. 가져올 때 재생 횟수는 더하지 않고 큰 쪽을 남기며, 두 번 가져와도 달라지지 않습니다. 화면·재생 같은 설정과 고정한 항목은 들어가지 않습니다. 음악 파일은 바꾸지 않습니다.", "To take to another device, or to keep. The file names songs by their folders and file names below the music folder, so songs are found on a device that holds a copy of the same music. On import, play counts are not added up, the higher one is kept; importing twice changes nothing more. Settings such as appearance and playback, and what is pinned, are not part of it. Music files are not changed.";
+    phone_data_hint: "다른 기기로 옮기거나 보관해 둘 수 있습니다. 파일은 곡을 음악 폴더 아래의 폴더와 파일 이름으로 적으므로, 같은 음악을 그대로 복사해 둔 기기에서 곡을 찾습니다. 가져올 때 재생 횟수는 더하지 않고 큰 쪽을 남기고, 여기서 고친 곡 정보는 그대로 두며, 두 번 가져와도 달라지지 않습니다. 화면·재생 같은 설정과 고정한 항목은 들어가지 않습니다. 음악 파일은 바꾸지 않습니다.", "To take to another device, or to keep. The file names songs by their folders and file names below the music folder, so songs are found on a device that holds a copy of the same music. On import, play counts are not added up, the higher one is kept, and details corrected here stay; importing twice changes nothing more. Settings such as appearance and playback, and what is pinned, are not part of it. Music files are not changed.";
     phone_songs: "곡", "Songs";
     phone_now_playing: "지금 재생", "Now Playing";
     phone_more: "더 보기", "More";
@@ -1434,23 +1441,98 @@ impl Lang {
         }
     }
 
+    /// The day and time of the newest automatic copy of the library.
+    pub fn last_backup(self, made: Option<&str>) -> String {
+        match (self, made) {
+            (Lang::Ko, Some(made)) => format!("마지막 백업 {made}"),
+            (Lang::En, Some(made)) => format!("Last backup {made}"),
+            (Lang::Ko, None) => "아직 없습니다. 앱을 쓰는 동안 저절로 만듭니다".into(),
+            (Lang::En, None) => "None yet; made by itself while the app is in use".into(),
+        }
+    }
+
+    /// How long ago a copy was made, and how large it is.
+    pub fn backup_about(self, age_secs: i64, bytes: u64) -> String {
+        let size = if bytes >= 1 << 20 {
+            format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+        } else {
+            format!("{} KB", bytes.div_ceil(1024))
+        };
+        let (hours, days) = (age_secs / 3_600, age_secs / 86_400);
+        let ago = match self {
+            // (Made by a clock that ran ahead.)
+            _ if age_secs < 0 => return size,
+            Lang::Ko if hours == 0 => "방금 전".to_string(),
+            Lang::Ko if days == 0 => format!("{hours}시간 전"),
+            Lang::Ko => format!("{days}일 전"),
+            Lang::En if hours == 0 => "less than an hour ago".to_string(),
+            Lang::En if days == 0 => format!("{} ago", en_count(hours as usize, "hour", "hours")),
+            Lang::En => format!("{} ago", en_count(days as usize, "day", "days")),
+        };
+        format!("{ago} · {size}")
+    }
+
+    /// The database was damaged, and the copy made at that time took its place.
+    pub fn library_restored(self, made: &str) -> String {
+        match self {
+            Lang::Ko => format!(
+                "라이브러리 데이터가 손상되어 {made}에 만든 백업으로 열었습니다. 그 뒤에 바뀐 것은 들어 있지 않습니다. 손상된 파일은 보관해 두었습니다."
+            ),
+            Lang::En => format!(
+                "The library database was damaged, so the backup made on {made} was opened. What changed after that is not in it. The damaged file was kept."
+            ),
+        }
+    }
+
+    /// A copy of the library was merged into it.
+    pub fn backup_result(
+        self,
+        result: &crate::library::backup::DataImport,
+        searches: usize,
+    ) -> String {
+        let songs = result.matched;
+        let lead = match self {
+            Lang::Ko => format!("백업에서 {}곡의 기록을 되살렸습니다", group_digits(songs)),
+            Lang::En => format!("Brought back the history of {}", self.song_count(songs)),
+        };
+        self.came_with(lead, result, searches)
+    }
+
     pub fn data_import_result(
         self,
         result: &crate::library::backup::DataImport,
         searches: usize,
     ) -> String {
+        let songs = result.matched;
+        let lead = match self {
+            Lang::Ko => format!("{}곡의 기록을 가져왔습니다", group_digits(songs)),
+            Lang::En => format!("Took over the history of {}", self.song_count(songs)),
+        };
+        self.came_with(lead, result, searches)
+    }
+
+    /// `lead`, and what else came with library data that was merged in.
+    fn came_with(
+        self,
+        lead: String,
+        result: &crate::library::backup::DataImport,
+        searches: usize,
+    ) -> String {
         let crate::library::backup::DataImport {
-            matched,
             unmatched,
             ambiguous,
             playlists,
             playlists_without_songs,
+            corrected,
             ..
         } = *result;
-        let mut text = match self {
-            Lang::Ko => format!("{}곡의 기록을 가져왔습니다", group_digits(matched)),
-            Lang::En => format!("Took over the history of {}", self.song_count(matched)),
-        };
+        let mut text = lead;
+        if corrected > 0 {
+            text.push_str(&match self {
+                Lang::Ko => format!(" · 고친 곡 정보 {}곡", group_digits(corrected)),
+                Lang::En => format!(" · corrected details of {}", self.song_count(corrected)),
+            });
+        }
         if playlists > 0 {
             text.push_str(&match self {
                 Lang::Ko => format!(" · 플레이리스트 {playlists}개"),

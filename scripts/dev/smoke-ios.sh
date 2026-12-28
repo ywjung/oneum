@@ -390,6 +390,9 @@ else echo "  FAIL the library data file is not as expected"; exit 1
 fi
 check n6.json 'd["current_rating"] == 0' "the stars are taken away"
 check n7.json 'd["current_rating"] == 4' "…and the data, taken in again, gives them back: its songs are found here"
+ui 'menu backup_make' 'wait 1500' 'menu rate_current 0' 'wait 600' 'dump bk1.json' 'menu backup_restore' 'wait 1500' 'dump bk2.json'
+check bk1.json 'd["current_rating"] == 0' "a copy of the library is made, and the stars are taken away"
+check bk2.json 'd["current_rating"] == 4 and d["toast"] is not None' "…and brought back from the copy"
 ui 'menu crossfade 4' 'wait 400' 'dump n8.json' 'menu crossfade 0' 'wait 400' 'dump n9.json'
 check n8.json 'd["crossfade_secs"] == 4 and d["state"] == "Playing"' "crossfade is set to four seconds while a song plays"
 check n9.json 'd["crossfade_secs"] == 0' "…and switched off again"

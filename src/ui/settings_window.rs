@@ -591,6 +591,7 @@ impl OneumApp {
             );
         });
         widgets::section_note(ui, s.data_hint);
+        self.backups_card(ui, s.backup_hint);
         if export_data {
             self.pick_data_export();
         }

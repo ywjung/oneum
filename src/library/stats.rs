@@ -50,13 +50,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// The year a moment (Unix seconds) falls in, where local time is `offset_secs` ahead
-/// of UTC.
-pub fn year_of(unix_secs: i64, offset_secs: i32) -> i32 {
-    let days = unix_secs
-        .saturating_add(i64::from(offset_secs))
-        .div_euclid(86_400);
-    // Civil from days (the same reckoning as `days_from_civil`, the other way round).
+/// The day of the calendar that is so many days from 1970-01-01: year, month, day (the
+/// same reckoning as [`days_from_civil`], the other way round).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let day_of_era = z.rem_euclid(146_097);
@@ -64,8 +60,35 @@ pub fn year_of(unix_secs: i64, offset_secs: i32) -> i32 {
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_index = (5 * day_of_year + 2) / 153;
-    let year = year_of_era + era * 400 + i64::from(month_index >= 10);
-    year as i32
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = month_index + if month_index < 10 { 3 } else { -9 };
+    (
+        year_of_era + era * 400 + i64::from(month_index >= 10),
+        month,
+        day,
+    )
+}
+
+/// The year a moment (Unix seconds) falls in, where local time is `offset_secs` ahead
+/// of UTC.
+pub fn year_of(unix_secs: i64, offset_secs: i32) -> i32 {
+    let days = unix_secs
+        .saturating_add(i64::from(offset_secs))
+        .div_euclid(86_400);
+    civil_from_days(days).0 as i32
+}
+
+/// A moment (Unix seconds) as a date and a time of day, "2026-12-27 21:14", where local
+/// time is `offset_secs` ahead of UTC.
+pub fn date_and_time(unix_secs: i64, offset_secs: i32) -> String {
+    let local = unix_secs.saturating_add(i64::from(offset_secs));
+    let (year, month, day) = civil_from_days(local.div_euclid(86_400));
+    let minutes = local.rem_euclid(86_400) / 60;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        minutes / 60,
+        minutes % 60
+    )
 }
 
 /// A calendar year as a span of Unix seconds, from its first moment to the first of
@@ -242,6 +265,26 @@ mod tests {
             tracks.push(t);
         }
         LibrarySnapshot::from_tracks(tracks)
+    }
+
+    /// Every day of eight centuries is the day after the one before it, and a moment is
+    /// written as the clock on the wall shows it.
+    #[test]
+    fn a_moment_is_written_as_the_calendar_and_the_clock_show_it() {
+        for days in -140_000..160_000 {
+            let (year, month, day) = civil_from_days(days);
+            assert!(
+                (1..=12).contains(&month) && (1..=31).contains(&day),
+                "{days}"
+            );
+            assert_eq!(days_from_civil(year, month, day), days);
+        }
+        assert_eq!(date_and_time(0, 0), "1970-01-01 00:00");
+        assert_eq!(date_and_time(0, 9 * 3600), "1970-01-01 09:00");
+        assert_eq!(date_and_time(1_767_225_599, 0), "2025-12-31 23:59");
+        assert_eq!(date_and_time(1_767_225_599, 9 * 3600), "2026-01-01 08:59");
+        assert_eq!(date_and_time(1_709_164_800, 0), "2024-02-29 00:00");
+        assert_eq!(date_and_time(1_709_164_800, -3600), "2024-02-28 23:00");
     }
 
     /// The time listened is what was heard, not the songs' lengths: a long file that

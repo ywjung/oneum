@@ -1947,7 +1947,11 @@ fn a_copy_of_the_library_brings_back_what_the_listener_gave() {
         let mut expected = was.clone();
         for (id, kept) in &mut expected {
             let saved = places.get(id).map(|(_, saved_at)| *saved_at);
-            if kept.3.zip(saved).is_some_and(|(played, saved)| played > saved) {
+            if kept
+                .3
+                .zip(saved)
+                .is_some_and(|(played, saved)| played > saved)
+            {
                 kept.6 = None;
             }
         }

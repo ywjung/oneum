@@ -12,6 +12,7 @@
 //! - Android (`android`): what Java offers, reached through JNI: the on-screen
 //!   keyboard, audio focus, the playback notification, pickers and storage access.
 pub mod clock;
+pub mod device_backup;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod dialogs;
 mod menu_action;

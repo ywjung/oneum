@@ -295,7 +295,9 @@ mod tests {
 
     fn with_songs(path: &Path, songs: usize) -> Db {
         let mut db = Db::open(path).unwrap().db;
-        let rows: Vec<_> = (0..songs).map(|i| stored(&format!("/m/{i}.flac"))).collect();
+        let rows: Vec<_> = (0..songs)
+            .map(|i| stored(&format!("/m/{i}.flac")))
+            .collect();
         db.upsert_tracks(&rows).unwrap();
         db
     }
@@ -394,12 +396,17 @@ mod tests {
             assert!(there.len() <= NEWEST_KEPT + WEEKS_KEPT, "{}", there.len());
             assert!(there.contains(&now));
             if day >= 2 {
-                let of_late = there.iter().filter(|made| now - **made < 3 * DAY + 4 * 3600);
+                let of_late = there
+                    .iter()
+                    .filter(|made| now - **made < 3 * DAY + 4 * 3600);
                 assert!(of_late.count() >= 3, "day {day}");
             }
             if day >= 21 {
                 let oldest = now - there.iter().min().unwrap();
-                assert!((14 * DAY - 4 * 3600..22 * DAY).contains(&oldest), "{oldest}");
+                assert!(
+                    (14 * DAY - 4 * 3600..22 * DAY).contains(&oldest),
+                    "{oldest}"
+                );
             }
         }
         // Copies of a clock that was ahead do not push out the ones of now.

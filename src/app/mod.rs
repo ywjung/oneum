@@ -672,6 +672,8 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         }
     }
 
+    keep_backups(&library, core.paths.settings_file());
+
     let wake_core = core.clone();
     app_hooks::set_waker(move || wake_core.request_repaint());
     observe_sound(&player);
@@ -707,6 +709,67 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
         open_report,
         lang,
         system_prefers_korean,
+    })
+}
+
+/// How long after the start the library is first looked at for a copy: not while the
+/// start is still at work.
+const FIRST_BACKUP_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often it is looked at after that (whether it is time for one: `storage::backups`).
+const BACKUP_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Has the library copied about once a day for as long as the app runs (see
+/// `library::restore`), on a thread of its own, which goes when the library does.
+fn keep_backups(library: &Arc<Library>, settings_file: std::path::PathBuf) {
+    let library = Arc::downgrade(library);
+    let thread = std::thread::Builder::new()
+        .name("oneum-backups".into())
+        .spawn(move || {
+            std::thread::sleep(FIRST_BACKUP_AFTER);
+            while let Some(library) = library.upgrade() {
+                back_up_library(&library, &settings_file);
+                drop(library);
+                std::thread::sleep(BACKUP_LOOK_EVERY);
+            }
+        });
+    if let Err(error) = thread {
+        tracing::warn!("no thread to copy the library: {error}");
+    }
+}
+
+/// Copies the library if it is time for that.
+fn back_up_library(library: &Library, settings_file: &std::path::Path) {
+    let now = crate::library::unix_now();
+    match library.back_up_if_due(now, || saved_searches(settings_file)) {
+        Ok(Some(backup)) => {
+            // (The database itself goes into the phone's backup.)
+            if let Some(folder) = backup.path.parent() {
+                platform::device_backup::leave_out(folder);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!("the library could not be copied: {error}"),
+    }
+}
+
+/// The saved searches in the settings file, as it is on the disk. Only looked at: a file
+/// that cannot be read is for the start to deal with.
+fn saved_searches(settings_file: &std::path::Path) -> Vec<crate::library::backup::Search> {
+    #[derive(serde::Deserialize)]
+    struct Held {
+        #[serde(default)]
+        smart_playlists: Vec<crate::app::settings::SmartPlaylist>,
+    }
+    let held: Option<Held> = std::fs::read(settings_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    held.map_or_else(Vec::new, |held| {
+        (held.smart_playlists.into_iter())
+            .map(|smart| crate::library::backup::Search {
+                name: smart.name,
+                query: smart.query,
+            })
+            .collect()
     })
 }
 
@@ -947,6 +1010,35 @@ mod tests {
             }
             library.shutdown();
         }
+    }
+
+    /// The copy of the day holds the saved searches, which the settings file keeps. (A
+    /// settings file that is not there or cannot be read keeps no copy from being made.)
+    #[test]
+    fn the_copy_of_the_day_holds_the_saved_searches() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _, _) = with_copies(temp.path());
+        let library = Library::open(paths).unwrap().0;
+        let file = temp.path().join("settings.json");
+        assert!(super::saved_searches(&file).is_empty());
+        std::fs::write(&file, b"{ half").unwrap();
+        assert!(super::saved_searches(&file).is_empty());
+        let settings = crate::app::settings::Settings {
+            smart_playlists: vec![crate::app::settings::SmartPlaylist {
+                name: "Loved".into(),
+                query: "fav:yes".into(),
+            }],
+            ..Default::default()
+        };
+        crate::storage::settings::save_json_atomic(&file, &settings).unwrap();
+        super::back_up_library(&library, &file);
+        super::back_up_library(&library, &file);
+        let backups = library.backups();
+        assert_eq!(backups.len(), 1);
+        let brought = library.bring_back(&backups[0]).unwrap();
+        assert_eq!(brought.searches.len(), 1);
+        assert_eq!(brought.searches[0].name, "Loved");
+        library.shutdown();
     }
 
     /// While the database does not take the copies in (a full disk), none is removed,

@@ -730,6 +730,23 @@ check ld2.json 'd["smart_playlists"] == [["Late", "year:2019-2020"], ["Loud", "d
 check ld3.json 'len(d["playlists"]) == 3 and len(d["smart_playlists"]) == 2' "taking the same file in again changes nothing more"
 check ld4.json 'len(d["playlists"]) == 3 and d["toast"] is not None and d["library_tracks"] == 20' "a file that is not library data is refused, and said so"
 
+echo "== a copy of the library, and what is gone brought back from it"
+# (A copy is made by itself about once a day: here it is asked for. What it is taken in
+# by are the buttons of Settings ▸ Library, which are pressed where the state says.)
+backup_button() { # backup_button <state> <which>
+  python3 -c 'import json, sys
+x, y, w, h = json.load(open(sys.argv[1]))["backups"]["shown"][int(sys.argv[2])]
+print(f"click {x + w / 2:.0f} {y + h / 2:.0f}")' "$PROFILE/$1" "$2"
+}
+ui 'menu backup_make' 'wait 900' 'menu go_playlist From Elsewhere' 'wait 300' 'menu playlist_delete' 'wait 500' 'key Enter' 'wait 600' 'dump bk1.json' \
+   'menu settings' 'wait 600' 'click 380 166' 'wait 400' 'scroll 550 500 -6000' 'wait 700' 'dump bk2.json'
+ui "$(backup_button bk2.json 0)" 'wait 500' 'scroll 550 500 -6000' 'wait 600' 'dump bk3.json'
+ui "$(backup_button bk3.json 1)" 'wait 1200' 'dump bk4.json' 'key Escape' 'wait 300'
+check bk1.json 'len(d["playlists"]) == 2' "a playlist is deleted after a copy was made"
+check bk2.json 'd["settings_tab"] == "Library" and len(d["backups"]["made"]) == 1 and not d["backups"]["open"]' "Settings ▸ Library tells of the copy"
+check bk3.json 'd["backups"]["open"] and len(d["backups"]["shown"]) == 2' "…and lists it at a press of its button"
+check bk4.json 'sorted(p[0] for p in d["playlists"]) == sorted(["드라이브", "드라이브 (2)", "From Elsewhere"]) and len(d["smart_playlists"]) == 2 and "20" in (d["toast"] or "")' "taken in, it brings the playlist back, and nothing is there twice"
+
 echo "== the smart playlist editor"
 # What the editor shows is pressed by the names its state gives (src/ui/smart_editor.rs):
 # the window is as tall as its conditions, and they scroll.

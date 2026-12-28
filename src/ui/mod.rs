@@ -9,6 +9,7 @@ pub(crate) mod accessible;
 mod art;
 mod automation;
 mod background;
+mod backups;
 mod correct;
 mod dialogs;
 mod duplicates;
@@ -558,6 +559,8 @@ enum AppEvent {
     DataExported(Option<crate::library::backup::DataExport>),
     /// Library data from a file was taken in, or could not be.
     DataImported(Result<crate::library::backup::DataImport, LibraryError>),
+    /// A copy of the library was taken in (see `library::restore`).
+    BroughtBack(Result<crate::library::backup::DataImport, LibraryError>),
     /// The file to show in the file manager was found (a CUE sheet's audio file).
     Reveal(PathBuf),
     /// A music folder was added.
@@ -904,6 +907,8 @@ pub struct OneumApp {
     relink: Option<relink::RelinkWindow>,
     /// The window of the songs that are in the library more than once.
     duplicates: Option<duplicates::DuplicatesWindow>,
+    /// The library's automatic copies, as the settings show them.
+    backups: backups::Backups,
     /// The window that corrects songs' album details.
     correct: Option<correct::CorrectWindow>,
     /// The songs whose file is gone, and the library generation they are of.
@@ -1132,6 +1137,7 @@ impl OneumApp {
             toast_button_at: None,
             relink: None,
             duplicates: None,
+            backups: backups::Backups::default(),
             correct: None,
             missing: (None, Arc::new([])),
             missing_count: (None, 0),
@@ -1674,11 +1680,10 @@ impl OneumApp {
                     self.warn_toast(self.s().notice_data_export_failed);
                 }
                 AppEvent::DataImported(Ok(result)) => {
-                    let searches = self.take_in_searches(&result.searches);
+                    let searches = self.data_came_in(&result);
                     self.info_toast(self.lang.data_import_result(&result, searches));
-                    self.playlists_generation = self.core.library.playlists_generation();
-                    self.playlists = self.core.library.playlists();
                 }
+                AppEvent::BroughtBack(result) => self.brought_back(result),
                 AppEvent::DataImported(Err(error)) => {
                     tracing::warn!("library data import failed: {error}");
                     self.warn_toast(if crate::library::backup::is_of_a_later_version(&error) {
@@ -3120,6 +3125,16 @@ impl OneumApp {
         }
     }
 
+    /// The saved searches the settings keep, as library data holds them.
+    fn searches_to_write(&self) -> Vec<crate::library::backup::Search> {
+        (self.settings.smart_playlists.iter())
+            .map(|search| crate::library::backup::Search {
+                name: search.name.clone(),
+                query: search.query.clone(),
+            })
+            .collect()
+    }
+
     /// Writes the library's own data to `dest`, with the saved searches the settings
     /// keep. On the edit thread: the destination may be slow to answer. With `hand_out`
     /// the written file is offered to the user where the system has them choose its
@@ -3127,15 +3142,7 @@ impl OneumApp {
     /// (and nothing is said if the question was put away). A verification run reads it
     /// where it was written.
     fn write_library_data(&mut self, dest: PathBuf, hand_out: bool) {
-        let searches: Vec<crate::library::backup::Search> = self
-            .settings
-            .smart_playlists
-            .iter()
-            .map(|search| crate::library::backup::Search {
-                name: search.name.clone(),
-                query: search.query.clone(),
-            })
-            .collect();
+        let searches = self.searches_to_write();
         let tell = self.teller();
         self.edit(move |library| {
             let written = library
@@ -4162,6 +4169,24 @@ impl OneumApp {
                         self.import_library_data(PathBuf::from(path));
                         continue;
                     }
+                    // A copy of the library now, and the newest one taken in.
+                    if id == "backup_make" {
+                        let searches = self.searches_to_write();
+                        self.edit(move |library| {
+                            let now = crate::library::unix_now();
+                            if let Err(error) = library.back_up(now, &searches) {
+                                tracing::warn!("the library could not be copied: {error}");
+                            }
+                            None
+                        });
+                        continue;
+                    }
+                    if id == "backup_restore" {
+                        if let Some(backup) = self.core.library.backups().into_iter().next() {
+                            self.bring_back(backup);
+                        }
+                        continue;
+                    }
                     // Importing a correction file, and switching the correction off.
                     if let Some(path) = id.strip_prefix("correction_import ") {
                         self.import_correction(Path::new(path));
@@ -4582,6 +4607,7 @@ impl OneumApp {
         state["smart_editor"] = self.smart_editor_state();
         state["relink"] = self.relink_state();
         state["duplicates"] = self.duplicates_state();
+        state["backups"] = self.backups.state();
         state["correct"] = self.correct_state();
         // (Of the notice that shows now, if it has a button.)
         let has_button = self
@@ -4954,7 +4980,10 @@ fn memory_of_earlier_runs(log: &str) -> Vec<&str> {
 fn report_open_problems(app: &mut OneumApp, report: &OpenReport) {
     if report.recovered_corrupt_db.is_some() {
         app.alert = Some(Toast {
-            text: app.s().notice_db_recovered.into(),
+            text: match report.restored_from {
+                Some(at) => app.lang.library_restored(&backups::made(at)),
+                None => app.s().notice_db_recovered.into(),
+            },
             warning: true,
             action: None,
             expires: None,
