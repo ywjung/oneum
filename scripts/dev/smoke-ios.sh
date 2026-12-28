@@ -498,7 +498,7 @@ ui "open $PROFILE/저녁.m3u8" 'wait 1500' "intent types $TYPES" 'intent types 5
   'intent next' 'wait 900' 'intent toggle' 'wait 900' 'dump in4.json' 'intent next' 'wait 900' 'dump in5.json'
 check in1.json 'sorted(said for asked, said in d["intents"] if asked.startswith("types ")) == ["all there", "missing: 5OnEum4NopeV"]' "…and every type that is named there is in the program"
 # (By this protocol of iOS 17 the system has the app do it, and not the extension.)
-[ "$(nm "$APPDIR/OnEum" | xcrun swift-demangle | grep -E -c 'protocol conformance descriptor for OnEum[.](PlayPause|NextSong|PreviousSong)Intent : AppIntents[.]AudioPlaybackIntent')" = 3 ] \
+[ "$(nm "$APPDIR/OnEum" | xcrun swift-demangle | grep -E -c '^[0-9a-f]+ [sS] protocol conformance descriptor for OnEum[.](PlayPause|NextSong|PreviousSong)Intent : AppIntents[.]AudioPlaybackIntent')" = 3 ] \
   && echo "  ok   a widget's button acts in the app, and may start sound unseen" \
   || { echo "  FAIL the actions of the widgets' buttons are not for the app to do"; exit 1; }
 check in1.json 'all(name in dict(d["intents"])["playlists"] for name in ("저녁", "하나"))' "the playlists of the library are offered by name"
@@ -547,7 +547,17 @@ sleep 1
 [ "$(grep -c 'asked by the system: play$' "$LOG" || true)" != "$SEEN" ] \
   && [ "$(grep -c 'the window is drawn' "$LOG" || true)" = "$WINDOWS" ] \
   && echo "  ok   the system started the app unseen, and it did what it was asked" \
-  || { echo "  FAIL the app that the system starts unseen does nothing"; exit 1; }
+  || {
+    echo "  FAIL the app that the system starts unseen does nothing"
+    # (The system takes only so many of these announcements from an app, and every
+    # start of the app is one: some thirty within half an hour were too many. It then
+    # starts nothing, whatever the app would do.)
+    if xcrun simctl spawn "$DEVICE" log show --last 2m --info --debug --style compact \
+      --predicate 'process == "linkd" AND eventMessage BEGINSWITH "Donation quota exceeded"' 2>/dev/null | grep -q "$BUNDLE"; then
+      echo "       the system refused to be told: too many runs in a short time. Restart the simulator and run this again."
+    fi
+    exit 1
+  }
 xcrun simctl launch "$DEVICE" "$BUNDLE" >/dev/null
 sleep 3
 ui 'dump in11.json'
