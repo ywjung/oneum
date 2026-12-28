@@ -22,7 +22,8 @@ use crate::platform::nowplaying::NowPlayingInfo;
 use objc2_foundation::{NSBundle, NSString};
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
 use security_framework::passwords::{
-    PasswordOptions, delete_generic_password_options, set_generic_password_options,
+    PasswordOptions, delete_generic_password_options, generic_password,
+    set_generic_password_options,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,6 +38,8 @@ struct Song {
     /// It plays, and until when it would (seconds since 1970): see the module.
     /// `None`: paused.
     playing_until: Option<u64>,
+    /// The queue has a song, so that the buttons of the widgets have something to do.
+    can_play: bool,
 }
 
 impl Song {
@@ -50,6 +53,7 @@ impl Song {
             _ => false,
         };
         ends_alike
+            && self.can_play == other.can_play
             && self.title == other.title
             && self.artist == other.artist
             && self.art == other.art
@@ -134,10 +138,16 @@ fn now_s() -> u64 {
 pub fn update(info: Option<&NowPlayingInfo>) {
     let Some(info) = info else {
         // Nothing plays any more (the queue was cleared, its song left the library):
-        // the widgets keep the song that was on last, told paused. Said to play, they
-        // would say so until the time that song would have ended.
-        if let Some(song) = told_paused() {
-            tell(song);
+        // the widgets keep the song that was on last, told paused, and without their
+        // buttons, which would do nothing. Said to play, they would say so until the
+        // time that song would have ended.
+        let before = told().clone();
+        if let Some(song) = before {
+            tell(Song {
+                playing_until: None,
+                can_play: false,
+                ..song
+            });
         }
         return;
     };
@@ -146,7 +156,26 @@ pub fn update(info: Option<&NowPlayingInfo>) {
         artist: info.artist.clone(),
         art: info.art_path.clone(),
         playing_until: playing_until(info, now_s()),
+        can_play: true,
     });
+}
+
+/// As [`update`], and the widgets can read it when this returns: they are drawn again
+/// as soon as a request that came from one of them is answered. Asks the keychain on
+/// the calling thread, so not to be called on the main one.
+pub fn update_and_wait(info: Option<&NowPlayingInfo>) {
+    update(info);
+    let Some(group) = shared_group() else {
+        return;
+    };
+    let last = told().clone();
+    match last {
+        Some(song) => leave(&group, &song),
+        // Nothing was told in this run, and nothing is queued: the song that lies
+        // there is an earlier run's, with buttons that do nothing any more.
+        None if info.is_none() => take_buttons_away(&group),
+        None => {}
+    }
 }
 
 /// The app is ending: a song that the widgets were told plays is told paused (the
@@ -197,8 +226,9 @@ fn tell(song: Song) {
     }
 }
 
-/// Held while what lies in the shared group is changed: one thread at a time.
-static LEAVING: Mutex<()> = Mutex::new(());
+/// Held while what lies in the shared group is changed: one thread at a time. The song
+/// is the one that was left last in this run.
+static LEAVING: Mutex<Option<Song>> = Mutex::new(None);
 
 /// The app starts for the first time in this installation. An iPhone keeps what an
 /// app left in the keychain when the app is removed, so the widgets of a new
@@ -226,12 +256,7 @@ pub fn forget_earlier_installation() {
             }
             remove(&group, COVER);
             remove(&group, SONG);
-            // SAFETY: a function without arguments that calls WidgetKit, from any
-            // thread.
-            #[cfg(oneum_widget_bridge)]
-            unsafe {
-                oneum_reload_widgets()
-            };
+            reload();
         });
     if let Err(error) = spawned {
         tracing::warn!("what an earlier installation left for the widgets stays: {error}");
@@ -242,10 +267,10 @@ pub fn forget_earlier_installation() {
 fn leave(group: &str, song: &Song) {
     // One at a time, and only the song that is the last one told: a song that was
     // told while this waited is left by its own thread.
-    let _one = LEAVING
+    let mut left_last = LEAVING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if told().as_ref() != Some(song) {
+    if told().as_ref() != Some(song) || left_last.as_ref() == Some(song) {
         return;
     }
     // The cover first, the song last: a widget that is drawn in between shows the
@@ -277,16 +302,47 @@ fn leave(group: &str, song: &Song) {
         "artist": song.artist,
         "cover": has_cover,
         "playing_until": song.playing_until,
+        "can_play": song.can_play,
     });
     if let Err(error) = put(group, SONG, told.to_string().as_bytes()) {
         tracing::warn!("the widgets cannot be told what plays: {error}");
         return;
     }
+    *left_last = Some(song.clone());
+    reload();
+}
+
+/// Tells the system that the widgets are out of date.
+fn reload() {
     // SAFETY: a function without arguments that calls WidgetKit, from any thread.
     #[cfg(oneum_widget_bridge)]
     unsafe {
         oneum_reload_widgets()
     };
+}
+
+/// The song that lies in the shared group stays as it is, but for the buttons of the
+/// widgets (and is said to be paused).
+fn take_buttons_away(group: &str) {
+    let _one = LEAVING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(lying) = generic_password(item(group, SONG)) else {
+        return;
+    };
+    let Ok(serde_json::Value::Object(mut song)) = serde_json::from_slice(&lying) else {
+        return;
+    };
+    let no = serde_json::Value::Bool(false);
+    if song.insert("can_play".into(), no.clone()) == Some(no) {
+        return;
+    }
+    song.insert("playing_until".into(), serde_json::Value::Null);
+    let song = serde_json::Value::Object(song).to_string();
+    match put(group, SONG, song.as_bytes()) {
+        Ok(()) => reload(),
+        Err(error) => tracing::warn!("the widgets keep buttons that do nothing: {error}"),
+    }
 }
 
 /// The cover in `file` (one of the library's cache, 600 pixels at most) as a JPEG no
@@ -344,7 +400,6 @@ fn remove(group: &str, account: &str) {
 /// whether a cover lies beside it. For verification.
 #[cfg(any(debug_assertions, feature = "automation"))]
 pub fn left() -> Option<(String, bool)> {
-    use security_framework::passwords::generic_password;
     let group = shared_group()?;
     let song = String::from_utf8(generic_password(item(&group, SONG)).ok()?).ok()?;
     let cover = generic_password(item(&group, COVER)).is_ok_and(|jpeg| !jpeg.is_empty());
