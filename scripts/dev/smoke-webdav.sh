@@ -11,6 +11,15 @@
 # Basic (which is never answered there). The app is given their addresses: nothing is
 # asked of the real network. The password is one made for the test.
 DAV_PIDS=
+dav_until() { # dav_until <dump-file> <python expression over d>: looks until it holds (20 s at most)
+  dav_looks=0
+  while :; do
+    ui 'wait 500' "dump $1"
+    dav_looks=$((dav_looks + 1))
+    if python3 -c 'import json,sys; d = json.load(open(sys.argv[1])); sys.exit(not eval(sys.argv[2]))' \
+      "${OUT:-$PROFILE}/$1" "$2" || [ $dav_looks -ge 40 ]; then return 0; fi
+  done
+}
 webdav_checks() {
   dav_host=$1
   dav_listen=$2
@@ -48,12 +57,17 @@ webdav_checks() {
 
   # The album is kept on the device, plays from there, and is deleted from it again.
   dav_songs=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["library_tracks"])' "${OUT:-$PROFILE}/w5.json")
-  ui 'net keep' 'wait 1500' 'dump k1.json' 'net keep-yes' 'wait 3000' 'dump k2.json' 'net keep' 'wait 1500' 'dump k3.json'
+  # (How long the fetching takes is up to the way to the server: a second here, six on an
+  # emulator.)
+  ui 'net keep' 'wait 1500' 'dump k1.json' 'net keep-yes'
+  dav_until k2.json 'd["network"]["keep"]["last"] and d["library_tracks"] == '"$dav_songs"' + 4'
+  ui 'net keep' 'wait 1500' 'dump k3.json'
   check k1.json 'd["dialog_open"] and d["network"]["keep"]["last"] is None' "keeping the album on the device is asked about first"
-  check k2.json 'd["network"]["keep"]["last"] == {"name": d["network"]["keep"]["last"]["name"], "end": "Done", "songs": 4, "missed": 0} and d["network"]["keep"]["running"] is None' "its 4 songs come from the server"
+  check k2.json '{**(d["network"]["keep"]["last"] or {}), "name": ""} == {"name": "", "end": "Done", "songs": 4, "missed": 0} and d["network"]["keep"]["running"] is None' "its 4 songs come from the server"
   check k2.json 'd["library_tracks"] == '"$dav_songs"' + 4 and d["state"] == "Playing" and d["underruns"] == 0' "they are in the library, and the music went on meanwhile without a break"
   check k3.json 'not d["dialog_open"] and d["toast"]' "asked for again, there is nothing more to fetch"
-  ui 'net keep-delete' 'wait 500' 'dump k4.json' 'net keep-yes' 'wait 2000' 'dump k5.json'
+  ui 'net keep-delete' 'wait 500' 'dump k4.json' 'net keep-yes'
+  dav_until k5.json 'd["library_tracks"] == '"$dav_songs"
   check k4.json 'd["dialog_open"] and d["library_tracks"] == '"$dav_songs"' + 4' "deleting them from the device is asked about"
   check k5.json 'not d["dialog_open"] and d["library_tracks"] == '"$dav_songs"' and d["state"] == "Playing"' "then they are out of the library, and the album still plays from the server"
 
