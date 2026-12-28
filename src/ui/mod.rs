@@ -18,6 +18,7 @@ mod guide;
 #[cfg(any(target_os = "android", test))]
 mod hardkeys;
 mod icons;
+mod keep;
 mod keys;
 mod lists;
 mod markdown;
@@ -909,6 +910,8 @@ pub struct OneumApp {
     duplicates: Option<duplicates::DuplicatesWindow>,
     /// The library's automatic copies, as the settings show them.
     backups: backups::Backups,
+    /// Music of a network folder on its way to the device.
+    keeping: keep::Keeping,
     /// The window that corrects songs' album details.
     correct: Option<correct::CorrectWindow>,
     /// The songs whose file is gone, and the library generation they are of.
@@ -1059,6 +1062,7 @@ impl OneumApp {
         ));
         lyrics_source.set_allowed(settings.online_lyrics);
         let sent_sounds = settings.sounds(room.as_ref(), None);
+        let keeping = keep::Keeping::new(&core.paths.kept_music_dir());
         let mut this = Self {
             perf: Perf::default(),
             art: ArtCache::new(core.library.clone(), ctx.clone()),
@@ -1138,6 +1142,7 @@ impl OneumApp {
             relink: None,
             duplicates: None,
             backups: backups::Backups::default(),
+            keeping,
             correct: None,
             missing: (None, Arc::new([])),
             missing_count: (None, 0),
@@ -1402,6 +1407,7 @@ impl OneumApp {
             self.remote = self.core.library.remote_tracks();
         }
         self.sync_network();
+        self.sync_keeping();
         let art_generation = self.core.library.art_generation();
         if art_generation != self.art_generation {
             // Covers that were missing a moment ago exist again: ask for them once more.
@@ -3533,14 +3539,17 @@ impl OneumApp {
             Action::RemoveFromLibrary(tracks) => {
                 // Told once, when the dialog comes up: whether copies of the app's own
                 // go with these songs (Android: music it could not read where it was).
+                // (Or music of a network folder that is kept on the device.)
+                let copies = crate::app::paths::AppPaths::imported_copies_dir();
+                let kept = self.keeping.keeper().root();
                 let own_copies =
-                    crate::app::paths::AppPaths::imported_copies_dir().is_some_and(|copies| {
-                        tracks.iter().any(|&id| {
-                            self.snapshot
-                                .get(id)
-                                .is_some_and(|track| track.path.parent() == Some(copies.as_path()))
-                        })
-                    });
+                    tracks
+                        .iter()
+                        .filter_map(|&id| self.snapshot.get(id))
+                        .any(|track| {
+                            track.path.starts_with(kept)
+                                || (copies.is_some() && track.path.parent() == copies.as_deref())
+                        });
                 self.dialog = Some(Dialog::RemoveTracks { tracks, own_copies });
             }
             Action::Go(nav) => self.go(nav),

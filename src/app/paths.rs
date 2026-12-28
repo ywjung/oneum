@@ -108,6 +108,22 @@ impl AppPaths {
         .clone()
     }
 
+    /// The folder music of the network is kept in (see `keep`). On an iPhone it is one
+    /// of the folder the listener sees; elsewhere it lies with the app's data, on
+    /// Windows with what does not follow the user to another machine.
+    pub fn kept_music_dir(&self) -> PathBuf {
+        let above = if cfg!(target_os = "ios") {
+            Self::phone_music_dir()
+        } else if cfg!(windows) {
+            self.cache_dir.parent().map(std::path::Path::to_path_buf)
+        } else {
+            None
+        };
+        above
+            .unwrap_or_else(|| self.data_dir.clone())
+            .join(super::keep::FOLDER)
+    }
+
     /// The impulse response of the room correction, as the app keeps it.
     pub fn room_file(&self) -> PathBuf {
         self.data_dir.join("room.ir")

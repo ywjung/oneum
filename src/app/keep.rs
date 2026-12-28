@@ -19,6 +19,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
 
@@ -141,6 +142,8 @@ enum Failure {
 #[derive(Clone)]
 pub struct Keeper {
     root: PathBuf,
+    /// Held while something is put into its place (see [`Keeper::hold`]).
+    placing: Arc<Mutex<()>>,
     /// How long is waited before each try to go on after the connection was lost. (A
     /// phone's app that was out of sight finds its connections gone, and the network a
     /// moment later.)
@@ -151,8 +154,15 @@ pub struct Keeper {
 
 impl Keeper {
     pub fn new(root: &Path) -> Self {
+        // (As the library spells it, whether or not it is there yet.)
+        let above = root.parent().map(crate::library::resolved);
+        let root = match (above, root.file_name()) {
+            (Some(Ok(above)), Some(name)) => above.join(name),
+            _ => root.to_path_buf(),
+        };
         Self {
-            root: root.to_path_buf(),
+            root,
+            placing: Arc::default(),
             waits: [1, 2, 4, 8, 15].map(Duration::from_secs).to_vec(),
             space: crate::platform::disk::free_bytes,
         }
@@ -170,6 +180,19 @@ impl Keeper {
     /// Whether the file at an address is on the device, as large as the server says.
     pub fn holds(&self, url: &str, size: Option<u64>) -> bool {
         self.place(url).is_some_and(|file| is_whole(&file, size))
+    }
+
+    /// How much room there is where music is kept, whether or not the folder is there.
+    pub fn room(&self) -> Option<u64> {
+        let folder = self.root.ancestors().find(|above| above.is_dir())?;
+        (self.space)(folder)
+    }
+
+    /// While this is held, nothing that is being fetched gets into its place and the
+    /// library is told of nothing. Whoever deletes stops the fetching first and holds
+    /// this: what is deleted then does not come back.
+    pub fn hold(&self) -> MutexGuard<'_, ()> {
+        self.placing.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Whether anything of the folder at an address is on the device.
@@ -278,6 +301,17 @@ impl Keeper {
         wanted
     }
 
+    /// Removes what an app that was ended left half fetched. (Not while something is
+    /// being fetched.)
+    pub fn tidy(&self) {
+        let partial = self.root.join(PARTIAL);
+        if let Err(error) = fs::remove_dir_all(&partial)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "what was half fetched could not be removed");
+        }
+    }
+
     /// Fetches what is planned. `came` is told the files that are in their place, a
     /// folder at a time.
     pub fn fetch(
@@ -292,22 +326,40 @@ impl Keeper {
             missed: 0,
         };
         let partial = self.root.join(PARTIAL);
-        // (What an app that was ended left half fetched.)
-        let _ = fs::remove_dir_all(&partial);
+        self.tidy();
         if let Err(error) = fs::create_dir_all(&partial) {
             tracing::warn!(%error, "the folder for music of the network cannot be made");
             outcome.end = End::Unwritable;
             return outcome;
         }
         let mut arrived: Vec<PathBuf> = Vec::new();
+        let mut tell = |arrived: &mut Vec<PathBuf>| {
+            let _held = self.hold();
+            // (What was deleted in between has not come.)
+            arrived.retain(|file| file.is_file());
+            if !arrived.is_empty() {
+                came(arrived);
+            }
+            arrived.clear();
+        };
         for file in &plan.files {
             let to = self.root.join(&file.to);
             if arrived
                 .last()
                 .is_some_and(|last| last.parent() != to.parent())
             {
-                came(&arrived);
-                arrived.clear();
+                tell(&mut arrived);
+            }
+            if is_whole(&to, file.size) {
+                // (It came with another folder that was fetched since this was planned.)
+                progress
+                    .bytes
+                    .fetch_add(file.size.unwrap_or(0), Ordering::Relaxed);
+                if file.song {
+                    outcome.songs += 1;
+                    progress.songs.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
             }
             match self.fetch_one(file, &partial.join("file"), &to, progress) {
                 Ok(()) => {
@@ -328,10 +380,8 @@ impl Keeper {
                 }
             }
         }
-        if !arrived.is_empty() {
-            came(&arrived);
-        }
-        let _ = fs::remove_dir_all(&partial);
+        tell(&mut arrived);
+        self.tidy();
         outcome
     }
 
@@ -355,6 +405,10 @@ impl Keeper {
             // song that is there is whole.)
             out.sync_all().map_err(|error| disk_failure(&error))?;
             drop(out);
+            let _held = self.hold();
+            if progress.stopped() {
+                return Err(Failure::End(End::Stopped));
+            }
             if let Some(folder) = to.parent() {
                 fs::create_dir_all(folder).map_err(|error| disk_failure(&error))?;
             }
@@ -464,10 +518,10 @@ impl Keeper {
                 match entry.file_type() {
                     // (A link the listener put there is not gone into.)
                     Ok(kind) if kind.is_dir() => folders.push(entry.path()),
-                    Ok(kind) if kind.is_file() && is_ours(&entry.path()) => {
-                        if delete(&entry.path()) {
-                            gone.push(entry.path());
-                        }
+                    Ok(kind)
+                        if kind.is_file() && is_ours(&entry.path()) && delete(&entry.path()) =>
+                    {
+                        gone.push(entry.path());
                     }
                     _ => {}
                 }
@@ -539,7 +593,8 @@ impl Keeper {
             .is_some_and(|above| above.starts_with(&root))
     }
 
-    fn is_root(&self, folder: &Path) -> bool {
+    /// Whether a folder is the one music is kept in.
+    pub fn is_root(&self, folder: &Path) -> bool {
         let root = crate::library::resolved(&self.root).ok();
         root.is_some() && crate::library::resolved(folder).ok() == root
     }
@@ -636,7 +691,7 @@ fn files_in(folder: &Path) -> Vec<PathBuf> {
 }
 
 /// Whether there is a song in a folder or in one of those in it.
-fn holds_music(folder: &Path) -> bool {
+pub fn holds_music(folder: &Path) -> bool {
     let entries = fs::read_dir(folder).into_iter().flatten().flatten();
     entries.into_iter().any(|entry| match entry.file_type() {
         Ok(kind) if kind.is_dir() => holds_music(&entry.path()),

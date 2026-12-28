@@ -326,7 +326,7 @@ mod tests {
         db.create_playlist("Drive", 1).unwrap();
         let backup = make(&path, NOW, &[("searches", "[1]")]).unwrap();
         assert_eq!(backup.made_at, NOW);
-        assert_eq!(list(&path), [backup.clone()]);
+        assert_eq!(list(&path), std::slice::from_ref(&backup));
         assert_eq!(fs::metadata(&backup.path).unwrap().len(), backup.bytes);
         assert_eq!(names(&folder_of(&path)), ["library-1798000000.db"]);
         assert_eq!(db.kv_get("searches").unwrap(), None);

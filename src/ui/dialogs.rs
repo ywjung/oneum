@@ -18,6 +18,13 @@ pub(super) enum Dialog {
         tracks: Vec<TrackId>,
         own_copies: bool,
     },
+    /// Fetch what a folder of the network holds, to keep it on the device.
+    Keep(super::keep::Found),
+    /// Delete from the device what is kept of a folder of the network.
+    DeleteKept {
+        name: String,
+        place: std::path::PathBuf,
+    },
     NewPlaylist {
         name: String,
         tracks: Vec<TrackId>,
@@ -187,9 +194,17 @@ impl OneumApp {
                         .file_name()
                         .filter(|_| self.phone_mode)
                         .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+                    let kept = self.keeping.keeper().is_root(std::path::Path::new(path));
                     (
                         s.confirm_remove_folder_title,
-                        format!("{shown}\n\n{}", s.confirm_remove_folder_body),
+                        format!(
+                            "{shown}\n\n{}",
+                            if kept {
+                                s.keep_remove_all_body
+                            } else {
+                                s.confirm_remove_folder_body
+                            }
+                        ),
                         s.remove_folder,
                     )
                 }
@@ -217,6 +232,12 @@ impl OneumApp {
                     }
                     (s.confirm_remove_tracks_title, body, s.remove_from_library)
                 }
+                Dialog::Keep(found) => (s.keep_title, self.keep_question(found), s.keep_yes),
+                Dialog::DeleteKept { name, .. } => (
+                    s.keep_remove_title,
+                    format!("{name}\n\n{}", s.keep_remove_body),
+                    s.delete,
+                ),
                 Dialog::NewPlaylist { .. } => (s.new_playlist, String::new(), s.ok),
                 Dialog::RenamePlaylist { .. } => (s.rename, String::new(), s.ok),
                 Dialog::AddServer { .. } => (s.network_add_title, String::new(), s.ok),
@@ -290,6 +311,7 @@ impl OneumApp {
                         | Dialog::RenamePlaylist { .. }
                         | Dialog::AddServer { .. }
                         | Dialog::SmartPlaylist { .. }
+                        | Dialog::Keep(_)
                 );
                 let (fill, ink) = if destructive {
                     (
@@ -336,18 +358,31 @@ impl OneumApp {
                 // Removing a large folder deletes many rows: keep it off the UI thread.
                 // If it cannot be removed (the folder then stays), the window says so.
                 let (events, core) = (self.events_tx.clone(), self.core.clone());
+                let keeper = self.keeping.keeper().clone();
+                let kept = keeper.is_root(std::path::Path::new(&path));
+                if kept {
+                    self.keeping.stop_into(keeper.root());
+                }
                 let spawned = std::thread::Builder::new()
                     .name("oneum-remove-folder".into())
-                    .spawn(move || match library.remove_folder(id) {
-                        // A folder that was linked on a phone: the right to read it
-                        // is not needed any more.
-                        Ok(_) => crate::platform::files::forget_linked_folder(
-                            std::path::Path::new(&path),
-                        ),
-                        Err(error) => {
-                            tracing::warn!("removing a music folder failed: {error}");
-                            let _ = events.send(AppEvent::EditFailed(error));
-                            core.request_repaint();
+                    .spawn(move || {
+                        let _held = kept.then(|| keeper.hold());
+                        match library.remove_folder(id) {
+                            // The folder the app keeps music of the network in: nothing
+                            // else would ever remove the files.
+                            Ok(_) if kept => {
+                                keeper.remove(keeper.root());
+                            }
+                            // A folder that was linked on a phone: the right to read it
+                            // is not needed any more.
+                            Ok(_) => crate::platform::files::forget_linked_folder(
+                                std::path::Path::new(&path),
+                            ),
+                            Err(error) => {
+                                tracing::warn!("removing a music folder failed: {error}");
+                                let _ = events.send(AppEvent::EditFailed(error));
+                                core.request_repaint();
+                            }
                         }
                     });
                 if spawned.is_err() {
@@ -369,30 +404,41 @@ impl OneumApp {
                 self.delete_smart(name);
                 Ok(())
             }
-            Dialog::RemoveTracks { tracks, .. } => {
+            Dialog::RemoveTracks { tracks, own_copies } => {
                 // Where the app keeps copies of its own (Android: music it could not
-                // read where it was), the copies of these songs go with them.
-                let copies = crate::app::paths::AppPaths::imported_copies_dir();
-                let files: Vec<(TrackId, std::path::PathBuf)> = match &copies {
-                    Some(_) => tracks
+                // read where it was; music of a network folder), the copies of these
+                // songs go with them.
+                let files: Vec<(TrackId, std::path::PathBuf)> = if own_copies {
+                    tracks
                         .iter()
                         .filter_map(|&id| Some((id, self.snapshot.get(id)?.path.clone())))
-                        .collect(),
-                    None => Vec::new(),
+                        .collect()
+                } else {
+                    Vec::new()
                 };
+                let keeper = self.keeping.keeper().clone();
                 self.edit(move |library| {
                     let failed = library.remove_tracks(&tracks).err();
-                    if let Some(copies) = copies {
-                        // Only of the songs that are gone (removing can fail).
-                        let gone: Vec<std::path::PathBuf> = files
-                            .into_iter()
-                            .filter(|(id, _)| library.track(*id).is_none())
-                            .map(|(_, file)| file)
-                            .collect();
+                    // Only of the songs that are gone (removing can fail).
+                    let gone: Vec<std::path::PathBuf> = files
+                        .into_iter()
+                        .filter(|(id, _)| library.track(*id).is_none())
+                        .map(|(_, file)| file)
+                        .collect();
+                    if let Some(copies) = crate::app::paths::AppPaths::imported_copies_dir() {
                         crate::app::delete_own_copies(&copies, &gone);
                     }
+                    super::keep::delete_files_of(library, &keeper, &gone);
                     failed.map(AppEvent::EditFailed)
                 });
+                Ok(())
+            }
+            Dialog::Keep(found) => {
+                self.keep_folder(found);
+                Ok(())
+            }
+            Dialog::DeleteKept { place, .. } => {
+                self.delete_kept(place);
                 Ok(())
             }
             Dialog::RenamePlaylist { id, name, .. } => {

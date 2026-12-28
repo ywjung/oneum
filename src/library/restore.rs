@@ -125,9 +125,12 @@ impl Library {
     }
 }
 
+/// The songs a copy knows, what it knows of them, and its saved searches.
+type Copied = (Vec<Arc<Track>>, Known, Vec<Search>);
+
 /// What a copy of the database holds of its songs: the songs as their files have them,
 /// what is known of them, and the saved searches of its day.
-fn knowledge_of(db: &Db) -> Result<(Vec<Arc<Track>>, Known, Vec<Search>), DbError> {
+fn knowledge_of(db: &Db) -> Result<Copied, DbError> {
     let mut corrections = HashMap::new();
     let tracks: Vec<Arc<Track>> = db
         .load_tracks()?

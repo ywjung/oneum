@@ -46,6 +46,17 @@ webdav_checks() {
   check w4.json 'd["current_path"].startswith("'"$dav"'") and "'"$dav_word"'" not in str(d)' "its address carries neither name nor password, and the app's state tells no password"
   check w5.json 'd["position_ms"] > 3500 and d["underruns"] == 0' "the music goes on without a break in the sound"
 
+  # The album is kept on the device, plays from there, and is deleted from it again.
+  dav_songs=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["library_tracks"])' "${OUT:-$PROFILE}/w5.json")
+  ui 'net keep' 'wait 1500' 'dump k1.json' 'net keep-yes' 'wait 3000' 'dump k2.json' 'net keep' 'wait 1500' 'dump k3.json'
+  check k1.json 'd["dialog_open"] and d["network"]["keep"]["last"] is None' "keeping the album on the device is asked about first"
+  check k2.json 'd["network"]["keep"]["last"] == {"name": d["network"]["keep"]["last"]["name"], "end": "Done", "songs": 4, "missed": 0} and d["network"]["keep"]["running"] is None' "its 4 songs come from the server"
+  check k2.json 'd["library_tracks"] == '"$dav_songs"' + 4 and d["state"] == "Playing" and d["underruns"] == 0' "they are in the library, and the music went on meanwhile without a break"
+  check k3.json 'not d["dialog_open"] and d["toast"]' "asked for again, there is nothing more to fetch"
+  ui 'net keep-delete' 'wait 500' 'dump k4.json' 'net keep-yes' 'wait 2000' 'dump k5.json'
+  check k4.json 'd["dialog_open"] and d["library_tracks"] == '"$dav_songs"' + 4' "deleting them from the device is asked about"
+  check k5.json 'not d["dialog_open"] and d["library_tracks"] == '"$dav_songs"' and d["state"] == "Playing"' "then they are out of the library, and the album still plays from the server"
+
   ui 'net up' 'wait 400' 'net up' 'wait 400' 'net up' 'wait 400' "net folder-add $davs tester $dav_word" 'wait 2500' 'dump w6.json' \
      "net folder-trust $davs tester $dav_word" 'wait 2500' 'dump w7.json'
   check w6.json 'd["network"]["share_failed"] == "untrusted" and len(d["network"]["shares"]) == 1' "a server whose certificate no authority vouches for is refused"

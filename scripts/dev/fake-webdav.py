@@ -56,6 +56,7 @@ def parse_args():
     p.add_argument("--auth", choices=["basic", "digest"], default="basic")
     p.add_argument("--tls", nargs=2, metavar=("CERT", "KEY"))
     p.add_argument("--prefix", default="/dav")
+    p.add_argument("--rate", type=int, metavar="KB", help="hands files out no faster than this in a second")
     p.add_argument("--log", action="store_true")
     return p.parse_args()
 
@@ -236,6 +237,8 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 left -= len(piece)
+                if ARGS.rate:
+                    time.sleep(len(piece) / 1024 / ARGS.rate)
 
 
 def main():

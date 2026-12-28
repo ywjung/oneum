@@ -1083,13 +1083,16 @@ impl Monkey {
         let dlna = self.media.location();
         let folder = self.files.url("/dav/");
         let n = self.noise.below(3);
-        let command = match self.noise.below(9) {
+        let command = match self.noise.below(11) {
             0 => format!("add {dlna}"),
             1 | 2 => format!("folder-add {folder}"),
             3 => format!("folder-open {n}"),
             4 | 5 => format!("open {n}"),
             6 => "up".into(),
             7 => format!("saved {n}"),
+            8 | 9 => ["keep", "keep-yes", "keep-yes", "keep-stop", "keep-delete"]
+                [self.noise.below(5)]
+            .into(),
             _ => ["reload", "folder-forget 0", "forget 0", "add 127.0.0.1:1"][self.noise.below(4)]
                 .into(),
         };
@@ -2157,7 +2160,24 @@ fn the_buttons_of_a_question_are_inside_it() {
                 tracks: vec![song],
                 own_copies: true,
             };
+            let keeps = Dialog::Keep(crate::ui::keep::Found {
+                name: "Abbey Road".into(),
+                place: "/kept/nas/Abbey Road".into(),
+                plan: crate::app::keep::Plan {
+                    songs: 17,
+                    bytes: 400 << 20,
+                    unread: 1,
+                    ..Default::default()
+                },
+                room: Some(0),
+            });
+            let deletes = Dialog::DeleteKept {
+                name: "Abbey Road".into(),
+                place: "/kept/nas/Abbey Road".into(),
+            };
             for (dialog, goes_on) in [
+                (keeps, s.keep_yes),
+                (deletes, s.delete),
                 (removes, s.remove_from_library),
                 (Dialog::RemoveFolder(1, "/music".into()), s.remove_folder),
                 (Dialog::DeletePlaylist(1, "Late".into()), s.delete),

@@ -572,3 +572,118 @@ fn only_what_is_kept_is_deleted() {
     assert!(desk.keeper.root().is_dir());
     assert!(files_under(desk.keeper.root()).is_empty());
 }
+
+/// Deleted while it is being fetched: what was on its way does not come back, and the
+/// library is not told of what is gone.
+#[test]
+fn what_is_deleted_while_it_is_fetched_does_not_come_back() {
+    let desk = Desk::new();
+    let bytes = library_support::noise(100_000, 5);
+    for name in ["1", "2", "3"] {
+        desk.share
+            .put(&format!("/dav/a/{name}.flac"), bytes.clone());
+    }
+    let open = Arc::new(AtomicBool::new(false));
+    let mut held = desk.share.held.lock().unwrap();
+    held.insert("/dav/a/2.flac".to_string(), open.clone());
+    drop(held);
+    let plan = desk.plan("/dav/a/");
+    let progress = Progress::default();
+    let mut came = Vec::new();
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            desk.keeper
+                .fetch(&plan, &progress, |files| came.extend_from_slice(files))
+        });
+        wait_until("half of the second song", Duration::from_secs(10), || {
+            progress.bytes.load(Ordering::Relaxed) >= 150_000
+        });
+        progress.stop();
+        let still = desk.keeper.hold();
+        assert_eq!(desk.keeper.remove(&desk.kept("/dav/a/")).len(), 1);
+        // (The rest of the second song is there now, and waits at the door.)
+        open.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(100));
+        drop(still);
+        assert_eq!(job.join().unwrap().end, End::Stopped);
+    });
+    assert_eq!(came, [] as [PathBuf; 0]);
+    assert!(files_under(desk.keeper.root()).is_empty());
+}
+
+/// What an app that was ended in the middle left is gone the next time it starts, and
+/// nothing else is.
+#[test]
+fn what_was_half_fetched_is_tidied_away() {
+    let desk = Desk::new();
+    desk.keeper.tidy();
+    desk.share.put("/dav/1.flac", "music");
+    assert_eq!(desk.fetch(&desk.plan("/dav/")).0, End::Done);
+    let half = desk.keeper.root().join(".partial");
+    std::fs::create_dir(&half).unwrap();
+    std::fs::write(half.join("file"), "mus").unwrap();
+    desk.keeper.tidy();
+    assert!(!half.exists());
+    assert!(desk.kept("/dav/1.flac").is_file());
+}
+
+/// An album that came with the folder above it meanwhile is not fetched again.
+#[test]
+fn what_came_meanwhile_is_not_fetched_again() {
+    let desk = Desk::new();
+    desk.share.put("/dav/a/1.flac", "music");
+    desk.share.put("/dav/2.flac", "more music");
+    let all = desk.plan("/dav/");
+    assert_eq!(desk.fetch(&desk.plan("/dav/a/")).0, End::Done);
+    let progress = Progress::default();
+    let outcome = desk.keeper.fetch(&all, &progress, |_| {});
+    assert_eq!((outcome.end, outcome.songs), (End::Done, 2));
+    assert_eq!(progress.bytes.load(Ordering::Relaxed), all.bytes);
+    assert_eq!(desk.share.asked("/dav/a/1.flac").len(), 1);
+}
+
+/// Songs that have left the library take their files along: the file of a sheet and the
+/// sheet itself only with the last song of it, and what was fetched beside the songs
+/// with the last one of the album.
+#[test]
+fn files_go_with_the_songs_that_leave_the_library() {
+    let desk = Desk::new();
+    let long = song(&desk.env, "긴 것", 2_000);
+    desk.share.put("/dav/앨범/disc.wav", long);
+    let sheet = "FILE \"disc.wav\" WAVE\n\
+                 TRACK 01 AUDIO\nTITLE \"하나\"\nINDEX 01 00:00:00\n\
+                 TRACK 02 AUDIO\nTITLE \"둘\"\nINDEX 01 00:01:00\n";
+    desk.share.put("/dav/앨범/disc.cue", sheet);
+    desk.share.put("/dav/앨범/cover.jpg", "a picture");
+    desk.share
+        .put("/dav/앨범/덤/bonus.wav", song(&desk.env, "덤", 400));
+    let library = desk.env.open();
+    desk.keeper
+        .fetch(&desk.plan("/dav/"), &Progress::default(), |files| {
+            let _ = library.add_folder(desk.keeper.root());
+            library.files_came(files);
+        });
+    wait_until("three songs", Duration::from_secs(20), || {
+        library.snapshot().tracks.len() == 3
+    });
+    let leave = |title: &str| {
+        let snapshot = library.snapshot();
+        let found = snapshot.tracks.iter().find(|track| track.title == title);
+        let track = found.expect(title).clone();
+        library.remove_tracks(&[track.id]).unwrap();
+        let snapshot = library.snapshot();
+        let files = desk
+            .keeper
+            .files_of(std::slice::from_ref(&track.path), |sheet| {
+                let mut tracks = snapshot.tracks.iter();
+                tracks.any(|track| oneum::library::cue::sheet_of(&track.path) == Some(sheet))
+            });
+        desk.keeper.remove_files(&files);
+        files_under(&desk.kept("/dav/앨범/"))
+    };
+    let all = ["cover.jpg", "disc.cue", "disc.wav", "덤/bonus.wav"];
+    assert_eq!(leave("하나"), all, "another song is played from the file");
+    assert_eq!(leave("둘"), ["cover.jpg", "덤/bonus.wav"]);
+    assert_eq!(leave("덤"), [] as [&str; 0]);
+    assert!(!desk.kept("/dav/앨범/").exists());
+}

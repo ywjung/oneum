@@ -68,7 +68,7 @@ pub(super) enum Why {
     Other(String),
 }
 
-fn why_of(error: NetError) -> Why {
+pub(super) fn why_of(error: NetError) -> Why {
     match error {
         NetError::Status(401 | 403) => Why::Refused,
         NetError::Untrusted { fingerprint } => Why::Untrusted(fingerprint),
@@ -81,6 +81,24 @@ fn why_of(error: NetError) -> Why {
         NetError::BadResponse(what) if what == crate::net::tls::NOT_TLS => Why::NotTls,
         NetError::PasswordInTheOpen => Why::PlainPassword,
         other => Why::Other(other.to_string()),
+    }
+}
+
+/// Why a folder that is kept in the list could not be read, for the listener. (`pinned`:
+/// its certificate is one the listener trusted.)
+pub(super) fn words_for(
+    why: Option<&Why>,
+    pinned: bool,
+    s: &'static crate::i18n::Strings,
+) -> &'static str {
+    match why {
+        Some(Why::Refused) => s.folder_refused_later,
+        Some(Why::Untrusted(_)) if pinned => s.folder_changed_certificate,
+        Some(Why::Untrusted(_)) => s.folder_untrusted_later,
+        Some(Why::NoPassword) => s.folder_no_password,
+        Some(Why::NotFound) => s.folder_not_found,
+        Some(Why::PlainPassword) => s.folder_plain_password_later,
+        _ => s.network_failed,
     }
 }
 
@@ -428,6 +446,24 @@ impl Browser {
     /// Whether what is open is a network folder (not a media server).
     pub(super) fn in_folder(&self) -> bool {
         self.folder.is_some()
+    }
+
+    /// The name and the address of the place that is open in a network folder.
+    pub(super) fn open_place(&self) -> Option<(String, String)> {
+        let folder = self.folder.as_ref()?;
+        Some(match self.path.last() {
+            Some((address, title)) => (title.clone(), address.clone()),
+            None => (folder.name.clone(), folder.url.clone()),
+        })
+    }
+
+    /// What is listed, and the number of the listing.
+    pub(super) fn listed(&self) -> (u64, &[upnp::Entry]) {
+        (self.ticket.load(Ordering::Acquire), &self.entries)
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading
     }
 
     /// Asks the network which media servers are there.
@@ -1048,6 +1084,7 @@ impl OneumApp {
             });
         }
         ui.add_space(8.0);
+        self.keep_line(ui);
         let saved = self.settings.network_servers.clone();
         let found: Vec<upnp::Server> = self
             .network
@@ -1135,6 +1172,10 @@ impl OneumApp {
         let s = self.s();
         let touch = theme::touch(ui.ctx());
         let playable = self.network.playable();
+        let in_folder = self.network.in_folder();
+        if in_folder {
+            self.look_what_is_here();
+        }
         let (mut up, mut reload, mut play_all, mut queue_all) = (false, false, false, false);
         let (here, above) = self.network.place().unwrap_or_default();
         if touch {
@@ -1178,9 +1219,16 @@ impl OneumApp {
             reload = ui.add(button(s.network_reload)).clicked();
             if self.network.loading {
                 widgets::working(ui, 18.0);
+            } else if in_folder && !self.network.failed {
+                // (A folder inside may hold what is not here yet.)
+                let mut entries = self.network.entries.iter();
+                let folders = entries.any(|entry| matches!(entry, upnp::Entry::Folder(_)));
+                let missing = playable.iter().any(|(_, track)| !self.is_kept(&track.url));
+                self.keep_buttons(ui, folders || missing);
             }
         });
         ui.add_space(6.0);
+        self.keep_line(ui);
         let mut open: Option<(String, String)> = None;
         // What to do with the track at this place among the playable ones.
         let mut act: Option<(usize, u8)> = None;
@@ -1195,15 +1243,7 @@ impl OneumApp {
                         .folder
                         .as_ref()
                         .is_some_and(|folder| folder.pinned.is_some());
-                    let words = match &self.network.why {
-                        Some(Why::Refused) => s.folder_refused_later,
-                        Some(Why::Untrusted(_)) if pinned => s.folder_changed_certificate,
-                        Some(Why::Untrusted(_)) => s.folder_untrusted_later,
-                        Some(Why::NoPassword) => s.folder_no_password,
-                        Some(Why::NotFound) => s.folder_not_found,
-                        Some(Why::PlainPassword) => s.folder_plain_password_later,
-                        _ => s.network_failed,
-                    };
+                    let words = words_for(self.network.why.as_ref(), pinned, s);
                     ui.label(RichText::new(words).color(theme::dim(ui)));
                 });
             }
@@ -1245,6 +1285,9 @@ impl OneumApp {
                                 let detail = match (&item.artist, &item.album) {
                                     (Some(artist), Some(album)) => format!("{artist} — {album}"),
                                     (Some(one), None) | (None, Some(one)) => one.clone(),
+                                    (None, None) if self.is_kept(&item.id) => {
+                                        s.keep_here.to_string()
+                                    }
                                     (None, None) => String::new(),
                                 };
                                 let time = place
@@ -1388,6 +1431,9 @@ impl OneumApp {
                 }
             }
             ("folder-forget", Some(n)) => self.forget_network_folder(n),
+            // An album kept on the device: `keep` looks what there is and asks,
+            // `keep-delete` asks as well, `keep-yes` answers, `keep-stop` ends it.
+            (keep, _) if keep.starts_with("keep") => self.keep_script(keep),
             // The system's own store for passwords, tried with a password made for
             // the purpose (a verification run keeps the folders' in memory).
             ("secret-selftest", _) => {
@@ -1460,6 +1506,7 @@ impl OneumApp {
                     "pinned": f.pinned,
                 }))
                 .collect::<Vec<_>>(),
+            "keep": self.keeping.state(),
             "in_share": network.in_folder(),
             "share_failed": network.why.as_ref().or(network.last_try_failed.as_ref()).map(|why| match why {
                 Why::Refused => "refused".to_string(),

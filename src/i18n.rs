@@ -215,6 +215,24 @@ strings! {
     network_failed: "서버에서 읽지 못했습니다.", "Could not read from the server.";
     network_empty: "비어 있습니다.", "Nothing here.";
     network_partly_read: "이 폴더의 일부 항목은 읽지 못했습니다.", "Some entries of this folder could not be read.";
+    // Music of a network folder kept on the device
+    keep_on_device: "기기에 받아 두기", "Keep on This Device";
+    keep_here: "기기에 있음", "On this device";
+    keep_remove: "기기에서 지우기", "Delete from This Device";
+    keep_looking: "받을 곡을 살펴보는 중…", "Looking what there is to fetch…";
+    keep_stop: "그만두기", "Stop";
+    keep_stopping: "그만두는 중…", "Stopping…";
+    keep_title: "이 폴더를 기기에 받아 둘까요?", "Keep this folder on the device?";
+    keep_body: "받은 곡은 라이브러리에 들어가고, 네트워크 없이도 들을 수 있습니다. 받는 동안 다른 곡을 들어도 됩니다.", "The songs go into the library and play without the network. You can go on listening while they are fetched.";
+    keep_yes: "받아 두기", "Keep";
+    keep_not_all: "읽지 못했거나 한 번에 받기에는 너무 많아 빠진 항목이 있습니다.", "Some of it is left out: it could not be read, or is more than is fetched at one time.";
+    keep_no_songs: "이 폴더에는 받을 수 있는 곡이 없습니다.", "There are no songs in this folder that can be kept.";
+    keep_all_here: "이 폴더의 곡은 모두 기기에 있습니다.", "All songs of this folder are on the device.";
+    keep_remove_title: "기기에서 지울까요?", "Delete from this device?";
+    keep_remove_body: "기기에 받아 둔 파일만 지웁니다. 네트워크 폴더의 원본은 그대로 있습니다. 즐겨찾기나 플레이리스트에 있는 곡은 ‘파일을 찾을 수 없는 곡’으로 남고, 다시 받으면 이어집니다.", "Only the files kept on this device are deleted; the originals in the network folder stay. Songs that are favorites or in a playlist stay as songs whose files cannot be found, and go on when they are kept again.";
+    keep_remove_all_body: "네트워크 폴더에서 받아 둔 음악입니다. 이 폴더의 곡이 라이브러리와 플레이리스트에서 빠지고, 받아 둔 파일도 이 기기에서 지워집니다. 네트워크 폴더의 원본은 그대로 있습니다.", "This is the music kept from network folders. Its songs leave the library and the playlists, and the files kept on this device are deleted. The originals in the network folders stay.";
+    keep_not_removed: "받아 둔 파일 가운데 지우지 못한 것이 있습니다. 재생을 멈춘 뒤 다시 해 보세요.", "Some of the kept files could not be deleted. Stop the playback and try again.";
+    keep_removed: "기기에 받아 둔 파일을 지웠습니다.", "The files kept on this device are deleted.";
     notice_not_for_network: "네트워크 서버의 곡에는 쓸 수 없는 기능입니다.", "Not available for songs of a media server.";
     repeat_off: "반복 끔", "Repeat Off";
     repeat_all: "전체 반복", "Repeat All";
@@ -1003,6 +1021,15 @@ strings! {
     phone_no_lyrics_hint: "파일의 태그나 같은 이름의 .lrc 파일에 든 가사를 보여 줍니다.", "Lyrics come from the file's tags or an .lrc file of the same name.";
 }
 
+/// A size as a listener reads it.
+fn size_of(bytes: u64) -> String {
+    match bytes {
+        0..0x10_0000 => format!("{} KB", bytes.div_ceil(1024)),
+        0x10_0000..0x4000_0000 => format!("{:.0} MB", bytes as f64 / 1_048_576.0),
+        _ => format!("{:.1} GB", bytes as f64 / 1_073_741_824.0),
+    }
+}
+
 impl Lang {
     pub fn strings(self) -> &'static Strings {
         match self {
@@ -1437,6 +1464,116 @@ impl Lang {
                 "Library data exported ({} · {}).",
                 self.song_count(songs),
                 en_count(playlists, "playlist", "playlists")
+            ),
+        }
+    }
+
+    /// How much there is to fetch of a folder of the network. (`unsized_files`: the server
+    /// does not tell all of it.)
+    pub fn keep_amount(self, songs: usize, bytes: u64, unsized_files: bool) -> String {
+        let songs = self.song_count(songs);
+        match (self, unsized_files) {
+            (_, false) => format!("{songs} · {}", size_of(bytes)),
+            (Lang::Ko, true) if bytes > 0 => format!("{songs} · {} 이상", size_of(bytes)),
+            (Lang::En, true) if bytes > 0 => format!("{songs} · {} or more", size_of(bytes)),
+            (_, true) => songs,
+        }
+    }
+
+    /// How many songs of a folder of the network are on the device already.
+    pub fn keep_already(self, songs: usize) -> String {
+        match self {
+            Lang::Ko => format!("이미 {}곡 있음", group_digits(songs)),
+            Lang::En => format!("{} here already", group_digits(songs)),
+        }
+    }
+
+    pub fn keep_no_room(self, free: u64) -> String {
+        match self {
+            Lang::Ko => format!(
+                "기기의 빈 공간({})이 모자랄 수 있습니다. 모자라면 들어가는 데까지만 받습니다.",
+                size_of(free)
+            ),
+            Lang::En => format!(
+                "The device may not have enough free space ({}). If it runs out, only what fits is kept.",
+                size_of(free)
+            ),
+        }
+    }
+
+    /// How far the fetching of a folder is: songs and bytes, done and of how many (zero:
+    /// not known), and how many folders wait after it.
+    pub fn keep_progress(
+        self,
+        name: &str,
+        [songs, of]: [usize; 2],
+        [bytes, of_bytes]: [u64; 2],
+        waiting: usize,
+    ) -> String {
+        let size = if of_bytes > 0 {
+            format!("{} / {}", size_of(bytes), size_of(of_bytes))
+        } else {
+            size_of(bytes)
+        };
+        let mut text = match self {
+            Lang::Ko => format!("‘{name}’ 받는 중 · {songs}/{of}곡 · {size}"),
+            Lang::En => format!("Fetching “{name}” · {songs} of {of} · {size}"),
+        };
+        if waiting > 0 {
+            text.push_str(&match self {
+                Lang::Ko => format!(" · 다음 차례 {waiting}개"),
+                Lang::En => format!(" · {waiting} more to come"),
+            });
+        }
+        text
+    }
+
+    /// How the fetching of a folder ended.
+    pub fn keep_ended(self, name: &str, outcome: crate::app::keep::Outcome) -> String {
+        use crate::app::keep::End;
+        let songs = group_digits(outcome.songs);
+        match (self, outcome.end) {
+            (Lang::Ko, End::Done) if outcome.missed > 0 => format!(
+                "‘{name}’에서 {songs}곡을 기기에 받았습니다. {}곡은 서버가 내주지 않았습니다.",
+                group_digits(outcome.missed)
+            ),
+            (Lang::En, End::Done) if outcome.missed > 0 => format!(
+                "Kept {} of “{name}” on this device. The server did not hand out {}.",
+                self.song_count(outcome.songs),
+                group_digits(outcome.missed)
+            ),
+            (Lang::Ko, End::Done) => format!("‘{name}’에서 {songs}곡을 기기에 받았습니다."),
+            (Lang::En, End::Done) => format!(
+                "Kept {} of “{name}” on this device.",
+                self.song_count(outcome.songs)
+            ),
+            (Lang::Ko, End::Stopped) => {
+                format!("그만두었습니다. ‘{name}’에서 {songs}곡까지 받았습니다.")
+            }
+            (Lang::En, End::Stopped) => format!(
+                "Stopped. {} of “{name}” came by then.",
+                self.song_count(outcome.songs)
+            ),
+            (Lang::Ko, End::Full) => {
+                format!("기기에 빈 공간이 모자라 ‘{name}’에서 {songs}곡까지만 받았습니다.")
+            }
+            (Lang::En, End::Full) => format!(
+                "The device has no more room: {} of “{name}” came by then.",
+                self.song_count(outcome.songs)
+            ),
+            (Lang::Ko, End::Lost) => format!(
+                "서버와 연결이 끊겨 ‘{name}’에서 {songs}곡까지만 받았습니다. 다시 받으면 나머지만 받습니다."
+            ),
+            (Lang::En, End::Lost) => format!(
+                "The connection to the server was lost: {} of “{name}” came by then. Keep it again to fetch the rest.",
+                self.song_count(outcome.songs)
+            ),
+            (Lang::Ko, End::Unwritable) => {
+                format!("기기에 파일을 쓰지 못해 ‘{name}’에서 {songs}곡까지만 받았습니다.")
+            }
+            (Lang::En, End::Unwritable) => format!(
+                "The files could not be written on the device: {} of “{name}” came by then.",
+                self.song_count(outcome.songs)
             ),
         }
     }
