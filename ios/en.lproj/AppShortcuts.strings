@@ -1,0 +1,17 @@
+/* What can be said to Siri without anything being set up (ios/Intents/AppShortcuts.swift). */
+"Play or pause ${applicationName}" = "Play or pause ${applicationName}";
+"Play or pause the music in ${applicationName}" = "Play or pause the music in ${applicationName}";
+"Play ${applicationName}" = "Play ${applicationName}";
+"Play music in ${applicationName}" = "Play music in ${applicationName}";
+"Resume ${applicationName}" = "Resume ${applicationName}";
+"Pause ${applicationName}" = "Pause ${applicationName}";
+"Pause the music in ${applicationName}" = "Pause the music in ${applicationName}";
+"Next song in ${applicationName}" = "Next song in ${applicationName}";
+"Skip this song in ${applicationName}" = "Skip this song in ${applicationName}";
+"Previous song in ${applicationName}" = "Previous song in ${applicationName}";
+"Go back a song in ${applicationName}" = "Go back a song in ${applicationName}";
+"Shuffle my favorites in ${applicationName}" = "Shuffle my favorites in ${applicationName}";
+"Play my favorites in ${applicationName}" = "Play my favorites in ${applicationName}";
+"Play ${playlist} in ${applicationName}" = "Play ${playlist} in ${applicationName}";
+"Play the playlist ${playlist} in ${applicationName}" = "Play the playlist ${playlist} in ${applicationName}";
+"Play a playlist in ${applicationName}" = "Play a playlist in ${applicationName}";

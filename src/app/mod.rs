@@ -4,6 +4,8 @@ pub(crate) mod headless;
 pub mod host;
 #[cfg(test)]
 mod hostile;
+#[cfg(any(target_os = "ios", test))]
+pub mod intents;
 pub mod keep;
 pub mod logging;
 pub mod panics;
@@ -701,6 +703,9 @@ pub fn start() -> Result<Startup, Box<dyn std::error::Error>> {
     );
     let sleep_player = player;
     platform::power::observe_sleep(move || sleep_player.send(Command::SystemWillSleep));
+    // An iPhone may have started the app for a request of Siri, Shortcuts or a widget.
+    #[cfg(target_os = "ios")]
+    platform::ios::intents::app_started(&core);
 
     Ok(Startup {
         core,

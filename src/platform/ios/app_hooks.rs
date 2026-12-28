@@ -52,4 +52,5 @@ pub fn install_now() -> bool {
 /// Registers the scene delegate. Call once from `main` before the event loop is created.
 pub fn install_before_launch() {
     super::scene::register();
+    super::intents::install();
 }

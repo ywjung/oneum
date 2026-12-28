@@ -3,6 +3,9 @@
 # for (an iPhone or the Simulator, Debug or Release) and puts it in the place of the
 # app's executable. Xcode signs the app after this.
 set -eu
+# (scripts/ios-sim.sh has Xcode build the app for what only Xcode makes of it, and
+# builds the program by itself.)
+if [ "${ONEUM_SKIP_RUST:-NO}" = YES ]; then exit 0; fi
 # (For the Simulator the entitlements go into the program itself, where the Simulator
 # reads them: Xcode has written them to a file for that, which build.rs is told of.)
 cd "$SRCROOT/.."

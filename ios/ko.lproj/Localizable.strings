@@ -1,0 +1,31 @@
+/* What Siri, the Shortcuts app and the widgets' buttons say (ios/Intents). The keys are the English words as they stand in the Swift files. */
+"Play/Pause" = "재생/일시정지";
+"Pauses the music in OnEum, or resumes it." = "OnEum의 음악을 일시정지하거나 이어서 재생합니다.";
+"Play" = "재생";
+"Plays the music in OnEum from where it was paused." = "OnEum의 음악을 멈춘 곳부터 이어서 재생합니다.";
+"Pause" = "일시정지";
+"Pauses the music in OnEum." = "OnEum의 음악을 일시정지합니다.";
+"Next Song" = "다음 곡";
+"Goes to the next song in OnEum." = "OnEum에서 다음 곡으로 넘어갑니다.";
+"Previous Song" = "이전 곡";
+"Goes back to the beginning of the song in OnEum, or to the song before." = "OnEum에서 곡의 처음이나 이전 곡으로 돌아갑니다.";
+"Shuffle Favorites" = "즐겨찾기 셔플";
+"Plays your favorite songs in OnEum in a shuffled order." = "OnEum에서 즐겨찾기한 곡을 섞어 재생합니다.";
+"Play Playlist" = "플레이리스트 재생";
+"Plays a playlist of OnEum from its first song." = "OnEum의 플레이리스트를 첫 곡부터 재생합니다.";
+"Playlist" = "플레이리스트";
+"Which playlist?" = "어떤 플레이리스트를 재생할까요?";
+"Play ${playlist}" = "${playlist} 재생";
+
+/* Why something was not done. */
+"OnEum is not ready. Open the app and try again." = "OnEum이 준비되지 않았습니다. 앱을 열고 다시 시도하세요.";
+"There is nothing to play. Choose a song in OnEum first." = "재생할 곡이 없습니다. 먼저 OnEum에서 곡을 고르세요.";
+"There is no next song. Playback has ended." = "다음 곡이 없어 재생을 마쳤습니다.";
+"No favorites yet." = "즐겨찾기한 곡이 없습니다.";
+"This playlist is no longer in OnEum." = "이 플레이리스트는 이제 OnEum에 없습니다.";
+"This playlist is empty." = "플레이리스트가 비어 있습니다.";
+"The files of these songs cannot be found." = "이 곡들의 파일을 찾을 수 없습니다.";
+"The song could not be played." = "곡을 재생할 수 없습니다.";
+"A call or another app is using the sound." = "통화나 다른 앱이 소리를 사용하고 있습니다.";
+"Could not open an audio output device." = "소리를 낼 출력 장치를 열 수 없습니다.";
+"The song is taking long to load." = "곡을 불러오는 데 시간이 걸리고 있습니다.";

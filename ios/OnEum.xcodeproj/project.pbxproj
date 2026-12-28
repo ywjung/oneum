@@ -12,8 +12,13 @@
 		0E0000000000000000000022 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 0E0000000000000000000015 /* PrivacyInfo.xcprivacy */; };
 		0E0000000000000000000023 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 0E0000000000000000000016 /* InfoPlist.strings */; };
 		0E0000000000000000000024 /* samples in Resources */ = {isa = PBXBuildFile; fileRef = 0E0000000000000000000019 /* samples */; };
+		0E0000000000000000000025 /* PlayerIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E00000000000000000000E1 /* PlayerIntents.swift */; };
+		0E0000000000000000000026 /* AppShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E00000000000000000000E2 /* AppShortcuts.swift */; };
+		0E0000000000000000000027 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 0E00000000000000000000F0 /* Localizable.strings */; };
+		0E0000000000000000000028 /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = 0E00000000000000000000F3 /* AppShortcuts.strings */; };
 		0E00000000000000000000B0 /* OnEumWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E00000000000000000000A0 /* OnEumWidget.swift */; };
 		0E00000000000000000000B1 /* OnEumWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 0E00000000000000000000A4 /* OnEumWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		0E00000000000000000000B2 /* PlayerIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E00000000000000000000E1 /* PlayerIntents.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -55,6 +60,12 @@
 		0E00000000000000000000A2 /* OnEumWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = OnEumWidget.entitlements; sourceTree = "<group>"; };
 		0E00000000000000000000A3 /* OnEum.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = OnEum.entitlements; sourceTree = "<group>"; };
 		0E00000000000000000000A4 /* OnEumWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = OnEumWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		0E00000000000000000000E1 /* PlayerIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerIntents.swift; sourceTree = "<group>"; };
+		0E00000000000000000000E2 /* AppShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppShortcuts.swift; sourceTree = "<group>"; };
+		0E00000000000000000000F1 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = ko.lproj/Localizable.strings; sourceTree = "<group>"; };
+		0E00000000000000000000F2 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		0E00000000000000000000F4 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = ko.lproj/AppShortcuts.strings; sourceTree = "<group>"; };
+		0E00000000000000000000F5 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/AppShortcuts.strings; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -84,11 +95,23 @@
 				0E0000000000000000000012 /* Assets.xcassets */,
 				0E0000000000000000000015 /* PrivacyInfo.xcprivacy */,
 				0E0000000000000000000016 /* InfoPlist.strings */,
+				0E00000000000000000000F0 /* Localizable.strings */,
+				0E00000000000000000000F3 /* AppShortcuts.strings */,
 				0E0000000000000000000019 /* samples */,
 				0E00000000000000000000A3 /* OnEum.entitlements */,
+				0E00000000000000000000E0 /* Intents */,
 				0E00000000000000000000A8 /* Widget */,
 				0E0000000000000000000003 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		0E00000000000000000000E0 /* Intents */ = {
+			isa = PBXGroup;
+			children = (
+				0E00000000000000000000E1 /* PlayerIntents.swift */,
+				0E00000000000000000000E2 /* AppShortcuts.swift */,
+			);
+			path = Intents;
 			sourceTree = "<group>";
 		};
 		0E00000000000000000000A8 /* Widget */ = {
@@ -194,6 +217,8 @@
 				0E0000000000000000000021 /* Assets.xcassets in Resources */,
 				0E0000000000000000000022 /* PrivacyInfo.xcprivacy in Resources */,
 				0E0000000000000000000023 /* InfoPlist.strings in Resources */,
+				0E0000000000000000000027 /* Localizable.strings in Resources */,
+				0E0000000000000000000028 /* AppShortcuts.strings in Resources */,
 				0E0000000000000000000024 /* samples in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -228,6 +253,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				0E0000000000000000000020 /* main.m in Sources */,
+				0E0000000000000000000025 /* PlayerIntents.swift in Sources */,
+				0E0000000000000000000026 /* AppShortcuts.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -236,6 +263,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0E00000000000000000000B0 /* OnEumWidget.swift in Sources */,
+				0E00000000000000000000B2 /* PlayerIntents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -257,6 +285,24 @@
 				0E0000000000000000000018 /* en */,
 			);
 			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+		0E00000000000000000000F0 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				0E00000000000000000000F1 /* ko */,
+				0E00000000000000000000F2 /* en */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+		0E00000000000000000000F3 /* AppShortcuts.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				0E00000000000000000000F4 /* ko */,
+				0E00000000000000000000F5 /* en */,
+			);
+			name = AppShortcuts.strings;
 			sourceTree = "<group>";
 		};
 /* End PBXVariantGroup section */
@@ -314,6 +360,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ONEUM_BUNDLE_ID)";
 				PRODUCT_NAME = OnEum;
 				STRIP_INSTALLED_PRODUCT = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
@@ -337,6 +385,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(ONEUM_BUNDLE_ID)";
 				PRODUCT_NAME = OnEum;
 				STRIP_INSTALLED_PRODUCT = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;

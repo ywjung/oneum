@@ -1,0 +1,31 @@
+/* What Siri, the Shortcuts app and the widgets' buttons say (ios/Intents). The keys are the English words as they stand in the Swift files. */
+"Play/Pause" = "Play/Pause";
+"Pauses the music in OnEum, or resumes it." = "Pauses the music in OnEum, or resumes it.";
+"Play" = "Play";
+"Plays the music in OnEum from where it was paused." = "Plays the music in OnEum from where it was paused.";
+"Pause" = "Pause";
+"Pauses the music in OnEum." = "Pauses the music in OnEum.";
+"Next Song" = "Next Song";
+"Goes to the next song in OnEum." = "Goes to the next song in OnEum.";
+"Previous Song" = "Previous Song";
+"Goes back to the beginning of the song in OnEum, or to the song before." = "Goes back to the beginning of the song in OnEum, or to the song before.";
+"Shuffle Favorites" = "Shuffle Favorites";
+"Plays your favorite songs in OnEum in a shuffled order." = "Plays your favorite songs in OnEum in a shuffled order.";
+"Play Playlist" = "Play Playlist";
+"Plays a playlist of OnEum from its first song." = "Plays a playlist of OnEum from its first song.";
+"Playlist" = "Playlist";
+"Which playlist?" = "Which playlist?";
+"Play ${playlist}" = "Play ${playlist}";
+
+/* Why something was not done. */
+"OnEum is not ready. Open the app and try again." = "OnEum is not ready. Open the app and try again.";
+"There is nothing to play. Choose a song in OnEum first." = "There is nothing to play. Choose a song in OnEum first.";
+"There is no next song. Playback has ended." = "There is no next song. Playback has ended.";
+"No favorites yet." = "No favorites yet.";
+"This playlist is no longer in OnEum." = "This playlist is no longer in OnEum.";
+"This playlist is empty." = "This playlist is empty.";
+"The files of these songs cannot be found." = "The files of these songs cannot be found.";
+"The song could not be played." = "The song could not be played.";
+"A call or another app is using the sound." = "A call or another app is using the sound.";
+"Could not open an audio output device." = "Could not open an audio output device.";
+"The song is taking long to load." = "The song is taking long to load.";

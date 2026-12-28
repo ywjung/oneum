@@ -181,13 +181,23 @@ fn with_rc(script: &Path, out: &Path, version: &str, numbers: &str) -> Result<Pa
     Err(last)
 }
 
-/// iPhone: the one Swift function of the app (ios/Bridge/WidgetBridge.swift, which
-/// tells the system that the widgets are out of date) is compiled with the Swift
-/// compiler of Xcode and linked in. Where that cannot be done the app is built without
-/// it and a warning says so: the widgets then show a song only when the system asks
-/// them again by itself.
+/// iPhone: what of the app has to be Swift is compiled with the Swift compiler of Xcode
+/// and linked in. That is the function that tells the system that the widgets are out of
+/// date (ios/Bridge/WidgetBridge.swift), and the actions of the widgets' buttons, of
+/// Siri and of the Shortcuts app (ios/Intents). Where it cannot be done the app is built
+/// without it and a warning says so: the widgets then show a song only when the system
+/// asks them again by itself, and nothing answers their buttons or Siri.
+///
+/// The system looks the actions up in the running program by the names that Xcode wrote
+/// into the bundle (Metadata.appintents) when it built the app's target. A name begins
+/// with the module's, so the module is called here what that target is called: OnEum.
+///
+/// (These files cannot ask `#available`: what that calls is in a library of the C
+/// compiler that Rust does not link, and a release build stops at it. `@available` on a
+/// declaration is no question and works.)
 fn swift_bridge() {
-    println!("cargo:rerun-if-changed=ios/Bridge/WidgetBridge.swift");
+    println!("cargo:rerun-if-changed=ios/Bridge");
+    println!("cargo:rerun-if-changed=ios/Intents");
     println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("set by cargo"));
@@ -226,10 +236,21 @@ fn swift_bridge() {
         xcrun(&["--sdk", sdk, "--find", "swiftc"]),
     ) else {
         println!(
-            "cargo:warning=no Swift compiler found: the app is built without the widgets' bridge"
+            "cargo:warning=no Swift compiler found: the app is built without its widgets' bridge and Siri"
         );
         return;
     };
+    let mut sources = vec![
+        "ios/Bridge/WidgetBridge.swift",
+        "ios/Intents/PlayerIntents.swift",
+        "ios/Intents/AppShortcuts.swift",
+    ];
+    // For the smoke test, in the builds that listen to it (src/ui/automation.rs).
+    if env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some()
+        || env::var_os("CARGO_FEATURE_AUTOMATION").is_some()
+    {
+        sources.push("ios/Bridge/IntentsCheck.swift");
+    }
     let object = out.join("oneum_bridge.o");
     let library = out.join("liboneum_bridge.a");
     let compiled = Command::new(&swiftc)
@@ -237,11 +258,14 @@ fn swift_bridge() {
             "-parse-as-library",
             "-emit-object",
             "-O",
+            "-whole-module-optimization",
+            "-swift-version",
+            "5",
             "-module-name",
-            "OneumBridge",
+            "OnEum",
         ])
         .args(["-target", &triple, "-sdk", &sdk_path])
-        .arg(root.join("ios/Bridge/WidgetBridge.swift"))
+        .args(sources.iter().map(|source| root.join(source)))
         .arg("-o")
         .arg(&object)
         .status()
@@ -256,7 +280,7 @@ fn swift_bridge() {
             .is_ok_and(|status| status.success());
     if !archived {
         println!(
-            "cargo:warning=the widgets' bridge could not be compiled: the app is built without it"
+            "cargo:warning=the Swift files of ios could not be compiled: the app is built without them"
         );
         return;
     }
@@ -274,5 +298,6 @@ fn swift_bridge() {
         );
     }
     println!("cargo:rustc-link-lib=framework=WidgetKit");
+    println!("cargo:rustc-link-lib=framework=AppIntents");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }

@@ -27,16 +27,19 @@ DEVICE=${ONEUM_IOS_DEVICE:-booted}
 export IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 1)
-# The widgets (ios/Widget) are an extension of their own, which Xcode builds from the
-# same project as for a phone; it goes inside the app. Built first: the app and its
-# widgets share a group of keychain items (the song the widgets show), whose full name
-# begins with a prefix that Xcode chooses, and the app is given the same one.
-xcodebuild -project ios/OnEum.xcodeproj -scheme OnEumWidget -configuration Debug \
+# Two things only Xcode makes, from the same project as for a phone: the widgets
+# (ios/Widget), an extension of their own that goes inside the app, and the description
+# of what Siri and the Shortcuts app can ask of the app (Metadata.appintents, from
+# ios/Intents). Built first: the app and its widgets share a group of keychain items
+# (the song the widgets show), whose full name begins with a prefix that Xcode chooses,
+# and the app is given the same one.
+xcodebuild -project ios/OnEum.xcodeproj -scheme OnEum -configuration Debug \
   -destination 'generic/platform=iOS Simulator' -derivedDataPath target/xcode-sim \
   ONEUM_BUNDLE_ID="$BUNDLE_ID" MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
-  build >target/xcode-sim.log 2>&1 \
-  || { echo "the widget extension could not be built: see target/xcode-sim.log" >&2; exit 1; }
-WIDGETS=target/xcode-sim/Build/Products/Debug-iphonesimulator/OnEumWidget.appex
+  ONEUM_SKIP_RUST=YES build >target/xcode-sim.log 2>&1 \
+  || { echo "the widgets and the intents could not be built: see target/xcode-sim.log" >&2; exit 1; }
+MADE=target/xcode-sim/Build/Products/Debug-iphonesimulator
+WIDGETS=$MADE/OnEumWidget.appex
 SHARED=$(/usr/libexec/PlistBuddy -c "Print :OneumSharedKeychain" "$WIDGETS/Info.plist")
 PREFIX=${SHARED%"$BUNDLE_ID.nowplaying"}
 # The Simulator reads an app's entitlements from a section of the program, not from
@@ -67,10 +70,15 @@ plutil -insert CFBundleIcons -json \
   '{"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60x60"],"CFBundleIconName":"AppIcon"}}' \
   "$APP/Info.plist"
 # What Xcode copies as resources (ios/OnEum.xcodeproj): the privacy manifest, the
-# texts of the Info.plist in each language, the sample music.
+# texts of the Info.plist and of the intents in each language, the sample music.
 cp ios/PrivacyInfo.xcprivacy "$APP/"
 cp -R ios/ko.lproj ios/en.lproj "$APP/"
 cp -R assets/samples "$APP/samples"
+cp -R "$MADE/OnEum.app/Metadata.appintents" "$APP/"
+# (And what Siri goes by to understand a phrase that is said a little differently.)
+for language in ko en; do
+  cp -R "$MADE/OnEum.app/$language.lproj/nlu.appintents" "$APP/$language.lproj/"
+done
 # What Xcode's build phase writes (ios/build-rust.sh): the license and the license
 # texts of the crates.
 cp LICENSE "$APP/LICENSE.txt"

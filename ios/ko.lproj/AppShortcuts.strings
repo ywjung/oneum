@@ -1,0 +1,17 @@
+/* What can be said to Siri without anything being set up (ios/Intents/AppShortcuts.swift). */
+"Play or pause ${applicationName}" = "${applicationName} 재생 일시정지";
+"Play or pause the music in ${applicationName}" = "${applicationName}에서 재생하거나 일시정지";
+"Play ${applicationName}" = "${applicationName} 재생";
+"Play music in ${applicationName}" = "${applicationName}에서 음악 재생";
+"Resume ${applicationName}" = "${applicationName} 이어서 재생";
+"Pause ${applicationName}" = "${applicationName} 일시정지";
+"Pause the music in ${applicationName}" = "${applicationName}에서 음악 일시정지";
+"Next song in ${applicationName}" = "${applicationName}에서 다음 곡";
+"Skip this song in ${applicationName}" = "${applicationName}에서 이 곡 건너뛰기";
+"Previous song in ${applicationName}" = "${applicationName}에서 이전 곡";
+"Go back a song in ${applicationName}" = "${applicationName}에서 이전 곡으로 돌아가기";
+"Shuffle my favorites in ${applicationName}" = "${applicationName}에서 즐겨찾기 셔플";
+"Play my favorites in ${applicationName}" = "${applicationName}에서 즐겨찾기 재생";
+"Play ${playlist} in ${applicationName}" = "${applicationName}에서 ${playlist} 재생";
+"Play the playlist ${playlist} in ${applicationName}" = "${applicationName}에서 ${playlist} 플레이리스트 재생";
+"Play a playlist in ${applicationName}" = "${applicationName}에서 플레이리스트 재생";

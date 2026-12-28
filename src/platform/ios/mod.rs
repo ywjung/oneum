@@ -14,6 +14,7 @@
 //!   when it leaves the foreground (`lifecycle`).
 pub mod app_hooks;
 pub mod files;
+pub mod intents;
 pub mod lifecycle;
 mod scene;
 pub mod sound;

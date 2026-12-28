@@ -1,7 +1,7 @@
-// The one piece of Swift in the app itself. WidgetKit, which tells the system that
-// what the widgets show is out of date, can be reached from Swift only; the app is
-// not written in Swift, so this function is all there is (see build.rs, which
-// compiles it, and src/platform/ios/widget.rs, which calls it).
+// WidgetKit, which tells the system that what the widgets show is out of date, can be
+// reached from Swift only. The app is written in Rust: this function is linked into it
+// (see build.rs, which compiles it together with ios/Intents, and
+// src/platform/ios/widget.rs, which calls it).
 import WidgetKit
 
 @_cdecl("oneum_reload_widgets")

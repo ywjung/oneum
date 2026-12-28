@@ -30,6 +30,12 @@ pub(super) fn entered_background() {
     if let Some((on_background, _)) = HOOKS.get() {
         on_background();
     }
+    super::intents::playlists_may_have_changed();
+}
+
+/// The system started the app without showing it: there is nothing to save yet.
+pub(super) fn started_in_background() {
+    FOREGROUND.store(false, Ordering::Release);
 }
 
 pub(super) fn entering_foreground() {
