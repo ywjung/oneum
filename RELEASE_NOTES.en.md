@@ -4,7 +4,7 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
-| [0.6.0](#060--2026-12-29) | 2026-12-29 | Not released anywhere yet. The builds are being made. |
+| [0.6.0](#060--2026-12-29) | 2026-12-29 | In review for the App Store (iPhone and Mac). Not released elsewhere yet. |
 | [0.5.1](#051--2026-12-25) | 2026-12-25 | Never released. Everything it fixed is in 0.6.0. |
 | [0.5.0](#050--2026-12-25) | 2026-12-25 | [GitHub release v0.5.0](https://github.com/ywjung/oneum/releases/tag/v0.5.0) (a pre-release, 2026-12-25: macOS, Windows and Android). iPhone and Mac: submitted to App Review, Android: on Google Play's test tracks too (2026-12-25). |
 | [0.4.0](#040--2026-12-06) | 2026-12-06 | iPhone: out on the App Store (2026-12-07). Mac: submitted to App Review (2026-12-06, build 470, released when approved; in place of the waiting 0.3.1). Android: out on Google Play's internal and closed tests (2026-12-06). Mac and Windows: the builds to download are made, not published. |
