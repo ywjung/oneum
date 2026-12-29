@@ -124,15 +124,14 @@ OnEum(온음)은 가지고 있는 음악 파일을 듣는 오프라인 플레이
 
 <!-- field ko.whatsnew chars=500 -->
 ```text
-0.5.1: 재생, 파일, 보관함의 고침
-• 파일을 고르는 동안 시스템이 앱을 끝내도 고른 것이 남음
-• 앱이 끝난 뒤에도 위젯이 "재생 중"이라고 하던 것
-• 오래 멈춘 뒤 위젯의 재생 버튼이 듣지 않던 것(Android 15)
+0.6.0: 자동 백업, NAS 앨범 받아 두기, 고침
+• 즐겨찾기, 별점, 기록, 플레이리스트를 하루에 한 번쯤 기기에 백업
+• 설정에서 날짜를 골라 되살리기
+• 네트워크 폴더의 앨범을 받아 두고 네트워크 없이 듣기
 • 일부 가변 비트레이트 MP3가 중간에 끝나던 것
-• 길이가 적히지 않은 파일과 녹음하다 끊긴 WAV도 재생
 • 태그 하나를 읽지 못하면 제목과 커버까지 비던 것
-• 파일을 옮기거나 사본을 지워도 별점과 재생 횟수가 이어짐
-• 좁은 화면에서 밖으로 나가던 버튼
+• 파일을 옮겨도 별점과 재생 횟수가 이어짐
+• 앱이 끝난 뒤에도 위젯이 "재생 중"이라고 하던 것
 처음 한 번은 음악을 모두 다시 읽습니다. 기록과 별점은 그대로입니다
 ```
 
@@ -207,13 +206,12 @@ It is not a streaming service. You need music files of your own.
 
 <!-- field en.whatsnew chars=500 -->
 ```text
-0.5.1: fixes for playback, files and the library
-• Chosen files stay when the system ends the app meanwhile
-• Widget: no "playing" after the app has ended, and play works after a long pause (Android 15)
+0.6.0: automatic backups, albums kept on the phone, fixes
+• Favourites, ratings, history and playlists are backed up on the phone about once a day
+• Choose a date in Settings to bring them back
+• Keep albums of a network folder and play them without the network
 • Some VBR MP3 files ended halfway
-• Files without a length and cut-off WAV recordings play
 • One unreadable tag no longer empties the title
 • Ratings and play counts follow a moved file
-• Buttons outside a narrow screen
 Every song is read once more after the update. History and ratings stay
 ```

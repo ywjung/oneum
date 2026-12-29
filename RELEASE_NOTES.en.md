@@ -4,13 +4,31 @@ What changes for the person using the app, version by version. The detailed log 
 
 | Version | Date | Where it is |
 |---|---|---|
-| [0.5.1](#051--2026-12-25) | 2026-12-25 | Not released anywhere yet. The builds are made. |
+| [0.6.0](#060--2026-12-29) | 2026-12-29 | Not released anywhere yet. The builds are being made. |
+| [0.5.1](#051--2026-12-25) | 2026-12-25 | Never released. Everything it fixed is in 0.6.0. |
 | [0.5.0](#050--2026-12-25) | 2026-12-25 | [GitHub release v0.5.0](https://github.com/ywjung/oneum/releases/tag/v0.5.0) (a pre-release, 2026-12-25: macOS, Windows and Android). iPhone and Mac: submitted to App Review, Android: on Google Play's test tracks too (2026-12-25). |
 | [0.4.0](#040--2026-12-06) | 2026-12-06 | iPhone: out on the App Store (2026-12-07). Mac: submitted to App Review (2026-12-06, build 470, released when approved; in place of the waiting 0.3.1). Android: out on Google Play's internal and closed tests (2026-12-06). Mac and Windows: the builds to download are made, not published. |
 | [0.3.1](#031--2026-12-02) | 2026-12-02 | Android: out on Google Play's internal test, the closed test was sent for review (2026-12-02). iPhone and Mac: submitted to App Review (2026-12-03, build 298, released when approved; for the Mac in place of the waiting 0.3.0). Mac and Windows: the builds to download are made, not published. |
 | [0.3.0](#030--2026-12-01) | 2026-12-01 | iPhone: out on the App Store (2026-12-03). Android: out on Google Play's internal and closed tests. Mac: submitted to review for the Mac App Store (2026-12-02, in place of the waiting 0.2.0), replaced by 0.3.1 the next day; the dmg to download is built only. Windows: built only. Not on the GitHub release yet. |
 | [0.2.0](#020--2026-11-26) | 2026-11-26 | iPhone: App Store (since 2026-11-27). Mac: submitted to the Mac App Store, and replaced by 0.3.0 before a result came (never in the store). Android: closed test on Google Play, and the APK of the GitHub release. |
 | [0.1.0](#010--2026-11-12) | 2026-11-12 | The first version. GitHub release v0.1.0 (a pre-release, 2026-11-22: macOS and Windows), iPhone: App Store (2026-11-25). |
+
+## 0.6.0 — 2026-12-29
+
+This version backs up the library's data by itself, is controlled from widgets and by Siri on the iPhone, and can keep albums of a NAS on the device. 0.5.1 never came out, so its fixes, listed below, arrive with this version too.
+
+**The first scan after the update reads every music file once more** (a change of 0.5.1). With many songs it takes a while; you can listen meanwhile, and play history, ratings and playlists stay as they are.
+
+### New
+- **Automatic backups.** About once a day favourites, ratings, play history, corrected song details, places to resume from, playlists and saved searches are copied on the device (the latest three, and one from each of the three weeks before). Choose a date under Settings → Library → Automatic Backups and restore it: it is merged with what is there, and nothing that is there is deleted. When the data is damaged, the app opens with the latest sound backup in place of an empty library. The music files themselves are not backed up.
+- **Exporting and importing** now carry corrected song details and the places to resume long tracks from.
+- **Albums of a network folder (NAS, WebDAV) kept on the device.** **Keep on This Device** in the folder's page fetches the songs of the folder with their covers and lyrics. They then play without the network and are part of search and playlists. A broken connection is taken up again, and the fetching stops before the device runs out of space. **Delete from This Device** deletes only the copies. Songs of media servers (DLNA) cannot be kept.
+- **iPhone: buttons in the Home Screen widgets** (from iOS 17). Play/pause in the small widget; previous, play/pause and next in the medium one. They work without opening the app.
+- **iPhone: Siri and Shortcuts.** Play, pause, next song, previous song, shuffle favourites and play a playlist, by voice or in the Shortcuts app. Smart playlists cannot be asked for yet.
+
+### Good to know
+- The widgets' buttons and the Shortcuts app were tried only in the iOS Simulator. Speaking to Siri, a real iPhone and fetching from a real NAS have not been checked yet.
+- The details are in the 0.6.0 section of [CHANGELOG.md](CHANGELOG.md) (in Korean).
 
 ## 0.5.1 — 2026-12-25
 

@@ -2,7 +2,7 @@
 
 기본 배포 형태는 직접 내려받는 `.dmg`(안에 `OnEum.app`)입니다. Mac App Store에 내는 준비는 [MAC_APP_STORE.md](MAC_APP_STORE.md)에 있고, 자동 업데이트는 범위 밖입니다. iPhone 앱을 App Store에 내는 절차는 [APP_STORE.md](APP_STORE.md)에, Android 앱을 Google Play에 내는 절차는 [PLAY_STORE.md](PLAY_STORE.md)에 있습니다.
 
-## 현재 상태 (2026-12-28, 버전 0.5.0: GitHub에 시험판 v0.5.0을 공개함. iPhone은 2026-12-26에 App Store에 나옴, Mac은 심사 결과를 기다림. 0.5.1은 빌드만 있고 내지 않음)
+## 현재 상태 (2026-12-28, 버전 0.5.0: GitHub에 시험판 v0.5.0을 공개함. iPhone은 2026-12-26에 App Store에 나옴, Mac은 심사 결과를 기다림. 0.5.1은 빌드만 있고 내지 않음: 0.6.0이 대신함)
 | 단계 | 상태 |
 |---|---|
 | 재현 가능한 빌드·번들·DMG | 완료 (`scripts/package.sh --dmg`) |
@@ -32,6 +32,7 @@
 | 0.5.0의 GitHub 릴리스 | **v0.5.0 시험판**(pre-release, 2026-12-25 오전 8:28, 빌드 519): https://github.com/ywjung/oneum/releases/tag/v0.5.0 — 사용자의 말("Publish release"). 태그는 `fb359e0`이고, 앱에 들어가는 것은 빌드 519의 `d5f3c7c`와 같다(그 사이에는 문서와 패키징 스크립트만 바뀜). dmg는 519의 앱을 다시 빌드하지 않고 `scripts/mac-developer-id.sh … --notarize`로 서명 · 공증해 만들었다(50초, 검사 8항목). Windows 파일은 빌드한 컴퓨터의 폴더 이름을 지워 다시 쌌다(아래 "Windows판"). Android는 519의 APK 그대로(0.2.0과 같은 배포용 키). 공개한 뒤 로그인 없이 내려받아 만든 파일과 같은 것, 격리 표시를 붙인 dmg의 앱을 Gatekeeper가 받아들이는 것을 확인. 시험판 표시를 둔 까닭은 0.1.0 때와 같다: Windows는 서명이 없고 실제 PC에서 써 본 적이 없으며, 0.5.0을 실제 휴대폰과 다른 Mac에서 열어 보지 않았다 |
 | 0.5.0 다음의 빌드 607 | 2026-12-25 저녁 — 사용자의 말("현재 버전 빌드해줘")로 `8dbecbb`(0.5.0 뒤의 버그 고침까지, CHANGELOG 0.5.1)에서 네 플랫폼의 빌드를 만듦: Mac은 ad-hoc 서명, Windows는 서명 없음, Android는 업로드 키(직접 설치용 APK, Google Play용 `.aab`와 `.apk`), iPhone은 서명 없는 아카이브. **버전 번호는 아직 0.5.0**이라 공개한 파일(빌드 519)과 이름이 같다: `dist/0.5.0-607`에 따로 두었다. 확인: 체크섬, 서명, 버전과 빌드 번호, 이 컴퓨터의 폴더 이름이 없는 것, Mac 앱이 빈 보관함으로 켜지는 것. 폰과 Windows에서는 켜 보지 않았다. 아무 데도 올리지 않음 |
 | 0.5.1의 준비 | 2026-12-25 저녁 — 사용자의 말("Make it 0.5.1")로 버전을 올림. 새 기능은 없고 0.5.0 뒤의 고침만 든 버전이다(CHANGELOG 0.5.1). 출시 글(RELEASE_NOTES)과 스토어 글의 초안(APP_STORE_LISTING.md, PLAY_STORE_LISTING.md)을 씀. 네 플랫폼의 빌드 609를 만들어 `dist/0.5.1-609`에 둠(Mac은 ad-hoc 서명, Windows는 서명 없음, Android는 업로드 키, iPhone은 서명 없는 아카이브; docs/TESTING.md "0.5.1 빌드 609"). 같은 날 저녁 "Make signed builds"로 스토어용으로 서명한 iPhone `.ipa`와 Mac App Store `.pkg`(빌드 610)도 만듦. 둘 다 App Store Connect에 올려 두었고 심사에는 내지 않음(docs/APP_STORE.md 20절). Google Play와 GitHub 릴리스에는 아무것도 올리지 않음 |
+| 0.6.0의 준비 | 2026-12-29 — 사용자의 말("Make it 0.6.0")로 버전을 올림. 새 기능 셋과 0.5.1의 고침이 든 버전이다(CHANGELOG 0.6.0). 배포가 철회된 라이브러리(`serde`, `pin-project-lite`)를 새 버전으로 바꾸고, 출시 글(RELEASE_NOTES)과 스토어 글(APP_STORE_LISTING.md, PLAY_STORE_LISTING.md)을 씀. 같은 날 버전을 올리기 전의 코드로 만든 빌드 637(`dist/0.5.1-637`)은 이름이 0.5.1이지만 새 기능이 들어 있다: 내지 않는다 |
 
 서명·공증되지 않은 빌드를 정식 배포물로 취급하지 마세요. 다른 Mac에서는 Gatekeeper가 실행을 막습니다.
 

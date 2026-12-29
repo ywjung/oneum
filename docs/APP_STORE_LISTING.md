@@ -185,7 +185,55 @@ It is not a streaming service. You need music files of your own.
 • Open-source software (0BSD)
 ```
 
-## 업데이트 0.5.1의 "이 버전의 새로운 기능" (2026-12-25에 쓴 초안, 아직 넣지 않음)
+## 업데이트 0.6.0의 "이 버전의 새로운 기능" (2026-12-29에 씀)
+
+0.5.0 (빌드 520) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.6.0과 0.5.1). 0.5.1은 스토어에 낸 적이 없으므로 그 고침을 함께 적었습니다. 첫 스캔이 모든 파일을 다시 읽는다는 것을 앞에 적었습니다. Mac은 아직 첫 버전이라 이 칸이 없습니다.
+
+<!-- field ko.whatsnew chars=4000 -->
+```text
+위젯의 버튼과 Siri, 자동 백업, NAS의 앨범 받아 두기를 넣고, 재생과 파일의 문제를 고친 버전입니다. 업데이트한 뒤 처음 한 번은 음악 파일을 모두 다시 읽습니다. 그동안 들을 수 있고, 재생 기록과 별점은 그대로입니다.
+
+새 기능
+• 홈 화면 위젯의 버튼(iOS 17부터): 앱을 열지 않고 재생, 일시정지, 이전 곡, 다음 곡
+• Siri와 단축어: "온음에서 다음 곡"처럼 말하거나 단축어 앱에서 재생, 일시정지, 다음 곡, 이전 곡, 즐겨찾기 셔플, 플레이리스트 재생
+• 자동 백업: 즐겨찾기, 별점, 재생 기록, 플레이리스트를 하루에 한 번쯤 기기 안에 복사해 두고, 설정에서 날짜를 골라 되살립니다. 데이터가 손상되면 가장 최근의 백업으로 엽니다
+• 네트워크 폴더(NAS)의 앨범을 기기에 받아 두고 네트워크 없이 듣습니다
+
+고친 것
+• 재시동한 뒤 잠금을 풀기 전에 앱이 켜져도 설정, 프리셋, 스마트 플레이리스트를 잃지 않습니다
+• 뒤에서 재생하다 앱으로 돌아왔을 때 빈 화면이 나오던 것
+• 곡이 바뀌는 순간에 소리 설정을 바꾸면 곡의 처음이 두 번 들리던 것
+• 일부 가변 비트레이트 MP3가 중간에 끝나던 것
+• 길이가 적히지 않은 FLAC, MP4, WAV와 녹음하다 끊긴 WAV, AIFF도 재생합니다
+• 태그의 값 하나를 읽지 못하면 제목과 커버까지 비던 것
+• 파일을 옮기거나 사본을 지워도 별점, 재생 횟수, 플레이리스트의 자리가 남은 파일로 이어집니다
+• 보관함 데이터를 가져올 때 같은 플레이리스트가 한 번 더 생기던 것
+• 네트워크 폴더와 미디어 서버: 재생되지 않던 곡들을 재생합니다
+```
+
+<!-- field en.whatsnew chars=4000 -->
+```text
+Widget buttons and Siri, automatic backups, albums of a NAS kept on the device, and fixes for playback and files. After this update every music file is read once more. You can listen meanwhile, and your history and ratings stay.
+
+New
+• Buttons in the Home Screen widgets (from iOS 17): play, pause, previous and next without opening the app
+• Siri and Shortcuts: play, pause, next song, previous song, shuffle favourites, play a playlist
+• Automatic backups: favourites, ratings, play history and playlists are copied on the device about once a day. Choose a date in Settings to bring them back. When the data is damaged, the app opens with the latest backup
+• Albums of a network folder (NAS) can be kept on the device and played without the network
+
+Fixed
+• Settings, presets and smart playlists are no longer lost when the app starts after a restart, before the phone is unlocked
+• An empty screen when you came back to the app after listening in the background
+• The beginning of a song heard twice when a sound setting was changed just as one song followed another
+• Some MP3 files of a variable bit rate that ended halfway
+• FLAC, MP4 and WAV files without a length, and WAV and AIFF recordings that were cut off, play too
+• One value of a tag that could not be read left the title and the cover empty
+• When a file is moved or a copy deleted, the rating, the play count and the places in playlists go over to the file that is left
+• Taking in library data could make a playlist a second time
+• Network folders and media servers: songs that did not play now do
+```
+
+## 업데이트 0.5.1의 "이 버전의 새로운 기능" (2026-12-25에 쓴 초안, 넣은 적 없음: 0.6.0이 대신함)
 
 0.5.0 (빌드 520) 뒤에 들어간 것 가운데 iPhone에서 쓰는 사람에게 보이는 것입니다([RELEASE_NOTES.md](../RELEASE_NOTES.md)의 0.5.1). **0.5.0이 심사에서 나오기 전에 0.5.1로 바꿔 내면** 스토어의 사람들은 0.4.0에서 바로 올라오므로, 아래 0.5.0 글의 새 기능을 앞에 붙여야 합니다.
 
