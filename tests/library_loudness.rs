@@ -660,7 +660,12 @@ fn the_file_check_finds_damage_and_keeps_its_results() {
     // Kept across a restart; a changed file loses its result.
     let library = env.open();
     assert!(verdict(&library, "gap_b.wav").is_some());
-    std::fs::copy(fixtures.join("gap_a.wav"), env.music().join("gap_b.wav")).unwrap();
+    // The copy takes over the fixture's time, and the two fixtures are of one size: with
+    // one time for both (as an unpacked archive gives them) nothing would tell the scan
+    // that the file is another. So it gets a time of its own, as a changed file has.
+    let changed = env.music().join("gap_b.wav");
+    std::fs::copy(fixtures.join("gap_a.wav"), &changed).unwrap();
+    set_modified(&changed, std::time::SystemTime::now());
     rescan(&library);
     assert!(verdict(&library, "gap_b.wav").is_none());
     assert!(verdict(&library, "gap_a.flac").is_some());
